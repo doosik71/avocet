@@ -1,0 +1,107 @@
+---
+source: crates/avocet-mir/tests/perceus_liveness_tests.rs
+expression: dump
+---
+fn node_val(n: Node) -> i64 {
+  bb0 (entry):
+    _ret = n.val
+    return _ret
+}
+
+fn sum_nodes(a: Node, b: Node) -> i64 {
+  bb0 (entry):
+    _t0 = node_val(a)
+    _t1 = node_val(b)
+    _t2 = _t0 + _t1
+    _ret = _t2
+    return _ret
+}
+
+fn exact_liveness_local() -> i64 {
+  bb0 (entry):
+    _t0 = Node { val: 10, next: none }
+    StorageLive(a)
+    a = _t0
+    _t1 = Node { val: 20, next: none }
+    StorageLive(b)
+    b = _t1
+    _t2 = sum_nodes(a, b)
+    drop(a)
+    drop(b)
+    StorageLive(total)
+    total = _t2
+    _t3 = total * 2
+    _t4 = _t3 + 5
+    StorageLive(scaled)
+    scaled = _t4
+    _ret = scaled
+    StorageDead(scaled)
+    StorageDead(total)
+    StorageDead(b)
+    StorageDead(a)
+    return _ret
+}
+
+fn escape_borrowed_on_branch(n: Node, flag: bool) -> Node {
+  bb0 (entry):
+    switch_bool(flag) -> [true: bb1, false: bb2]
+  bb1 (if.then):
+    dup(n)
+    _ret = n
+    return _ret
+  bb2 (if.else):
+    _t0 = Node { val: 0, next: none }
+    _ret = _t0
+    return _ret
+  bb3 (if.merge):
+    unreachable
+}
+
+fn branch_dead_drop(cond: bool) -> i64 {
+  bb0 (entry):
+    _t0 = Node { val: 7, next: none }
+    StorageLive(a)
+    a = _t0
+    switch_bool(cond) -> [true: bb1, false: bb2]
+  bb1 (if.then):
+    _t1 = node_val(a)
+    drop(a)
+    _ret = _t1
+    StorageDead(a)
+    return _ret
+  bb2 (if.else):
+    drop(a)
+    _ret = 0
+    StorageDead(a)
+    return _ret
+  bb3 (if.merge):
+    unreachable
+}
+
+fn shared_copy_and_move() -> Node {
+  bb0 (entry):
+    _t0 = Node { val: 1, next: none }
+    StorageLive(a)
+    a = _t0
+    StorageLive(b)
+    dup(a)
+    b = a
+    _t1 = node_val(a)
+    drop(a)
+    StorageLive(_v)
+    _v = _t1
+    _ret = b
+    StorageDead(_v)
+    StorageDead(b)
+    StorageDead(a)
+    return _ret
+}
+
+fn increment_head(node: Node) -> Node {
+  bb0 (entry):
+    _t0 = node.val + 1
+    dup(node.next)
+    _t1 = Node { val: _t0, next: node.next }
+    _ret = _t1
+    return _ret
+}

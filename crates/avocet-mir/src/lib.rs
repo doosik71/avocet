@@ -6,6 +6,7 @@ pub mod cfg;
 mod cfg_builder;
 pub mod mir;
 mod mvs;
+pub mod perceus;
 
 use avocet_diag::{AiJsonReport, Diagnostic, Severity, SourceFile};
 use avocet_hir::HirProgram;
@@ -13,6 +14,7 @@ use avocet_hir::HirProgram;
 pub use aliasing::*;
 pub use cfg::*;
 pub use mir::*;
+pub use perceus::{needs_rc, run_perceus_pass};
 
 /// Output of lowering typed HIR into MIR and verifying MVS memory safety rules.
 #[derive(Clone, Debug)]
@@ -37,7 +39,8 @@ impl MirResult {
 /// and immutability (`E2042`) checks.
 pub fn lower_and_check(source: &SourceFile, hir: &HirProgram) -> MirResult {
     let mut builder = mvs::MirBuilder::new(source, hir);
-    let program = builder.lower_and_verify(hir);
+    let mut program = builder.lower_and_verify(hir);
+    perceus::run_perceus_pass(&mut program);
     MirResult {
         program,
         diagnostics: builder.diagnostics,

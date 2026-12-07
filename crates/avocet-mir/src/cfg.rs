@@ -314,6 +314,16 @@ pub enum MirInst {
         rvalue: MirRvalue,
         span: ByteSpan,
     },
+    /// Perceus reference-count increment (`dup`) inserted on shared/escaping RC values.
+    Dup {
+        place: MirPlace,
+        ty: Ty,
+    },
+    /// Perceus exact-liveness reference-count decrement/free (`drop`) inserted right after last use.
+    Drop {
+        place: MirPlace,
+        ty: Ty,
+    },
 }
 
 impl fmt::Display for MirInst {
@@ -355,6 +365,8 @@ impl fmt::Display for MirInst {
                 "defer_run[scope={scope_depth}, #{defer_index}]: {summary}"
             ),
             MirInst::Eval { rvalue, .. } => write!(f, "eval {rvalue}"),
+            MirInst::Dup { place, .. } => write!(f, "dup({place})"),
+            MirInst::Drop { place, .. } => write!(f, "drop({place})"),
         }
     }
 }
@@ -463,6 +475,44 @@ pub struct BasicBlock {
     pub terminator: MirTerminator,
 }
 
+/// Ownership calling convention inferred by Perceus Borrowing Inference (Week 18).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ParamOwnership {
+    /// Read-only parameter borrowed across the call boundary (0 RC ops at call site).
+    #[default]
+    Borrowed,
+    /// Ownership transferred to the callee (callee is responsible for consuming/dropping).
+    Owned,
+    /// MVS exclusive mutable reference (`mut` parameter).
+    MutRef,
+}
+
+/// Summary of Perceus RC instructions and parameter ownership in a [`MirCfgBody`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct RcStats {
+    pub dup_count: usize,
+    pub drop_count: usize,
+    pub borrowed_params: usize,
+    pub owned_params: usize,
+    pub mut_params: usize,
+}
+
+impl RcStats {
+    pub fn total_rc_ops(&self) -> usize {
+        self.dup_count + self.drop_count
+    }
+}
+
+/// Local variable metadata carried on a [`MirCfgBody`] for liveness and Perceus analysis.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirCfgLocal {
+    pub id: LocalId,
+    pub name: String,
+    pub ty: Ty,
+    pub is_mut: bool,
+    pub is_param: bool,
+}
+
 /// Parameter metadata for a [`MirCfgBody`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MirCfgParam {
@@ -470,6 +520,8 @@ pub struct MirCfgParam {
     pub name: String,
     pub ty: Ty,
     pub is_mut: bool,
+    #[serde(default)]
+    pub ownership: ParamOwnership,
 }
 
 /// Complete CFG MIR body for one function, method, or inline `test`.
@@ -477,6 +529,8 @@ pub struct MirCfgParam {
 pub struct MirCfgBody {
     pub name: String,
     pub params: Vec<MirCfgParam>,
+    #[serde(default)]
+    pub locals: Vec<MirCfgLocal>,
     pub return_type: Ty,
     pub temps: Vec<MirTempInfo>,
     pub blocks: Vec<BasicBlock>,
@@ -506,6 +560,28 @@ impl MirCfgBody {
             }
         }
         Ok(())
+    }
+
+    /// Counts Perceus RC operations (`dup`/`drop`) and parameter ownership modes in this CFG.
+    pub fn rc_stats(&self) -> RcStats {
+        let mut stats = RcStats::default();
+        for p in &self.params {
+            match p.ownership {
+                ParamOwnership::Borrowed => stats.borrowed_params += 1,
+                ParamOwnership::Owned => stats.owned_params += 1,
+                ParamOwnership::MutRef => stats.mut_params += 1,
+            }
+        }
+        for bb in &self.blocks {
+            for inst in &bb.insts {
+                match inst {
+                    MirInst::Dup { .. } => stats.dup_count += 1,
+                    MirInst::Drop { .. } => stats.drop_count += 1,
+                    _ => {}
+                }
+            }
+        }
+        stats
     }
 
     /// Formats this CFG body into a deterministic textual MIR dump for snapshot testing.

@@ -13,8 +13,9 @@ use avocet_hir::{
 use avocet_parser::{AssignOp, ContractKind};
 
 use crate::cfg::{
-    BasicBlock, BlockId, ContractCheckKind, InvariantPhase, MirCfgArg, MirCfgBody, MirCfgParam,
-    MirInst, MirOperand, MirPlace, MirRvalue, MirTempInfo, MirTerminator, TempId,
+    BasicBlock, BlockId, ContractCheckKind, InvariantPhase, MirCfgArg, MirCfgBody, MirCfgLocal,
+    MirCfgParam, MirInst, MirOperand, MirPlace, MirRvalue, MirTempInfo, MirTerminator,
+    ParamOwnership, TempId,
 };
 use crate::mir::{MirBlock, MirCallee, MirExpr, MirExprKind, MirStmt, MirStringPart};
 
@@ -105,6 +106,11 @@ impl<'a> CfgLoweringContext<'a> {
                 name: p.name.clone(),
                 ty: p.ty.clone(),
                 is_mut: p.is_mut,
+                ownership: if p.is_mut {
+                    ParamOwnership::MutRef
+                } else {
+                    ParamOwnership::Borrowed
+                },
             });
         }
         let mut builder = CfgFnBuilder::new(
@@ -187,9 +193,23 @@ impl<'a> CfgFnBuilder<'a> {
     }
 
     fn finish(self) -> MirCfgBody {
+        let param_ids: std::collections::HashSet<LocalId> =
+            self.params.iter().map(|p| p.local).collect();
+        let cfg_locals = self
+            .locals
+            .iter()
+            .map(|l| MirCfgLocal {
+                id: l.id,
+                name: l.name.clone(),
+                ty: l.ty.clone(),
+                is_mut: l.is_mut,
+                is_param: param_ids.contains(&l.id),
+            })
+            .collect();
         MirCfgBody {
             name: self.name,
             params: self.params,
+            locals: cfg_locals,
             return_type: self.return_type,
             temps: self.temps,
             blocks: self.blocks,

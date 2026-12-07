@@ -1,0 +1,48 @@
+pub struct Node {
+    pub val: i64
+    pub next: Node?
+}
+
+pub fn node_val(n: Node) -> i64 {
+    return n.val
+}
+
+pub fn sum_nodes(a: Node, b: Node) -> i64 {
+    return node_val(a) + node_val(b)
+}
+
+pub fn exact_liveness_local() -> i64 {
+    let a = Node { val: 10, next: none }
+    let b = Node { val: 20, next: none }
+    let total = sum_nodes(a, b)
+    let scaled = total * 2 + 5
+    return scaled
+}
+
+pub fn escape_borrowed_on_branch(n: Node, flag: bool) -> Node {
+    if flag {
+        return n
+    } else {
+        return Node { val: 0, next: none }
+    }
+}
+
+pub fn branch_dead_drop(cond: bool) -> i64 {
+    let a = Node { val: 7, next: none }
+    if cond {
+        return node_val(a)
+    } else {
+        return 0
+    }
+}
+
+pub fn shared_copy_and_move() -> Node {
+    let a = Node { val: 1, next: none }
+    let b = a
+    let _v = node_val(a)
+    return b
+}
+
+pub fn increment_head(node: Node) -> Node {
+    return Node { val: node.val + 1, next: node.next }
+}
