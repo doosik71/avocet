@@ -133,6 +133,108 @@ fn initialize_param_ownership(body: &mut MirCfgBody) {
             ParamOwnership::Borrowed
         };
     }
+
+    // Week 19 FBIP Candidate Promotion (RFC-0001 §3.2):
+    // Promote a read-only struct parameter `p: S` to `Owned` when the function reads
+    // fields of `p` to construct a same-type `StructInit(S)` (functional update pattern
+    // like `increment_head(node: Node) -> Node`) and never escapes the whole parameter `p`.
+    for idx in 0..body.params.len() {
+        if body.params[idx].ownership != ParamOwnership::Borrowed {
+            continue;
+        }
+        let Ty::Named {
+            name: ref struct_name,
+            ..
+        } = body.params[idx].ty
+        else {
+            continue;
+        };
+        let param_id = body.params[idx].local;
+        if is_fbip_struct_update_param(body, param_id, struct_name) {
+            body.params[idx].ownership = ParamOwnership::Owned;
+        }
+    }
+}
+
+fn is_fbip_struct_update_param(body: &MirCfgBody, param_id: LocalId, struct_name: &str) -> bool {
+    let mut constructs_same_struct = false;
+    let mut reads_param_field = false;
+    let mut escapes_whole_param = false;
+
+    for bb in &body.blocks {
+        for inst in &bb.insts {
+            if let MirInst::Assign { rvalue, .. } = inst {
+                match rvalue {
+                    MirRvalue::StructInit {
+                        type_name, fields, ..
+                    } => {
+                        if type_name == struct_name {
+                            constructs_same_struct = true;
+                        }
+                        for (_, op) in fields {
+                            if operand_reads_field_of(op, param_id) {
+                                reads_param_field = true;
+                            }
+                            if operand_is_whole_local(op, param_id) {
+                                escapes_whole_param = true;
+                            }
+                        }
+                    }
+                    MirRvalue::Use(op) | MirRvalue::UnwrapTry(op) | MirRvalue::PropagateTry(op) => {
+                        if operand_is_whole_local(op, param_id) {
+                            escapes_whole_param = true;
+                        }
+                        if operand_reads_field_of(op, param_id) {
+                            reads_param_field = true;
+                        }
+                    }
+                    MirRvalue::Binary { left, right, .. } => {
+                        if operand_reads_field_of(left, param_id)
+                            || operand_reads_field_of(right, param_id)
+                        {
+                            reads_param_field = true;
+                        }
+                    }
+                    MirRvalue::Unary { operand, .. } => {
+                        if operand_reads_field_of(operand, param_id) {
+                            reads_param_field = true;
+                        }
+                    }
+                    MirRvalue::ListInit(ops) | MirRvalue::TupleInit(ops) => {
+                        for op in ops {
+                            if operand_is_whole_local(op, param_id) {
+                                escapes_whole_param = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    constructs_same_struct && reads_param_field && !escapes_whole_param
+}
+
+fn operand_is_whole_local(op: &MirOperand, id: LocalId) -> bool {
+    matches!(op, MirOperand::Place(MirPlace::Local { id: lid, .. }) if *lid == id)
+}
+
+fn operand_reads_field_of(op: &MirOperand, id: LocalId) -> bool {
+    match op {
+        MirOperand::Place(MirPlace::Field { base, .. }) => place_root_is_local(base, id),
+        _ => false,
+    }
+}
+
+fn place_root_is_local(place: &MirPlace, id: LocalId) -> bool {
+    match place {
+        MirPlace::Local { id: lid, .. } => *lid == id,
+        MirPlace::Field { base, .. } | MirPlace::Index { base, .. } => {
+            place_root_is_local(base, id)
+        }
+        _ => false,
+    }
 }
 
 fn transform_body(
@@ -573,6 +675,15 @@ fn collect_rvalue_uses(
                 collect_operand_uses(op, vars, out);
             }
         }
+        MirRvalue::DropReuse { place, .. } => collect_place_uses(place, vars, out),
+        MirRvalue::AllocAt { token, fields, .. } => {
+            if let Some(tok) = token {
+                collect_operand_uses(tok, vars, out);
+            }
+            for (_, op) in fields {
+                collect_operand_uses(op, vars, out);
+            }
+        }
         MirRvalue::ListInit(ops) | MirRvalue::TupleInit(ops) | MirRvalue::StringInterp(ops) => {
             for op in ops {
                 collect_operand_uses(op, vars, out);
@@ -627,6 +738,7 @@ fn collect_terminator_uses(
         | MirTerminator::SwitchMatch { scrutinee, .. } => {
             collect_operand_uses(scrutinee, vars, out);
         }
+        MirTerminator::SwitchReuse { token, .. } => collect_operand_uses(token, vars, out),
         MirTerminator::Return { value: Some(v) } => collect_operand_uses(v, vars, out),
         MirTerminator::Goto { .. }
         | MirTerminator::Return { value: None }

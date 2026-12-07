@@ -84,10 +84,8 @@ fn shared_copy_and_move() -> Node {
     StorageLive(a)
     a = _t0
     StorageLive(b)
-    dup(a)
     b = a
     _t1 = node_val(a)
-    drop(a)
     StorageLive(_v)
     _v = _t1
     _ret = b
@@ -97,11 +95,19 @@ fn shared_copy_and_move() -> Node {
     return _ret
 }
 
-fn increment_head(node: Node) -> Node {
+fn increment_head(node: owned Node) -> Node {
   bb0 (entry):
     _t0 = node.val + 1
+    _t2 = drop_reuse(node)
+    switch_reuse(_t2) -> [fast: bb1, cow: bb2]
+  bb1 (fbip.fast):
+    _t1 = alloc_at(_t2, Node { val: _t0 /* preserved: next */ })
+    goto -> bb3
+  bb2 (fbip.cow):
     dup(node.next)
-    _t1 = Node { val: _t0, next: node.next }
+    _t1 = alloc_at(cow, Node { val: _t0, next: node.next })
+    goto -> bb3
+  bb3 (fbip.merge):
     _ret = _t1
     return _ret
 }

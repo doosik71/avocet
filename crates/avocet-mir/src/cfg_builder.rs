@@ -213,6 +213,7 @@ impl<'a> CfgFnBuilder<'a> {
             return_type: self.return_type,
             temps: self.temps,
             blocks: self.blocks,
+            elided_rc_pairs: 0,
         }
     }
 

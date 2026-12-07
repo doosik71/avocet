@@ -50,6 +50,7 @@ fn mir_passes_bank_ok_and_week8_trait_impls_with_zero_diagnostics() {
         "defer_and_invariant_cfg.avo",
         "mvs_disjoint_field_and_index.avo",
         "perceus_liveness_and_borrowing.avo",
+        "perceus_fbip_and_elision.avo",
     ] {
         let path = pass_dir.join(file_name);
         let content = fs::read_to_string(&path).unwrap();

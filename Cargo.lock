@@ -180,6 +180,7 @@ dependencies = [
  "avocet-diag",
  "avocet-hir",
  "avocet-parser",
+ "avocet-rt",
  "insta",
  "serde",
  "serde_json",

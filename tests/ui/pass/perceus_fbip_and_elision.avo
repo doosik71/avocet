@@ -1,0 +1,30 @@
+pub struct Node {
+    pub val: i64
+    pub next: Node?
+}
+
+pub fn node_val(n: Node) -> i64 {
+    return n.val
+}
+
+pub fn increment_head(node: Node) -> Node {
+    return Node { val: node.val + 1, next: node.next }
+}
+
+pub fn replace_both(node: Node, new_val: i64) -> Node {
+    let _old = node.val
+    return Node { val: new_val, next: none }
+}
+
+pub fn chained_local_update() -> Node {
+    let n1 = Node { val: 1, next: none }
+    let n2 = Node { val: n1.val + 10, next: n1.next }
+    return n2
+}
+
+pub fn read_only_elision() -> Node {
+    let a = Node { val: 5, next: none }
+    let b = a
+    let _v = node_val(a)
+    return b
+}

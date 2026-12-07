@@ -155,6 +155,21 @@ pub enum MirRvalue {
     PropagateTry(MirOperand),
     IterNext(MirOperand),
     AsyncSpawn(String),
+    /// Perceus FBIP `drop_reuse(old)` returning a live reuse token (`!= 0`) if `rc == 1 && !pinned`.
+    DropReuse {
+        place: MirPlace,
+        type_name: String,
+    },
+    /// Perceus FBIP `alloc_at(token, T)`:
+    /// - `token: Some(tok)`: In-place Fast Path (`rc == 1`, 0 `malloc`/`free`, skips `preserved_fields`).
+    /// - `token: None`: Copy-on-Write Slow Path (`rc > 1` or pinned, allocates fresh `T`).
+    AllocAt {
+        token: Option<MirOperand>,
+        struct_id: Option<StructId>,
+        type_name: String,
+        fields: Vec<(String, MirOperand)>,
+        preserved_fields: Vec<String>,
+    },
 }
 
 impl fmt::Display for MirRvalue {
@@ -239,6 +254,32 @@ impl fmt::Display for MirRvalue {
             MirRvalue::PropagateTry(op) => write!(f, "propagate_try({op})"),
             MirRvalue::IterNext(op) => write!(f, "iter_next({op})"),
             MirRvalue::AsyncSpawn(desc) => write!(f, "async({desc})"),
+            MirRvalue::DropReuse { place, .. } => write!(f, "drop_reuse({place})"),
+            MirRvalue::AllocAt {
+                token,
+                type_name,
+                fields,
+                preserved_fields,
+                ..
+            } => {
+                match token {
+                    Some(tok) => write!(f, "alloc_at({tok}, {type_name} {{ ")?,
+                    None => write!(f, "alloc_at(cow, {type_name} {{ ")?,
+                }
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{k}: {v}")?;
+                }
+                if !preserved_fields.is_empty() {
+                    if !fields.is_empty() {
+                        write!(f, " ")?;
+                    }
+                    write!(f, "/* preserved: {} */", preserved_fields.join(", "))?;
+                }
+                write!(f, " }})")
+            }
         }
     }
 }
@@ -388,6 +429,12 @@ pub enum MirTerminator {
         ok_bb: BlockId,
         err_bb: BlockId,
     },
+    /// Branches on a Perceus FBIP reuse token (`fast`: in-place reuse when `rc == 1`, `cow`: slow path).
+    SwitchReuse {
+        token: MirOperand,
+        reuse_bb: BlockId,
+        cow_bb: BlockId,
+    },
     SwitchMatch {
         scrutinee: MirOperand,
         arms: Vec<(String, BlockId)>,
@@ -408,6 +455,9 @@ impl MirTerminator {
                 then_bb, else_bb, ..
             } => vec![*then_bb, *else_bb],
             MirTerminator::SwitchTry { ok_bb, err_bb, .. } => vec![*ok_bb, *err_bb],
+            MirTerminator::SwitchReuse {
+                reuse_bb, cow_bb, ..
+            } => vec![*reuse_bb, *cow_bb],
             MirTerminator::SwitchMatch {
                 arms, otherwise, ..
             } => {
@@ -439,6 +489,14 @@ impl fmt::Display for MirTerminator {
                 ok_bb,
                 err_bb,
             } => write!(f, "switch_try({scrutinee}) -> [ok: {ok_bb}, err: {err_bb}]"),
+            MirTerminator::SwitchReuse {
+                token,
+                reuse_bb,
+                cow_bb,
+            } => write!(
+                f,
+                "switch_reuse({token}) -> [fast: {reuse_bb}, cow: {cow_bb}]"
+            ),
             MirTerminator::SwitchMatch {
                 scrutinee,
                 arms,
@@ -487,11 +545,13 @@ pub enum ParamOwnership {
     MutRef,
 }
 
-/// Summary of Perceus RC instructions and parameter ownership in a [`MirCfgBody`].
+/// Summary of Perceus RC instructions, FBIP reuse sites, and parameter ownership in a [`MirCfgBody`].
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
 pub struct RcStats {
     pub dup_count: usize,
     pub drop_count: usize,
+    pub reuse_sites: usize,
+    pub elided_rc_pairs: usize,
     pub borrowed_params: usize,
     pub owned_params: usize,
     pub mut_params: usize,
@@ -534,6 +594,8 @@ pub struct MirCfgBody {
     pub return_type: Ty,
     pub temps: Vec<MirTempInfo>,
     pub blocks: Vec<BasicBlock>,
+    #[serde(default)]
+    pub elided_rc_pairs: usize,
 }
 
 impl MirCfgBody {
@@ -562,9 +624,13 @@ impl MirCfgBody {
         Ok(())
     }
 
-    /// Counts Perceus RC operations (`dup`/`drop`) and parameter ownership modes in this CFG.
+    /// Counts Perceus RC operations (`dup`/`drop`), FBIP reuse sites, elided RC pairs,
+    /// and parameter ownership modes in this CFG.
     pub fn rc_stats(&self) -> RcStats {
-        let mut stats = RcStats::default();
+        let mut stats = RcStats {
+            elided_rc_pairs: self.elided_rc_pairs,
+            ..RcStats::default()
+        };
         for p in &self.params {
             match p.ownership {
                 ParamOwnership::Borrowed => stats.borrowed_params += 1,
@@ -577,6 +643,10 @@ impl MirCfgBody {
                 match inst {
                     MirInst::Dup { .. } => stats.dup_count += 1,
                     MirInst::Drop { .. } => stats.drop_count += 1,
+                    MirInst::Assign {
+                        rvalue: MirRvalue::DropReuse { .. },
+                        ..
+                    } => stats.reuse_sites += 1,
                     _ => {}
                 }
             }
@@ -592,10 +662,16 @@ impl MirCfgBody {
             if i > 0 {
                 out.push_str(", ");
             }
-            if p.is_mut {
-                let _ = write!(out, "{}: mut {}", p.name, p.ty);
-            } else {
-                let _ = write!(out, "{}: {}", p.name, p.ty);
+            match p.ownership {
+                ParamOwnership::MutRef => {
+                    let _ = write!(out, "{}: mut {}", p.name, p.ty);
+                }
+                ParamOwnership::Owned => {
+                    let _ = write!(out, "{}: owned {}", p.name, p.ty);
+                }
+                ParamOwnership::Borrowed => {
+                    let _ = write!(out, "{}: {}", p.name, p.ty);
+                }
             }
         }
         let _ = writeln!(out, ") -> {} {{", self.return_type);

@@ -162,18 +162,23 @@ fn perceus_exact_liveness_and_zero_rc_read_only_borrowing() {
         branch_fn.dump()
     );
 
-    // 5. Shared copy (`dup(a)`) + exact drop after read (`drop(a)`) + zero-cost move (`return b`)
+    // 5. Shared copy (`dup(a); b = a; node_val(a); drop(a)`): RC Elision cancels the redundant
+    //    `dup(a)` + `drop(a)` pair down to 0 RC ops (Week 19 RC Elision)!
     let copy_fn = fn_by_name("shared_copy_and_move");
-    assert_eq!(copy_fn.rc_stats().dup_count, 1);
-    assert_eq!(copy_fn.rc_stats().drop_count, 1);
+    assert_eq!(copy_fn.rc_stats().dup_count, 0);
+    assert_eq!(copy_fn.rc_stats().drop_count, 0);
+    assert_eq!(copy_fn.rc_stats().elided_rc_pairs, 1);
 
-    // 6. RFC-0001 §3 `increment_head(node: Node) -> Node`: `dup(node.next)`!
+    // 6. RFC-0001 §3 `increment_head(node: owned Node) -> Node`:
+    //    FBIP lowers into `drop_reuse(node)` + `fbip.fast` (0 RC) / `fbip.cow` (`dup(node.next)`).
     let inc_fn = fn_by_name("increment_head");
+    assert_eq!(inc_fn.params[0].ownership, ParamOwnership::Owned);
+    assert_eq!(inc_fn.rc_stats().reuse_sites, 1);
     assert_eq!(inc_fn.rc_stats().dup_count, 1);
     assert_eq!(inc_fn.rc_stats().drop_count, 0);
     assert!(
-        inc_fn.dump().contains("dup(node.next)"),
-        "expected dup(node.next) in increment_head:\n{}",
+        inc_fn.dump().contains("drop_reuse(node)") && inc_fn.dump().contains("dup(node.next)"),
+        "expected drop_reuse(node) and cow dup(node.next) in increment_head:\n{}",
         inc_fn.dump()
     );
 

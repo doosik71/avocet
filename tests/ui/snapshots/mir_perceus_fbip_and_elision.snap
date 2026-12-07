@@ -1,0 +1,85 @@
+---
+source: crates/avocet-mir/tests/perceus_fbip_tests.rs
+expression: dump
+---
+fn node_val(n: Node) -> i64 {
+  bb0 (entry):
+    _ret = n.val
+    return _ret
+}
+
+fn increment_head(node: owned Node) -> Node {
+  bb0 (entry):
+    _t0 = node.val + 1
+    _t2 = drop_reuse(node)
+    switch_reuse(_t2) -> [fast: bb1, cow: bb2]
+  bb1 (fbip.fast):
+    _t1 = alloc_at(_t2, Node { val: _t0 /* preserved: next */ })
+    goto -> bb3
+  bb2 (fbip.cow):
+    dup(node.next)
+    _t1 = alloc_at(cow, Node { val: _t0, next: node.next })
+    goto -> bb3
+  bb3 (fbip.merge):
+    _ret = _t1
+    return _ret
+}
+
+fn replace_both(node: owned Node, new_val: i64) -> Node {
+  bb0 (entry):
+    StorageLive(_old)
+    _old = node.val
+    _t1 = drop_reuse(node)
+    switch_reuse(_t1) -> [fast: bb1, cow: bb2]
+  bb1 (fbip.fast):
+    _t0 = alloc_at(_t1, Node { val: new_val, next: none })
+    goto -> bb3
+  bb2 (fbip.cow):
+    _t0 = alloc_at(cow, Node { val: new_val, next: none })
+    goto -> bb3
+  bb3 (fbip.merge):
+    _ret = _t0
+    StorageDead(_old)
+    return _ret
+}
+
+fn chained_local_update() -> Node {
+  bb0 (entry):
+    _t0 = Node { val: 1, next: none }
+    StorageLive(n1)
+    n1 = _t0
+    _t1 = n1.val + 10
+    _t3 = drop_reuse(n1)
+    switch_reuse(_t3) -> [fast: bb1, cow: bb2]
+  bb1 (fbip.fast):
+    _t2 = alloc_at(_t3, Node { val: _t1 /* preserved: next */ })
+    goto -> bb3
+  bb2 (fbip.cow):
+    dup(n1.next)
+    _t2 = alloc_at(cow, Node { val: _t1, next: n1.next })
+    goto -> bb3
+  bb3 (fbip.merge):
+    StorageLive(n2)
+    n2 = _t2
+    _ret = n2
+    StorageDead(n2)
+    StorageDead(n1)
+    return _ret
+}
+
+fn read_only_elision() -> Node {
+  bb0 (entry):
+    _t0 = Node { val: 5, next: none }
+    StorageLive(a)
+    a = _t0
+    StorageLive(b)
+    b = a
+    _t1 = node_val(a)
+    StorageLive(_v)
+    _v = _t1
+    _ret = b
+    StorageDead(_v)
+    StorageDead(b)
+    StorageDead(a)
+    return _ret
+}
