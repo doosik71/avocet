@@ -1,0 +1,15 @@
+pub struct Metric {
+    pub label: str
+    pub val: f64
+}
+
+pub fn passthrough<T>(x: T) -> T {
+    return x
+}
+
+test "generic passthrough of struct" {
+    let m = Metric { label: "fps", val: 60.0 }
+    let m2: Metric = passthrough(m)
+    assert(m2.label == "fps")
+    assert(m2.val == 60.0)
+}

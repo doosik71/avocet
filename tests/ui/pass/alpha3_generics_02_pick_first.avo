@@ -1,0 +1,10 @@
+pub fn first<A, B>(a: A, _b: B) -> A {
+    return a
+}
+
+test "two type parameter generic function" {
+    let x: i64 = first(7, "ignored")
+    let y: str = first("kept", 99.5)
+    assert(x == 7)
+    assert(y == "kept")
+}

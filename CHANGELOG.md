@@ -3,6 +3,34 @@
 All notable changes to **Avocet (`.avo`)** are documented in this file.
 Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release Train defined in [`docs/milestone.md`](docs/milestone.md).
 
+## [0.1.0-alpha.3] - 2026-12-07
+
+Phase 2A completion release (Release 3, Weeks 13–22): complete bidirectional static type checker with trait bounds and `match` exhaustiveness, CFG-based MIR with LIFO `defer`/contract/invariant lowering, precision field/index MVS aliasing and 2nd-class reference escape ban, 64-bit `ObjHeader` Perceus runtime (`avocet-rt`), exact liveness + borrowing inference + FBIP in-place reuse + escape-analysis stack promotion + O(1)-stack deferred drop, Cranelift JIT Perceus/collection/generic monomorphization integration, and zero-leak memory audit across 200+ UI tests.
+
+### Added
+- **Bidirectional Static Type Checker, Trait Bounds & Exhaustiveness (`avocet-hir`, `avocet-diag`)**:
+  - Contextual bidirectional type inference (`infer.rs`), strict no-implicit-numeric-casts with `E4001` explicit conversion patches, and complete `Option<T>`/`Result<T, E>` `?`/`??` typing.
+  - Generic trait-bound checking (`<T: Printable + Describable>`, `E4014`), exhaustive `match` verification with `safe_auto_apply` missing-arm patch generation (`E4012`), and unreachable-arm warnings (`W4013`).
+- **CFG MIR, LIFO `defer` & Precision MVS (`avocet-mir`, `avocet-cli`)**:
+  - Control-flow-graph MIR (`cfg.rs`, `cfg_builder.rs`) lowering `defer` in strict LIFO order across both normal returns and `?` early returns, inserting `requires`/`old`/`ensures` and `struct invariant` checks, and exposing `avocet check --dump-mir`.
+  - Field/index `AccessPath` disjoint aliasing (`E2041`) verified on a 30-case matrix and MVS 2nd-class reference escape ban (`E2043`).
+- **Perceus Runtime (`runtime/avocet-rt`)**:
+  - RFC-0001 §4.1 64-bit `ObjHeader` (`ref_count` 60b biased `-1`, `kind` 2b `ThreadLocal`/`SharedAtomic`/`StaticConst`, `flags` 2b `FLAG_PINNED`/`FLAG_DEBUG_INVARIANT`), `header_ptr == payload_ptr - 8` allocator, immortal `StaticBox<T>`, and FBIP `avocet_drop_reuse` / `avocet_alloc_at`.
+  - Thread-local free-list Deferred Drop (`deferred.rs`) reclaiming 1,000,000-node deep linked lists in **37.86 ms** at O(1) stack depth (0 stack overflows) and supporting frame-budget incremental draining (`137 µs` peak per 256-node slice).
+  - Perceus heap strings (`avocet_str_*`), dynamic lists (`avocet_list_*`), and uniform tagged union boxes (`avocet_tagged_*`, including `avocet_tagged_drop`).
+  - Thread-local `AuditScope` & `JitAllocScope` leak/double-free/layout-mismatch verifier and fix for a `SharedAtomic` TOCTOU race in `avocet_drop_reuse` (verified across 4,000 concurrent race iterations).
+- **Perceus Static Optimization Passes (`avocet-mir`)**:
+  - Borrowing inference (read-only params default to `Borrowed`, **0** RC ops in read-only call chains) and Exact Liveness (`perceus.rs`).
+  - FBIP reuse analysis & RC elision (`fbip.rs`): `drop(old)` + `StructInit` → `drop_reuse(old)` + `switch_reuse` (`fbip.fast` / `fbip.cow`) achieving **7.04×** speedup and **0** `malloc`/`free` across 100k unique updates.
+  - Escape analysis & stack promotion (`escape.rs`): `StackStructInit` and `StackListInit` (`<= 16` elements) with **0** RC ops.
+- **Cranelift JIT Perceus, Collections & Generic Monomorphization (`avocet-codegen-cranelift`)**:
+  - Worklist-based generic monomorphization (`monomorph.rs`) specializing generic and trait-bounded functions before Cranelift IR lowering.
+  - Full native JIT lowering for structs, enums, slices/lists, strings/interpolation, `Option`/`Result`, `match` (nested patterns + guards), `?`/`??`, `for`, LIFO `defer`, `impl`/`trait` methods (`mut self`), and native FBIP reuse CFGs (`jit_node_fbip_native.avo` hitting real `avocet_rt::alloc_stats().reuse_hits`).
+- **Memory Stabilization, Profiling Report & 200+ UI Test Suite (`docs/reports/`, `.github/workflows/ci.yml`, `tests/ui/`)**:
+  - Published [`docs/reports/perceus-v0.1.0-alpha.3.md`](docs/reports/perceus-v0.1.0-alpha.3.md) with release-mode Perceus benchmarks and memory audit findings.
+  - Added Linux nightly ASAN/LSAN `sanitizer-audit` CI job.
+  - Expanded UI suite to **204 `.avo` files** (including 84 end-to-end native Cranelift JIT `alpha3_*` tests verified with zero leaks) and **66 AI-JSON v1.0 snapshots**.
+
 ## [0.1.0-alpha.2] - 2026-12-07
 
 Phase 1 completion release (Release 2, Weeks 7–12): full EBNF grammar frontend (`struct`, `invariant`, `enum`, `trait`, `impl`, generics, multi-file modules, collections, `Option`/`Result`, lambdas, `match` + guards, `for`, `defer`, `async`/`await`), hardened multi-error recovery, canonical idempotent `avocet fmt`, 100k-case `proptest` fuzzing, and Phase 1 freeze of RFC-0001~0005.

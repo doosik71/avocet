@@ -1,0 +1,18 @@
+fn half_even(n: i64) -> i64? {
+    if n % 2 == 0 {
+        return Some(n / 2)
+    }
+    return none
+}
+
+pub fn quarter_div4(n: i64) -> i64? {
+    let h = half_even(n)?
+    let q = half_even(h)?
+    return Some(q)
+}
+
+test "option ? propagation chain" {
+    assert((quarter_div4(20) ?? -1) == 5)
+    assert((quarter_div4(10) ?? -1) == -1)
+    assert((quarter_div4(7) ?? -1) == -1)
+}

@@ -1,0 +1,15 @@
+pub struct Record {
+    pub id: i64
+    pub active: bool
+}
+
+pub fn activate(r: Record) -> Record {
+    return Record { id: r.id, active: true }
+}
+
+test "fbip record field update" {
+    let r0 = Record { id: 7, active: false }
+    let r1 = activate(r0)
+    assert(r1.id == 7)
+    assert(r1.active == true)
+}

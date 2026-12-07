@@ -1,0 +1,11 @@
+pub fn unwrap_or_double(opt: i64?, fallback: i64) -> i64 {
+    return match opt {
+        Some(v) => v * 2
+        none => fallback
+    }
+}
+
+test "option match" {
+    assert(unwrap_or_double(Some(11), 0) == 22)
+    assert(unwrap_or_double(none, 99) == 99)
+}

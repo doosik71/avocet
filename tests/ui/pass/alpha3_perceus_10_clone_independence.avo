@@ -1,0 +1,14 @@
+pub struct BoxVal {
+    pub v: i64
+}
+
+pub fn read_box(x: BoxVal) -> i64 {
+    return x.v
+}
+
+test "mvs value sharing keeps both bindings valid" {
+    let a = BoxVal { v: 99 }
+    let b = a
+    assert(read_box(a) == 99)
+    assert(read_box(b) == 99)
+}

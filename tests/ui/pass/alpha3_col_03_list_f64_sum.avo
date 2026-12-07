@@ -1,0 +1,12 @@
+pub fn sum_f64(xs: [f64]) -> f64 {
+    let mut acc: f64 = 0.0
+    for v in xs {
+        acc += v
+    }
+    return acc
+}
+
+test "for loop over f64 list" {
+    let vals: [f64] = [1.5, 2.5, 3.0]
+    assert(sum_f64(vals) == 7.0)
+}

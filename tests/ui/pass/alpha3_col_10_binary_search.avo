@@ -1,0 +1,25 @@
+pub fn bsearch(xs: [i64], target: i64) -> i64 {
+    let mut lo = 0
+    let mut hi = xs.len - 1
+    while lo <= hi {
+        let mid = (lo + hi) / 2
+        let v = xs[mid]
+        if v == target {
+            return mid
+        }
+        if v < target {
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return -1
+}
+
+test "binary search on sorted list" {
+    let arr: [i64] = [2, 5, 9, 14, 21, 33, 50]
+    assert(bsearch(arr, 14) == 3)
+    assert(bsearch(arr, 2) == 0)
+    assert(bsearch(arr, 50) == 6)
+    assert(bsearch(arr, 15) == -1)
+}

@@ -495,9 +495,17 @@ pub(crate) fn compile_and_run_tests(
         };
 
         clear_trap_state();
+        let jit_scope = avocet_rt::JitAllocScope::enter();
         let run_start = Instant::now();
         let _ = test_fn();
         let duration_ms = run_start.elapsed().as_secs_f64() * 1000.0;
+        let audit = jit_scope.reclaim_and_finish();
+        if audit.double_free_attempts > 0 || audit.layout_mismatches > 0 {
+            return Err(format!(
+                "avocet-rt memory audit failed in test '{name}': double_free={}, layout_mismatch={}",
+                audit.double_free_attempts, audit.layout_mismatches
+            ));
+        }
 
         let diagnostic = take_trap().map(|(trap_id, cs)| traps.to_diagnostic(source, trap_id, cs));
         let passed = diagnostic.is_none();

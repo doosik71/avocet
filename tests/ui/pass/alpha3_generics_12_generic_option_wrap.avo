@@ -1,0 +1,13 @@
+pub fn maybe_value<T>(flag: bool, val: T) -> T? {
+    if flag {
+        return Some(val)
+    }
+    return none
+}
+
+test "generic function returning Option<T>" {
+    let a: i64 = maybe_value(true, 77) ?? 0
+    let b: i64 = maybe_value(false, 77) ?? 9
+    assert(a == 77)
+    assert(b == 9)
+}

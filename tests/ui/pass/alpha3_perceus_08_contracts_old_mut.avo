@@ -1,0 +1,12 @@
+pub fn add_credit(bal: mut i64, delta: i64)
+    requires delta > 0
+    ensures bal == old(bal) + delta
+{
+    bal += delta
+}
+
+test "old() postcondition on mut param" {
+    let mut b = 200
+    add_credit(b, 75)
+    assert(b == 275)
+}

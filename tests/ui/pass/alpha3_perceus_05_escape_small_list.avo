@@ -1,0 +1,8 @@
+pub fn weighted_dot(a: i64, b: i64, c: i64) -> i64 {
+    let w: [i64] = [1, 2, 3]
+    return a * w[0] + b * w[1] + c * w[2]
+}
+
+test "non-escaping small list" {
+    assert(weighted_dot(10, 20, 30) == 140)
+}

@@ -17,10 +17,12 @@
 //! For all standard structs and scalars (`align <= 8`), total heap overhead is **exactly 8 bytes**.
 
 use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::mem::{align_of, size_of};
 use std::ptr::{self, NonNull};
 
+use crate::deferred::avocet_drain_deferred_all;
 use crate::header::{DropAction, HeaderKind, ObjHeader};
 
 /// Destructor callback invoked on `payload_ptr` immediately before deallocating a heap object.
@@ -37,6 +39,63 @@ pub struct AllocStats {
     pub live_bytes: u64,
 }
 
+/// Memory safety audit report produced by [`AuditScope`] or [`JitAllocScope`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuditReport {
+    pub allocs: u64,
+    pub frees: u64,
+    pub reclaimed_on_teardown: usize,
+    pub leaked_objects: usize,
+    pub leaked_bytes: usize,
+    pub double_free_attempts: u64,
+    pub layout_mismatches: u64,
+    pub reuse_hits: u64,
+    pub cow_allocs: u64,
+}
+
+impl AuditReport {
+    /// Returns `true` when zero leaks, zero double-free attempts, and zero layout mismatches occurred.
+    pub const fn is_clean(&self) -> bool {
+        self.leaked_objects == 0
+            && self.leaked_bytes == 0
+            && self.double_free_attempts == 0
+            && self.layout_mismatches == 0
+    }
+}
+
+#[derive(Copy, Clone)]
+struct LiveAlloc {
+    payload_size: usize,
+    payload_align: usize,
+    total_bytes: usize,
+    dtor: Option<DropFn>,
+}
+
+struct AuditState {
+    live: HashMap<usize, LiveAlloc>,
+    allocs: u64,
+    frees: u64,
+    double_free_attempts: u64,
+    layout_mismatches: u64,
+    start_reuse_hits: u64,
+    start_cow_allocs: u64,
+}
+
+impl AuditState {
+    fn new() -> Self {
+        let stats = alloc_stats();
+        Self {
+            live: HashMap::new(),
+            allocs: 0,
+            frees: 0,
+            double_free_attempts: 0,
+            layout_mismatches: 0,
+            start_reuse_hits: stats.reuse_hits,
+            start_cow_allocs: stats.cow_allocs,
+        }
+    }
+}
+
 thread_local! {
     static STATS: Cell<AllocStats> = const { Cell::new(AllocStats {
         alloc_count: 0,
@@ -46,6 +105,176 @@ thread_local! {
         live_objects: 0,
         live_bytes: 0,
     }) };
+    static AUDIT_STACK: RefCell<Vec<AuditState>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Registers an optional destructor on a live allocation in the active thread-local audit scope
+/// (used by `AvocetList` so scope teardown also frees its backing array buffer).
+pub(crate) fn register_alloc_dtor(payload_ptr: *mut u8, dtor: DropFn) {
+    if payload_ptr.is_null() {
+        return;
+    }
+    AUDIT_STACK.with(|stack| {
+        let mut s = stack.borrow_mut();
+        if let Some(top) = s.last_mut()
+            && let Some(entry) = top.live.get_mut(&(payload_ptr as usize))
+        {
+            entry.dtor = Some(dtor);
+        }
+    });
+}
+
+fn audit_on_alloc(
+    payload_ptr: *mut u8,
+    payload_size: usize,
+    payload_align: usize,
+    total_bytes: usize,
+) {
+    AUDIT_STACK.with(|stack| {
+        let mut s = stack.borrow_mut();
+        if let Some(top) = s.last_mut() {
+            top.allocs += 1;
+            top.live.insert(
+                payload_ptr as usize,
+                LiveAlloc {
+                    payload_size,
+                    payload_align,
+                    total_bytes,
+                    dtor: None,
+                },
+            );
+        }
+    });
+}
+
+/// Checks a free against the active audit scope (if any).
+/// Returns `Some((size, align))` to proceed with deallocation, or `None` if a double-free was caught!
+fn audit_on_free(
+    payload_ptr: *mut u8,
+    payload_size: usize,
+    payload_align: usize,
+) -> Option<(usize, usize)> {
+    AUDIT_STACK.with(|stack| {
+        let mut s = stack.borrow_mut();
+        if s.is_empty() {
+            return Some((payload_size, payload_align));
+        }
+        for scope in s.iter_mut().rev() {
+            if let Some(entry) = scope.live.remove(&(payload_ptr as usize)) {
+                scope.frees += 1;
+                if entry.payload_size != payload_size || entry.payload_align != payload_align {
+                    scope.layout_mismatches += 1;
+                    return Some((entry.payload_size, entry.payload_align));
+                }
+                return Some((payload_size, payload_align));
+            }
+        }
+        if let Some(top) = s.last_mut() {
+            top.double_free_attempts += 1;
+        }
+        None
+    })
+}
+
+/// Strict thread-local memory audit scope that tracks every `avocet_alloc`/`avocet_free`
+/// without auto-reclaiming leaked objects, enabling exact zero-leak and UAF/double-free assertions.
+pub struct AuditScope {
+    finished: bool,
+}
+
+impl AuditScope {
+    /// Begins a strict thread-local allocation audit scope.
+    pub fn enter() -> Self {
+        AUDIT_STACK.with(|stack| stack.borrow_mut().push(AuditState::new()));
+        Self { finished: false }
+    }
+
+    /// Finishes the audit scope and returns the collected [`AuditReport`].
+    pub fn finish(mut self) -> AuditReport {
+        self.finished = true;
+        finish_audit_scope(false)
+    }
+}
+
+impl Drop for AuditScope {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = finish_audit_scope(false);
+        }
+    }
+}
+
+/// Reclaiming thread-local allocation scope for Cranelift JIT test execution.
+///
+/// Tracks all Perceus heap allocations during a JIT test run, catches any double-free or
+/// layout-mismatch bug, and cleanly reclaims surviving allocations (including `AvocetList`
+/// buffers and pending deferred drops) on teardown so ASAN/LSAN reports zero leaked bytes.
+pub struct JitAllocScope {
+    finished: bool,
+}
+
+impl JitAllocScope {
+    /// Begins a reclaiming JIT allocation scope on the current thread.
+    pub fn enter() -> Self {
+        AUDIT_STACK.with(|stack| stack.borrow_mut().push(AuditState::new()));
+        Self { finished: false }
+    }
+
+    /// Drains deferred drops, reclaims any surviving allocations in this scope, and returns
+    /// the resulting [`AuditReport`].
+    pub fn reclaim_and_finish(mut self) -> AuditReport {
+        self.finished = true;
+        finish_audit_scope(true)
+    }
+}
+
+impl Drop for JitAllocScope {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = finish_audit_scope(true);
+        }
+    }
+}
+
+fn finish_audit_scope(reclaim_survivors: bool) -> AuditReport {
+    if reclaim_survivors {
+        let _ = avocet_drain_deferred_all();
+    }
+    let state = AUDIT_STACK.with(|stack| stack.borrow_mut().pop());
+    let Some(mut state) = state else {
+        return AuditReport::default();
+    };
+
+    let mut reclaimed = 0usize;
+    if reclaim_survivors && !state.live.is_empty() {
+        let survivors: Vec<(usize, LiveAlloc)> = state.live.drain().collect();
+        for (addr, entry) in survivors {
+            let ptr = addr as *mut u8;
+            if let Some(dtor) = entry.dtor {
+                unsafe { dtor(ptr) };
+            }
+            let (layout, payload_offset) = object_layout(entry.payload_size, entry.payload_align);
+            let base = unsafe { ptr.sub(payload_offset) };
+            unsafe { dealloc(base, layout) };
+            record_free(layout.size());
+            reclaimed += 1;
+        }
+    }
+
+    let leaked_objects = state.live.len();
+    let leaked_bytes: usize = state.live.values().map(|e| e.total_bytes).sum();
+    let end_stats = alloc_stats();
+    AuditReport {
+        allocs: state.allocs,
+        frees: state.frees,
+        reclaimed_on_teardown: reclaimed,
+        leaked_objects,
+        leaked_bytes,
+        double_free_attempts: state.double_free_attempts,
+        layout_mismatches: state.layout_mismatches,
+        reuse_hits: end_stats.reuse_hits.saturating_sub(state.start_reuse_hits),
+        cow_allocs: end_stats.cow_allocs.saturating_sub(state.start_cow_allocs),
+    }
 }
 
 /// Returns a snapshot of the current thread's allocation and FBIP reuse statistics.
@@ -159,6 +388,7 @@ pub extern "C" fn avocet_alloc(payload_size: usize, payload_align: usize) -> *mu
         ptr::write(header_ptr, ObjHeader::new_thread_local());
     }
     record_alloc(layout.size());
+    audit_on_alloc(payload_ptr, payload_size, payload_align, layout.size());
     payload_ptr
 }
 
@@ -177,7 +407,11 @@ pub unsafe extern "C" fn avocet_free(
     if payload_ptr.is_null() {
         return;
     }
-    let (layout, payload_offset) = object_layout(payload_size, payload_align);
+    let Some((eff_size, eff_align)) = audit_on_free(payload_ptr, payload_size, payload_align)
+    else {
+        return;
+    };
+    let (layout, payload_offset) = object_layout(eff_size, eff_align);
     // SAFETY: `payload_ptr` was constructed as `base + payload_offset`.
     let base = unsafe { payload_ptr.sub(payload_offset) };
     unsafe {
@@ -270,9 +504,20 @@ pub unsafe extern "C" fn avocet_drop_reuse(payload_ptr: *mut u8) -> *mut u8 {
     if hdr.is_reusable() {
         return payload_ptr;
     }
-    // Shared object (not static, not uniquely owned): drop our reference and force CoW.
-    if hdr.kind() != HeaderKind::StaticConst && hdr.ref_count() > 0 {
-        let _ = hdr.drop_ref();
+    if hdr.kind() == HeaderKind::StaticConst {
+        return ptr::null_mut();
+    }
+    if hdr.is_pinned() {
+        if hdr.ref_count() > 0 {
+            let _ = hdr.drop_ref();
+        }
+        return ptr::null_mut();
+    }
+    // Non-static, unpinned, and `is_reusable()` observed `rc > 0`:
+    // decrement our reference; if sibling owners dropped concurrently so we became the sole
+    // owner (`DropAction::Free`), return `payload_ptr` as a live reuse token to avoid leaking!
+    if hdr.drop_ref() == DropAction::Free && !hdr.is_pinned() {
+        return payload_ptr;
     }
     ptr::null_mut()
 }

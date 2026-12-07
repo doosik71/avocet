@@ -1,0 +1,8 @@
+pub fn tag_state(ok: bool, ratio: f64) -> str {
+    return "ok={ok},r={ratio}"
+}
+
+test "string interpolation with bool and float" {
+    assert(tag_state(true, 2.5) == "ok=true,r=2.5")
+    assert(tag_state(false, 0.5) == "ok=false,r=0.5")
+}

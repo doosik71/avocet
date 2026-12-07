@@ -1,0 +1,24 @@
+fn fail_always() -> Result<i64, str> {
+    return Err("boom")
+}
+
+fn guarded_work(log: mut [i64]) -> Result<i64, str> {
+    defer log.push(2)
+    defer log.push(1)
+    let v = fail_always()?
+    log.push(99)
+    return Ok(v)
+}
+
+test "defer unwinds in LIFO order on ? early return" {
+    let mut trace: [i64] = []
+    let r = guarded_work(trace)
+    let is_err = match r {
+        Ok(_) => false
+        Err(_) => true
+    }
+    assert(is_err == true)
+    assert(trace.len == 2)
+    assert(trace[0] == 1)
+    assert(trace[1] == 2)
+}

@@ -1,0 +1,19 @@
+fn maybe_neg(x: i64) -> i64? {
+    if x < 0 {
+        return none
+    }
+    return Some(x)
+}
+
+fn checked_step(x: i64, log: mut [i64]) -> i64? {
+    defer log.push(7)
+    let v = maybe_neg(x)?
+    return Some(v + 1)
+}
+
+test "option ? early return runs defer" {
+    let mut trace: [i64] = []
+    assert((checked_step(-3, trace) ?? -1) == -1)
+    assert(trace.len == 1)
+    assert(trace[0] == 7)
+}

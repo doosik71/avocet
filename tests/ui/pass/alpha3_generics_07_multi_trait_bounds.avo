@@ -1,0 +1,35 @@
+pub trait Named {
+    fn name(self) -> str
+}
+
+pub trait Ranked {
+    fn rank(self) -> i64
+}
+
+pub struct Entry {
+    pub title: str
+    pub pos: i64
+}
+
+impl Named for Entry {
+    fn name(self) -> str {
+        return self.title
+    }
+}
+
+impl Ranked for Entry {
+    fn rank(self) -> i64 {
+        return self.pos
+    }
+}
+
+pub fn describe_entry<T: Named + Ranked>(item: T) -> str {
+    let n = item.name()
+    let r = item.rank()
+    return "#{r}:{n}"
+}
+
+test "multi-trait bound generic specialization" {
+    let e = Entry { title: "avocet", pos: 1 }
+    assert(describe_entry(e) == "#1:avocet")
+}

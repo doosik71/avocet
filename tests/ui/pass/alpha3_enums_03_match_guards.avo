@@ -1,0 +1,15 @@
+pub fn grade(score: i64) -> str {
+    return match score {
+        s if s >= 90 => "A"
+        s if s >= 80 => "B"
+        s if s >= 70 => "C"
+        _ => "F"
+    }
+}
+
+test "match pattern guards" {
+    assert(grade(95) == "A")
+    assert(grade(82) == "B")
+    assert(grade(70) == "C")
+    assert(grade(40) == "F")
+}

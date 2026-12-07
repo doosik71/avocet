@@ -1,0 +1,8 @@
+pub fn compute(a: i64, b: i64) -> i64 {
+    return (a + b) * 2 - (a - b)
+}
+
+test "int arithmetic precedence" {
+    assert(compute(10, 4) == 22)
+    assert(compute(-3, 7) == 18)
+}

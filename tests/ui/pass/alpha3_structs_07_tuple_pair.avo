@@ -1,0 +1,12 @@
+pub fn min_max(a: i64, b: i64) -> (i64, i64) {
+    if a <= b {
+        return (a, b)
+    }
+    return (b, a)
+}
+
+test "tuple return and positional access" {
+    let r = min_max(9, 3)
+    assert(r.0 == 3)
+    assert(r.1 == 9)
+}

@@ -1,0 +1,13 @@
+pub fn classify(x: i64) -> (str, i64, bool) {
+    if x >= 0 {
+        return ("nonneg", x, true)
+    }
+    return ("neg", -x, false)
+}
+
+test "heterogeneous 3-tuple" {
+    let t = classify(-12)
+    assert(t.0 == "neg")
+    assert(t.1 == 12)
+    assert(t.2 == false)
+}

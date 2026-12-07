@@ -1,0 +1,9 @@
+pub fn avg_as_f64(total: i64, count: i64) -> f64 {
+    return f64(total) / f64(count)
+}
+
+test "explicit numeric casts" {
+    assert(avg_as_f64(15, 4) == 3.75)
+    let truncated: i64 = i64(9.8)
+    assert(truncated == 9)
+}

@@ -1,0 +1,19 @@
+pub struct Vec3 {
+    pub x: i64
+    pub y: i64
+    pub z: i64
+}
+
+pub fn norm_sq(v: Vec3) -> i64 {
+    return v.x * v.x + v.y * v.y + v.z * v.z
+}
+
+pub fn compare_norms(a: Vec3, b: Vec3) -> i64 {
+    return norm_sq(a) - norm_sq(b)
+}
+
+test "read-only borrowing chain" {
+    let u = Vec3 { x: 3, y: 4, z: 0 }
+    let v = Vec3 { x: 1, y: 2, z: 2 }
+    assert(compare_norms(u, v) == 16)
+}

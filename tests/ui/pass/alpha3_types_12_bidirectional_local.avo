@@ -1,0 +1,11 @@
+pub fn infer_chain(n: i64) -> i64 {
+    let doubled = n * 2
+    let shifted = doubled + 5
+    let final_val: i64 = shifted - n
+    return final_val
+}
+
+test "bidirectional local inference" {
+    assert(infer_chain(10) == 15)
+    assert(infer_chain(0) == 5)
+}

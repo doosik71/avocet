@@ -1,0 +1,22 @@
+pub trait Show {
+    fn show(self) -> str
+}
+
+pub struct Tag {
+    pub code: i64
+}
+
+impl Show for Tag {
+    fn show(self) -> str {
+        return "T{self.code}"
+    }
+}
+
+pub fn render<T: Show>(v: T) -> str {
+    return v.show()
+}
+
+test "single trait bound dispatch" {
+    let t = Tag { code: 42 }
+    assert(render(t) == "T42")
+}

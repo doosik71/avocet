@@ -1,0 +1,28 @@
+pub enum IoErr {
+    Eof
+    NotFound(str)
+    Code(i64)
+}
+
+fn read_byte(mode: i64) -> Result<i64, IoErr> {
+    if mode == 0 {
+        return Ok(65)
+    }
+    if mode == 1 {
+        return Err(IoErr.Eof)
+    }
+    if mode == 2 {
+        return Err(IoErr.NotFound("a.txt"))
+    }
+    return Err(IoErr.Code(mode))
+}
+
+test "enum error variants" {
+    let v = match read_byte(3) {
+        Ok(b) => b
+        Err(IoErr.Eof) => -1
+        Err(IoErr.NotFound(_)) => -2
+        Err(IoErr.Code(c)) => c * 10
+    }
+    assert(v == 30)
+}

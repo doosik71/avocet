@@ -1,0 +1,18 @@
+pub struct Conn {
+    pub port: i64
+}
+
+pub fn connect(port: i64) -> Result<Conn, str> {
+    if port <= 0 {
+        return Err("bad port")
+    }
+    return Ok(Conn { port: port })
+}
+
+test "Result holding struct payload" {
+    let p = match connect(5432) {
+        Ok(c) => c.port
+        Err(_) => -1
+    }
+    assert(p == 5432)
+}

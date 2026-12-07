@@ -1,0 +1,12 @@
+pub fn negate_and_invert(x: i64, flag: bool) -> i64 {
+    if not flag {
+        return -x
+    }
+    return x
+}
+
+test "unary negation and not" {
+    assert(negate_and_invert(42, false) == -42)
+    assert(negate_and_invert(-7, false) == 7)
+    assert(negate_and_invert(5, true) == 5)
+}

@@ -77,6 +77,42 @@ fn mir_passes_bank_ok_and_week8_trait_impls_with_zero_diagnostics() {
             "CFG verification failed for {rel}"
         );
     }
+
+    // Verify all Release 3 (`alpha3_*.avo`) UI files pass MIR + Perceus + CFG verification.
+    let alpha3_files: Vec<PathBuf> = collect_avo_files(&pass_dir)
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with("alpha3_"))
+        })
+        .collect();
+    assert!(
+        alpha3_files.len() >= 80,
+        "expected >= 80 alpha3_*.avo UI files, found {}",
+        alpha3_files.len()
+    );
+    for path in alpha3_files {
+        let file_name = path.file_name().unwrap().to_string_lossy().to_string();
+        let content = fs::read_to_string(&path).unwrap();
+        let rel = format!("tests/ui/pass/{file_name}");
+        let source = SourceFile::new(&rel, content);
+        let parsed = avocet_parser::parse(&source);
+        assert!(parsed.diagnostics.is_empty(), "parse failed for {rel}");
+        let hir = avocet_hir::lower_and_check(&source, &parsed.program);
+        assert!(hir.diagnostics.is_empty(), "hir failed for {rel}");
+        let mir = avocet_mir::lower_and_check(&source, &hir.program);
+        assert!(
+            mir.diagnostics.is_empty(),
+            "expected zero MIR diagnostics for {rel}, got:\n{}",
+            mir.to_ai_json_report().to_json_pretty().unwrap()
+        );
+        assert_eq!(
+            mir.program.verify_cfgs(),
+            Ok(()),
+            "CFG verification failed for {rel}"
+        );
+    }
 }
 
 #[test]

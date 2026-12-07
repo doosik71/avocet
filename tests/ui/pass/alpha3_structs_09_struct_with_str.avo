@@ -1,0 +1,15 @@
+pub struct User {
+    pub name: str
+    pub age: i64
+}
+
+impl User {
+    pub fn label(self) -> str {
+        return "{self.name} ({self.age})"
+    }
+}
+
+test "struct holding string and int" {
+    let u = User { name: "Doosik", age: 30 }
+    assert(u.label() == "Doosik (30)")
+}

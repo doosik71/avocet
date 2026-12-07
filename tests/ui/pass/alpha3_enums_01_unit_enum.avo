@@ -1,0 +1,21 @@
+pub enum Direction {
+    North
+    South
+    East
+    West
+}
+
+pub fn dx(d: Direction) -> i64 {
+    return match d {
+        Direction.East => 1
+        Direction.West => -1
+        Direction.North => 0
+        Direction.South => 0
+    }
+}
+
+test "unit enum exhaustive match" {
+    assert(dx(Direction.East) == 1)
+    assert(dx(Direction.West) == -1)
+    assert(dx(Direction.North) == 0)
+}

@@ -1,0 +1,18 @@
+fn nested_defer(log: mut [i64]) {
+    defer log.push(100)
+    if true {
+        defer log.push(10)
+        log.push(1)
+    }
+    log.push(20)
+}
+
+test "defer respects inner block scope before outer scope" {
+    let mut trace: [i64] = []
+    nested_defer(trace)
+    assert(trace.len == 4)
+    assert(trace[0] == 1)
+    assert(trace[1] == 10)
+    assert(trace[2] == 20)
+    assert(trace[3] == 100)
+}

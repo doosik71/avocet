@@ -1,0 +1,11 @@
+pub fn fact(n: i64) -> i64 {
+    if n <= 1 {
+        return 1
+    }
+    return n * fact(n - 1)
+}
+
+test "recursive factorial" {
+    assert(fact(0) == 1)
+    assert(fact(6) == 720)
+}

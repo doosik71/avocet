@@ -1,0 +1,6 @@
+test "option ?? coalescing" {
+    let a: i64? = Some(42)
+    let b: i64? = none
+    assert((a ?? 1) == 42)
+    assert((b ?? 99) == 99)
+}

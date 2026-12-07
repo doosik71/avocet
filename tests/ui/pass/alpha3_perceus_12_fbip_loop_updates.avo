@@ -1,0 +1,19 @@
+pub struct AccNode {
+    pub sum: i64
+    pub count: i64
+}
+
+pub fn step_acc(n: AccNode, x: i64) -> AccNode {
+    return AccNode { sum: n.sum + x, count: n.count + 1 }
+}
+
+test "fbip repeated updates in loop" {
+    let mut cur = AccNode { sum: 0, count: 0 }
+    let mut i = 1
+    while i <= 5 {
+        cur = step_acc(cur, i * 10)
+        i += 1
+    }
+    assert(cur.sum == 150)
+    assert(cur.count == 5)
+}

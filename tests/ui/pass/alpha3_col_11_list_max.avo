@@ -1,0 +1,19 @@
+pub fn max_elem(xs: [i64]) -> i64? {
+    if xs.len == 0 {
+        return none
+    }
+    let mut best = xs[0]
+    for v in xs {
+        if v > best {
+            best = v
+        }
+    }
+    return Some(best)
+}
+
+test "list max returning Option" {
+    let empty: [i64] = []
+    assert((max_elem(empty) ?? -1) == -1)
+    let nums: [i64] = [4, 19, 7, 2, 11]
+    assert((max_elem(nums) ?? -1) == 19)
+}

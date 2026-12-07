@@ -1,0 +1,15 @@
+pub fn choose<T>(cond: bool, a: T, b: T) -> T {
+    if cond {
+        return a
+    }
+    return b
+}
+
+test "generic conditional selection" {
+    let x: i64 = choose(true, 10, 20)
+    let y: i64 = choose(false, 10, 20)
+    let s: str = choose(false, "no", "yes")
+    assert(x == 10)
+    assert(y == 20)
+    assert(s == "yes")
+}

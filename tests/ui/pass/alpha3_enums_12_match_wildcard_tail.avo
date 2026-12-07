@@ -1,0 +1,21 @@
+pub enum LogLevel {
+    Debug
+    Info
+    Warn
+    Error
+}
+
+pub fn is_alert(lvl: LogLevel) -> bool {
+    return match lvl {
+        LogLevel.Error => true
+        LogLevel.Warn => true
+        _ => false
+    }
+}
+
+test "enum match with wildcard tail" {
+    assert(is_alert(LogLevel.Error) == true)
+    assert(is_alert(LogLevel.Warn) == true)
+    assert(is_alert(LogLevel.Info) == false)
+    assert(is_alert(LogLevel.Debug) == false)
+}

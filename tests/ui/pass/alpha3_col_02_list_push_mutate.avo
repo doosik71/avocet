@@ -1,0 +1,9 @@
+test "list push and index assignment" {
+    let mut xs: [i64] = [1, 2]
+    xs.push(3)
+    xs.push(4)
+    xs[1] = 20
+    assert(xs.len == 4)
+    assert(xs[1] == 20)
+    assert(xs[3] == 4)
+}

@@ -1,0 +1,16 @@
+pub struct Payload {
+    pub val: i64
+}
+
+pub fn branch_use(cond: bool, x: i64) -> i64 {
+    let p = Payload { val: x }
+    if cond {
+        return p.val + 1
+    }
+    return 0
+}
+
+test "exact liveness across taken and untaken branches" {
+    assert(branch_use(true, 41) == 42)
+    assert(branch_use(false, 41) == 0)
+}

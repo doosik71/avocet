@@ -1,0 +1,18 @@
+pub struct PairNums {
+    pub left: i64
+    pub right: i64
+}
+
+pub fn swap_ints(a: mut i64, b: mut i64) {
+    let tmp = a
+    a = b
+    b = tmp
+}
+
+test "mvs disjoint mut params" {
+    let mut x = 10
+    let mut y = 20
+    swap_ints(x, y)
+    assert(x == 20)
+    assert(y == 10)
+}

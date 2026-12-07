@@ -1,0 +1,13 @@
+pub struct Box2D {
+    pub w: i64
+    pub h: i64
+}
+
+pub fn make_square(side: i64) -> Box2D {
+    return Box2D { w: side, h: side }
+}
+
+test "factory function returning struct" {
+    let b = make_square(8)
+    assert(b.w * b.h == 64)
+}

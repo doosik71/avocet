@@ -58,3 +58,26 @@ jobs:
 
       - name: Verify sccache stats
         run: sccache --show-stats
+
+  sanitizer-audit:
+    name: ASAN & LSAN Memory Safety Audit (Linux Nightly)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust nightly toolchain with rust-src
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Run avocet-rt, avocet-mir & Cranelift JIT memory audit under AddressSanitizer + LeakSanitizer
+        env:
+          RUSTFLAGS: "-Z sanitizer=address"
+          ASAN_OPTIONS: "detect_leaks=1:strict_string_checks=1:detect_stack_use_after_return=1"
+          INSTA_UPDATE: "no"
+        run: |
+          cargo test -Z build-std --target x86_64-unknown-linux-gnu -p avocet-rt --tests
+          cargo test -Z build-std --target x86_64-unknown-linux-gnu -p avocet-mir --tests
+          cargo test -Z build-std --target x86_64-unknown-linux-gnu -p avocet-codegen-cranelift --tests

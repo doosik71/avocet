@@ -1,0 +1,34 @@
+pub trait Scored {
+    fn score(self) -> i64
+}
+
+pub struct Player {
+    pub pts: i64
+}
+
+pub struct Bonus {
+    pub mult: i64
+}
+
+impl Scored for Player {
+    fn score(self) -> i64 {
+        return self.pts
+    }
+}
+
+impl Scored for Bonus {
+    fn score(self) -> i64 {
+        return self.mult * 10
+    }
+}
+
+pub fn read_score<T: Scored>(x: T) -> i64 {
+    return x.score()
+}
+
+test "polymorphic trait bound specialized for two structs" {
+    let p = Player { pts: 15 }
+    let b = Bonus { mult: 4 }
+    assert(read_score(p) == 15)
+    assert(read_score(b) == 40)
+}

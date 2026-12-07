@@ -1,0 +1,16 @@
+pub struct Pt {
+    pub x: i64
+    pub y: i64
+}
+
+pub fn shift_x(p: Pt, dx: i64) -> Pt {
+    return Pt { x: p.x + dx, y: p.y }
+}
+
+test "fbip in-place point shift" {
+    let p0 = Pt { x: 1, y: 9 }
+    let p1 = shift_x(p0, 5)
+    let p2 = shift_x(p1, 10)
+    assert(p2.x == 16)
+    assert(p2.y == 9)
+}

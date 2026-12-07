@@ -1,0 +1,9 @@
+pub fn pair_up<A, B>(a: A, b: B) -> (A, B) {
+    return (a, b)
+}
+
+test "generic function returning tuple" {
+    let p = pair_up("k", 42)
+    assert(p.0 == "k")
+    assert(p.1 == 42)
+}

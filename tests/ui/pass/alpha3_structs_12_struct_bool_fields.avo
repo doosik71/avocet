@@ -1,0 +1,22 @@
+pub struct FeatureFlags {
+    pub fbip: bool = true
+    pub escape: bool = true
+    pub trace: bool = false
+}
+
+impl FeatureFlags {
+    pub fn enabled_count(self) -> i64 {
+        let mut n = 0
+        if self.fbip { n += 1 }
+        if self.escape { n += 1 }
+        if self.trace { n += 1 }
+        return n
+    }
+}
+
+test "struct with bool defaults" {
+    let f = FeatureFlags {}
+    assert(f.enabled_count() == 2)
+    let f2 = FeatureFlags { trace: true }
+    assert(f2.enabled_count() == 3)
+}

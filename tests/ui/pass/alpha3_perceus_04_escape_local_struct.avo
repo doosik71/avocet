@@ -1,0 +1,13 @@
+pub struct TempPair {
+    pub a: i64
+    pub b: i64
+}
+
+pub fn sum_local(x: i64, y: i64) -> i64 {
+    let tmp = TempPair { a: x * 2, b: y * 3 }
+    return tmp.a + tmp.b
+}
+
+test "non-escaping local struct" {
+    assert(sum_local(4, 5) == 23)
+}

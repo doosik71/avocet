@@ -176,6 +176,7 @@ pub extern "C" fn avocet_list_new(cap: usize) -> *mut u8 {
     unsafe {
         ptr::write(payload as *mut AvocetList, AvocetList { len: 0, cap, data });
     }
+    crate::alloc::register_alloc_dtor(payload, drop_list_buffer);
     payload
 }
 
@@ -341,4 +342,15 @@ pub unsafe extern "C" fn avocet_tagged_field(ptr: *const u8, field_idx: usize) -
         return 0;
     }
     unsafe { *(ptr as *const i64).add(1 + field_idx) }
+}
+
+/// Drops a tagged union box allocated with `arity` payload fields.
+///
+/// # Safety
+/// `ptr` must be null or a valid pointer returned by [`avocet_tagged_alloc`] / [`avocet_tagged_new1`]
+/// with matching `arity` (`arity = 1` for [`avocet_tagged_new1`]).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_tagged_drop(ptr: *mut u8, arity: usize) -> bool {
+    let words = 1 + arity;
+    unsafe { avocet_drop(ptr, words * size_of::<i64>(), align_of::<i64>()) }
 }

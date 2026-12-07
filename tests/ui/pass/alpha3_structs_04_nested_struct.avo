@@ -1,0 +1,25 @@
+pub struct Vec2 {
+    pub x: f64
+    pub y: f64
+}
+
+pub struct Rect {
+    pub origin: Vec2
+    pub size: Vec2
+}
+
+impl Rect {
+    pub fn area(self) -> f64 {
+        return self.size.x * self.size.y
+    }
+}
+
+test "nested struct construction and field access" {
+    let r = Rect {
+        origin: Vec2 { x: 1.0, y: 2.0 },
+        size: Vec2 { x: 4.0, y: 5.5 },
+    }
+    assert(r.origin.x == 1.0)
+    assert(r.size.y == 5.5)
+    assert(r.area() == 22.0)
+}

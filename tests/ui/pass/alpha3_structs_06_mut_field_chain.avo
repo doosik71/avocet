@@ -1,0 +1,21 @@
+pub struct Stats {
+    pub hits: i64
+    pub misses: i64
+}
+
+pub fn record_hit(s: mut Stats) {
+    s.hits += 1
+}
+
+pub fn record_miss(s: mut Stats) {
+    s.misses += 1
+}
+
+test "mut struct param field mutation" {
+    let mut st = Stats { hits: 0, misses: 0 }
+    record_hit(st)
+    record_hit(st)
+    record_miss(st)
+    assert(st.hits == 2)
+    assert(st.misses == 1)
+}

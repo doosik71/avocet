@@ -102,6 +102,35 @@ fn hir_typechecks_self_contained_pass_files() {
             hir.to_ai_json_report().to_json_pretty().unwrap()
         );
     }
+
+    // Verify all Release 3 (`alpha3_*.avo`) UI files also pass HIR with zero diagnostics.
+    let alpha3_files: Vec<PathBuf> = collect_avo_files(&pass_dir)
+        .into_iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with("alpha3_"))
+        })
+        .collect();
+    assert!(
+        alpha3_files.len() >= 80,
+        "expected >= 80 alpha3_*.avo UI files, found {}",
+        alpha3_files.len()
+    );
+    for path in alpha3_files {
+        let file_name = path.file_name().unwrap().to_string_lossy().to_string();
+        let content = fs::read_to_string(&path).unwrap();
+        let rel = format!("tests/ui/pass/{file_name}");
+        let source = SourceFile::new(&rel, content);
+        let parsed = avocet_parser::parse(&source);
+        assert!(parsed.diagnostics.is_empty(), "parse failed for {rel}");
+        let hir = avocet_hir::lower_and_check(&source, &parsed.program);
+        assert!(
+            hir.diagnostics.is_empty(),
+            "expected zero HIR diagnostics for {rel}, got:\n{}",
+            hir.to_ai_json_report().to_json_pretty().unwrap()
+        );
+    }
 }
 
 #[test]

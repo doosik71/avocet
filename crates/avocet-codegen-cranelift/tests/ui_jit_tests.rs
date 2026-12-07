@@ -149,3 +149,44 @@ fn jit_node_fbip_hits_real_perceus_reuse_fast_path() {
         "expected >= 2 real Perceus FBIP reuse_hits from two increment_head calls (before={before}, after={after})"
     );
 }
+
+#[test]
+fn jit_executes_all_alpha3_end_to_end_ui_files_with_zero_leaks() {
+    let pass_dir = workspace_root().join("tests").join("ui").join("pass");
+    let mut alpha3_files: Vec<PathBuf> = fs::read_dir(&pass_dir)
+        .unwrap()
+        .filter_map(|e| {
+            let p = e.ok()?.path();
+            let name = p.file_name()?.to_str()?;
+            (name.starts_with("alpha3_") && name.ends_with(".avo")).then_some(p)
+        })
+        .collect();
+    alpha3_files.sort();
+    assert!(
+        alpha3_files.len() >= 80,
+        "expected >= 80 alpha3_*.avo JIT UI files, found {}",
+        alpha3_files.len()
+    );
+
+    let outer = avocet_rt::AuditScope::enter();
+    for path in &alpha3_files {
+        let file_name = path.file_name().unwrap().to_string_lossy().to_string();
+        let rel = format!("tests/ui/pass/{file_name}");
+        let report = run_file(&rel);
+        assert!(
+            report.passed_count() >= 1,
+            "expected at least one passing inline test in {rel}"
+        );
+        assert!(
+            report.all_passed(),
+            "expected all inline tests to pass in {rel}:\n{}",
+            report.format_human()
+        );
+    }
+    let audit = outer.finish();
+    assert!(
+        audit.is_clean(),
+        "expected 0 leaked objects and 0 memory audit violations across all {} alpha3 JIT tests: {audit:?}",
+        alpha3_files.len()
+    );
+}

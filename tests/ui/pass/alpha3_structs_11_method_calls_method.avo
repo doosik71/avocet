@@ -1,0 +1,20 @@
+pub struct Circle {
+    pub radius: f64
+    invariant radius >= 0.0
+}
+
+impl Circle {
+    pub fn diameter(self) -> f64 {
+        return self.radius * 2.0
+    }
+
+    pub fn double_diameter(self) -> f64 {
+        return self.diameter() * 2.0
+    }
+}
+
+test "method delegating to sibling method" {
+    let c = Circle { radius: 3.5 }
+    assert(c.diameter() == 7.0)
+    assert(c.double_diameter() == 14.0)
+}

@@ -1,0 +1,8 @@
+pub fn scale_f32(x: f32, factor: f32) -> f32 {
+    return x * factor + 1.0
+}
+
+test "f32 arithmetic" {
+    let v: f32 = scale_f32(4.0, 2.5)
+    assert(v == 11.0)
+}

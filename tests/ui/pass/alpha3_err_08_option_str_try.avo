@@ -1,0 +1,16 @@
+fn lookup_env(key: str) -> str? {
+    if key == "HOST" {
+        return Some("127.0.0.1")
+    }
+    return none
+}
+
+pub fn endpoint(key: str) -> str? {
+    let h = lookup_env(key)?
+    return Some("{h}:8080")
+}
+
+test "option str ? interpolation" {
+    assert((endpoint("HOST") ?? "none") == "127.0.0.1:8080")
+    assert((endpoint("MISSING") ?? "fallback") == "fallback")
+}

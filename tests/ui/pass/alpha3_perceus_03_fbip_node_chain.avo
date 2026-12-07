@@ -1,0 +1,21 @@
+pub struct ListNode {
+    pub val: i64
+    pub next: ListNode?
+}
+
+pub fn bump(n: ListNode, delta: i64) -> ListNode {
+    return ListNode { val: n.val + delta, next: n.next }
+}
+
+test "fbip chained node updates preserve tail" {
+    let tail = ListNode { val: 50, next: none }
+    let head = ListNode { val: 1, next: Some(tail) }
+    let h1 = bump(head, 4)
+    let h2 = bump(h1, 5)
+    assert(h2.val == 10)
+    let tv = match h2.next {
+        Some(t) => t.val
+        none => -1
+    }
+    assert(tv == 50)
+}

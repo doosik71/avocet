@@ -1,0 +1,14 @@
+pub fn tri(n: i64) -> i64 {
+    let mut i = 1
+    let mut acc = 0
+    while i <= n {
+        acc += i
+        i += 1
+    }
+    return acc
+}
+
+test "while loop triangular sum" {
+    assert(tri(10) == 55)
+    assert(tri(100) == 5050)
+}

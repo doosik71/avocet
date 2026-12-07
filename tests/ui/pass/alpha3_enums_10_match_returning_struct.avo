@@ -1,0 +1,24 @@
+pub struct RGB {
+    pub r: i64
+    pub g: i64
+    pub b: i64
+}
+
+pub enum Palette {
+    Red
+    Green
+    Blue
+}
+
+pub fn to_rgb(p: Palette) -> RGB {
+    return match p {
+        Palette.Red => RGB { r: 255, g: 0, b: 0 }
+        Palette.Green => RGB { r: 0, g: 255, b: 0 }
+        Palette.Blue => RGB { r: 0, g: 0, b: 255 }
+    }
+}
+
+test "match returning heap struct" {
+    let c = to_rgb(Palette.Green)
+    assert(c.r == 0 and c.g == 255 and c.b == 0)
+}

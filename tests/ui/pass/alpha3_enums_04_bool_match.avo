@@ -1,0 +1,11 @@
+pub fn bool_to_int(b: bool) -> i64 {
+    return match b {
+        true => 1
+        false => 0
+    }
+}
+
+test "exhaustive bool match" {
+    assert(bool_to_int(true) == 1)
+    assert(bool_to_int(false) == 0)
+}

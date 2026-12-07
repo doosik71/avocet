@@ -1,0 +1,14 @@
+pub fn wrap<T>(v: T) -> T {
+    return v
+}
+
+pub fn double_wrap<T>(v: T) -> T {
+    return wrap(v)
+}
+
+test "transitive generic monomorphization" {
+    let n: i64 = double_wrap(55)
+    let s: str = double_wrap("chain")
+    assert(n == 55)
+    assert(s == "chain")
+}

@@ -1,0 +1,16 @@
+fn push_order(log: mut [i64]) {
+    defer log.push(30)
+    defer log.push(20)
+    defer log.push(10)
+    log.push(0)
+}
+
+test "defer runs in strict LIFO order" {
+    let mut xs: [i64] = []
+    push_order(xs)
+    assert(xs.len == 4)
+    assert(xs[0] == 0)
+    assert(xs[1] == 10)
+    assert(xs[2] == 20)
+    assert(xs[3] == 30)
+}

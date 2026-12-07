@@ -1,0 +1,6 @@
+test "list literal indexing and length" {
+    let xs: [i64] = [3, 6, 9, 12]
+    assert(xs.len == 4)
+    assert(xs[0] == 3)
+    assert(xs[3] == 12)
+}

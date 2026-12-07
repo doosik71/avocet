@@ -1,0 +1,18 @@
+pub enum Token {
+    Num(i64)
+    End
+}
+
+pub fn eval_token(t: Token) -> i64 {
+    return match t {
+        Token.Num(n) if n > 100 => 100
+        Token.Num(n) => n
+        Token.End => 0
+    }
+}
+
+test "enum payload match with guard" {
+    assert(eval_token(Token.Num(250)) == 100)
+    assert(eval_token(Token.Num(42)) == 42)
+    assert(eval_token(Token.End) == 0)
+}

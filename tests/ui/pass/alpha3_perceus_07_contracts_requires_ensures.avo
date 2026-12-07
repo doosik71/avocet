@@ -1,0 +1,10 @@
+pub fn deposit_amt(balance: i64, amount: i64) -> i64
+    requires amount > 0
+    ensures result == balance + amount
+{
+    return balance + amount
+}
+
+test "requires and ensures contract passes" {
+    assert(deposit_amt(100, 50) == 150)
+}

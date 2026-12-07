@@ -1,0 +1,23 @@
+pub trait Weighable {
+    fn weight(self) -> f64
+}
+
+pub struct Crate {
+    pub kg: f64
+}
+
+impl Weighable for Crate {
+    fn weight(self) -> f64 {
+        return self.kg
+    }
+}
+
+pub fn combined_weight<T: Weighable>(a: T, b: T) -> f64 {
+    return a.weight() + b.weight()
+}
+
+test "generic bounded pair weight sum" {
+    let c1 = Crate { kg: 12.5 }
+    let c2 = Crate { kg: 7.5 }
+    assert(combined_weight(c1, c2) == 20.0)
+}

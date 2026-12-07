@@ -1,0 +1,15 @@
+pub struct Percentage {
+    pub value: i64
+    invariant value >= 0 and value <= 100
+}
+
+impl Percentage {
+    pub fn remaining(self) -> i64 {
+        return 100 - self.value
+    }
+}
+
+test "struct with invariant clause" {
+    let p = Percentage { value: 35 }
+    assert(p.remaining() == 65)
+}

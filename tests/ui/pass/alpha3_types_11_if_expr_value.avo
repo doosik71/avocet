@@ -1,0 +1,16 @@
+pub fn clamp(x: i64, lo: i64, hi: i64) -> i64 {
+    let v = if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+    return v
+}
+
+test "if-else expression value" {
+    assert(clamp(-5, 0, 10) == 0)
+    assert(clamp(5, 0, 10) == 5)
+    assert(clamp(25, 0, 10) == 10)
+}

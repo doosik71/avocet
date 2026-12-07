@@ -1,0 +1,35 @@
+pub enum AuthErr {
+    Expired
+    Forbidden(str)
+}
+
+fn authorize(role: str) -> Result<i64, AuthErr> {
+    if role == "admin" {
+        return Ok(1)
+    }
+    if role == "expired" {
+        return Err(AuthErr.Expired)
+    }
+    return Err(AuthErr.Forbidden(role))
+}
+
+test "nested Result<i64, Enum> match" {
+    let r1 = match authorize("admin") {
+        Ok(v) => v
+        Err(AuthErr.Expired) => -1
+        Err(AuthErr.Forbidden(_)) => -2
+    }
+    let r2 = match authorize("expired") {
+        Ok(v) => v
+        Err(AuthErr.Expired) => -1
+        Err(AuthErr.Forbidden(_)) => -2
+    }
+    let r3 = match authorize("guest") {
+        Ok(_) => "ok"
+        Err(AuthErr.Expired) => "exp"
+        Err(AuthErr.Forbidden(who)) => who
+    }
+    assert(r1 == 1)
+    assert(r2 == -1)
+    assert(r3 == "guest")
+}

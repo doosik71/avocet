@@ -1,0 +1,12 @@
+pub fn step_accumulate(start: i64) -> i64 {
+    let mut x = start
+    x += 10
+    x *= 3
+    x -= 6
+    x /= 2
+    return x
+}
+
+test "compound assignments" {
+    assert(step_accumulate(2) == 15)
+}

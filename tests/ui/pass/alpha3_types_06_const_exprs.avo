@@ -1,0 +1,12 @@
+const BASE_OFFSET: i64 = 100
+const SCALE: f64 = 1.5
+
+pub fn shifted(x: i64) -> f64 {
+    const LOCAL_PAD: i64 = 20
+    return f64(x + BASE_OFFSET + LOCAL_PAD) * SCALE
+}
+
+test "global and local constants" {
+    assert(shifted(0) == 180.0)
+    assert(shifted(80) == 300.0)
+}

@@ -1,0 +1,14 @@
+pub fn http_label(code: i64) -> str {
+    return match code {
+        200 => "OK"
+        404 => "NotFound"
+        500 => "ServerError"
+        _ => "Other"
+    }
+}
+
+test "integer literal match" {
+    assert(http_label(200) == "OK")
+    assert(http_label(404) == "NotFound")
+    assert(http_label(418) == "Other")
+}

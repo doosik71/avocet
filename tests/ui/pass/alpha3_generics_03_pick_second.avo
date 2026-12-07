@@ -1,0 +1,8 @@
+pub fn second<A, B>(_a: A, b: B) -> B {
+    return b
+}
+
+test "generic second selector" {
+    let v: f64 = second("skip", 3.25)
+    assert(v == 3.25)
+}

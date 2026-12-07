@@ -1,0 +1,14 @@
+pub fn id<T>(x: T) -> T {
+    return x
+}
+
+test "generic identity across 4 concrete types" {
+    let a: i64 = id(123)
+    let b: f64 = id(4.5)
+    let c: bool = id(true)
+    let d: str = id("ok")
+    assert(a == 123)
+    assert(b == 4.5)
+    assert(c == true)
+    assert(d == "ok")
+}

@@ -1,0 +1,14 @@
+pub fn count_prefix(words: [str], prefix: str) -> i64 {
+    let mut n = 0
+    for w in words {
+        if w.starts_with(prefix) {
+            n += 1
+        }
+    }
+    return n
+}
+
+test "for loop over string list with starts_with" {
+    let ws: [str] = ["avo_a", "rust", "avo_b", "avo_c"]
+    assert(count_prefix(ws, "avo_") == 3)
+}

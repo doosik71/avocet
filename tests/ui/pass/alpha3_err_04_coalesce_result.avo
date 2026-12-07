@@ -1,0 +1,11 @@
+fn fetch_limit(ok: bool) -> Result<i64, str> {
+    if ok {
+        return Ok(512)
+    }
+    return Err("unavailable")
+}
+
+test "result ?? coalescing" {
+    assert((fetch_limit(true) ?? 64) == 512)
+    assert((fetch_limit(false) ?? 64) == 64)
+}

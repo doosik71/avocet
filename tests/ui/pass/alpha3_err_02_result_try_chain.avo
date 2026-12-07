@@ -1,0 +1,33 @@
+fn step1(x: i64) -> Result<i64, str> {
+    if x < 0 {
+        return Err("neg")
+    }
+    return Ok(x + 10)
+}
+
+fn step2(x: i64) -> Result<i64, str> {
+    if x > 50 {
+        return Err("big")
+    }
+    return Ok(x * 2)
+}
+
+pub fn pipeline(x: i64) -> Result<i64, str> {
+    let a = step1(x)?
+    let b = step2(a)?
+    return Ok(b)
+}
+
+test "result ? propagation chain" {
+    assert((pipeline(5) ?? -1) == 30)
+    let e1 = match pipeline(-1) {
+        Ok(_) => "ok"
+        Err(m) => m
+    }
+    let e2 = match pipeline(45) {
+        Ok(_) => "ok"
+        Err(m) => m
+    }
+    assert(e1 == "neg")
+    assert(e2 == "big")
+}

@@ -1,0 +1,10 @@
+test "string concatenation equality and queries" {
+    let a = "Avocet"
+    let b = " Lang"
+    let full = "{a}{b}"
+    assert(full == "Avocet Lang")
+    assert(full != a)
+    assert(full.len == 11)
+    assert(full.starts_with("Avocet"))
+    assert(full.contains("Lang"))
+}

@@ -1,0 +1,19 @@
+pub enum Event {
+    Click(i64, i64)
+    Key(str)
+    Idle
+}
+
+pub fn summarize(e: Event) -> i64 {
+    return match e {
+        Event.Click(x, y) => x + y
+        Event.Key(k) => k.len
+        Event.Idle => 0
+    }
+}
+
+test "multi-field tuple variant" {
+    assert(summarize(Event.Click(10, 25)) == 35)
+    assert(summarize(Event.Key("Enter")) == 5)
+    assert(summarize(Event.Idle) == 0)
+}

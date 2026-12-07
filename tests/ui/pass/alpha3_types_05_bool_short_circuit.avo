@@ -1,0 +1,9 @@
+pub fn safe_div_check(num: i64, den: i64) -> bool {
+    return den != 0 and (num / den) > 2
+}
+
+test "short circuit logical operators" {
+    assert(safe_div_check(10, 0) == false)
+    assert(safe_div_check(10, 3) == true)
+    assert(safe_div_check(4, 3) == false)
+}

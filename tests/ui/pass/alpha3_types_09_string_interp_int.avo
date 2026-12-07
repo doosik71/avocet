@@ -1,0 +1,8 @@
+pub fn format_score(name: str, pts: i64) -> str {
+    return "{name}:{pts}"
+}
+
+test "string interpolation with integer" {
+    assert(format_score("ava", 99) == "ava:99")
+    assert(format_score("zero", 0) == "zero:0")
+}
