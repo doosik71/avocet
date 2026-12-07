@@ -65,4 +65,14 @@ mod tests {
         let value = report.to_json_value().unwrap();
         assert_eq!(validate_v1_schema(&value), Ok(()));
     }
+
+    #[test]
+    fn embedded_ai_json_v1_schema_file_is_valid_json() {
+        let raw = include_str!("../../../docs/spec/ai-json-v1.0.schema.json");
+        let schema: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(
+            schema["properties"]["schema_version"]["const"],
+            AI_JSON_SCHEMA_VERSION
+        );
+    }
 }

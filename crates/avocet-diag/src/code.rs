@@ -24,6 +24,9 @@ pub enum ErrorCode {
     E1011,
     E1012,
     E1013,
+    E1014,
+    E1015,
+    E1016,
     E1020,
     E1021,
     E1022,
@@ -77,6 +80,9 @@ impl ErrorCode {
             Self::E1011 => "E1011",
             Self::E1012 => "E1012",
             Self::E1013 => "E1013",
+            Self::E1014 => "E1014",
+            Self::E1015 => "E1015",
+            Self::E1016 => "E1016",
             Self::E1020 => "E1020",
             Self::E1021 => "E1021",
             Self::E1022 => "E1022",
@@ -118,7 +124,13 @@ impl ErrorCode {
     pub const fn category(self) -> &'static str {
         match self {
             Self::E1001 | Self::E1002 | Self::E1003 | Self::E1004 => "lexical_error",
-            Self::E1010 | Self::E1011 | Self::E1012 | Self::E1013 => "forbidden_syntax",
+            Self::E1010
+            | Self::E1011
+            | Self::E1012
+            | Self::E1013
+            | Self::E1014
+            | Self::E1015
+            | Self::E1016 => "forbidden_syntax",
             Self::E1020
             | Self::E1021
             | Self::E1022

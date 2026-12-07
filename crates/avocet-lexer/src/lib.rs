@@ -305,16 +305,83 @@ impl<'a> Lexer<'a> {
                     let span = ByteSpan::new(start, self.pos);
                     self.diagnostics.push(
                         Diagnostic::builder(
-                            ErrorCode::E1001,
-                            "Unexpected character '&'; references ('&T') do not exist in Avocet.",
+                            ErrorCode::E1016,
+                            "Reference operator '&' is forbidden in Avocet; use value params or 'mut' instead.",
                         )
                         .with_span(self.source.diagnostic_span(
                             span,
                             SpanRole::Primary,
-                            Some("unexpected '&'".to_string()),
+                            Some("remove forbidden '&'".to_string()),
                             true,
                         ))
+                        .with_patch(Patch {
+                            patch_id: "p1".to_string(),
+                            title: "Remove forbidden '&' reference prefix".to_string(),
+                            strategy: "remove_token".to_string(),
+                            confidence: 0.96,
+                            safe_auto_apply: true,
+                            hint: Some(
+                                "Avocet passes read-only parameters by borrow automatically and uses 'mut' for in-place mutation."
+                                    .to_string(),
+                            ),
+                            edits: vec![self.source.text_edit(span, "")],
+                        })
                         .build(),
+                    );
+                }
+            }
+
+            '\'' => {
+                if self.peek().is_some_and(|c| c.is_alphabetic() || c == '_') {
+                    while let Some(c) = self.peek() {
+                        if c.is_alphanumeric() || c == '_' {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    let span = ByteSpan::new(start, self.pos);
+                    let lifetime = &self.text[start..self.pos];
+                    let remove_end = if self.peek() == Some(' ') {
+                        self.pos + 1
+                    } else {
+                        self.pos
+                    };
+                    self.diagnostics.push(
+                        Diagnostic::builder(
+                            ErrorCode::E1016,
+                            format!(
+                                "Explicit lifetime '{lifetime}' is forbidden in Avocet; memory safety is guaranteed without lifetime annotations."
+                            ),
+                        )
+                        .with_span(self.source.diagnostic_span(
+                            span,
+                            SpanRole::Primary,
+                            Some(format!("remove forbidden lifetime '{lifetime}'")),
+                            true,
+                        ))
+                        .with_patch(Patch {
+                            patch_id: "p1".to_string(),
+                            title: format!("Remove lifetime annotation '{lifetime}'"),
+                            strategy: "remove_token".to_string(),
+                            confidence: 0.96,
+                            safe_auto_apply: true,
+                            hint: None,
+                            edits: vec![self.source.text_edit(ByteSpan::new(start, remove_end), "")],
+                        })
+                        .build(),
+                    );
+                } else {
+                    let span = ByteSpan::new(start, self.pos);
+                    self.diagnostics.push(
+                        Diagnostic::builder(ErrorCode::E1001, "Unexpected character '\\''.")
+                            .with_span(self.source.diagnostic_span(
+                                span,
+                                SpanRole::Primary,
+                                Some("unexpected character '\\''".to_string()),
+                                true,
+                            ))
+                            .build(),
                     );
                 }
             }
@@ -325,6 +392,11 @@ impl<'a> Lexer<'a> {
                     self.push_token(TokenKind::BangEq, ByteSpan::new(start, self.pos));
                 } else {
                     let span = ByteSpan::new(start, self.pos);
+                    let replacement = if self.peek().is_some_and(char::is_whitespace) {
+                        "not"
+                    } else {
+                        "not "
+                    };
                     self.diagnostics.push(
                         Diagnostic::builder(
                             ErrorCode::E1012,
@@ -333,17 +405,17 @@ impl<'a> Lexer<'a> {
                         .with_span(self.source.diagnostic_span(
                             span,
                             SpanRole::Primary,
-                            Some("replace '!' with 'not '".to_string()),
+                            Some(format!("replace '!' with '{replacement}'")),
                             true,
                         ))
                         .with_patch(Patch {
                             patch_id: "p1".to_string(),
-                            title: "Replace '!' with 'not '".to_string(),
+                            title: format!("Replace '!' with '{replacement}'"),
                             strategy: "replace_token".to_string(),
                             confidence: 0.99,
                             safe_auto_apply: true,
                             hint: None,
-                            edits: vec![self.source.text_edit(span, "not ")],
+                            edits: vec![self.source.text_edit(span, replacement)],
                         })
                         .build(),
                     );

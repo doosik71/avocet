@@ -1,0 +1,3 @@
+fn borrow(x: &'a str, y: &mut i64) -> i64 {
+    return y
+}

@@ -1,0 +1,133 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://avocet-lang.org/schemas/ai-json-v1.0.schema.json",
+  "title": "Avocet AI-JSON Diagnostic Report v1.0",
+  "description": "Machine-readable compiler and runtime diagnostic report emitted by `avocet check --error-format=ai-json`, `avocet test --error-format=ai-json`, and `avocet mcp` (RFC-0002).",
+  "type": "object",
+  "required": ["schema_version", "status", "summary", "diagnostics"],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "status": {
+      "type": "string",
+      "enum": ["ok", "error"]
+    },
+    "summary": {
+      "type": "object",
+      "required": ["errors", "warnings", "auto_fixable"],
+      "properties": {
+        "errors": { "type": "integer", "minimum": 0 },
+        "warnings": { "type": "integer", "minimum": 0 },
+        "auto_fixable": { "type": "integer", "minimum": 0 }
+      },
+      "additionalProperties": false
+    },
+    "diagnostics": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/Diagnostic" }
+    },
+    "escalation_recommended": {
+      "type": "boolean"
+    },
+    "latency_ms": {
+      "type": "number",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "Diagnostic": {
+      "type": "object",
+      "required": ["id", "code", "severity", "category", "message", "spans"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "code": {
+          "type": "string",
+          "pattern": "^[EW][0-9]{4}$"
+        },
+        "severity": {
+          "type": "string",
+          "enum": ["error", "warning"]
+        },
+        "category": { "type": "string", "minLength": 1 },
+        "message": { "type": "string", "minLength": 1 },
+        "spans": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/DiagnosticSpan" }
+        },
+        "context_symbols": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/ContextSymbol" }
+        },
+        "patches": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/Patch" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "DiagnosticSpan": {
+      "type": "object",
+      "required": ["role", "file", "line", "col_start", "col_end"],
+      "properties": {
+        "role": {
+          "type": "string",
+          "enum": ["primary", "conflict", "secondary"]
+        },
+        "file": { "type": "string" },
+        "line": { "type": "integer", "minimum": 1 },
+        "col_start": { "type": "integer", "minimum": 1 },
+        "col_end": { "type": "integer", "minimum": 1 },
+        "snippet": { "type": "string" },
+        "label": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "ContextSymbol": {
+      "type": "object",
+      "required": ["name", "signature"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "signature": { "type": "string", "minLength": 1 },
+        "contracts": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Patch": {
+      "type": "object",
+      "required": ["patch_id", "title", "strategy", "confidence", "safe_auto_apply"],
+      "properties": {
+        "patch_id": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "strategy": { "type": "string", "minLength": 1 },
+        "confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        "safe_auto_apply": { "type": "boolean" },
+        "hint": { "type": "string" },
+        "edits": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TextEdit" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "TextEdit": {
+      "type": "object",
+      "required": ["file", "line_start", "col_start", "line_end", "col_end", "replacement"],
+      "properties": {
+        "file": { "type": "string" },
+        "line_start": { "type": "integer", "minimum": 1 },
+        "col_start": { "type": "integer", "minimum": 1 },
+        "line_end": { "type": "integer", "minimum": 1 },
+        "col_end": { "type": "integer", "minimum": 1 },
+        "replacement": { "type": "string" }
+      },
+      "additionalProperties": false
+    }
+  }
+}

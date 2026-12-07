@@ -1,0 +1,137 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: Release Gate Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@nextest
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy check
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Full workspace test suite
+        env:
+          INSTA_UPDATE: "no"
+        run: cargo nextest run --workspace --profile ci
+      - name: Python prototype parity check
+        run: |
+          cargo build -p avocet-cli
+          python3 tools/proto-py/avocet_proto.py
+          python3 tools/proto-py/compare_regression.py target/debug/avocet
+
+  package:
+    name: Build & Package (${{ matrix.target }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            bin: avocet
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            bin: avocet
+            cross: true
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin: avocet
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin: avocet.exe
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install aarch64 Linux cross-linker
+        if: matrix.cross == true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Build release binary
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+        run: cargo build --release -p avocet-cli --target ${{ matrix.target }}
+
+      - name: Package release archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME:-dev}"
+          PKG="avocet-${TAG}-${{ matrix.target }}"
+          mkdir -p "${PKG}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${PKG}/"
+          cp docs/spec/avocet-spec.md docs/spec/ai-json-v1.0.schema.json CHANGELOG.md "${PKG}/"
+          tar -czf "${PKG}.tar.gz" "${PKG}"
+          sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
+
+      - name: Package release archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
+          $pkg = "avocet-$tag-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$pkg/"
+          Copy-Item docs/spec/avocet-spec.md, docs/spec/ai-json-v1.0.schema.json, CHANGELOG.md "$pkg/"
+          Compress-Archive -Path $pkg -DestinationPath "$pkg.zip" -Force
+          $hash = (Get-FileHash "$pkg.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $pkg.zip" | Out-File -Encoding ascii "$pkg.zip.sha256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: avocet-${{ matrix.target }}
+          path: |
+            avocet-*.tar.gz
+            avocet-*.tar.gz.sha256
+            avocet-*.zip
+            avocet-*.zip.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: package
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: |
+            dist/*
+            docs/spec/avocet-spec.md
+            docs/spec/ai-json-v1.0.schema.json
+          body_path: CHANGELOG.md

@@ -791,6 +791,7 @@ impl<'a, 'b> FnTranslator<'a, 'b> {
                 }
             }
             MirExprKind::BoolLit(b) => Ok(self.builder.ins().iconst(types::I64, i64::from(*b))),
+            MirExprKind::NoneLit => Ok(self.builder.ins().iconst(types::I64, 0)),
             MirExprKind::StringLit(_) => Ok(self.builder.ins().iconst(types::I64, 0)),
             MirExprKind::StringInterp(parts) => {
                 for part in parts {

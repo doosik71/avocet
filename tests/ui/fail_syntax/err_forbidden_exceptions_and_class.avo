@@ -1,0 +1,8 @@
+class Sub {
+}
+
+fn bad_exceptions() {
+    try {
+        throw 1
+    }
+}

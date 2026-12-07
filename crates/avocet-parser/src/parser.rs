@@ -245,6 +245,35 @@ impl<'a> Parser<'a> {
                     }
                 }
             }
+            TokenKind::Ident(name) if name == "class" => {
+                let tok = self.bump();
+                self.diagnostics.push(
+                    Diagnostic::builder(
+                        ErrorCode::E1015,
+                        "Keyword 'class' does not exist in Avocet; use 'struct', 'trait', and 'impl' instead.",
+                    )
+                    .with_span(self.source.diagnostic_span(
+                        tok.span,
+                        SpanRole::Primary,
+                        Some("replace 'class' with 'struct' + 'impl'".to_string()),
+                        true,
+                    ))
+                    .with_patch(Patch {
+                        patch_id: "p1".to_string(),
+                        title: "Replace 'class' with 'struct'".to_string(),
+                        strategy: "replace_token".to_string(),
+                        confidence: 0.85,
+                        safe_auto_apply: false,
+                        hint: Some(
+                            "Avocet favors composition over inheritance using 'struct' + 'trait' + 'impl'."
+                                .to_string(),
+                        ),
+                        edits: vec![self.source.text_edit(tok.span, "struct")],
+                    })
+                    .build(),
+                );
+                None
+            }
             _ => {
                 let found = self.current().clone();
                 self.emit_error(
@@ -1145,6 +1174,27 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(name) => {
                 let tok = self.bump();
+                if matches!(name.as_str(), "try" | "catch" | "throw" | "finally") {
+                    self.diagnostics.push(
+                        Diagnostic::builder(
+                            ErrorCode::E1014,
+                            format!(
+                                "Exception keyword '{name}' does not exist in Avocet; use 'Result<T, E>', '?', and 'match' instead."
+                            ),
+                        )
+                        .with_span(self.source.diagnostic_span(
+                            tok.span,
+                            SpanRole::Primary,
+                            Some(format!("'{name}' is forbidden; Avocet has no exceptions")),
+                            true,
+                        ))
+                        .build(),
+                    );
+                    return Expr {
+                        kind: ExprKind::Error,
+                        span: tok.span,
+                    };
+                }
                 if matches!(name.as_str(), "null" | "nil" | "None") {
                     self.diagnostics.push(
                         Diagnostic::builder(

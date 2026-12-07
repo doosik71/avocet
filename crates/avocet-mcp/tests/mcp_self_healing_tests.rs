@@ -254,3 +254,70 @@ fn demo() {
     );
     assert_eq!(second["escalation_recommended"], true);
 }
+
+#[test]
+fn forbidden_syntax_safe_auto_apply_patches_round_trip_to_clean_code() {
+    let mut server = McpServer::new();
+    let src = r#"pub fn check_all(a: bool, b: bool, c: bool, x: &mut i64) -> bool {
+    let opt: str? = null;
+    if a && !b || c {
+        x += 1;
+        return true;
+    }
+    return false
+}
+
+test "healed forbidden syntax runs natively" {
+    let mut n = 10
+    assert check_all(true, false, false, n)
+    assert n == 11
+}
+"#;
+
+    let mut current = src.to_string();
+    // Apply every safe_auto_apply patch sequentially until 0 diagnostics remain.
+    for step in 0..12 {
+        let report = server
+            .tool_check(json!({
+                "files": [{ "path": "virtual/forbidden_roundtrip.avo", "content": current }],
+                "include_patches": true
+            }))
+            .unwrap();
+        assert_eq!(validate_v1_schema(&report), Ok(()));
+        if report["status"] == "ok" {
+            break;
+        }
+        let diag = &report["diagnostics"][0];
+        assert!(
+            diag["code"].as_str().unwrap().starts_with("E1"),
+            "step {step}: expected E1xxx forbidden syntax diagnostic, got {diag}"
+        );
+        let patch = &diag["patches"][0];
+        assert_eq!(
+            patch["safe_auto_apply"], true,
+            "step {step}: expected safe_auto_apply patch on {diag}"
+        );
+        let applied = server
+            .tool_apply_patch(json!({
+                "file": "virtual/forbidden_roundtrip.avo",
+                "patch_id": format!("{}:{}", diag["id"].as_str().unwrap(), patch["patch_id"].as_str().unwrap()),
+                "run_tests": false
+            }))
+            .unwrap();
+        assert_eq!(applied["applied"], true);
+        current = applied["content"].as_str().unwrap().to_string();
+    }
+
+    // Final check + native Cranelift JIT test must pass!
+    let final_run = server
+        .tool_run_tests(json!({
+            "target_files": ["virtual/forbidden_roundtrip.avo"]
+        }))
+        .unwrap();
+    assert_eq!(
+        final_run["status"], "ok",
+        "final code:\n{current}\nrun: {final_run}"
+    );
+    assert_eq!(final_run["summary"]["passed"], 1);
+    assert_eq!(final_run["summary"]["failed"], 0);
+}

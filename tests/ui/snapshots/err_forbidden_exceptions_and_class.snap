@@ -1,0 +1,89 @@
+---
+source: crates/avocet-parser/tests/ui_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 3,
+    "warnings": 0,
+    "auto_fixable": 1
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E1015",
+      "severity": "error",
+      "category": "forbidden_syntax",
+      "message": "Keyword 'class' does not exist in Avocet; use 'struct', 'trait', and 'impl' instead.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_forbidden_exceptions_and_class.avo",
+          "line": 1,
+          "col_start": 1,
+          "col_end": 6,
+          "snippet": "class Sub {",
+          "label": "replace 'class' with 'struct' + 'impl'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Replace 'class' with 'struct'",
+          "strategy": "replace_token",
+          "confidence": 0.85,
+          "safe_auto_apply": false,
+          "hint": "Avocet favors composition over inheritance using 'struct' + 'trait' + 'impl'.",
+          "edits": [
+            {
+              "file": "tests/ui/fail_syntax/err_forbidden_exceptions_and_class.avo",
+              "line_start": 1,
+              "col_start": 1,
+              "line_end": 1,
+              "col_end": 6,
+              "replacement": "struct"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E1014",
+      "severity": "error",
+      "category": "forbidden_syntax",
+      "message": "Exception keyword 'try' does not exist in Avocet; use 'Result<T, E>', '?', and 'match' instead.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_forbidden_exceptions_and_class.avo",
+          "line": 5,
+          "col_start": 5,
+          "col_end": 8,
+          "snippet": "try {",
+          "label": "'try' is forbidden; Avocet has no exceptions"
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E1014",
+      "severity": "error",
+      "category": "forbidden_syntax",
+      "message": "Exception keyword 'throw' does not exist in Avocet; use 'Result<T, E>', '?', and 'match' instead.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_forbidden_exceptions_and_class.avo",
+          "line": 6,
+          "col_start": 9,
+          "col_end": 14,
+          "snippet": "throw 1",
+          "label": "'throw' is forbidden; Avocet has no exceptions"
+        }
+      ]
+    }
+  ]
+}
