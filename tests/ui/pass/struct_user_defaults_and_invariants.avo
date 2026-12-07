@@ -1,0 +1,20 @@
+pub struct User {
+    pub id: u64
+    pub name: str
+    pub age: u8 = 0
+    invariant age <= 150
+}
+
+pub enum Status {
+    Active
+    Suspended(str)
+}
+
+pub fn create_users() -> User {
+    let alice = User { id: 1, name: "Alice" }
+    let bob = User { id: 2, name: "Bob", age: 30 }
+    let _s1 = Status.Active
+    let _s2 = Status.Suspended("policy")
+    let _summary = "{alice.name} & {bob.name}"
+    return bob
+}

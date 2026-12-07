@@ -3,14 +3,16 @@ use avocet_lexer::{Token, TokenKind};
 
 use crate::ast::{
     AssertStmt, AssignOp, AssignStmt, BinaryOp, Block, ConstDecl, ContractClause, ContractKind,
-    ElseBranch, Expr, ExprKind, FnDecl, Ident, Item, LetStmt, Param, Path, Program, ReturnStmt,
-    Stmt, StringPart, TestDecl, TypeExpr, TypeKind, UnaryOp, UseDecl, WhileStmt,
+    ElseBranch, EnumDecl, EnumVariant, EnumVariantKind, Expr, ExprKind, FnDecl, Ident,
+    InvariantClause, Item, LetStmt, Param, Path, Program, ReturnStmt, Stmt, StringPart, StructDecl,
+    StructField, StructLitField, TestDecl, TypeExpr, TypeKind, UnaryOp, UseDecl, WhileStmt,
 };
 
 pub(crate) struct Parser<'a> {
     source: &'a SourceFile,
     tokens: Vec<Token>,
     pos: usize,
+    allow_struct_lit: bool,
     pub(crate) diagnostics: Vec<Diagnostic>,
 }
 
@@ -24,6 +26,7 @@ impl<'a> Parser<'a> {
             source,
             tokens,
             pos: 0,
+            allow_struct_lit: true,
             diagnostics,
         }
     }
@@ -222,6 +225,8 @@ impl<'a> Parser<'a> {
             TokenKind::Use => self.parse_use_decl().map(Item::Use),
             TokenKind::Test => self.parse_test_decl().map(Item::Test),
             TokenKind::Const => self.parse_const_decl(false, start).map(Item::Const),
+            TokenKind::Struct => self.parse_struct_decl(false, start).map(Item::Struct),
+            TokenKind::Enum => self.parse_enum_decl(false, start).map(Item::Enum),
             TokenKind::Fn | TokenKind::Async => self.parse_fn_decl(false, start).map(Item::Fn),
             TokenKind::Pub => {
                 self.bump();
@@ -230,12 +235,14 @@ impl<'a> Parser<'a> {
                         self.parse_fn_decl(true, start).map(Item::Fn)
                     }
                     TokenKind::Const => self.parse_const_decl(true, start).map(Item::Const),
+                    TokenKind::Struct => self.parse_struct_decl(true, start).map(Item::Struct),
+                    TokenKind::Enum => self.parse_enum_decl(true, start).map(Item::Enum),
                     _ => {
                         let found = self.current().clone();
                         self.emit_error(
                             ErrorCode::E1020,
                             format!(
-                                "Expected 'fn' or 'const' after 'pub', found {}.",
+                                "Expected 'fn', 'const', 'struct', or 'enum' after 'pub', found {}.",
                                 found.kind
                             ),
                             found.span,
@@ -320,6 +327,216 @@ impl<'a> Parser<'a> {
             ty,
             value,
             span,
+        })
+    }
+
+    fn parse_struct_decl(&mut self, is_pub: bool, start: ByteSpan) -> Option<StructDecl> {
+        self.expect(&TokenKind::Struct, ErrorCode::E1020)?;
+        let name = self.parse_ident("struct name")?;
+        let generic_params = if self.check(&TokenKind::Lt) {
+            self.parse_generic_params()
+        } else {
+            Vec::new()
+        };
+
+        let Some(open) = self.expect(&TokenKind::LBrace, ErrorCode::E1024) else {
+            return Some(StructDecl {
+                is_pub,
+                span: start.merge(name.span),
+                name,
+                generic_params,
+                fields: Vec::new(),
+                invariants: Vec::new(),
+            });
+        };
+
+        let mut fields = Vec::new();
+        let mut invariants = Vec::new();
+
+        while !self.is_eof() && !self.check(&TokenKind::RBrace) {
+            let before = self.pos;
+            if self.check(&TokenKind::Invariant) {
+                let inv_tok = self.bump();
+                if self.check(&TokenKind::RBrace) || self.is_eof() {
+                    let span = self.current().span;
+                    self.emit_error(
+                        ErrorCode::E1026,
+                        "Expected boolean condition expression in 'invariant' clause.",
+                        span,
+                        "missing invariant condition",
+                    );
+                } else {
+                    let condition = self.parse_expr();
+                    let clause_span = inv_tok.span.merge(condition.span);
+                    let raw_text = self.source.slice(clause_span).trim().to_string();
+                    invariants.push(InvariantClause {
+                        condition,
+                        raw_text,
+                        span: clause_span,
+                    });
+                }
+            } else if let Some(field) = self.parse_struct_field() {
+                fields.push(field);
+                // Allow optional comma between fields
+                self.eat(&TokenKind::Comma);
+            }
+
+            if self.pos == before {
+                let found = self.current().clone();
+                self.emit_error(
+                    ErrorCode::E1020,
+                    format!(
+                        "Unexpected {} inside struct '{}'; expected field declaration or 'invariant'.",
+                        found.kind, name.name
+                    ),
+                    found.span,
+                    "unexpected token in struct body",
+                );
+                self.bump();
+            }
+        }
+
+        let close = self.expect_closing(&TokenKind::RBrace, open.span, "'{'");
+        Some(StructDecl {
+            is_pub,
+            name,
+            generic_params,
+            fields,
+            invariants,
+            span: start.merge(close),
+        })
+    }
+
+    fn parse_struct_field(&mut self) -> Option<StructField> {
+        let field_start = self.current().span;
+        let is_pub = self.eat(&TokenKind::Pub).is_some();
+        let name = self.parse_ident("struct field name")?;
+        if self.eat(&TokenKind::Colon).is_none() {
+            let found = self.current().clone();
+            self.emit_error(
+                ErrorCode::E1022,
+                format!(
+                    "Struct field '{}' requires an explicit type annotation (': Type').",
+                    name.name
+                ),
+                found.span,
+                "expected ':' followed by field type",
+            );
+            return Some(StructField {
+                is_pub,
+                span: field_start.merge(name.span),
+                name,
+                ty: TypeExpr {
+                    kind: TypeKind::Error,
+                    span: found.span,
+                },
+                default: None,
+            });
+        }
+        let ty = self.parse_type();
+        let default = if !self.current().leading_newline && self.eat(&TokenKind::Eq).is_some() {
+            Some(self.parse_expr())
+        } else {
+            None
+        };
+        let end = default.as_ref().map_or(ty.span, |d| d.span);
+        Some(StructField {
+            is_pub,
+            name,
+            ty,
+            default,
+            span: field_start.merge(end),
+        })
+    }
+
+    fn parse_enum_decl(&mut self, is_pub: bool, start: ByteSpan) -> Option<EnumDecl> {
+        self.expect(&TokenKind::Enum, ErrorCode::E1020)?;
+        let name = self.parse_ident("enum name")?;
+        let generic_params = if self.check(&TokenKind::Lt) {
+            self.parse_generic_params()
+        } else {
+            Vec::new()
+        };
+
+        let Some(open) = self.expect(&TokenKind::LBrace, ErrorCode::E1024) else {
+            return Some(EnumDecl {
+                is_pub,
+                span: start.merge(name.span),
+                name,
+                generic_params,
+                variants: Vec::new(),
+            });
+        };
+
+        let mut variants = Vec::new();
+        while !self.is_eof() && !self.check(&TokenKind::RBrace) {
+            let before = self.pos;
+            if let Some(variant) = self.parse_enum_variant() {
+                variants.push(variant);
+                self.eat(&TokenKind::Comma);
+            }
+            if self.pos == before {
+                let found = self.current().clone();
+                self.emit_error(
+                    ErrorCode::E1020,
+                    format!(
+                        "Unexpected {} inside enum '{}'; expected variant name.",
+                        found.kind, name.name
+                    ),
+                    found.span,
+                    "unexpected token in enum body",
+                );
+                self.bump();
+            }
+        }
+
+        let close = self.expect_closing(&TokenKind::RBrace, open.span, "'{'");
+        Some(EnumDecl {
+            is_pub,
+            name,
+            generic_params,
+            variants,
+            span: start.merge(close),
+        })
+    }
+
+    fn parse_enum_variant(&mut self) -> Option<EnumVariant> {
+        let name = self.parse_ident("enum variant name")?;
+        let mut end = name.span;
+        let kind = if !self.current().leading_newline && self.check(&TokenKind::LParen) {
+            let open = self.bump();
+            let mut tys = Vec::new();
+            while !self.is_eof() && !self.check(&TokenKind::RParen) {
+                tys.push(self.parse_type());
+                if self.eat(&TokenKind::Comma).is_none() {
+                    break;
+                }
+            }
+            end = self.expect_closing(&TokenKind::RParen, open.span, "'('");
+            EnumVariantKind::Tuple(tys)
+        } else if !self.current().leading_newline && self.check(&TokenKind::LBrace) {
+            let open = self.bump();
+            let mut fields = Vec::new();
+            while !self.is_eof() && !self.check(&TokenKind::RBrace) {
+                let before = self.pos;
+                if let Some(f) = self.parse_struct_field() {
+                    fields.push(f);
+                    self.eat(&TokenKind::Comma);
+                }
+                if self.pos == before {
+                    self.bump();
+                }
+            }
+            end = self.expect_closing(&TokenKind::RBrace, open.span, "'{'");
+            EnumVariantKind::Struct(fields)
+        } else {
+            EnumVariantKind::Unit
+        };
+
+        Some(EnumVariant {
+            span: name.span.merge(end),
+            name,
+            kind,
         })
     }
 
@@ -424,7 +641,7 @@ impl<'a> Parser<'a> {
                 });
                 continue;
             }
-            let condition = self.parse_expr();
+            let condition = self.parse_expr_no_struct_lit();
             let clause_span = clause_start.merge(condition.span);
             let raw_text = self.source.slice(clause_span).trim().to_string();
             contracts.push(ContractClause {
@@ -915,7 +1132,7 @@ impl<'a> Parser<'a> {
 
     fn parse_while_stmt(&mut self) -> WhileStmt {
         let while_tok = self.bump();
-        let condition = self.parse_expr();
+        let condition = self.parse_expr_no_struct_lit();
         let body = self.parse_block();
         let span = while_tok.span.merge(body.span);
         WhileStmt {
@@ -923,6 +1140,14 @@ impl<'a> Parser<'a> {
             body,
             span,
         }
+    }
+
+    fn parse_expr_no_struct_lit(&mut self) -> Expr {
+        let prev = self.allow_struct_lit;
+        self.allow_struct_lit = false;
+        let expr = self.parse_expr();
+        self.allow_struct_lit = prev;
+        expr
     }
 
     fn parse_expr(&mut self) -> Expr {
@@ -1081,7 +1306,52 @@ impl<'a> Parser<'a> {
                     span,
                 })
             }
+            TokenKind::LBrace
+                if self.allow_struct_lit
+                    && !self.current().leading_newline
+                    && self.looks_like_struct_lit_body() =>
+            {
+                let path = expr_to_path(&lhs)?;
+                let open = self.bump();
+                let prev_allow = self.allow_struct_lit;
+                self.allow_struct_lit = true;
+                let mut fields = Vec::new();
+                while !self.is_eof() && !self.check(&TokenKind::RBrace) {
+                    let before = self.pos;
+                    if let Some(field_name) = self.parse_ident("struct field name") {
+                        self.expect(&TokenKind::Colon, ErrorCode::E1020);
+                        let value = self.parse_expr();
+                        let fspan = field_name.span.merge(value.span);
+                        fields.push(StructLitField {
+                            name: field_name,
+                            value,
+                            span: fspan,
+                        });
+                        self.eat(&TokenKind::Comma);
+                    } else if self.pos == before {
+                        self.bump();
+                    }
+                }
+                self.allow_struct_lit = prev_allow;
+                let close = self.expect_closing(&TokenKind::RBrace, open.span, "'{'");
+                let span = path.span.merge(close);
+                Some(Expr {
+                    kind: ExprKind::StructLit { path, fields },
+                    span,
+                })
+            }
             _ => None,
+        }
+    }
+
+    fn looks_like_struct_lit_body(&self) -> bool {
+        if !self.check(&TokenKind::LBrace) {
+            return false;
+        }
+        match self.peek_offset_kind(1) {
+            TokenKind::RBrace => true,
+            TokenKind::Ident(_) => matches!(self.peek_offset_kind(2), TokenKind::Colon),
+            _ => false,
         }
     }
 
@@ -1235,14 +1505,17 @@ impl<'a> Parser<'a> {
             }
             TokenKind::LParen => {
                 let open = self.bump();
+                let prev_allow = self.allow_struct_lit;
+                self.allow_struct_lit = true;
                 if let Some(close) = self.eat(&TokenKind::RParen) {
+                    self.allow_struct_lit = prev_allow;
                     return Expr {
                         kind: ExprKind::TupleLit(Vec::new()),
                         span: open.span.merge(close.span),
                     };
                 }
                 let first = self.parse_expr();
-                if self.eat(&TokenKind::Comma).is_some() {
+                let res = if self.eat(&TokenKind::Comma).is_some() {
                     let mut elems = vec![first];
                     while !self.is_eof() && !self.check(&TokenKind::RParen) {
                         elems.push(self.parse_expr());
@@ -1261,7 +1534,9 @@ impl<'a> Parser<'a> {
                         kind: first.kind,
                         span: open.span.merge(close),
                     }
-                }
+                };
+                self.allow_struct_lit = prev_allow;
+                res
             }
             TokenKind::LBracket => {
                 let open = self.bump();
@@ -1396,7 +1671,7 @@ impl<'a> Parser<'a> {
 
     fn parse_if_expr(&mut self) -> Expr {
         let if_tok = self.bump();
-        let condition = self.parse_expr();
+        let condition = self.parse_expr_no_struct_lit();
         let then_branch = self.parse_block();
         let mut end = then_branch.span;
 
@@ -1630,6 +1905,27 @@ impl<'a> Parser<'a> {
             span,
         }
     }
+}
+
+fn expr_to_path(expr: &Expr) -> Option<Path> {
+    let mut segments = Vec::new();
+    let mut cur = expr;
+    loop {
+        match &cur.kind {
+            ExprKind::Ident(id) => {
+                segments.push(id.clone());
+                break;
+            }
+            ExprKind::Field { base, field } => {
+                segments.push(field.clone());
+                cur = base;
+            }
+            _ => return None,
+        }
+    }
+    segments.reverse();
+    let span = segments.first()?.span.merge(segments.last()?.span);
+    Some(Path { segments, span })
 }
 
 fn find_top_level_colon(segment: &str) -> Option<usize> {

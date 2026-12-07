@@ -1,0 +1,12 @@
+pub enum ConfigError {
+    NotFound(str)
+    InvalidPort(i32)
+    Detailed { code: i32, msg: str }
+}
+
+fn bad_enum_usage() {
+    let _a = ConfigError.Missing
+    let _b = ConfigError.InvalidPort("not_an_int")
+    let _c = ConfigError.NotFound("a", "b")
+    let _d = ConfigError.Detailed
+}

@@ -1,0 +1,15 @@
+pub struct Account {
+    pub balance: i64 = 0
+    invariant balance >= 0
+}
+
+pub struct Wallet {
+    pub primary: Account
+}
+
+pub fn deposit_primary(w: mut Wallet, amount: i64) -> i64
+    requires amount > 0
+{
+    w.primary.balance += amount
+    return w.primary.balance
+}

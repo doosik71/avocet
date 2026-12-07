@@ -1,0 +1,15 @@
+pub enum Shape {
+    Point
+    Circle(f64)
+    Rect {
+        width: f64
+        height: f64 = 1.0
+    }
+}
+
+pub fn make_shapes() -> Shape {
+    let _p = Shape.Point
+    let _c = Shape.Circle(3.5)
+    let _r1 = Shape.Rect { width: 10.0 }
+    return Shape.Rect { width: 4.0, height: 5.0 }
+}

@@ -11,7 +11,7 @@ use avocet_hir::{
 
 use crate::mir::{
     MirBlock, MirCallArg, MirCallee, MirExpr, MirExprKind, MirFn, MirProgram, MirStmt,
-    MirStringPart, MirTest, RootPlace,
+    MirStringPart, MirStructLitField, MirTest, RootPlace,
 };
 
 pub(crate) struct MirBuilder<'a> {
@@ -55,6 +55,8 @@ impl<'a> MirBuilder<'a> {
 
         MirProgram {
             consts: hir.consts.clone(),
+            structs: hir.structs.clone(),
+            enums: hir.enums.clone(),
             functions,
             tests,
         }
@@ -169,6 +171,26 @@ impl<'a> MirBuilder<'a> {
             HirExprKind::TupleLit(elems) => {
                 MirExprKind::TupleLit(elems.iter().map(|e| self.lower_expr(e, locals)).collect())
             }
+            HirExprKind::StructLit {
+                struct_id,
+                enum_variant,
+                fields,
+            } => MirExprKind::StructLit {
+                struct_id: *struct_id,
+                enum_variant: enum_variant.clone(),
+                fields: fields
+                    .iter()
+                    .map(|f| MirStructLitField {
+                        name: f.name.clone(),
+                        value: self.lower_expr(&f.value, locals),
+                        span: f.span,
+                    })
+                    .collect(),
+            },
+            HirExprKind::EnumVariant { enum_id, variant } => MirExprKind::EnumVariant {
+                enum_id: *enum_id,
+                variant: variant.clone(),
+            },
             HirExprKind::Unary { op, operand } => MirExprKind::Unary {
                 op: *op,
                 operand: Box::new(self.lower_expr(operand, locals)),

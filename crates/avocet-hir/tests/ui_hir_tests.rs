@@ -56,6 +56,11 @@ fn hir_typechecks_self_contained_pass_files() {
         "string_escaped_braces.avo",
         "const_with_casts.avo",
         "mixed_const_float_interp.avo",
+        "struct_temperature_invariant.avo",
+        "enum_config_error.avo",
+        "struct_user_defaults_and_invariants.avo",
+        "enum_struct_variant.avo",
+        "struct_nested_field_access.avo",
     ];
 
     for file_name in self_contained {

@@ -1,0 +1,22 @@
+pub enum ConfigError {
+    NotFound(str)
+    ParseFailed(str)
+    InvalidPort(i32)
+}
+
+pub struct AppConfig {
+    pub host: str
+    pub port: i32 = 8080
+    invariant port >= 1 and port <= 65535
+}
+
+pub fn make_default_config(host: str) -> AppConfig {
+    return AppConfig { host: host }
+}
+
+pub fn validate_port(cfg: AppConfig) -> ConfigError {
+    if cfg.port < 1 or cfg.port > 65535 {
+        return ConfigError.InvalidPort(cfg.port)
+    }
+    return ConfigError.NotFound(cfg.host)
+}

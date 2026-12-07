@@ -1,0 +1,87 @@
+---
+source: crates/avocet-hir/tests/ui_hir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 4,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E4008",
+      "severity": "error",
+      "category": "unknown_member",
+      "message": "Unknown variant 'Missing' on enum 'ConfigError'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_enum_variants.avo",
+          "line": 8,
+          "col_start": 26,
+          "col_end": 33,
+          "snippet": "let _a = ConfigError.Missing",
+          "label": "no variant 'Missing' on enum 'ConfigError'"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Type mismatch in call argument: expected 'i32', found 'str'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_enum_variants.avo",
+          "line": 9,
+          "col_start": 38,
+          "col_end": 50,
+          "snippet": "let _b = ConfigError.InvalidPort(\"not_an_int\")",
+          "label": "expected 'i32', found 'str'"
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E4003",
+      "severity": "error",
+      "category": "arity_mismatch",
+      "message": "Expected 1 argument(s), found 2.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_enum_variants.avo",
+          "line": 10,
+          "col_start": 14,
+          "col_end": 44,
+          "snippet": "let _c = ConfigError.NotFound(\"a\", \"b\")",
+          "label": "expected 1 argument(s)"
+        }
+      ]
+    },
+    {
+      "id": "diag_04",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Struct variant 'ConfigError.Detailed' must be constructed with '{ ... }'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_enum_variants.avo",
+          "line": 11,
+          "col_start": 14,
+          "col_end": 34,
+          "snippet": "let _d = ConfigError.Detailed",
+          "label": "expected struct literal fields '{ ... }'"
+        }
+      ]
+    }
+  ]
+}

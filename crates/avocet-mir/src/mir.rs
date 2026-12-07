@@ -1,5 +1,8 @@
 use avocet_diag::ByteSpan;
-use avocet_hir::{FnId, FnSig, HirConst, HirContract, LocalId, LocalInfo, Ty};
+use avocet_hir::{
+    EnumId, FnId, FnSig, HirConst, HirContract, HirEnum, HirStruct, LocalId, LocalInfo, StructId,
+    Ty,
+};
 use avocet_parser::{AssignOp, BinaryOp, UnaryOp};
 use serde::{Deserialize, Serialize};
 
@@ -7,6 +10,8 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MirProgram {
     pub consts: Vec<HirConst>,
+    pub structs: Vec<HirStruct>,
+    pub enums: Vec<HirEnum>,
     pub functions: Vec<MirFn>,
     pub tests: Vec<MirTest>,
 }
@@ -99,6 +104,13 @@ pub enum MirStringPart {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirStructLitField {
+    pub name: String,
+    pub value: MirExpr,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MirExprKind {
     IntLit(String),
     FloatLit(String),
@@ -115,6 +127,15 @@ pub enum MirExprKind {
     ResultRef,
     ListLit(Vec<MirExpr>),
     TupleLit(Vec<MirExpr>),
+    StructLit {
+        struct_id: Option<StructId>,
+        enum_variant: Option<(EnumId, String)>,
+        fields: Vec<MirStructLitField>,
+    },
+    EnumVariant {
+        enum_id: EnumId,
+        variant: String,
+    },
     Unary {
         op: UnaryOp,
         operand: Box<MirExpr>,

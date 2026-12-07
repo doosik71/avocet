@@ -1,0 +1,21 @@
+pub struct Temperature {
+    pub celsius: f64
+
+    invariant celsius >= -273.15
+}
+
+pub enum Unit {
+    Celsius
+    Fahrenheit
+    Kelvin
+}
+
+pub fn make_room_temp() -> Temperature {
+    let t = Temperature { celsius: 22.5 }
+    let _c: f64 = t.celsius
+    return t
+}
+
+pub fn default_unit() -> Unit {
+    return Unit.Kelvin
+}

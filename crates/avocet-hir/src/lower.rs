@@ -4,8 +4,10 @@ use avocet_diag::{ByteSpan, Diagnostic, ErrorCode, SourceFile, SpanRole};
 use avocet_parser as ast;
 
 use crate::hir::{
-    BindingOrigin, FnId, FnSig, HirBlock, HirCallee, HirConst, HirContract, HirExpr, HirExprKind,
-    HirFn, HirParam, HirProgram, HirStmt, HirStringPart, HirTest, LocalId, LocalInfo,
+    BindingOrigin, EnumId, FnId, FnSig, HirBlock, HirCallee, HirConst, HirContract, HirEnum,
+    HirEnumVariant, HirEnumVariantKind, HirExpr, HirExprKind, HirFn, HirInvariant, HirParam,
+    HirProgram, HirStmt, HirStringPart, HirStruct, HirStructField, HirStructLitField, HirTest,
+    LocalId, LocalInfo, StructId,
 };
 use crate::ty::Ty;
 
@@ -15,11 +17,51 @@ struct ConstSymbol {
     decl_span: ByteSpan,
 }
 
+#[derive(Clone, Debug)]
+struct StructFieldMeta {
+    name: String,
+    ty: Ty,
+    has_default: bool,
+}
+
+#[derive(Clone, Debug)]
+struct StructMeta {
+    id: StructId,
+    name: String,
+    fields: Vec<StructFieldMeta>,
+    span: ByteSpan,
+}
+
+#[derive(Clone, Debug)]
+enum EnumVariantMetaKind {
+    Unit,
+    Tuple(Vec<Ty>),
+    Struct(Vec<StructFieldMeta>),
+}
+
+#[derive(Clone, Debug)]
+struct EnumVariantMeta {
+    name: String,
+    kind: EnumVariantMetaKind,
+}
+
+#[derive(Clone, Debug)]
+struct EnumMeta {
+    id: EnumId,
+    name: String,
+    variants: Vec<EnumVariantMeta>,
+    span: ByteSpan,
+}
+
 pub(crate) struct Lowerer<'a> {
     source: &'a SourceFile,
     fn_sigs: Vec<FnSig>,
     fn_map: HashMap<String, FnId>,
     const_map: HashMap<String, ConstSymbol>,
+    structs: Vec<StructMeta>,
+    struct_map: HashMap<String, StructId>,
+    enums: Vec<EnumMeta>,
+    enum_map: HashMap<String, EnumId>,
     pub(crate) diagnostics: Vec<Diagnostic>,
 }
 
@@ -30,6 +72,10 @@ impl<'a> Lowerer<'a> {
             fn_sigs: Vec::new(),
             fn_map: HashMap::new(),
             const_map: HashMap::new(),
+            structs: Vec::new(),
+            struct_map: HashMap::new(),
+            enums: Vec::new(),
+            enum_map: HashMap::new(),
             diagnostics: Vec::new(),
         }
     }
@@ -97,15 +143,99 @@ impl<'a> Lowerer<'a> {
                     }
                     self.fn_sigs.push(sig);
                 }
+                ast::Item::Struct(s) => {
+                    let id = StructId(self.structs.len());
+                    let mut fields = Vec::with_capacity(s.fields.len());
+                    let mut seen_fields: HashMap<String, ByteSpan> = HashMap::new();
+                    for f in &s.fields {
+                        if let Some(&prev_span) = seen_fields.get(&f.name.name) {
+                            self.emit_duplicate(&f.name.name, f.name.span, prev_span);
+                        } else {
+                            seen_fields.insert(f.name.name.clone(), f.name.span);
+                        }
+                        fields.push(StructFieldMeta {
+                            name: f.name.name.clone(),
+                            ty: self.resolve_type(&f.ty),
+                            has_default: f.default.is_some(),
+                        });
+                    }
+                    if let Some(&prev_id) = self.struct_map.get(&s.name.name) {
+                        let prev_span = self.structs[prev_id.0].span;
+                        self.emit_duplicate(&s.name.name, s.name.span, prev_span);
+                    } else {
+                        self.struct_map.insert(s.name.name.clone(), id);
+                    }
+                    self.structs.push(StructMeta {
+                        id,
+                        name: s.name.name.clone(),
+                        fields,
+                        span: s.name.span,
+                    });
+                }
+                ast::Item::Enum(e) => {
+                    let id = EnumId(self.enums.len());
+                    let mut variants = Vec::with_capacity(e.variants.len());
+                    let mut seen_variants: HashMap<String, ByteSpan> = HashMap::new();
+                    for v in &e.variants {
+                        if let Some(&prev_span) = seen_variants.get(&v.name.name) {
+                            self.emit_duplicate(&v.name.name, v.name.span, prev_span);
+                        } else {
+                            seen_variants.insert(v.name.name.clone(), v.name.span);
+                        }
+                        let kind = match &v.kind {
+                            ast::EnumVariantKind::Unit => EnumVariantMetaKind::Unit,
+                            ast::EnumVariantKind::Tuple(tys) => EnumVariantMetaKind::Tuple(
+                                tys.iter().map(|t| self.resolve_type(t)).collect(),
+                            ),
+                            ast::EnumVariantKind::Struct(sfields) => {
+                                let mut metas = Vec::with_capacity(sfields.len());
+                                let mut seen_sf: HashMap<String, ByteSpan> = HashMap::new();
+                                for f in sfields {
+                                    if let Some(&prev_span) = seen_sf.get(&f.name.name) {
+                                        self.emit_duplicate(&f.name.name, f.name.span, prev_span);
+                                    } else {
+                                        seen_sf.insert(f.name.name.clone(), f.name.span);
+                                    }
+                                    metas.push(StructFieldMeta {
+                                        name: f.name.name.clone(),
+                                        ty: self.resolve_type(&f.ty),
+                                        has_default: f.default.is_some(),
+                                    });
+                                }
+                                EnumVariantMetaKind::Struct(metas)
+                            }
+                        };
+                        variants.push(EnumVariantMeta {
+                            name: v.name.name.clone(),
+                            kind,
+                        });
+                    }
+                    if let Some(&prev_id) = self.enum_map.get(&e.name.name) {
+                        let prev_span = self.enums[prev_id.0].span;
+                        self.emit_duplicate(&e.name.name, e.name.span, prev_span);
+                    } else {
+                        self.enum_map.insert(e.name.name.clone(), id);
+                    }
+                    self.enums.push(EnumMeta {
+                        id,
+                        name: e.name.name.clone(),
+                        variants,
+                        span: e.name.span,
+                    });
+                }
                 ast::Item::Use(_) | ast::Item::Test(_) => {}
             }
         }
 
-        // Pass 2: type-check const initializers, function contracts/bodies, and inline tests.
+        // Pass 2: type-check consts, structs/invariants, enums, function contracts/bodies, and tests.
         let mut consts = Vec::new();
+        let mut structs = Vec::new();
+        let mut enums = Vec::new();
         let mut functions = Vec::new();
         let mut tests = Vec::new();
         let mut fn_idx = 0usize;
+        let mut struct_idx = 0usize;
+        let mut enum_idx = 0usize;
 
         for item in &program.items {
             match item {
@@ -123,6 +253,16 @@ impl<'a> Lowerer<'a> {
                         span: c.span,
                     });
                 }
+                ast::Item::Struct(s) => {
+                    let id = self.structs[struct_idx].id;
+                    struct_idx += 1;
+                    structs.push(self.lower_struct(s, id));
+                }
+                ast::Item::Enum(e) => {
+                    let id = self.enums[enum_idx].id;
+                    enum_idx += 1;
+                    enums.push(self.lower_enum(e, id));
+                }
                 ast::Item::Fn(f) => {
                     let sig = self.fn_sigs[fn_idx].clone();
                     fn_idx += 1;
@@ -139,8 +279,116 @@ impl<'a> Lowerer<'a> {
 
         HirProgram {
             consts,
+            structs,
+            enums,
             functions,
             tests,
+        }
+    }
+
+    fn lower_struct(&mut self, s: &ast::StructDecl, id: StructId) -> HirStruct {
+        let mut hir_fields = Vec::with_capacity(s.fields.len());
+        for f in &s.fields {
+            let field_ty = self.resolve_type(&f.ty);
+            let default = f.default.as_ref().map(|expr| {
+                let mut ctx = BodyChecker::new(self, Ty::Unit, false);
+                let checked = ctx.check_expr(expr, Some(&field_ty));
+                ctx.expect_assignable(&field_ty, &checked.ty, checked.span, "field default value");
+                checked
+            });
+            hir_fields.push(HirStructField {
+                is_pub: f.is_pub,
+                name: f.name.name.clone(),
+                ty: field_ty,
+                default,
+                span: f.span,
+            });
+        }
+
+        let mut invariants = Vec::with_capacity(s.invariants.len());
+        for inv in &s.invariants {
+            let mut ctx = BodyChecker::new(self, Ty::Unit, false);
+            ctx.push_scope();
+            for field in &hir_fields {
+                ctx.add_local(
+                    field.name.clone(),
+                    false,
+                    field.ty.clone(),
+                    field.span,
+                    BindingOrigin::Let {
+                        insert_mut_at: field.span.start,
+                    },
+                );
+            }
+            let cond = ctx.check_expr(&inv.condition, Some(&Ty::Bool));
+            ctx.expect_assignable(&Ty::Bool, &cond.ty, cond.span, "struct invariant");
+            ctx.pop_scope();
+            invariants.push(HirInvariant {
+                condition: cond,
+                raw_text: inv.raw_text.clone(),
+                span: inv.span,
+            });
+        }
+
+        HirStruct {
+            id,
+            is_pub: s.is_pub,
+            name: s.name.name.clone(),
+            generic_params: s.generic_params.iter().map(|g| g.name.clone()).collect(),
+            fields: hir_fields,
+            invariants,
+            span: s.span,
+        }
+    }
+
+    fn lower_enum(&mut self, e: &ast::EnumDecl, id: EnumId) -> HirEnum {
+        let mut variants = Vec::with_capacity(e.variants.len());
+        for v in &e.variants {
+            let kind = match &v.kind {
+                ast::EnumVariantKind::Unit => HirEnumVariantKind::Unit,
+                ast::EnumVariantKind::Tuple(tys) => {
+                    HirEnumVariantKind::Tuple(tys.iter().map(|t| self.resolve_type(t)).collect())
+                }
+                ast::EnumVariantKind::Struct(fields) => {
+                    let mut hir_fields = Vec::with_capacity(fields.len());
+                    for f in fields {
+                        let field_ty = self.resolve_type(&f.ty);
+                        let default = f.default.as_ref().map(|expr| {
+                            let mut ctx = BodyChecker::new(self, Ty::Unit, false);
+                            let checked = ctx.check_expr(expr, Some(&field_ty));
+                            ctx.expect_assignable(
+                                &field_ty,
+                                &checked.ty,
+                                checked.span,
+                                "variant field default value",
+                            );
+                            checked
+                        });
+                        hir_fields.push(HirStructField {
+                            is_pub: f.is_pub,
+                            name: f.name.name.clone(),
+                            ty: field_ty,
+                            default,
+                            span: f.span,
+                        });
+                    }
+                    HirEnumVariantKind::Struct(hir_fields)
+                }
+            };
+            variants.push(HirEnumVariant {
+                name: v.name.name.clone(),
+                kind,
+                span: v.span,
+            });
+        }
+
+        HirEnum {
+            id,
+            is_pub: e.is_pub,
+            name: e.name.name.clone(),
+            generic_params: e.generic_params.iter().map(|g| g.name.clone()).collect(),
+            variants,
+            span: e.span,
         }
     }
 
@@ -762,6 +1010,9 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     span: expr.span,
                 }
             }
+            ast::ExprKind::StructLit { path, fields } => {
+                self.check_struct_lit(path, fields, expr.span)
+            }
             ast::ExprKind::Unary { op, operand } => match op {
                 ast::UnaryOp::Not => {
                     let inner = self.check_expr(operand, Some(&Ty::Bool));
@@ -815,18 +1066,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 self.check_binary(*op, left, right, expect_ty, expr.span)
             }
             ast::ExprKind::Call { callee, args } => self.check_call(callee, args, expr.span),
-            ast::ExprKind::Field { base, field } => {
-                let checked_base = self.check_expr(base, None);
-                HirExpr {
-                    kind: HirExprKind::Field {
-                        base: Box::new(checked_base),
-                        field: field.name.clone(),
-                        field_span: field.span,
-                    },
-                    ty: Ty::Error,
-                    span: expr.span,
-                }
-            }
+            ast::ExprKind::Field { base, field } => self.check_field_access(base, field, expr.span),
             ast::ExprKind::Index { base, index } => {
                 let checked_base = self.check_expr(base, None);
                 let checked_index = self.check_expr(index, Some(&Ty::I64));
@@ -987,6 +1227,268 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             kind: HirExprKind::Error,
             ty: Ty::Error,
             span: id.span,
+        }
+    }
+
+    fn check_field_access(
+        &mut self,
+        base: &ast::Expr,
+        field: &ast::Ident,
+        span: ByteSpan,
+    ) -> HirExpr {
+        // Check enum variant access (`Unit.Kelvin`, `ConfigError.NotFound(path)`)
+        if let ast::ExprKind::Ident(base_id) = &base.kind
+            && self.lookup_local(&base_id.name).is_none()
+            && let Some(&enum_id) = self.lowerer.enum_map.get(&base_id.name)
+        {
+            let emeta = self.lowerer.enums[enum_id.0].clone();
+            let Some(variant) = emeta.variants.iter().find(|v| v.name == field.name) else {
+                self.lowerer.emit_error(
+                    ErrorCode::E4008,
+                    format!("Unknown variant '{}' on enum '{}'.", field.name, emeta.name),
+                    field.span,
+                    format!("no variant '{}' on enum '{}'", field.name, emeta.name),
+                );
+                return HirExpr {
+                    kind: HirExprKind::Error,
+                    ty: Ty::Error,
+                    span,
+                };
+            };
+            let enum_ty = Ty::Named {
+                name: emeta.name.clone(),
+                args: Vec::new(),
+            };
+            let ty = match &variant.kind {
+                EnumVariantMetaKind::Unit => enum_ty,
+                EnumVariantMetaKind::Tuple(params) => Ty::Fn {
+                    params: params.clone(),
+                    ret: Box::new(enum_ty),
+                },
+                EnumVariantMetaKind::Struct(_) => {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4001,
+                        format!(
+                            "Struct variant '{}.{}' must be constructed with '{{ ... }}'.",
+                            emeta.name, variant.name
+                        ),
+                        span,
+                        "expected struct literal fields '{ ... }'",
+                    );
+                    enum_ty
+                }
+            };
+            return HirExpr {
+                kind: HirExprKind::EnumVariant {
+                    enum_id,
+                    variant: variant.name.clone(),
+                },
+                ty,
+                span,
+            };
+        }
+
+        let checked_base = self.check_expr(base, None);
+        let field_ty = match &checked_base.ty {
+            Ty::Named { name, .. } => {
+                if let Some(&struct_id) = self.lowerer.struct_map.get(name) {
+                    let smeta = self.lowerer.structs[struct_id.0].clone();
+                    if let Some(fmeta) = smeta.fields.iter().find(|f| f.name == field.name) {
+                        fmeta.ty.clone()
+                    } else {
+                        self.lowerer.emit_error(
+                            ErrorCode::E4008,
+                            format!("Unknown field '{}' on struct '{}'.", field.name, smeta.name),
+                            field.span,
+                            format!("no field '{}' on struct '{}'", field.name, smeta.name),
+                        );
+                        Ty::Error
+                    }
+                } else {
+                    Ty::Error
+                }
+            }
+            Ty::List(_) | Ty::Str if field.name == "len" => Ty::I64,
+            _ => Ty::Error,
+        };
+
+        HirExpr {
+            kind: HirExprKind::Field {
+                base: Box::new(checked_base),
+                field: field.name.clone(),
+                field_span: field.span,
+            },
+            ty: field_ty,
+            span,
+        }
+    }
+
+    fn check_struct_lit(
+        &mut self,
+        path: &ast::Path,
+        fields: &[ast::StructLitField],
+        span: ByteSpan,
+    ) -> HirExpr {
+        // Resolve either `StructName { ... }` or `EnumName.VariantName { ... }`
+        let (struct_id, enum_variant, type_name, expected_fields) = match path.segments.as_slice() {
+            [single] => {
+                if let Some(&sid) = self.lowerer.struct_map.get(&single.name) {
+                    let smeta = self.lowerer.structs[sid.0].clone();
+                    (Some(sid), None, smeta.name, smeta.fields)
+                } else {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4002,
+                        format!("Undefined struct '{}'.", single.name),
+                        single.span,
+                        format!("struct '{}' is not defined", single.name),
+                    );
+                    for f in fields {
+                        let _ = self.check_expr(&f.value, None);
+                    }
+                    return HirExpr {
+                        kind: HirExprKind::Error,
+                        ty: Ty::Error,
+                        span,
+                    };
+                }
+            }
+            [enum_seg, var_seg] => {
+                if let Some(&eid) = self.lowerer.enum_map.get(&enum_seg.name) {
+                    let emeta = self.lowerer.enums[eid.0].clone();
+                    let Some(vmeta) = emeta.variants.iter().find(|v| v.name == var_seg.name) else {
+                        self.lowerer.emit_error(
+                            ErrorCode::E4008,
+                            format!(
+                                "Unknown variant '{}' on enum '{}'.",
+                                var_seg.name, emeta.name
+                            ),
+                            var_seg.span,
+                            format!("no variant '{}' on enum '{}'", var_seg.name, emeta.name),
+                        );
+                        return HirExpr {
+                            kind: HirExprKind::Error,
+                            ty: Ty::Error,
+                            span,
+                        };
+                    };
+                    match &vmeta.kind {
+                        EnumVariantMetaKind::Struct(sfields) => (
+                            None,
+                            Some((eid, vmeta.name.clone())),
+                            emeta.name,
+                            sfields.clone(),
+                        ),
+                        _ => {
+                            self.lowerer.emit_error(
+                                ErrorCode::E4001,
+                                format!(
+                                    "Enum variant '{}.{}' is not a struct variant.",
+                                    emeta.name, vmeta.name
+                                ),
+                                span,
+                                "variant does not take named '{ ... }' fields",
+                            );
+                            return HirExpr {
+                                kind: HirExprKind::Error,
+                                ty: Ty::Error,
+                                span,
+                            };
+                        }
+                    }
+                } else {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4002,
+                        format!("Undefined enum '{}'.", enum_seg.name),
+                        enum_seg.span,
+                        format!("enum '{}' is not defined", enum_seg.name),
+                    );
+                    return HirExpr {
+                        kind: HirExprKind::Error,
+                        ty: Ty::Error,
+                        span,
+                    };
+                }
+            }
+            _ => {
+                self.lowerer.emit_error(
+                    ErrorCode::E4002,
+                    "Unsupported multi-segment struct literal path.",
+                    path.span,
+                    "expected 'StructName' or 'EnumName.Variant'",
+                );
+                return HirExpr {
+                    kind: HirExprKind::Error,
+                    ty: Ty::Error,
+                    span,
+                };
+            }
+        };
+
+        let mut seen: HashMap<String, ByteSpan> = HashMap::new();
+        let mut lowered_fields = Vec::with_capacity(fields.len());
+
+        for f in fields {
+            if let Some(&prev) = seen.get(&f.name.name) {
+                self.lowerer.emit_duplicate(&f.name.name, f.name.span, prev);
+            } else {
+                seen.insert(f.name.name.clone(), f.name.span);
+            }
+
+            if let Some(meta) = expected_fields.iter().find(|ef| ef.name == f.name.name) {
+                let checked = self.check_expr(&f.value, Some(&meta.ty));
+                self.expect_assignable(
+                    &meta.ty,
+                    &checked.ty,
+                    checked.span,
+                    &format!("field '{}' of '{}'", f.name.name, type_name),
+                );
+                lowered_fields.push(HirStructLitField {
+                    name: f.name.name.clone(),
+                    value: checked,
+                    span: f.span,
+                });
+            } else {
+                self.lowerer.emit_error(
+                    ErrorCode::E4008,
+                    format!("Unknown field '{}' on '{}'.", f.name.name, type_name),
+                    f.name.span,
+                    format!("'{}' has no field '{}'", type_name, f.name.name),
+                );
+                let checked = self.check_expr(&f.value, None);
+                lowered_fields.push(HirStructLitField {
+                    name: f.name.name.clone(),
+                    value: checked,
+                    span: f.span,
+                });
+            }
+        }
+
+        // Verify all required fields (those without defaults) are initialized
+        for meta in &expected_fields {
+            if !meta.has_default && !seen.contains_key(&meta.name) {
+                self.lowerer.emit_error(
+                    ErrorCode::E4009,
+                    format!(
+                        "Missing required field '{}' (type '{}') in '{}' literal.",
+                        meta.name, meta.ty, type_name
+                    ),
+                    span,
+                    format!("missing required field '{}: {}'", meta.name, meta.ty),
+                );
+            }
+        }
+
+        HirExpr {
+            kind: HirExprKind::StructLit {
+                struct_id,
+                enum_variant,
+                fields: lowered_fields,
+            },
+            ty: Ty::Named {
+                name: type_name,
+                args: Vec::new(),
+            },
+            span,
         }
     }
 

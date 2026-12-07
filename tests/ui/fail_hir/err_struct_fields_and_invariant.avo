@@ -1,0 +1,11 @@
+pub struct User {
+    pub id: u64
+    pub name: str
+    pub age: u8 = "bad_default"
+    invariant age
+}
+
+fn bad_struct_usage() {
+    let u = User { id: 1, extra: true }
+    let _x = u.nonexistent
+}

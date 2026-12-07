@@ -1,0 +1,105 @@
+---
+source: crates/avocet-hir/tests/ui_hir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 5,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Type mismatch in field default value: expected 'u8', found 'str'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_struct_fields_and_invariant.avo",
+          "line": 4,
+          "col_start": 19,
+          "col_end": 32,
+          "snippet": "pub age: u8 = \"bad_default\"",
+          "label": "expected 'u8', found 'str'"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Type mismatch in struct invariant: expected 'bool', found 'u8'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_struct_fields_and_invariant.avo",
+          "line": 5,
+          "col_start": 15,
+          "col_end": 18,
+          "snippet": "invariant age",
+          "label": "expected 'bool', found 'u8'"
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E4009",
+      "severity": "error",
+      "category": "missing_field",
+      "message": "Missing required field 'name' (type 'str') in 'User' literal.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_struct_fields_and_invariant.avo",
+          "line": 9,
+          "col_start": 13,
+          "col_end": 40,
+          "snippet": "let u = User { id: 1, extra: true }",
+          "label": "missing required field 'name: str'"
+        }
+      ]
+    },
+    {
+      "id": "diag_04",
+      "code": "E4008",
+      "severity": "error",
+      "category": "unknown_member",
+      "message": "Unknown field 'extra' on 'User'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_struct_fields_and_invariant.avo",
+          "line": 9,
+          "col_start": 27,
+          "col_end": 32,
+          "snippet": "let u = User { id: 1, extra: true }",
+          "label": "'User' has no field 'extra'"
+        }
+      ]
+    },
+    {
+      "id": "diag_05",
+      "code": "E4008",
+      "severity": "error",
+      "category": "unknown_member",
+      "message": "Unknown field 'nonexistent' on struct 'User'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_struct_fields_and_invariant.avo",
+          "line": 10,
+          "col_start": 16,
+          "col_end": 27,
+          "snippet": "let _x = u.nonexistent",
+          "label": "no field 'nonexistent' on struct 'User'"
+        }
+      ]
+    }
+  ]
+}

@@ -11,8 +11,60 @@ pub struct Program {
 pub enum Item {
     Use(UseDecl),
     Const(ConstDecl),
+    Struct(StructDecl),
+    Enum(EnumDecl),
     Fn(FnDecl),
     Test(TestDecl),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructDecl {
+    pub is_pub: bool,
+    pub name: Ident,
+    pub generic_params: Vec<Ident>,
+    pub fields: Vec<StructField>,
+    pub invariants: Vec<InvariantClause>,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructField {
+    pub is_pub: bool,
+    pub name: Ident,
+    pub ty: TypeExpr,
+    pub default: Option<Expr>,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InvariantClause {
+    pub condition: Expr,
+    /// Original source text of the invariant clause (for AI-JSON `context_symbols` and MCP).
+    pub raw_text: String,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumDecl {
+    pub is_pub: bool,
+    pub name: Ident,
+    pub generic_params: Vec<Ident>,
+    pub variants: Vec<EnumVariant>,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnumVariant {
+    pub name: Ident,
+    pub kind: EnumVariantKind,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnumVariantKind {
+    Unit,
+    Tuple(Vec<TypeExpr>),
+    Struct(Vec<StructField>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -195,6 +247,13 @@ pub enum StringPart {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructLitField {
+    pub name: Ident,
+    pub value: Expr,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExprKind {
     IntLit(String),
     FloatLit(String),
@@ -205,6 +264,10 @@ pub enum ExprKind {
     Ident(Ident),
     ListLit(Vec<Expr>),
     TupleLit(Vec<Expr>),
+    StructLit {
+        path: Path,
+        fields: Vec<StructLitField>,
+    },
     Unary {
         op: UnaryOp,
         operand: Box<Expr>,

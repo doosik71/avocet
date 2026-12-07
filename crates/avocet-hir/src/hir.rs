@@ -8,6 +8,12 @@ use crate::ty::Ty;
 pub struct FnId(pub usize);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StructId(pub usize);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EnumId(pub usize);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LocalId(pub usize);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,8 +145,61 @@ pub struct HirTest {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirStructField {
+    pub is_pub: bool,
+    pub name: String,
+    pub ty: Ty,
+    pub default: Option<HirExpr>,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirInvariant {
+    pub condition: HirExpr,
+    pub raw_text: String,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirStruct {
+    pub id: StructId,
+    pub is_pub: bool,
+    pub name: String,
+    pub generic_params: Vec<String>,
+    pub fields: Vec<HirStructField>,
+    pub invariants: Vec<HirInvariant>,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HirEnumVariantKind {
+    Unit,
+    Tuple(Vec<Ty>),
+    Struct(Vec<HirStructField>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirEnumVariant {
+    pub name: String,
+    pub kind: HirEnumVariantKind,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirEnum {
+    pub id: EnumId,
+    pub is_pub: bool,
+    pub name: String,
+    pub generic_params: Vec<String>,
+    pub variants: Vec<HirEnumVariant>,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HirProgram {
     pub consts: Vec<HirConst>,
+    pub structs: Vec<HirStruct>,
+    pub enums: Vec<HirEnum>,
     pub functions: Vec<HirFn>,
     pub tests: Vec<HirTest>,
 }
@@ -216,6 +275,13 @@ pub enum HirStringPart {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirStructLitField {
+    pub name: String,
+    pub value: HirExpr,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HirExprKind {
     IntLit(String),
     FloatLit(String),
@@ -232,6 +298,15 @@ pub enum HirExprKind {
     ResultRef,
     ListLit(Vec<HirExpr>),
     TupleLit(Vec<HirExpr>),
+    StructLit {
+        struct_id: Option<StructId>,
+        enum_variant: Option<(EnumId, String)>,
+        fields: Vec<HirStructLitField>,
+    },
+    EnumVariant {
+        enum_id: EnumId,
+        variant: String,
+    },
     Unary {
         op: UnaryOp,
         operand: Box<HirExpr>,
