@@ -1,0 +1,220 @@
+---
+uri: avocet://spec/compact
+spec_version: 0.2.0-ko
+language: avocet
+file_extension: .avo
+cli: avocet
+target: AI Coding Agents (Vibe Coding / MCP)
+approx_tokens: ~2,900
+---
+
+# Avocet 언어 압축 명세서 (Compact Specification)
+
+Avocet은 정적 타입·네이티브 컴파일·이기종(CPU, WASM, GPU) 언어다. Python의 간결함, Rust의 메모리 안전성, C의 실행 속도를 결합하되 **명시적 라이프타임(`'a`)과 가비지 컬렉터(GC)가 없다.**
+
+> 참고: MCP 서버(`avocet://spec/compact`)에 컴파일 타임 내장(`include_str!`)되는 공식 단일 진실 공급원은 영문본 [`avocet-spec.md`](avocet-spec.md)입니다. 본 문서는 한국어 개발자·에이전트 참조용 동기화 버전입니다.
+
+## 1. 핵심 원칙 (Golden Rules)
+
+1. **중괄호 블록, 세미콜론 생략:** 블록은 반드시 `{}`로 감싸며 문장 끝 `;`은 쓰지 않는다.
+2. **경로 구분자는 `.` (점):** 모듈·열거형·연관 함수 모두 `.`을 사용한다(`std.fs`, `Unit.Celsius`). `::`는 문법 오류다.
+3. **논리 연산자는 단어:** `and`, `or`, `not`을 사용한다(`&&`, `||`, `!` 금지).
+4. **함수 경계 명시, 내부 추론:** 함수 매개변수·반환 타입은 필수 명시, 지역 변수(`let`)는 타입 추론.
+5. **암묵적 형변환 금지:** 모든 숫자·타입 변환은 생성자 형태로 명시한다(`f64(x)`, `i64(u)`).
+
+---
+
+## 2. 기본 문법 및 타입 치트시트
+
+| 개념 | Avocet 문법 | 비고 |
+| :--- | :--- | :--- |
+| 불변 / 가변 변수 | `let x = 10` / `let mut y = 0` | 기본 불변 |
+| 상수 | `const MAX: u32 = 100` | 타입 명시 필수 |
+| 기본 타입 | `i8..i64`, `u8..u64`, `f32`, `f64`, `bool`, `str` | UTF-8 문자열 |
+| 컬렉션 | `[T]` (리스트), `{K: V}` (맵), `(A, B)` (튜플) | 리터럴 `[1, 2]`, `{"a": 1}` |
+| 문자열 보간 | `"val={x}, fmt={y:.2}"` | 중괄호 보간 기본 지원 |
+| Optional | `T?` (`Option<T>` 축약), 값은 `none` | `null`/`nil`/`None` 금지 |
+| Result | `Result<T, E>` (`Ok(v)` / `Err(e)`) | 모든 실패 경로 명시 |
+| 람다 | `\|a, b\| a + b` 또는 `\|x\| { ... }` | |
+| 모듈 임포트 | `use std.http` / `use std.json as j` | |
+
+### 제어 흐름 및 데이터 정의
+
+```avocet
+pub struct User {
+    pub id: u64
+    pub name: str
+    pub age: u8 = 0            // 기본값 지원
+    invariant age <= 150       // 생성·수정 시 항상 검증
+}
+
+pub enum Status {
+    Active
+    Suspended(str)
+}
+
+pub trait Display {
+    fn show(self) -> str
+}
+
+impl Display for User {
+    fn show(self) -> str {
+        return "{self.name} (#{self.id})"
+    }
+}
+
+// if와 match는 값을 반환하는 표현식
+let label = match status {
+    Status.Active       => "ok"
+    Status.Suspended(r) => "blocked: {r}"
+}
+
+for item in items { ... }
+while cond { ... }
+```
+
+---
+
+## 3. 메모리 모델 및 배타적 접근 규칙 (MVS + Perceus)
+
+Avocet은 **가변 값 의미론(Mutable Value Semantics)**과 컴파일러 자동 참조 카운팅(Perceus) 및 제자리 재사용(FBIP)을 사용한다.
+
+1. **참조는 2급 시민:** 포인터나 참조(`&T`, `&mut T`)를 구조체 필드에 저장하거나 함수에서 반환할 수 없다.
+2. **값 전달 + `mut` 매개변수:**
+   - 일반 매개변수(`x: User`)는 읽기 전용 빌림으로 전달되며 복사 비용이 없다.
+   - 호출자의 변수를 직접 수정할 때만 `mut`를 붙인다(`fn inc(x: mut i64)`).
+3. **배타적 가변 접근 (Aliasing 금지 — `E2041`):**
+   - 동일 변수를 한 함수 호출의 두 개 이상 `mut` 인자로 동시에 넘길 수 없다.
+   - `transfer(acc, acc, 100)` → 컴파일 에러. 독립 사본이 필요하면 `acc.clone()`을 명시한다.
+4. **순환 자료구조:** 포인터 순환 대신 표준 라이브러리 아레나 `std.arena.Pool<T>`와 값 핸들 `Id<T>`를 사용한다.
+
+---
+
+## 4. 에러 처리 및 Null 안전성
+
+- **예외 없음:** `throw`, `try`, `catch`, `finally`가 없다.
+- **`?` 전파 연산자:** `Result<T, E>`나 `T?` 뒤에 붙여 실패 시 즉시 상위 함수로 반환한다.
+- **`??` 기본값 연산자:** `let port = opt_port ?? 8080`
+- **완전성 검사:** `match`는 모든 `enum` 분기(또는 `_`)를 빠짐없이 처리해야 한다.
+
+```avocet
+pub fn read_port(path: str) -> Result<i32, AppError> {
+    let raw = std.fs.read_text(path).map_err(|_| AppError.Io)?
+    let cfg = std.json.decode<Config>(raw).map_err(|e| AppError.Parse(e.msg))?
+    return Ok(cfg.port)
+}
+```
+
+---
+
+## 5. 계약(Contract) 및 인라인 테스트
+
+- `requires <expr>`: 함수 진입 전 호출자가 보장해야 하는 사전 조건 (MLIR 루프 경계 검사 제거에도 활용).
+- `ensures <expr>`: 함수 종료 시 보장되는 사후 조건. `old(expr)`로 진입 시점 값, `result`로 반환값 참조.
+- `invariant <expr>`: `struct` 내부 선언. 모든 메서드 경계에서 유지되는 불변식.
+- `test "<설명>" { ... }`: 소스 파일 내부에 작성하며 `assert <expr>`로 검증.
+
+```avocet
+pub fn withdraw(balance: mut i64, amount: i64) -> i64
+    requires amount > 0
+    requires balance >= amount
+    ensures  balance == old(balance) - amount
+    ensures  result == balance
+{
+    balance -= amount
+    return balance
+}
+
+test "출금 검증" {
+    let mut b = 1000
+    assert withdraw(b, 400) == 600
+    assert b == 600
+}
+```
+
+---
+
+## 6. 동시성, 리소스 정리 및 이기종 병렬 처리
+
+### 6.1. 구조적 동시성 & `defer`
+
+- **구조적 동시성:** 비동기 병렬 실행은 반드시 `task.scope` 블록 내에서 `s.spawn(...)`으로 생성한다. 스코프를 탈출하는 고아 태스크는 원천 차단된다.
+- **`defer` 정리:** 스코프 종료(정상/에러 전파 포함) 시 역순(LIFO) 실행된다.
+
+```avocet
+pub async fn fetch_pair(url_a: str, url_b: str) -> Result<(str, str), HttpError> {
+    let mut conn = await pool.acquire()?
+    defer conn.release()
+
+    return await task.scope(|s| async {
+        let t1 = s.spawn(|| std.http.get_text(url_a))
+        let t2 = s.spawn(|| std.http.get_text(url_b))
+        return Ok((await t1?, await t2?))
+    })
+}
+```
+
+### 6.2. MLIR 데이터 병렬화 (`std.par`) — CPU SIMD & GPU 오프로드
+
+계산 커널에는 `std.par` (`map`, `zip_map`, `reduce`)를 사용한다. MLIR 백엔드가 이를 CPU SIMD(AVX/NEON) 또는 GPU 커널로 하강한다.
+
+- **GPU 커널 안전 규칙 (`E5010: dynamic_rc_in_kernel`):** `std.par.*` 클로저 내부에서는 동적 힙 할당·RC 연산·문자열 생성을 금지하고 순수 스칼라 연산만 허용한다.
+- **`requires`와 조합:** 배열 길이 일치 사전 조건을 선언하면 MLIR이 내부 루프 경계 검사를 제거한다.
+
+```avocet
+pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
+    requires a.len == b.len
+{
+    return std.par.zip_map(a, b, |x, y| alpha * x + y)
+}
+```
+
+---
+
+## 7. 제로 코스트 C / Python FFI
+
+### 7.1. C FFI (`use c`)
+
+별도의 `extern "C"` 래퍼 없이 C 헤더를 직접 임포트한다.
+
+- C 호출은 `ffi { ... }` 블록으로 감싸며, 전달된 버퍼는 호출 기간 중 자동 Pinning(`flags.pinned = 1`)된다.
+- **Null 체크 필수 (`E6022`):** C 포인터는 `ffi.Ptr<T>?`로 매핑되므로 `?` 또는 `??`로 검증해야 한다.
+- **외부 뷰 탈출 금지 (`E6010`):** `ffi.View<T>`는 구조체 저장·함수 반환이 불가하며, 장기 보관 시 `.to_owned()`로 복사한다.
+- **리소스 해제 경고 (`W6030`):** C 리소스 생성 함수(`*_open`, `*_create`, `malloc`)는 반드시 `defer ffi { ... }`와 짝지어야 한다.
+- **비동기·장기 포인터:** 호출 경계를 넘어 포인터가 유지될 때는 `let guard = ffi.pin(buf)` (`ffi.PinGuard<T>`)를 사용한다.
+
+### 7.2. Python FFI (`use py`)
+
+CPython을 프로세스 내 C-API로 직접 호출하며, 모든 Python 예외는 `Result<T, PyError>`로 매핑된다.
+
+- **CPU 제로 카피:** `[f32]`/`[u8]`을 `py.as_buffer(data)?`(PEP 3118 Buffer Protocol)로 NumPy에 복사 없이 전달한다.
+- **GPU 제로 카피:** `std.tensor.Tensor<T>`는 `to_dlpack()` / `from_dlpack<T>()`로 PyTorch·JAX와 공유한다.
+- **스레드 격리:** `py.Object`는 `task.scope`의 `spawn` 경계를 직접 넘길 수 없으며, 순수 Avocet 값 타입으로 변환하거나 `py.Shared<T>`를 사용한다.
+
+---
+
+## 8. 금지 패턴 (LLM 할루시네이션 방지 체크리스트)
+
+| 금지 패턴 (타 언어 습관) | 올바른 Avocet 문법 | 에러 / 비고 |
+| :--- | :--- | :--- |
+| `fn f<'a>(x: &'a str)` | `fn f(x: str)` | 라이프타임·`&` 문법 없음 |
+| `std::fs::read(...)` / `Unit::Kelvin` | `std.fs.read(...)` / `Unit.Kelvin` | `::` 사용 금지 |
+| `if a && !b \|\| c` | `if a and not b or c` | 단어 논리 연산자만 허용 |
+| `let x = null` / `None` | `let x: str? = none` | 소문자 `none`만 허용 |
+| `try { ... } catch (e) { ... }` | `match res { Ok(v) => ... Err(e) => ... }` | 예외 구문 없음 |
+| `let x = 10;` | `let x = 10` | 세미콜론 금지 |
+| `class Child extends Base` | `struct` + `trait` + `impl` | 상속 없음, 조합만 허용 |
+| `let f: f64 = int_val` | `let f: f64 = f64(int_val)` | 암묵적 형변환 금지 |
+| `return ffi.c_str_view(p)` | `return ffi.c_str_view(p).to_owned()` | `E6010` 뷰 탈출 금지 |
+| `std.par.map(xs, \|x\| "{x}")` | 순수 스칼라 연산만 유지 | `E5010` 커널 내 동적 RC 금지 |
+| 에러 회피용 `requires`/`invariant` 삭제 | 호출부에 가드 추가 또는 로직 수정 | `W9001` 계약 약화 금지 |
+
+---
+
+## 9. AI 에이전트 MCP 실행 프로토콜
+
+1. **추측 전 조회:** 외부 모듈·C 헤더(`"c:header.h:fn"`)·Python 모듈(`"py:mod:fn"`) 호출 전 `avocet_query_symbol`로 정확한 시그니처와 `requires` 계약을 확인한다.
+2. **가상 검증 우선:** 디스크 저장 전 `avocet_check(files, include_patches=true)`로 컴파일·Aliasing(`E2xxx`)·계약(`E3xxx`)을 검증한다.
+3. **결정적 패치 적용:** 진단에 `safe_auto_apply: true` 패치가 있으면 코드 재생성 없이 `avocet_apply_patch(file, patch_id)`를 우선 적용한다.
+4. **에스컬레이션 규칙:** 동일 `(file, code, line)` 에러가 2회 연속 발생하거나 `escalation_recommended: true`가 반환되면 임의 수정을 멈추고 사용자에게 구조화된 선택지를 묻는다.
+5. **테스트 통과 후 저장:** `avocet_run_tests`로 관련 인라인 테스트 및 `ensures` 사후 조건 통과를 확인한 뒤 최종 반영한다.

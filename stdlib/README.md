@@ -1,0 +1,18 @@
+# Avocet 표준 라이브러리 (`stdlib`)
+
+Avocet 언어로 작성되는 공식 표준 라이브러리 디렉터리입니다. 모든 모듈은 `.` 경로 구분자(`use std.fs`)를 따르며 예외 대신 `Result<T, E>`와 `T?`를 반환합니다.
+
+## 핵심 모듈 구성 계획 (`stdlib/std/`)
+
+| 모듈 | 역할 | 관련 RFC / 스펙 |
+| :--- | :--- | :--- |
+| `std.fs` | 파일 시스템 I/O (`read_text` 등) | [grammar-ebnf.md](../docs/spec/grammar-ebnf.md) |
+| `std.json` | 정적 타입 기반 JSON 직렬화/역직렬화 (`decode<T>`) | [grammar-ebnf.md](../docs/spec/grammar-ebnf.md) |
+| `std.http` | 비동기 HTTP 클라이언트 (`get_json`, `get_text`) | [avocet-spec.md](../docs/spec/avocet-spec.md) |
+| `std.task` | 구조적 동시성 (`task.scope`, `s.spawn`, `.timeout`) | [avocet-spec.md](../docs/spec/avocet-spec.md) |
+| `std.time` | 시간·타임아웃 유틸리티 (`time.sec`) | [grammar-ebnf.md](../docs/spec/grammar-ebnf.md) |
+| `std.db` | 비동기 DB 커넥션 풀 및 트랜잭션 (`Pool`, `acquire`, `begin`, `commit`) | [grammar-ebnf.md](../docs/spec/grammar-ebnf.md) |
+| `std.par` | MLIR 데이터 병렬 연산 (`map`, `zip_map`, `reduce` — CPU SIMD / GPU 오프로드) | [RFC-0003](../docs/rfcs/0003-backend-mlir-llvm.md) |
+| `std.arena` | 순환 자료구조용 세대 인덱스 아레나 (`Pool<T>`, `Id<T>`) | [RFC-0001](../docs/rfcs/0001-memory-mvs-perceus.md) |
+| `std.tensor` | 이기종 텐서 및 DLPack 제로 카피 교환 (`Tensor<T>`, `to_dlpack`, `from_dlpack`) | [RFC-0004](../docs/rfcs/0004-zero-cost-ffi.md) |
+| `ffi` / `py` | C FFI (`Ptr<T>`, `View<T>`, `PinGuard<T>`) 및 Python FFI (`as_buffer`, `Shared<T>`, `PyError`) | [RFC-0004](../docs/rfcs/0004-zero-cost-ffi.md) |

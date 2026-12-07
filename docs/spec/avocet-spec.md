@@ -1,0 +1,253 @@
+---
+uri: avocet://spec/compact
+spec_version: 0.2.0
+language: avocet
+file_extension: .avo
+cli: avocet
+target: Global AI Coding Agents (Vibe Coding / MCP)
+approx_tokens: ~2,900
+---
+
+# Avocet Language Compact Specification
+
+Avocet is a statically typed, natively compiled, heterogeneous language (CPU, WASM, GPU). It combines Python's conciseness, Rust's memory safety, and C's execution speed—without explicit lifetimes (`'a`) or a garbage collector.
+
+## 1. Golden Rules
+
+1. **Braces, no semicolons:** Always wrap blocks in `{}`. Never end statements with `;`.
+2. **Dot separator only:** Use `.` for modules, enum variants, and associated functions (`std.fs`, `Unit.Kelvin`). `::` is a syntax error.
+3. **Word logical operators:** Use `and`, `or`, `not`. Never use `&&`, `||`, `!`.
+4. **Explicit boundaries, inferred bodies:** Function parameters and return types are mandatory; local `let` bindings infer types.
+5. **No implicit numeric casting:** Convert explicitly via constructors (`f64(n)`, `i64(u)`).
+
+---
+
+## 2. Syntax & Type Cheatsheet
+
+| Concept | Avocet Syntax | Notes |
+| :--- | :--- | :--- |
+| Immutable / Mutable | `let x = 10` / `let mut y = 0` | Immutable by default |
+| Constant | `const MAX: u32 = 100` | Explicit type required |
+| Primitives | `i8..i64`, `u8..u64`, `f32`, `f64`, `bool`, `str` | UTF-8 strings |
+| Collections | `[T]` (list), `{K: V}` (map), `(A, B)` (tuple) | `[1, 2]`, `{"a": 1}` |
+| Interpolation | `"val={x}, fmt={y:.2}"` | Native in string literals |
+| Optional | `T?` (`Option<T>` sugar), value `none` | Never `null`/`nil`/`None` |
+| Result | `Result<T, E>` (`Ok(v)` / `Err(e)`) | Exhaustive error paths |
+| Lambda | `\|a, b\| a + b` or `\|x\| { ... }` | |
+| Imports | `use std.http` / `use std.json as j` | |
+
+### Data Definitions & Control Flow
+
+```avocet
+pub struct User {
+    pub id: u64
+    pub name: str
+    pub age: u8 = 0
+    invariant age <= 150       // Enforced on construction and mutation
+}
+
+pub enum Status {
+    Active
+    Suspended(str)
+}
+
+pub trait Display {
+    fn show(self) -> str
+}
+
+impl Display for User {
+    fn show(self) -> str {
+        return "{self.name} (#{self.id})"
+    }
+}
+
+// `if` and `match` are expressions
+let msg = match status {
+    Status.Active       => "ok"
+    Status.Suspended(r) => "blocked: {r}"
+}
+
+for item in items { ... }
+while cond { ... }
+```
+
+---
+
+## 3. Memory Model & Aliasing Rules (MVS + Perceus)
+
+Avocet uses **Mutable Value Semantics (MVS)** and compiler-managed **Perceus** reference counting with in-place reuse (FBIP).
+
+1. **Second-class references:** References (`&T`, `&mut T`) do not exist as storable types; you cannot store references in structs or return them from functions.
+2. **Value passing & `mut` params:**
+   - Default params (`u: User`) are passed as zero-copy read-only borrows.
+   - Use `mut` (`bal: mut i64`) only when mutating the caller's variable in place.
+3. **Exclusive Mutable Access (`E2041`):**
+   - Never pass the same variable to two `mut` parameters in a single call.
+   - `transfer(acc, acc, 100)` → Compile error (`aliasing_violation`). Use `acc.clone()` if an independent copy is intended.
+4. **Cyclic graphs:** Pointer cycles are impossible. Use `std.arena.Pool<T>` with value handles `Id<T>`.
+
+---
+
+## 4. Error Handling & Null Safety
+
+- **No exceptions:** `try`, `catch`, `throw`, `finally` do not exist.
+- **`?` propagation:** Unwraps `Ok(v)` / `Some(v)` or returns `Err(e)` / `none` immediately.
+- **`??` coalescing:** `let port = opt_port ?? 8080`
+- **Exhaustive `match`:** All enum variants (or `_`) must be handled.
+
+```avocet
+pub fn read_port(path: str) -> Result<i32, AppError> {
+    let raw = std.fs.read_text(path).map_err(|_| AppError.Io)?
+    let cfg = std.json.decode<Config>(raw).map_err(|e| AppError.Parse(e.msg))?
+    return Ok(cfg.port)
+}
+```
+
+---
+
+## 5. Contracts & Inline Tests
+
+- `requires <expr>`: Precondition proven by caller (also used by MLIR to eliminate bounds checks).
+- `ensures <expr>`: Postcondition. Reference entry values with `old(expr)` and return value with `result`.
+- `invariant <expr>`: Struct-level invariant checked across method boundaries.
+- `test "<name>" { ... }`: Co-located unit tests using `assert <expr>`.
+
+```avocet
+pub fn withdraw(balance: mut i64, amount: i64) -> i64
+    requires amount > 0
+    requires balance >= amount
+    ensures  balance == old(balance) - amount
+    ensures  result == balance
+{
+    balance -= amount
+    return balance
+}
+
+test "withdraw updates balance" {
+    let mut b = 1000
+    assert withdraw(b, 400) == 600
+    assert b == 600
+}
+```
+
+---
+
+## 6. Concurrency, Resource Cleanup & Heterogeneous Parallelism
+
+### 6.1. Structured Concurrency & `defer`
+
+- Spawn async tasks **only** inside `task.scope(|s| ...)`. Orphan tasks cannot escape a scope.
+- `defer <expr|block>` runs in LIFO order on scope exit (normal return or `?` error propagation).
+
+```avocet
+pub async fn fetch_pair(u1: str, u2: str) -> Result<(str, str), HttpError> {
+    let mut conn = await pool.acquire()?
+    defer conn.release()
+
+    return await task.scope(|s| async {
+        let t1 = s.spawn(|| std.http.get_text(u1))
+        let t2 = s.spawn(|| std.http.get_text(u2))
+        return Ok((await t1?, await t2?))
+    })
+}
+```
+
+### 6.2. MLIR Data Parallelism (`std.par`) — CPU SIMD & GPU Offload
+
+Use `std.par` (`map`, `zip_map`, `reduce`) for compute kernels. The MLIR backend lowers these to CPU SIMD (AVX/NEON) or GPU kernels.
+
+- **GPU Kernel Safety Rule (`E5010: dynamic_rc_in_kernel`):** Closures passed to `std.par.*` must remain pure and allocation-free (no dynamic heap RC or string formatting).
+- **Pair with `requires`:** Add length-equality preconditions so MLIR eliminates inner loop bounds checks.
+
+```avocet
+pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
+    requires a.len == b.len
+{
+    return std.par.zip_map(a, b, |x, y| alpha * x + y)
+}
+```
+
+---
+
+## 7. Zero-Cost C & Python FFI
+
+### 7.1. C FFI (`use c`)
+
+Import C headers directly—no manual `extern "C"` wrappers required.
+
+- Wrap raw C calls in `ffi { ... }`. Avocet automatically pins passed buffers (`flags.pinned = 1`) for the duration of the call.
+- **Null check mandatory (`E6022`):** C pointers map to `ffi.Ptr<T>?`. Unwrap with `?` or `??`.
+- **Non-escaping views (`E6010`):** Foreign memory wrapped in `ffi.View<T>` cannot be stored in structs or returned. Call `.to_owned()` to copy into Avocet heap memory.
+- **Resource cleanup (`W6030`):** Always pair C handle creators (`*_open`, `*_create`, `malloc`) with `defer ffi { ... }`.
+- **Async/long-lived C pointers:** Use `let guard = ffi.pin(buf)` (`ffi.PinGuard<T>`) when C retains a pointer past the call boundary.
+
+```avocet
+use c "sqlite3.h" as sqlite
+
+pub fn sqlite_ver(path: str) -> Result<str, DbError> {
+    let mut db: ffi.Ptr<sqlite.sqlite3>? = none
+    let rc = ffi { sqlite.sqlite3_open(path.as_c_str(), ffi.addr_of(db)) }
+    let handle = db ?? return Err(DbError.OpenFailed(rc))
+    defer ffi { sqlite.sqlite3_close(handle) }
+
+    let raw = ffi { sqlite.sqlite3_libversion() } ?? return Err(DbError.Unknown)
+    return Ok(ffi.c_str_view(raw).to_owned())
+}
+```
+
+### 7.2. Python FFI (`use py`)
+
+Calls CPython in-process via C-API. All Python exceptions map to `Result<T, PyError>` (propagate with `?`).
+
+- **CPU Zero-Copy:** Pass `[f32]`/`[u8]` to NumPy via `py.as_buffer(data)?` (PEP 3118 Buffer Protocol; auto-pinned until Python releases the buffer).
+- **GPU Zero-Copy:** Exchange `std.tensor.Tensor<T>` with PyTorch/JAX via `to_dlpack()` / `from_dlpack<T>()`.
+- **Thread Isolation:** Never send raw `py.Object` directly across `task.scope` `spawn` boundaries; convert to Avocet value types or wrap with `py.Shared<T>`.
+
+```avocet
+use py "numpy" as np
+use py "torch" as torch
+
+pub fn z_score(data: [f32]) -> Result<[f32], PyError>
+    requires data.len > 0
+{
+    let arr = py.as_buffer(data)?
+    let mean: f32 = np.mean(arr)?
+    let std: f32 = np.std(arr)?
+    if std == 0.0 { return Ok(data) }
+    return Ok(std.par.map(data, |x| (x - mean) / std))
+}
+
+pub fn torch_gelu(t: std.tensor.Tensor<f32>) -> Result<std.tensor.Tensor<f32>, PyError> {
+    let py_t = torch.from_dlpack(t.to_dlpack())?
+    let out  = torch.nn.functional.gelu(py_t)?
+    return std.tensor.from_dlpack<f32>(out)
+}
+```
+
+---
+
+## 8. Forbidden Patterns (Anti-Hallucination Checklist)
+
+| Forbidden (Other Languages) | Correct Avocet | Error / Reason |
+| :--- | :--- | :--- |
+| `fn f<'a>(x: &'a str)` | `fn f(x: str)` | No lifetimes or `&` syntax |
+| `std::fs::read` / `Unit::Kelvin` | `std.fs.read` / `Unit.Kelvin` | Never use `::` |
+| `if a && !b \|\| c` | `if a and not b or c` | Word operators only |
+| `null` / `nil` / `None` | `none` (with type `T?`) | Lowercase `none` only |
+| `try { ... } catch (e) { ... }` | `match res { Ok(v) => ... Err(e) => ... }` | No exceptions |
+| `let x = 10;` | `let x = 10` | No semicolons |
+| `class Sub extends Base` | `struct` + `trait` + `impl` | Composition only |
+| `let f: f64 = int_val` | `let f: f64 = f64(int_val)` | No implicit casts |
+| `return ffi.c_str_view(p)` | `return ffi.c_str_view(p).to_owned()` | `E6010` view escape |
+| `std.par.map(xs, \|x\| "{x}")` | Keep `std.par` pure / scalar only | `E5010` dynamic RC in kernel |
+| Deleting `requires`/`invariant` to pass | Add caller guard or fix logic | `W9001` contract weakened |
+
+---
+
+## 9. AI Agent MCP Self-Healing Protocol
+
+1. **Query before coding:** Call `avocet_query_symbol` for standard library, C headers (`"c:header.h:fn"`), or Python modules (`"py:mod:fn"`) before guessing signatures.
+2. **Validate in memory first:** Before writing to disk, call `avocet_check(files, include_patches=true)` to receive AI-JSON diagnostics.
+3. **Apply deterministic patches:** If a diagnostic includes a patch with `safe_auto_apply: true`, invoke `avocet_apply_patch(file, patch_id)` before regenerating code.
+4. **Escalation guardrail:** If the same `(file, code, line)` error repeats twice or `escalation_recommended: true` is returned, stop guessing and ask the user with a structured summary.
+5. **Verify before saving:** Run `avocet_run_tests` to confirm inline `test` blocks and `ensures` postconditions pass before committing to disk.
