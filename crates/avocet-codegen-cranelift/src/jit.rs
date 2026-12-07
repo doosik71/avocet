@@ -259,6 +259,8 @@ pub(crate) struct ProgramMeta<'a> {
     /// Cross-module imported functions: `(module_name, fn_name) -> FuncId`
     pub(crate) imported_fns: HashMap<(String, String), FuncId>,
     pub(crate) fn_ids: Vec<Option<FuncId>>,
+    /// Zero-branch leaf `$unique` specializations for single-site FBIP updaters (`fn_idx -> FuncId`).
+    pub(crate) unique_fbip_fns: HashMap<usize, FuncId>,
 }
 
 impl<'a> ProgramMeta<'a> {
@@ -508,6 +510,7 @@ pub(crate) fn compile_and_run_tests(
         methods,
         imported_fns: HashMap::new(),
         fn_ids,
+        unique_fbip_fns: HashMap::new(),
     };
 
     // Select matching tests
@@ -833,6 +836,7 @@ pub(crate) fn compile_and_run_project_tests(
             methods: decl.methods,
             imported_fns: all_exported_fns.clone(),
             fn_ids: decl.fn_ids,
+            unique_fbip_fns: HashMap::new(),
         };
 
         for (idx, f) in mir.functions.iter().enumerate() {
@@ -1085,9 +1089,337 @@ pub(crate) fn declare_runtime_funcs<M: Module>(
     })
 }
 
+/// Returns `true` when `mir_fn` is a pure single-site FBIP functional updater on parameter 0
+/// whose fast path contains zero calls, allowing AOT codegen to emit a zero-frame `$unique`
+/// leaf specialization (`avocet_fn_<id>_<name>_unique`) for uniquely-owned callers.
+pub(crate) fn is_leaf_fbip_candidate(mir_fn: &MirFn) -> bool {
+    if !mir_fn.contracts.is_empty()
+        || mir_fn.sig.params.is_empty()
+        || mir_fn.sig.params.iter().any(|p| p.is_mut)
+        || mir_fn.cfg.rc_stats().reuse_sites != 1
+        || mir_fn.cfg.blocks.len() != 4
+    {
+        return false;
+    }
+    let Some(param0) = mir_fn.cfg.params.first() else {
+        return false;
+    };
+    let bb0 = &mir_fn.cfg.blocks[0];
+    let Some(MirInst::Assign {
+        place: tok_place,
+        rvalue:
+            MirRvalue::DropReuse {
+                place: MirPlace::Local { id: old_id, .. },
+                ..
+            },
+        ..
+    }) = bb0.insts.last()
+    else {
+        return false;
+    };
+    if *old_id != param0.local {
+        return false;
+    }
+    let MirTerminator::SwitchReuse {
+        token: MirOperand::Place(sw_place),
+        reuse_bb,
+        ..
+    } = &bb0.terminator
+    else {
+        return false;
+    };
+    if sw_place != tok_place {
+        return false;
+    }
+    let fast_bb = &mir_fn.cfg.blocks[reuse_bb.0];
+    let MirTerminator::Goto { target: merge_id } = fast_bb.terminator else {
+        return false;
+    };
+    let merge_bb = &mir_fn.cfg.blocks[merge_id.0];
+    if !matches!(merge_bb.terminator, MirTerminator::Return { .. }) {
+        return false;
+    }
+    let block_is_call_free = |insts: &[MirInst]| {
+        insts.iter().all(|inst| {
+            matches!(
+                inst,
+                MirInst::Assign {
+                    rvalue: MirRvalue::Use(_)
+                        | MirRvalue::Binary { .. }
+                        | MirRvalue::Unary { .. }
+                        | MirRvalue::DropReuse { .. }
+                        | MirRvalue::AllocAt { token: Some(_), .. },
+                    ..
+                }
+            )
+        })
+    };
+    block_is_call_free(&bb0.insts)
+        && block_is_call_free(&fast_bb.insts)
+        && block_is_call_free(&merge_bb.insts)
+}
+
+/// Compiles a zero-call, zero-branch, zero-frame `$unique` leaf specialization of a validated
+/// single-site FBIP updater (`is_leaf_fbip_candidate`). Dispatched only when the caller statically
+/// proves parameter 0 has unique ownership (`rc == 0`, `ThreadLocal`, unpinned).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_fbip_unique_leaf_fn<M: Module>(
+    module: &mut M,
+    ctx: &mut cranelift_codegen::Context,
+    builder_ctx: &mut FunctionBuilderContext,
+    func_id: FuncId,
+    mir_fn: &MirFn,
+    meta: &ProgramMeta<'_>,
+    string_data_ids: &HashMap<String, DataId>,
+    ptr_ty: Type,
+) -> Result<(), String> {
+    let cfg: &MirCfgBody = &mir_fn.cfg;
+    let ret_clif_ty = clif_val_ty(&cfg.return_type);
+
+    ctx.clear();
+    ctx.func.signature = module.make_signature();
+    for p in &mir_fn.sig.params {
+        let param_ty = if p.is_mut { ptr_ty } else { clif_val_ty(&p.ty) };
+        ctx.func.signature.params.push(AbiParam::new(param_ty));
+    }
+    ctx.func.signature.returns.push(AbiParam::new(ret_clif_ty));
+
+    let mut local_strings = StringSource::Aot(string_data_ids).bind_in_func(module, &mut ctx.func);
+
+    let bb0 = &cfg.blocks[0];
+    let MirInst::Assign {
+        place: tok_place,
+        rvalue: MirRvalue::DropReuse { place: old_p, .. },
+        ..
+    } = bb0.insts.last().expect("validated leaf FBIP")
+    else {
+        unreachable!();
+    };
+    let MirTerminator::SwitchReuse { reuse_bb, .. } = &bb0.terminator else {
+        unreachable!();
+    };
+    let fast_cfg_bb = &cfg.blocks[reuse_bb.0];
+    let MirTerminator::Goto { target: merge_id } = fast_cfg_bb.terminator else {
+        unreachable!();
+    };
+    let merge_cfg_bb = &cfg.blocks[merge_id.0];
+
+    {
+        let mut builder = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let entry_bb = builder.create_block();
+        builder.append_block_params_for_function_params(entry_bb);
+
+        let mut next_var = 0u32;
+        let mut local_vars: HashMap<usize, (Variable, Type, Ty)> = HashMap::new();
+        let mut temp_vars: HashMap<usize, (Variable, Type, Ty)> = HashMap::new();
+        for l in &cfg.locals {
+            let v = Variable::from_u32(next_var);
+            next_var += 1;
+            let ct = clif_val_ty(&l.ty);
+            builder.declare_var(v, ct);
+            local_vars.insert(l.id.0, (v, ct, l.ty.clone()));
+        }
+        for p in &cfg.params {
+            local_vars.entry(p.local.0).or_insert_with(|| {
+                let v = Variable::from_u32(next_var);
+                next_var += 1;
+                let ct = clif_val_ty(&p.ty);
+                builder.declare_var(v, ct);
+                (v, ct, p.ty.clone())
+            });
+        }
+        for t in &cfg.temps {
+            let v = Variable::from_u32(next_var);
+            next_var += 1;
+            let ct = clif_val_ty(&t.ty);
+            builder.declare_var(v, ct);
+            temp_vars.insert(t.id.0, (v, ct, t.ty.clone()));
+        }
+        let ret_var = Variable::from_u32(next_var);
+        builder.declare_var(ret_var, ret_clif_ty);
+
+        builder.switch_to_block(entry_bb);
+        let entry_params: Vec<Value> = builder.block_params(entry_bb).to_vec();
+        for (idx, p) in cfg.params.iter().enumerate() {
+            if let Some(&(v, _, _)) = local_vars.get(&p.local.0) {
+                builder.def_var(v, entry_params[idx]);
+            }
+        }
+
+        let eval_place = |builder: &mut FunctionBuilder<'_>,
+                          place: &MirPlace,
+                          local_vars: &HashMap<usize, (Variable, Type, Ty)>,
+                          temp_vars: &HashMap<usize, (Variable, Type, Ty)>|
+         -> Result<(Value, Ty), String> {
+            match place {
+                MirPlace::Local { id, .. } => {
+                    let (v, _, ref ty) = local_vars[&id.0];
+                    Ok((builder.use_var(v), ty.clone()))
+                }
+                MirPlace::Temp(tid) => {
+                    let (v, _, ref ty) = temp_vars[&tid.0];
+                    Ok((builder.use_var(v), ty.clone()))
+                }
+                MirPlace::ReturnSlot => Ok((builder.use_var(ret_var), cfg.return_type.clone())),
+                MirPlace::Field { base, field } => {
+                    let (base_ptr, base_ty) = match base.as_ref() {
+                        MirPlace::Local { id, .. } => {
+                            let (v, _, ref ty) = local_vars[&id.0];
+                            (builder.use_var(v), ty.clone())
+                        }
+                        MirPlace::Temp(tid) => {
+                            let (v, _, ref ty) = temp_vars[&tid.0];
+                            (builder.use_var(v), ty.clone())
+                        }
+                        other => {
+                            return Err(format!("nested FBIP field base unsupported: {other}"));
+                        }
+                    };
+                    let sname = target_type_name(&base_ty);
+                    let (fidx, fty) = meta
+                        .struct_field_index(&sname, field)
+                        .ok_or_else(|| format!("unknown field '{sname}.{field}' in FBIP"))?;
+                    let offset = (fidx * 8) as i32;
+                    let val =
+                        builder
+                            .ins()
+                            .load(clif_val_ty(fty), MemFlags::new(), base_ptr, offset);
+                    Ok((val, fty.clone()))
+                }
+                MirPlace::Index { .. } => Err("index place unsupported in FBIP CFG".to_string()),
+            }
+        };
+
+        let eval_op = |builder: &mut FunctionBuilder<'_>,
+                       op: &MirOperand,
+                       strings: &mut LocalStringSource<'_>,
+                       local_vars: &HashMap<usize, (Variable, Type, Ty)>,
+                       temp_vars: &HashMap<usize, (Variable, Type, Ty)>|
+         -> Result<(Value, Ty), String> {
+            match op {
+                MirOperand::Place(p) => eval_place(builder, p, local_vars, temp_vars),
+                MirOperand::ConstInt(s) => Ok((
+                    builder.ins().iconst(types::I64, parse_int_literal(s)?),
+                    Ty::I64,
+                )),
+                MirOperand::ConstFloat(s) => {
+                    Ok((builder.ins().f64const(parse_float_literal(s)?), Ty::F64))
+                }
+                MirOperand::ConstBool(b) => {
+                    Ok((builder.ins().iconst(types::I64, i64::from(*b)), Ty::Bool))
+                }
+                MirOperand::ConstNone | MirOperand::ConstUnit => {
+                    Ok((builder.ins().iconst(types::I64, 0), Ty::I64))
+                }
+                MirOperand::ConstStr(s) => {
+                    let (pv, _) = strings.emit_ptr_and_len(builder, ptr_ty, s)?;
+                    Ok((pv, Ty::Str))
+                }
+                other => Err(format!("unsupported operand in unique FBIP leaf: {other}")),
+            }
+        };
+
+        // Zero calls, zero branches, zero stack frame: mutate changed fields in-place and `ret`!
+        let (old_ptr, _) = eval_place(&mut builder, old_p, &local_vars, &temp_vars)?;
+        if let MirPlace::Temp(tid) = tok_place {
+            builder.def_var(temp_vars[&tid.0].0, old_ptr);
+        }
+        for inst in bb0.insts[..bb0.insts.len() - 1]
+            .iter()
+            .chain(fast_cfg_bb.insts.iter())
+            .chain(merge_cfg_bb.insts.iter())
+        {
+            if let MirInst::Assign { place, rvalue, .. } = inst {
+                let val = match rvalue {
+                    MirRvalue::Use(op) => {
+                        eval_op(
+                            &mut builder,
+                            op,
+                            &mut local_strings,
+                            &local_vars,
+                            &temp_vars,
+                        )?
+                        .0
+                    }
+                    MirRvalue::Binary { op, left, right } => {
+                        let (lv, lty) = eval_op(
+                            &mut builder,
+                            left,
+                            &mut local_strings,
+                            &local_vars,
+                            &temp_vars,
+                        )?;
+                        let (rv, _) = eval_op(
+                            &mut builder,
+                            right,
+                            &mut local_strings,
+                            &local_vars,
+                            &temp_vars,
+                        )?;
+                        emit_cfg_binop(&mut builder, *op, lv, rv, lty.is_float())?
+                    }
+                    MirRvalue::AllocAt {
+                        type_name, fields, ..
+                    } => {
+                        for (fname, fop) in fields {
+                            let (fval, _) = eval_op(
+                                &mut builder,
+                                fop,
+                                &mut local_strings,
+                                &local_vars,
+                                &temp_vars,
+                            )?;
+                            if let Some((fidx, _)) = meta.struct_field_index(type_name, fname) {
+                                builder.ins().store(
+                                    MemFlags::new(),
+                                    fval,
+                                    old_ptr,
+                                    (fidx * 8) as i32,
+                                );
+                            }
+                        }
+                        old_ptr
+                    }
+                    other => {
+                        return Err(format!("unexpected rvalue in unique FBIP leaf: {other}"));
+                    }
+                };
+                match place {
+                    MirPlace::Local { id, .. } => builder.def_var(local_vars[&id.0].0, val),
+                    MirPlace::Temp(tid) => builder.def_var(temp_vars[&tid.0].0, val),
+                    MirPlace::ReturnSlot => builder.def_var(ret_var, val),
+                    other => {
+                        return Err(format!("unexpected target in unique FBIP leaf: {other}"));
+                    }
+                }
+            }
+        }
+        match &merge_cfg_bb.terminator {
+            MirTerminator::Return { value: Some(v) } => {
+                let (rv, _) =
+                    eval_op(&mut builder, v, &mut local_strings, &local_vars, &temp_vars)?;
+                builder.ins().return_(&[rv]);
+            }
+            _ => {
+                builder.ins().return_(&[old_ptr]);
+            }
+        }
+
+        builder.seal_all_blocks();
+        builder.finalize();
+    }
+
+    module.define_function(func_id, ctx).map_err(|e| {
+        format!(
+            "failed to compile AOT unique FBIP leaf '{}': {e}",
+            mir_fn.sig.name
+        )
+    })
+}
+
 /// Compiles a function whose Week 19 CFG MIR contains Perceus FBIP reuse sites
-/// (`DropReuse` + `SwitchReuse` + `AllocAt`) directly to native Cranelift machine code
-/// calling `avocet_drop_reuse`, `avocet_alloc_at`, and `avocet_dup`!
+/// (`DropReuse` + `SwitchReuse` + `AllocAt`) directly to native Cranelift machine code,
+/// fusing `DropReuse` + `SwitchReuse` into a single header branch with cold CoW blocks in AOT mode.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_fbip_cfg_fn<M: Module>(
     module: &mut M,
@@ -1230,7 +1562,39 @@ pub(crate) fn compile_fbip_cfg_fn<M: Module>(
             if bb_idx > 0 {
                 builder.switch_to_block(blocks[bb_idx]);
             }
-            for inst in &bb.insts {
+            // In AOT mode, fuse `tok = DropReuse(old_p)` + `SwitchReuse(tok, reuse_bb, cow_bb)`
+            // into a SINGLE header check (`*(old_ptr - 8) == 0 -> reuse_bb`) and mark CoW cold!
+            let fused_reuse = if is_aot {
+                if let (
+                    Some(MirInst::Assign {
+                        place: tok_place,
+                        rvalue: MirRvalue::DropReuse { place: old_p, .. },
+                        ..
+                    }),
+                    MirTerminator::SwitchReuse {
+                        token: MirOperand::Place(sw_place),
+                        reuse_bb,
+                        cow_bb,
+                    },
+                ) = (bb.insts.last(), &bb.terminator)
+                {
+                    if sw_place == tok_place {
+                        Some((tok_place, old_p, *reuse_bb, *cow_bb))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let inst_limit = if fused_reuse.is_some() {
+                bb.insts.len() - 1
+            } else {
+                bb.insts.len()
+            };
+            for inst in &bb.insts[..inst_limit] {
                 match inst {
                     MirInst::StorageLive { .. }
                     | MirInst::StorageDead { .. }
@@ -1435,6 +1799,47 @@ pub(crate) fn compile_fbip_cfg_fn<M: Module>(
                 }
             }
 
+            if let Some((tok_place, old_p, reuse_bb, cow_bb)) = fused_reuse {
+                let (old_ptr, _) = eval_place(&mut builder, old_p, &local_vars, &temp_vars)?;
+                let hdr = builder.ins().load(types::I64, MemFlags::new(), old_ptr, -8);
+                let zero = builder.ins().iconst(types::I64, 0);
+                let is_unique = builder.ins().icmp(IntCC::Equal, hdr, zero);
+                let fast_tramp = builder.create_block();
+                let slow_tramp = builder.create_block();
+                builder.set_cold_block(slow_tramp);
+                builder.set_cold_block(blocks[cow_bb.0]);
+                builder
+                    .ins()
+                    .brif(is_unique, fast_tramp, &[], slow_tramp, &[]);
+
+                builder.switch_to_block(fast_tramp);
+                match tok_place {
+                    MirPlace::Local { id, .. } => builder.def_var(local_vars[&id.0].0, old_ptr),
+                    MirPlace::Temp(tid) => builder.def_var(temp_vars[&tid.0].0, old_ptr),
+                    MirPlace::ReturnSlot => builder.def_var(ret_var, old_ptr),
+                    other => {
+                        return Err(format!("unsupported FBIP assign target: {other}"));
+                    }
+                }
+                builder.ins().jump(blocks[reuse_bb.0], &[]);
+
+                builder.switch_to_block(slow_tramp);
+                let call = builder.ins().call(rt.drop_reuse, &[old_ptr]);
+                let slow_tok = builder.inst_results(call)[0];
+                match tok_place {
+                    MirPlace::Local { id, .. } => builder.def_var(local_vars[&id.0].0, slow_tok),
+                    MirPlace::Temp(tid) => builder.def_var(temp_vars[&tid.0].0, slow_tok),
+                    MirPlace::ReturnSlot => builder.def_var(ret_var, slow_tok),
+                    other => {
+                        return Err(format!("unsupported FBIP assign target: {other}"));
+                    }
+                }
+                builder
+                    .ins()
+                    .brif(slow_tok, blocks[reuse_bb.0], &[], blocks[cow_bb.0], &[]);
+                continue;
+            }
+
             match &bb.terminator {
                 MirTerminator::Goto { target } => {
                     builder.ins().jump(blocks[target.0], &[]);
@@ -1576,6 +1981,11 @@ pub(crate) fn compile_user_fn<M: Module>(
         .iter()
         .map(|(k, fid)| (k.clone(), module.declare_func_in_func(*fid, &mut ctx.func)))
         .collect();
+    let local_unique_fbip_refs: HashMap<usize, FuncRef> = meta
+        .unique_fbip_fns
+        .iter()
+        .map(|(&fn_idx, &fid)| (fn_idx, module.declare_func_in_func(fid, &mut ctx.func)))
+        .collect();
 
     {
         let mut builder = FunctionBuilder::new(&mut ctx.func, builder_ctx);
@@ -1614,12 +2024,22 @@ pub(crate) fn compile_user_fn<M: Module>(
 
         let cached_list_params = hoist_stable_list_params(&mut builder, mir_fn, &storage, ptr_ty);
 
+        let (non_neg_locals, list_le_len, list_lt_len, entry_in_bounds) =
+            extract_contract_bce_facts(mir_fn, &cached_list_params);
+
         let is_aot = matches!(local_strings, LocalStringSource::Aot(_));
+        let unique_owned_locals = if is_aot && !meta.unique_fbip_fns.is_empty() {
+            find_unique_owned_fbip_locals(mir_fn, &addr_taken, &meta.unique_fbip_fns)
+        } else {
+            HashSet::new()
+        };
         let mut tr = FnTranslator {
             builder,
             storage,
             cached_list_params,
             fn_refs: local_fn_refs,
+            unique_fbip_refs: local_unique_fbip_refs,
+            unique_owned_locals,
             method_refs: local_method_refs,
             imported_fn_refs: local_imported_refs,
             meta,
@@ -1638,6 +2058,12 @@ pub(crate) fn compile_user_fn<M: Module>(
             terminated: false,
             defer_scopes: vec![Vec::new()],
             in_defer_unwind: false,
+            known_true_flags: HashSet::new(),
+            loop_exit_flags: HashMap::new(),
+            non_neg_locals,
+            list_le_len,
+            list_lt_len,
+            proven_in_bounds: entry_in_bounds,
         };
 
         let ctx_sym = mir_fn.sig.to_context_symbol();
@@ -1768,6 +2194,11 @@ fn compile_test_fn(
         .iter()
         .map(|(k, fid)| (k.clone(), module.declare_func_in_func(*fid, &mut ctx.func)))
         .collect();
+    let local_unique_fbip_refs: HashMap<usize, FuncRef> = meta
+        .unique_fbip_fns
+        .iter()
+        .map(|(&fn_idx, &fid)| (fn_idx, module.declare_func_in_func(fid, &mut ctx.func)))
+        .collect();
 
     {
         let mut builder = FunctionBuilder::new(&mut ctx.func, builder_ctx);
@@ -1794,6 +2225,8 @@ fn compile_test_fn(
             storage,
             cached_list_params: HashMap::new(),
             fn_refs: local_fn_refs,
+            unique_fbip_refs: local_unique_fbip_refs,
+            unique_owned_locals: HashSet::new(),
             method_refs: local_method_refs,
             imported_fn_refs: local_imported_refs,
             meta,
@@ -1812,6 +2245,12 @@ fn compile_test_fn(
             terminated: false,
             defer_scopes: vec![Vec::new()],
             in_defer_unwind: false,
+            known_true_flags: HashSet::new(),
+            loop_exit_flags: HashMap::new(),
+            non_neg_locals: HashSet::new(),
+            list_le_len: HashMap::new(),
+            list_lt_len: HashMap::new(),
+            proven_in_bounds: HashSet::new(),
         };
 
         let _ = tr.translate_block(&test.body)?;
@@ -2193,7 +2632,16 @@ fn find_invalidated_lists_in_expr(expr: &MirExpr, out: &mut HashSet<usize>) {
                     }
                     find_invalidated_lists_in_expr(receiver, out);
                 }
-                MirCallee::Dynamic(inner) => find_invalidated_lists_in_expr(inner, out),
+                MirCallee::Dynamic(inner) => {
+                    // Method-style calls on list locals lowered as `Dynamic(Field { base, .. })`
+                    // (e.g. `log.push(0)` on a `mut [T]` parameter) may mutate the list header.
+                    if let MirExprKind::Field { base, .. } = &inner.kind
+                        && let MirExprKind::Local(id) = base.kind
+                    {
+                        out.insert(id.0);
+                    }
+                    find_invalidated_lists_in_expr(inner, out);
+                }
                 _ => {}
             }
             for a in args {
@@ -2214,6 +2662,8 @@ struct FnTranslator<'a, 'b, 'c> {
     storage: Vec<LocalStorage>,
     cached_list_params: HashMap<usize, (Value, Value)>,
     fn_refs: Vec<Option<FuncRef>>,
+    unique_fbip_refs: HashMap<usize, FuncRef>,
+    unique_owned_locals: HashSet<usize>,
     method_refs: HashMap<(String, String), (FuncRef, Ty, bool)>,
     imported_fn_refs: HashMap<(String, String), FuncRef>,
     meta: &'c ProgramMeta<'c>,
@@ -2232,6 +2682,19 @@ struct FnTranslator<'a, 'b, 'c> {
     terminated: bool,
     defer_scopes: Vec<Vec<MirExpr>>,
     in_defer_unwind: bool,
+    /// Locals currently known to hold boolean `true` at the current straight-line point
+    /// (enables flag-loop jump threading without needing a `break` keyword).
+    known_true_flags: HashSet<usize>,
+    /// Active loop-exit flag locals mapped directly to their enclosing `while` exit block.
+    loop_exit_flags: HashMap<usize, Block>,
+    /// Locals proven `>= 0` across the function (via `requires` contracts or monotone non-neg defs).
+    non_neg_locals: HashSet<usize>,
+    /// Stable list parameters paired with locals proven `<= list.len` (via `requires` contracts).
+    list_le_len: HashMap<usize, HashSet<usize>>,
+    /// Stable list parameters paired with locals proven `< list.len` (via `requires` contracts).
+    list_lt_len: HashMap<usize, HashSet<usize>>,
+    /// `(list_local_id, idx_local_id)` pairs currently proven `0 <= idx < list.len` at this point.
+    proven_in_bounds: HashSet<(usize, usize)>,
 }
 
 impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
@@ -2300,6 +2763,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
     fn emit_list_push_inline(&mut self, list_ptr: Value, boxed_val: Value) {
         let fast_bb = self.builder.create_block();
         let grow_bb = self.builder.create_block();
+        self.builder.set_cold_block(grow_bb);
         let done_bb = self.builder.create_block();
 
         let len = self
@@ -2338,9 +2802,29 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
         self.builder.switch_to_block(done_bb);
     }
 
+    /// Branchless unchecked element load used ONLY when contract/control-flow BCE has
+    /// statically proven `0 <= idx < list.len` (zero merge blocks -> enables Cranelift GVN!).
+    fn emit_list_get_unchecked(&mut self, data_ptr: Value, idx_val: Value) -> Value {
+        let byte_off = self.builder.ins().ishl_imm(idx_val, 3);
+        let elem_ptr = self.builder.ins().iadd(data_ptr, byte_off);
+        self.builder
+            .ins()
+            .load(types::I64, MemFlags::new(), elem_ptr, 0)
+    }
+
+    /// Branchless unchecked element store used ONLY when `0 <= idx < list.len` is proven.
+    fn emit_list_set_unchecked(&mut self, data_ptr: Value, idx_val: Value, boxed_val: Value) {
+        let byte_off = self.builder.ins().ishl_imm(idx_val, 3);
+        let elem_ptr = self.builder.ins().iadd(data_ptr, byte_off);
+        self.builder
+            .ins()
+            .store(MemFlags::new(), boxed_val, elem_ptr, 0);
+    }
+
     fn emit_list_get_cached(&mut self, len: Value, data_ptr: Value, idx_val: Value) -> Value {
         let fast_bb = self.builder.create_block();
         let oob_bb = self.builder.create_block();
+        self.builder.set_cold_block(oob_bb);
         let merge_bb = self.builder.create_block();
         self.builder.append_block_param(merge_bb, types::I64);
 
@@ -2403,6 +2887,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
     fn emit_list_get_inline(&mut self, list_ptr: Value, idx_val: Value) -> Value {
         let fast_bb = self.builder.create_block();
         let oob_bb = self.builder.create_block();
+        self.builder.set_cold_block(oob_bb);
         let merge_bb = self.builder.create_block();
         self.builder.append_block_param(merge_bb, types::I64);
 
@@ -2567,6 +3052,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
     fn emit_check_or_trap(&mut self, cond: Value, trap_id: u32) {
         let pass_block = self.builder.create_block();
         let fail_block = self.builder.create_block();
+        self.builder.set_cold_block(fail_block);
         self.builder
             .ins()
             .brif(cond, pass_block, &[], fail_block, &[]);
@@ -2585,6 +3071,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
         let call = self.builder.ins().call(self.rt.has_trap, &[]);
         let trapped = self.builder.inst_results(call)[0];
         let abort_block = self.builder.create_block();
+        self.builder.set_cold_block(abort_block);
         let cont_block = self.builder.create_block();
         self.builder
             .ins()
@@ -2600,11 +3087,12 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
 
     fn translate_block(&mut self, block: &MirBlock) -> Result<Option<Value>, String> {
         self.defer_scopes.push(Vec::new());
-        for stmt in &block.stmts {
+        for (idx, stmt) in block.stmts.iter().enumerate() {
             if self.terminated {
                 break;
             }
-            self.translate_stmt(stmt)?;
+            let remaining = &block.stmts[idx + 1..];
+            self.translate_stmt_with_rest(stmt, remaining, block.tail_expr.as_deref())?;
         }
         let tail = if self.terminated {
             None
@@ -2620,13 +3108,24 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
         Ok(tail)
     }
 
-    fn translate_stmt(&mut self, stmt: &MirStmt) -> Result<(), String> {
+    fn translate_stmt_with_rest(
+        &mut self,
+        stmt: &MirStmt,
+        remaining_stmts: &[MirStmt],
+        tail_expr: Option<&MirExpr>,
+    ) -> Result<(), String> {
         match stmt {
             MirStmt::Let {
                 local_id, value, ..
             } => {
                 let val = self.translate_expr(value)?;
                 if !self.terminated {
+                    if matches!(value.kind, MirExprKind::BoolLit(true)) {
+                        self.known_true_flags.insert(local_id.0);
+                    } else {
+                        self.known_true_flags.remove(&local_id.0);
+                    }
+                    self.update_in_bounds_on_write(local_id.0, AssignOp::Assign, value);
                     self.store_local(*local_id, val);
                 }
             }
@@ -2637,9 +3136,30 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
             MirStmt::Assign {
                 target, op, value, ..
             } => {
+                // Flag-loop jump threading: `flag = false` inside an active flag-threaded `while`
+                // jumps directly to the loop exit block (zero flag write, zero header re-check!).
+                if *op == AssignOp::Assign
+                    && matches!(value.kind, MirExprKind::BoolLit(false))
+                    && let MirExprKind::Local(local_id) = target.kind
+                    && let Some(&exit_bb) = self.loop_exit_flags.get(&local_id.0)
+                {
+                    self.builder.ins().jump(exit_bb, &[]);
+                    self.terminated = true;
+                    return Ok(());
+                }
+                if let MirExprKind::Local(local_id) = target.kind {
+                    if *op == AssignOp::Assign && matches!(value.kind, MirExprKind::BoolLit(true)) {
+                        self.known_true_flags.insert(local_id.0);
+                    } else {
+                        self.known_true_flags.remove(&local_id.0);
+                    }
+                }
                 let rhs = self.translate_expr(value)?;
                 if self.terminated {
                     return Ok(());
+                }
+                if let MirExprKind::Local(local_id) = target.kind {
+                    self.update_in_bounds_on_write(local_id.0, *op, value);
                 }
                 match &target.kind {
                     MirExprKind::Local(local_id) => {
@@ -2702,11 +3222,20 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                             _ => Ty::I64,
                         };
                         let is_float = elem_ty.is_float();
+                        let is_proven_oob_free = matches!(
+                            (&base.kind, &index.kind),
+                            (MirExprKind::Local(lid), MirExprKind::Local(iid))
+                                if self.proven_in_bounds.contains(&(lid.0, iid.0))
+                        );
                         let new_val = if *op == AssignOp::Assign {
                             rhs
                         } else {
                             let raw = if let Some((len, data)) = cached {
-                                self.emit_list_get_cached(len, data, idx_val)
+                                if is_proven_oob_free {
+                                    self.emit_list_get_unchecked(data, idx_val)
+                                } else {
+                                    self.emit_list_get_cached(len, data, idx_val)
+                                }
                             } else {
                                 self.emit_list_get_inline(list_ptr, idx_val)
                             };
@@ -2715,7 +3244,11 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                         };
                         let boxed = self.box_to_i64(new_val, &elem_ty);
                         if let Some((len, data)) = cached {
-                            self.emit_list_set_cached(len, data, idx_val, boxed);
+                            if is_proven_oob_free {
+                                self.emit_list_set_unchecked(data, idx_val, boxed);
+                            } else {
+                                self.emit_list_set_cached(len, data, idx_val, boxed);
+                            }
                         } else {
                             self.emit_list_set_inline(list_ptr, idx_val, boxed);
                         }
@@ -2768,26 +3301,83 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 let body_block = self.builder.create_block();
                 let exit_block = self.builder.create_block();
 
+                // Flag-loop jump threading: detect `while flag` or `while flag and rest`
+                // where `flag` starts `true`, is only ever set to `false` inside `body`,
+                // and is never read elsewhere.
+                let threaded = detect_flag_loop_exit(condition).and_then(|(flag_id, rest)| {
+                    if self.known_true_flags.contains(&flag_id)
+                        && !block_has_defer(body)
+                        && flag_only_assigned_false_in_block(flag_id, body)
+                        && !local_is_read_in_stmts(flag_id, remaining_stmts)
+                        && tail_expr.is_none_or(|t| !local_is_read_in_expr(flag_id, t))
+                    {
+                        Some((flag_id, rest))
+                    } else {
+                        None
+                    }
+                });
+
+                self.known_true_flags.clear();
+                let mutated_in_loop = collect_assigned_locals_in_block(body);
+                // Keep proven-in-bounds facts across loop backedge only for locals NOT mutated
+                // in the loop, OR locals whose loop writes are all bounded (`root = swap_idx`).
+                let pre_loop_bounds = self.proven_in_bounds.clone();
+                let preserved_loop_bounds: HashSet<(usize, usize)> = pre_loop_bounds
+                    .iter()
+                    .copied()
+                    .filter(|&(list_id, idx_id)| {
+                        !mutated_in_loop.contains(&idx_id)
+                            || loop_writes_stay_in_bounds(
+                                list_id,
+                                idx_id,
+                                body,
+                                &self.non_neg_locals,
+                                &self.list_lt_len,
+                            )
+                    })
+                    .collect();
+                self.proven_in_bounds = preserved_loop_bounds.clone();
+
                 self.builder.ins().jump(header_block, &[]);
 
                 self.builder.switch_to_block(header_block);
                 self.terminated = false;
-                let cond = self.translate_expr(condition)?;
-                if !self.terminated {
-                    self.builder
-                        .ins()
-                        .brif(cond, body_block, &[], exit_block, &[]);
+                if let Some((flag_id, rest_cond)) = threaded {
+                    if let Some(rest) = rest_cond {
+                        self.translate_cond(rest, body_block, exit_block)?;
+                    } else {
+                        self.builder.ins().jump(body_block, &[]);
+                    }
+                    let prev_flag = self.loop_exit_flags.insert(flag_id, exit_block);
+                    self.builder.switch_to_block(body_block);
+                    self.terminated = false;
+                    self.proven_in_bounds = preserved_loop_bounds.clone();
+                    if let Some(rest) = rest_cond {
+                        self.apply_cond_true_bounds(rest);
+                    }
+                    let _ = self.translate_block(body)?;
+                    if let Some(old_bb) = prev_flag {
+                        self.loop_exit_flags.insert(flag_id, old_bb);
+                    } else {
+                        self.loop_exit_flags.remove(&flag_id);
+                    }
+                } else {
+                    self.translate_cond(condition, body_block, exit_block)?;
+                    self.builder.switch_to_block(body_block);
+                    self.terminated = false;
+                    self.proven_in_bounds = preserved_loop_bounds.clone();
+                    self.apply_cond_true_bounds(condition);
+                    let _ = self.translate_block(body)?;
                 }
 
-                self.builder.switch_to_block(body_block);
-                self.terminated = false;
-                let _ = self.translate_block(body)?;
                 if !self.terminated {
                     self.builder.ins().jump(header_block, &[]);
                 }
 
                 self.builder.switch_to_block(exit_block);
                 self.terminated = false;
+                self.known_true_flags.clear();
+                self.proven_in_bounds = preserved_loop_bounds;
             }
             MirStmt::For {
                 pattern,
@@ -3098,8 +3688,12 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                         return Ok(self.builder.inst_results(c)[0]);
                     }
                     if matches!(base.ty, Ty::List(_)) {
-                        let c = self.builder.ins().call(self.rt.list_len, &[base_val]);
-                        return Ok(self.builder.inst_results(c)[0]);
+                        if let MirExprKind::Local(id) = base.kind
+                            && let Some((len, _)) = self.cached_list_params.get(&id.0).copied()
+                        {
+                            return Ok(len);
+                        }
+                        return Ok(self.emit_list_len_inline(base_val));
                     }
                 }
                 if let Ty::Tuple(elems) = &base.ty
@@ -3134,7 +3728,15 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     if self.terminated {
                         return Ok(Value::from_u32(0));
                     }
-                    let raw = self.emit_list_get_cached(len, data, idx_val);
+                    let is_proven = matches!(
+                        index.kind,
+                        MirExprKind::Local(iid) if self.proven_in_bounds.contains(&(id.0, iid.0))
+                    );
+                    let raw = if is_proven {
+                        self.emit_list_get_unchecked(data, idx_val)
+                    } else {
+                        self.emit_list_get_cached(len, data, idx_val)
+                    };
                     return Ok(self.unbox_from_i64(raw, &expr.ty));
                 }
                 let list_ptr = self.translate_expr(base)?;
@@ -3836,9 +4438,18 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     self.builder.ins().call(self.rt.set_cs, &[cs_val]);
                 }
 
-                let func_ref = self.fn_refs[*idx].ok_or_else(|| {
-                    format!("attempted to call unmonomorphized generic function #{idx}")
-                })?;
+                let use_unique_leaf = self.is_aot
+                    && args
+                        .first()
+                        .is_some_and(|a| !a.pass_by_mut && matches!(a.expr.kind, MirExprKind::Local(id) if self.unique_owned_locals.contains(&id.0)));
+                let func_ref =
+                    if use_unique_leaf && let Some(&uniq_ref) = self.unique_fbip_refs.get(idx) {
+                        uniq_ref
+                    } else {
+                        self.fn_refs[*idx].ok_or_else(|| {
+                            format!("attempted to call unmonomorphized generic function #{idx}")
+                        })?
+                    };
                 let call = self.builder.ins().call(func_ref, &arg_vals);
                 let result = self.builder.inst_results(call)[0];
 
@@ -4132,6 +4743,291 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
         }
     }
 
+    /// Directly lowers a boolean condition expression into control flow (`brif` / `jump`)
+    /// without materializing `i64` booleans via `uextend` or short-circuit block parameters.
+    ///
+    /// Includes the unsigned range-check peephole:
+    /// `x >= a and x <= b` (or `x >= a and x < b`) → `(x - a) <=u (b - a)` (single compare!).
+    fn translate_cond(
+        &mut self,
+        expr: &MirExpr,
+        true_bb: Block,
+        false_bb: Block,
+    ) -> Result<(), String> {
+        match &expr.kind {
+            MirExprKind::BoolLit(true) => {
+                self.builder.ins().jump(true_bb, &[]);
+                return Ok(());
+            }
+            MirExprKind::BoolLit(false) => {
+                self.builder.ins().jump(false_bb, &[]);
+                return Ok(());
+            }
+            MirExprKind::Unary {
+                op: UnaryOp::Not,
+                operand,
+            } => {
+                return self.translate_cond(operand, false_bb, true_bb);
+            }
+            MirExprKind::Block(block) if block.tail_expr.is_some() => {
+                self.defer_scopes.push(Vec::new());
+                for (idx, stmt) in block.stmts.iter().enumerate() {
+                    if self.terminated {
+                        break;
+                    }
+                    let rest = &block.stmts[idx + 1..];
+                    self.translate_stmt_with_rest(stmt, rest, block.tail_expr.as_deref())?;
+                }
+                let scope_defers = self.defer_scopes.pop().unwrap_or_default();
+                if self.terminated {
+                    return Ok(());
+                }
+                if scope_defers.is_empty()
+                    && let Some(tail) = &block.tail_expr
+                {
+                    return self.translate_cond(tail, true_bb, false_bb);
+                }
+                let val = if let Some(tail) = &block.tail_expr {
+                    self.translate_expr(tail)?
+                } else {
+                    self.builder.ins().iconst(types::I64, 0)
+                };
+                if !self.terminated {
+                    self.emit_scope_defers_lifo(scope_defers)?;
+                }
+                if !self.terminated {
+                    self.builder.ins().brif(val, true_bb, &[], false_bb, &[]);
+                }
+                return Ok(());
+            }
+            MirExprKind::Binary {
+                op: BinaryOp::And,
+                left,
+                right,
+            } => {
+                // Range-check peephole: `x >= lo and x <= hi` → `(x - lo) <=u (hi - lo)`.
+                if let Some((local_id, lo, span_u)) = match_int_range_and(left, right) {
+                    let v = self.load_local(local_id);
+                    let shifted = if lo == 0 {
+                        v
+                    } else {
+                        let lo_v = self.builder.ins().iconst(types::I64, lo);
+                        self.builder.ins().isub(v, lo_v)
+                    };
+                    let limit = self.builder.ins().iconst(types::I64, span_u as i64);
+                    let cmp =
+                        self.builder
+                            .ins()
+                            .icmp(IntCC::UnsignedLessThanOrEqual, shifted, limit);
+                    self.builder.ins().brif(cmp, true_bb, &[], false_bb, &[]);
+                    return Ok(());
+                }
+                let rhs_bb = self.builder.create_block();
+                let pre_bounds = self.proven_in_bounds.clone();
+                self.translate_cond(left, rhs_bb, false_bb)?;
+                self.builder.switch_to_block(rhs_bb);
+                self.terminated = false;
+                self.apply_cond_true_bounds(left);
+                let res = self.translate_cond(right, true_bb, false_bb);
+                self.proven_in_bounds = pre_bounds;
+                return res;
+            }
+            MirExprKind::Binary {
+                op: BinaryOp::Or,
+                left,
+                right,
+            } => {
+                let rhs_bb = self.builder.create_block();
+                self.translate_cond(left, true_bb, rhs_bb)?;
+                self.builder.switch_to_block(rhs_bb);
+                self.terminated = false;
+                return self.translate_cond(right, true_bb, false_bb);
+            }
+            _ => {}
+        }
+
+        if let Some(cmp_i1) = self.try_translate_cond_i1(expr)? {
+            if !self.terminated {
+                self.builder.ins().brif(cmp_i1, true_bb, &[], false_bb, &[]);
+            }
+            return Ok(());
+        }
+
+        let cond = self.translate_expr(expr)?;
+        if !self.terminated {
+            self.builder.ins().brif(cond, true_bb, &[], false_bb, &[]);
+        }
+        Ok(())
+    }
+
+    /// Evaluates a scalar comparison (or range-check peephole) directly into a Cranelift `i8`
+    /// (`b1` predicate) suitable for `brif` or `select` (`cmov`) without `uextend`.
+    fn try_translate_cond_i1(&mut self, expr: &MirExpr) -> Result<Option<Value>, String> {
+        if let MirExprKind::Binary { op, left, right } = &expr.kind {
+            if *op == BinaryOp::And
+                && let Some((local_id, lo, span_u)) = match_int_range_and(left, right)
+            {
+                let v = self.load_local(local_id);
+                let shifted = if lo == 0 {
+                    v
+                } else {
+                    let lo_v = self.builder.ins().iconst(types::I64, lo);
+                    self.builder.ins().isub(v, lo_v)
+                };
+                let limit = self.builder.ins().iconst(types::I64, span_u as i64);
+                let cmp = self
+                    .builder
+                    .ins()
+                    .icmp(IntCC::UnsignedLessThanOrEqual, shifted, limit);
+                return Ok(Some(cmp));
+            }
+            if left.ty != Ty::Str
+                && matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge
+                )
+            {
+                let lhs = self.translate_expr(left)?;
+                if self.terminated {
+                    return Ok(Some(Value::from_u32(0)));
+                }
+                let rhs = self.translate_expr(right)?;
+                if self.terminated {
+                    return Ok(Some(Value::from_u32(0)));
+                }
+                let cmp = if left.ty.is_float() {
+                    let cc = match op {
+                        BinaryOp::Eq => FloatCC::Equal,
+                        BinaryOp::Ne => FloatCC::NotEqual,
+                        BinaryOp::Lt => FloatCC::LessThan,
+                        BinaryOp::Le => FloatCC::LessThanOrEqual,
+                        BinaryOp::Gt => FloatCC::GreaterThan,
+                        BinaryOp::Ge => FloatCC::GreaterThanOrEqual,
+                        _ => unreachable!(),
+                    };
+                    self.builder.ins().fcmp(cc, lhs, rhs)
+                } else {
+                    let cc = match op {
+                        BinaryOp::Eq => IntCC::Equal,
+                        BinaryOp::Ne => IntCC::NotEqual,
+                        BinaryOp::Lt => IntCC::SignedLessThan,
+                        BinaryOp::Le => IntCC::SignedLessThanOrEqual,
+                        BinaryOp::Gt => IntCC::SignedGreaterThan,
+                        BinaryOp::Ge => IntCC::SignedGreaterThanOrEqual,
+                        _ => unreachable!(),
+                    };
+                    self.builder.ins().icmp(cc, lhs, rhs)
+                };
+                return Ok(Some(cmp));
+            }
+        }
+        Ok(None)
+    }
+
+    /// If-conversion (`cmov` / `select`): lowers simple branchless scalar assignments
+    /// (`if cond { v = rhs }` or `if cond { v op1= rhs1 } else { v op2= rhs2 }`) into
+    /// a single Cranelift `select` instruction to avoid unpredictable branch mispredictions.
+    fn try_translate_if_as_select(
+        &mut self,
+        condition: &MirExpr,
+        then_branch: &MirBlock,
+        else_branch: Option<&MirExpr>,
+    ) -> Result<bool, String> {
+        let Some((dst_then, op_then, rhs_then)) = extract_simple_scalar_assign(then_branch) else {
+            return Ok(false);
+        };
+        if !matches!(self.storage[dst_then.0], LocalStorage::Reg(_, _))
+            || self.loop_exit_flags.contains_key(&dst_then.0)
+        {
+            return Ok(false);
+        }
+
+        match else_branch {
+            None => {
+                // `if cond { dst op= rhs }` -> `dst = select(cond, new_val, old_val)`
+                if !is_pure_cheap_scalar_expr(rhs_then) {
+                    return Ok(false);
+                }
+                let Some(cond_i1) = self.try_translate_cond_i1(condition)? else {
+                    return Ok(false);
+                };
+                if self.terminated {
+                    return Ok(true);
+                }
+                let old_val = self.load_local(dst_then);
+                let rhs_val = self.translate_expr(rhs_then)?;
+                if self.terminated {
+                    return Ok(true);
+                }
+                let ty = self.local_clif_ty(dst_then);
+                let is_float = ty == types::F32 || ty == types::F64;
+                let new_val = self.apply_assign_op(op_then, old_val, rhs_val, is_float);
+                let selected = self.builder.ins().select(cond_i1, new_val, old_val);
+                self.store_local(dst_then, selected);
+                self.known_true_flags.remove(&dst_then.0);
+                // Preserve `proven_in_bounds` for `dst` if the conditional update assigns
+                // another local that is ALSO proven in-bounds (e.g. `swap_idx = left`).
+                if op_then == AssignOp::Assign
+                    && let MirExprKind::Local(src_id) = rhs_then.kind
+                {
+                    let preserved: HashSet<(usize, usize)> = self
+                        .proven_in_bounds
+                        .iter()
+                        .copied()
+                        .filter(|&(lid, iid)| {
+                            iid != dst_then.0 || self.proven_in_bounds.contains(&(lid, src_id.0))
+                        })
+                        .collect();
+                    self.proven_in_bounds = preserved;
+                } else {
+                    self.proven_in_bounds.retain(|&(_, iid)| iid != dst_then.0);
+                }
+                Ok(true)
+            }
+            Some(else_expr) => {
+                let MirExprKind::Block(else_block) = &else_expr.kind else {
+                    return Ok(false);
+                };
+                let Some((dst_else, op_else, rhs_else)) = extract_simple_scalar_assign(else_block)
+                else {
+                    return Ok(false);
+                };
+                if dst_else != dst_then
+                    || !is_pure_cheap_scalar_expr(rhs_then)
+                    || !is_pure_cheap_scalar_expr(rhs_else)
+                {
+                    return Ok(false);
+                }
+                let Some(cond_i1) = self.try_translate_cond_i1(condition)? else {
+                    return Ok(false);
+                };
+                if self.terminated {
+                    return Ok(true);
+                }
+                let old_val = self.load_local(dst_then);
+                let r1 = self.translate_expr(rhs_then)?;
+                let r2 = self.translate_expr(rhs_else)?;
+                if self.terminated {
+                    return Ok(true);
+                }
+                let ty = self.local_clif_ty(dst_then);
+                let is_float = ty == types::F32 || ty == types::F64;
+                let v1 = self.apply_assign_op(op_then, old_val, r1, is_float);
+                let v2 = self.apply_assign_op(op_else, old_val, r2, is_float);
+                let selected = self.builder.ins().select(cond_i1, v1, v2);
+                self.store_local(dst_then, selected);
+                self.known_true_flags.remove(&dst_then.0);
+                self.proven_in_bounds.retain(|&(_, iid)| iid != dst_then.0);
+                Ok(true)
+            }
+        }
+    }
+
     fn translate_if(
         &mut self,
         condition: &MirExpr,
@@ -4139,9 +5035,48 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
         else_branch: Option<&MirExpr>,
         result_ty: &Ty,
     ) -> Result<Value, String> {
-        let cond = self.translate_expr(condition)?;
-        if self.terminated {
-            return Ok(Value::from_u32(0));
+        // Attempt branchless `select` (`cmov`) lowering for pure scalar assignments.
+        if *result_ty == Ty::Unit
+            && self.try_translate_if_as_select(condition, then_branch, else_branch)?
+        {
+            return Ok(self.zero_val(types::I64));
+        }
+
+        // Statement-style `if cond { ... }` with no `else`: branch directly to `merge_block`
+        // without creating an empty `else_block` or block parameter!
+        if *result_ty == Ty::Unit && else_branch.is_none() {
+            let then_block = self.builder.create_block();
+            let merge_block = self.builder.create_block();
+
+            let pre_bounds = self.proven_in_bounds.clone();
+            self.translate_cond(condition, then_block, merge_block)?;
+            self.known_true_flags.clear();
+
+            self.builder.switch_to_block(then_block);
+            self.terminated = false;
+            self.proven_in_bounds = pre_bounds.clone();
+            self.apply_cond_true_bounds(condition);
+            let _ = self.translate_block(then_branch)?;
+            let then_bounds = self.proven_in_bounds.clone();
+            let then_fell_through = !self.terminated;
+            if then_fell_through {
+                self.builder.ins().jump(merge_block, &[]);
+            }
+
+            self.builder.switch_to_block(merge_block);
+            self.terminated = false;
+            self.known_true_flags.clear();
+            // Intersect bounds across the taken and not-taken paths into merge_block!
+            let mut else_bounds = pre_bounds;
+            self.proven_in_bounds = else_bounds.clone();
+            self.apply_cond_false_bounds(condition);
+            else_bounds = self.proven_in_bounds.clone();
+            if then_fell_through {
+                self.proven_in_bounds = then_bounds.intersection(&else_bounds).copied().collect();
+            } else {
+                self.proven_in_bounds = else_bounds;
+            }
+            return Ok(self.zero_val(types::I64));
         }
 
         let merge_ty = clif_val_ty(result_ty);
@@ -4150,14 +5085,17 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
         let merge_block = self.builder.create_block();
         self.builder.append_block_param(merge_block, merge_ty);
 
-        self.builder
-            .ins()
-            .brif(cond, then_block, &[], else_block, &[]);
+        let pre_bounds = self.proven_in_bounds.clone();
+        self.translate_cond(condition, then_block, else_block)?;
+        self.known_true_flags.clear();
 
         // Then branch
         self.builder.switch_to_block(then_block);
         self.terminated = false;
+        self.proven_in_bounds = pre_bounds.clone();
+        self.apply_cond_true_bounds(condition);
         let then_val = self.translate_block(then_branch)?;
+        let then_bounds = self.proven_in_bounds.clone();
         let then_fell_through = !self.terminated;
         if then_fell_through {
             let v = then_val.unwrap_or_else(|| self.zero_val(merge_ty));
@@ -4167,16 +5105,26 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
         // Else branch
         self.builder.switch_to_block(else_block);
         self.terminated = false;
+        self.proven_in_bounds = pre_bounds;
+        self.apply_cond_false_bounds(condition);
         let else_val = match else_branch {
             Some(expr) => Some(self.translate_expr(expr)?),
             None => None,
         };
+        let else_bounds = self.proven_in_bounds.clone();
         let else_fell_through = !self.terminated;
         if else_fell_through {
             let v = else_val.unwrap_or_else(|| self.zero_val(merge_ty));
             self.builder.ins().jump(merge_block, &[v]);
         }
 
+        self.known_true_flags.clear();
+        self.proven_in_bounds = match (then_fell_through, else_fell_through) {
+            (true, true) => then_bounds.intersection(&else_bounds).copied().collect(),
+            (true, false) => then_bounds,
+            (false, true) => else_bounds,
+            (false, false) => HashSet::new(),
+        };
         if then_fell_through || else_fell_through {
             self.builder.switch_to_block(merge_block);
             self.terminated = false;
@@ -4187,6 +5135,105 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
             self.builder.ins().return_(&[zero]);
             self.terminated = true;
             Ok(Value::from_u32(0))
+        }
+    }
+
+    fn update_in_bounds_on_write(&mut self, dst: usize, op: AssignOp, value: &MirExpr) {
+        if op == AssignOp::Assign
+            && let MirExprKind::Local(src) = value.kind
+        {
+            let copied: Vec<(usize, usize)> = self
+                .proven_in_bounds
+                .iter()
+                .filter(|&&(_, iid)| iid == src.0)
+                .map(|&(lid, _)| (lid, dst))
+                .collect();
+            self.proven_in_bounds.retain(|&(_, iid)| iid != dst);
+            self.proven_in_bounds.extend(copied);
+        } else {
+            self.proven_in_bounds.retain(|&(_, iid)| iid != dst);
+        }
+    }
+
+    fn apply_cond_true_bounds(&mut self, cond: &MirExpr) {
+        match &cond.kind {
+            MirExprKind::Binary {
+                op: BinaryOp::And,
+                left,
+                right,
+            } => {
+                self.apply_cond_true_bounds(left);
+                self.apply_cond_true_bounds(right);
+            }
+            MirExprKind::Binary {
+                op: BinaryOp::Lt,
+                left,
+                right,
+            } => {
+                if let (MirExprKind::Local(idx), MirExprKind::Local(bound)) =
+                    (&left.kind, &right.kind)
+                    && self.non_neg_locals.contains(&idx.0)
+                {
+                    let lists: Vec<usize> = self
+                        .list_le_len
+                        .iter()
+                        .filter(|(_, bs)| bs.contains(&bound.0))
+                        .map(|(&lid, _)| lid)
+                        .chain(
+                            self.list_lt_len
+                                .iter()
+                                .filter(|(_, bs)| bs.contains(&bound.0))
+                                .map(|(&lid, _)| lid),
+                        )
+                        .collect();
+                    for lid in lists {
+                        self.proven_in_bounds.insert((lid, idx.0));
+                    }
+                }
+            }
+            MirExprKind::Binary {
+                op: BinaryOp::Le,
+                left,
+                right,
+            } => {
+                if let (MirExprKind::Local(idx), MirExprKind::Local(bound)) =
+                    (&left.kind, &right.kind)
+                    && self.non_neg_locals.contains(&idx.0)
+                {
+                    let lists: Vec<usize> = self
+                        .list_lt_len
+                        .iter()
+                        .filter(|(_, bs)| bs.contains(&bound.0))
+                        .map(|(&lid, _)| lid)
+                        .collect();
+                    for lid in lists {
+                        self.proven_in_bounds.insert((lid, idx.0));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_cond_false_bounds(&mut self, cond: &MirExpr) {
+        // When `if idx > bound` is FALSE, we know `idx <= bound`!
+        if let MirExprKind::Binary {
+            op: BinaryOp::Gt,
+            left,
+            right,
+        } = &cond.kind
+            && let (MirExprKind::Local(idx), MirExprKind::Local(bound)) = (&left.kind, &right.kind)
+            && self.non_neg_locals.contains(&idx.0)
+        {
+            let lists: Vec<usize> = self
+                .list_lt_len
+                .iter()
+                .filter(|(_, bs)| bs.contains(&bound.0))
+                .map(|(&lid, _)| lid)
+                .collect();
+            for lid in lists {
+                self.proven_in_bounds.insert((lid, idx.0));
+            }
         }
     }
 
@@ -4226,6 +5273,22 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 .result_val
                 .ok_or_else(|| "'result' is only valid inside 'ensures' clauses".to_string()),
             HirExprKind::Field { base, field, .. } => {
+                if field == "len" {
+                    if matches!(base.ty, Ty::List(_)) {
+                        if let HirExprKind::Local(id) = base.kind
+                            && let Some((len, _)) = self.cached_list_params.get(&id.0).copied()
+                        {
+                            return Ok(len);
+                        }
+                        let base_val = self.translate_hir_expr(base)?;
+                        return Ok(self.emit_list_len_inline(base_val));
+                    }
+                    if base.ty == Ty::Str {
+                        let base_val = self.translate_hir_expr(base)?;
+                        let c = self.builder.ins().call(self.rt.str_len, &[base_val]);
+                        return Ok(self.builder.inst_results(c)[0]);
+                    }
+                }
                 let base_val = self.translate_hir_expr(base)?;
                 let sname = target_type_name(&base.ty);
                 let (fidx, fty) = self
@@ -4462,5 +5525,1220 @@ fn parse_float_literal(raw: &str) -> Result<f64, String> {
         .map_err(|e| format!("invalid float literal '{raw}': {e}"))
 }
 
+/// Matches integer range checks `x >= lo and x <= hi` (or `x >= lo and x < hi`, in either
+/// operand order) where `x` is the same local variable and `lo <= hi`, returning
+/// `(local_id, lo, hi - lo)` so Cranelift emits a single unsigned `(x - lo) <=u (hi - lo)`.
+fn match_int_range_and(left: &MirExpr, right: &MirExpr) -> Option<(LocalId, i64, u64)> {
+    fn extract_bound(expr: &MirExpr) -> Option<(LocalId, i64, bool)> {
+        // Returns `(local_id, inclusive_bound, is_lower_bound)`
+        let MirExprKind::Binary {
+            op,
+            left: l,
+            right: r,
+        } = &expr.kind
+        else {
+            return None;
+        };
+        if l.ty.is_float() || l.ty == Ty::Str {
+            return None;
+        }
+        match (&l.kind, *op, &r.kind) {
+            (MirExprKind::Local(id), BinaryOp::Ge, MirExprKind::IntLit(s)) => {
+                Some((*id, parse_int_literal(s).ok()?, true))
+            }
+            (MirExprKind::Local(id), BinaryOp::Gt, MirExprKind::IntLit(s)) => {
+                Some((*id, parse_int_literal(s).ok()?.checked_add(1)?, true))
+            }
+            (MirExprKind::Local(id), BinaryOp::Le, MirExprKind::IntLit(s)) => {
+                Some((*id, parse_int_literal(s).ok()?, false))
+            }
+            (MirExprKind::Local(id), BinaryOp::Lt, MirExprKind::IntLit(s)) => {
+                Some((*id, parse_int_literal(s).ok()?.checked_sub(1)?, false))
+            }
+            (MirExprKind::IntLit(s), BinaryOp::Le, MirExprKind::Local(id)) => {
+                Some((*id, parse_int_literal(s).ok()?, true))
+            }
+            (MirExprKind::IntLit(s), BinaryOp::Lt, MirExprKind::Local(id)) => {
+                Some((*id, parse_int_literal(s).ok()?.checked_add(1)?, true))
+            }
+            (MirExprKind::IntLit(s), BinaryOp::Ge, MirExprKind::Local(id)) => {
+                Some((*id, parse_int_literal(s).ok()?, false))
+            }
+            (MirExprKind::IntLit(s), BinaryOp::Gt, MirExprKind::Local(id)) => {
+                Some((*id, parse_int_literal(s).ok()?.checked_sub(1)?, false))
+            }
+            _ => None,
+        }
+    }
+
+    let (id1, b1, is_lo1) = extract_bound(left)?;
+    let (id2, b2, is_lo2) = extract_bound(right)?;
+    if id1 != id2 || is_lo1 == is_lo2 {
+        return None;
+    }
+    let (lo, hi) = if is_lo1 { (b1, b2) } else { (b2, b1) };
+    if lo > hi {
+        return None;
+    }
+    let span = (i128::from(hi) - i128::from(lo)) as u64;
+    if span <= i64::MAX as u64 {
+        Some((id1, lo, span))
+    } else {
+        None
+    }
+}
+
+fn extract_simple_scalar_assign(block: &MirBlock) -> Option<(LocalId, AssignOp, &MirExpr)> {
+    if block.tail_expr.is_some() || block.stmts.len() != 1 {
+        return None;
+    }
+    if let MirStmt::Assign {
+        target, op, value, ..
+    } = &block.stmts[0]
+        && let MirExprKind::Local(id) = target.kind
+        && *op != AssignOp::DivAssign
+    {
+        return Some((id, *op, value));
+    }
+    None
+}
+
+fn is_pure_cheap_scalar_expr(expr: &MirExpr) -> bool {
+    match &expr.kind {
+        MirExprKind::Local(_)
+        | MirExprKind::IntLit(_)
+        | MirExprKind::FloatLit(_)
+        | MirExprKind::BoolLit(_) => true,
+        MirExprKind::Unary { operand, .. } => is_pure_cheap_scalar_expr(operand),
+        MirExprKind::Binary { op, left, right } => {
+            !matches!(
+                op,
+                BinaryOp::Div | BinaryOp::Mod | BinaryOp::And | BinaryOp::Or | BinaryOp::Coalesce
+            ) && left.ty != Ty::Str
+                && is_pure_cheap_scalar_expr(left)
+                && is_pure_cheap_scalar_expr(right)
+        }
+        _ => false,
+    }
+}
+
+/// Detects `while flag` or `while flag and rest` (or `while rest and flag`).
+fn detect_flag_loop_exit(cond: &MirExpr) -> Option<(usize, Option<&MirExpr>)> {
+    match &cond.kind {
+        MirExprKind::Local(id) => Some((id.0, None)),
+        MirExprKind::Binary {
+            op: BinaryOp::And,
+            left,
+            right,
+        } => {
+            if let MirExprKind::Local(id) = left.kind {
+                Some((id.0, Some(right)))
+            } else if let MirExprKind::Local(id) = right.kind {
+                Some((id.0, Some(left)))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn block_has_defer(block: &MirBlock) -> bool {
+    for stmt in &block.stmts {
+        match stmt {
+            MirStmt::Defer { .. } => return true,
+            MirStmt::While { body, .. } | MirStmt::For { body, .. } => {
+                if block_has_defer(body) {
+                    return true;
+                }
+            }
+            MirStmt::Expr(e) => {
+                if expr_has_defer(e) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    block.tail_expr.as_deref().is_some_and(expr_has_defer)
+}
+
+fn expr_has_defer(expr: &MirExpr) -> bool {
+    match &expr.kind {
+        MirExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => block_has_defer(then_branch) || else_branch.as_deref().is_some_and(expr_has_defer),
+        MirExprKind::Block(b) | MirExprKind::AsyncBlock(b) => block_has_defer(b),
+        _ => false,
+    }
+}
+
+/// Verifies that inside `block`, `flag_id` is NEVER read anywhere and every assignment to
+/// `flag_id` is `flag = false` (and there are no statements executing after `flag = false`
+/// inside the same block that could depend on control continuing until the header).
+fn flag_only_assigned_false_in_block(flag_id: usize, block: &MirBlock) -> bool {
+    for (idx, stmt) in block.stmts.iter().enumerate() {
+        match stmt {
+            MirStmt::Assign {
+                target, op, value, ..
+            } => {
+                if let MirExprKind::Local(id) = target.kind
+                    && id.0 == flag_id
+                {
+                    if *op != AssignOp::Assign || !matches!(value.kind, MirExprKind::BoolLit(false))
+                    {
+                        return false;
+                    }
+                    // Safe to immediately `jump exit_block` only if nothing follows in this block.
+                    if idx + 1 != block.stmts.len() || block.tail_expr.is_some() {
+                        return false;
+                    }
+                    continue;
+                }
+                if local_is_read_in_expr(flag_id, target) || local_is_read_in_expr(flag_id, value) {
+                    return false;
+                }
+            }
+            MirStmt::Let { value, .. } => {
+                if local_is_read_in_expr(flag_id, value) {
+                    return false;
+                }
+            }
+            MirStmt::Return { value, .. } => {
+                if value
+                    .as_ref()
+                    .is_some_and(|v| local_is_read_in_expr(flag_id, v))
+                {
+                    return false;
+                }
+            }
+            MirStmt::Assert {
+                condition, message, ..
+            } => {
+                if local_is_read_in_expr(flag_id, condition)
+                    || message
+                        .as_ref()
+                        .is_some_and(|m| local_is_read_in_expr(flag_id, m))
+                {
+                    return false;
+                }
+            }
+            MirStmt::While {
+                condition, body, ..
+            } => {
+                // Only allow nested loops if they don't touch `flag_id` at all.
+                if local_is_read_in_expr(flag_id, condition)
+                    || local_is_mentioned_in_block(flag_id, body)
+                {
+                    return false;
+                }
+            }
+            MirStmt::For { iterable, body, .. } => {
+                if local_is_read_in_expr(flag_id, iterable)
+                    || local_is_mentioned_in_block(flag_id, body)
+                {
+                    return false;
+                }
+            }
+            MirStmt::Expr(e) => {
+                if !flag_only_assigned_false_in_expr(
+                    flag_id,
+                    e,
+                    idx + 1 == block.stmts.len() && block.tail_expr.is_none(),
+                ) {
+                    return false;
+                }
+            }
+            MirStmt::Defer { .. } => return false,
+            MirStmt::Const(_) => {}
+        }
+    }
+    block
+        .tail_expr
+        .as_deref()
+        .is_none_or(|t| flag_only_assigned_false_in_expr(flag_id, t, true))
+}
+
+fn flag_only_assigned_false_in_expr(flag_id: usize, expr: &MirExpr, at_block_end: bool) -> bool {
+    match &expr.kind {
+        MirExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            if local_is_read_in_expr(flag_id, condition) {
+                return false;
+            }
+            if !at_block_end {
+                // If statements follow this `if` in the enclosing block, only allow if neither
+                // branch assigns `flag_id` at all!
+                return !local_is_mentioned_in_block(flag_id, then_branch)
+                    && else_branch
+                        .as_deref()
+                        .is_none_or(|e| !local_is_mentioned_in_expr(flag_id, e));
+            }
+            flag_only_assigned_false_in_block(flag_id, then_branch)
+                && else_branch
+                    .as_deref()
+                    .is_none_or(|e| flag_only_assigned_false_in_expr(flag_id, e, true))
+        }
+        MirExprKind::Block(b) => {
+            if !at_block_end {
+                !local_is_mentioned_in_block(flag_id, b)
+            } else {
+                flag_only_assigned_false_in_block(flag_id, b)
+            }
+        }
+        _ => !local_is_read_in_expr(flag_id, expr),
+    }
+}
+
+fn local_is_mentioned_in_block(local_id: usize, block: &MirBlock) -> bool {
+    local_is_read_in_stmts(local_id, &block.stmts)
+        || block
+            .tail_expr
+            .as_deref()
+            .is_some_and(|e| local_is_mentioned_in_expr(local_id, e))
+}
+
+fn local_is_mentioned_in_expr(local_id: usize, expr: &MirExpr) -> bool {
+    local_is_read_in_expr(local_id, expr)
+}
+
+fn local_is_read_in_stmts(local_id: usize, stmts: &[MirStmt]) -> bool {
+    for stmt in stmts {
+        match stmt {
+            MirStmt::Let { value, .. } => {
+                if local_is_read_in_expr(local_id, value) {
+                    return true;
+                }
+            }
+            MirStmt::Assign { target, value, .. } => {
+                if local_is_read_in_expr(local_id, target) || local_is_read_in_expr(local_id, value)
+                {
+                    return true;
+                }
+            }
+            MirStmt::Return { value: Some(v), .. } | MirStmt::Expr(v) => {
+                if local_is_read_in_expr(local_id, v) {
+                    return true;
+                }
+            }
+            MirStmt::Assert {
+                condition, message, ..
+            } => {
+                if local_is_read_in_expr(local_id, condition)
+                    || message
+                        .as_ref()
+                        .is_some_and(|m| local_is_read_in_expr(local_id, m))
+                {
+                    return true;
+                }
+            }
+            MirStmt::While {
+                condition, body, ..
+            } => {
+                if local_is_read_in_expr(local_id, condition)
+                    || local_is_mentioned_in_block(local_id, body)
+                {
+                    return true;
+                }
+            }
+            MirStmt::For { iterable, body, .. } => {
+                if local_is_read_in_expr(local_id, iterable)
+                    || local_is_mentioned_in_block(local_id, body)
+                {
+                    return true;
+                }
+            }
+            MirStmt::Defer { body, .. } => {
+                if local_is_read_in_expr(local_id, body) {
+                    return true;
+                }
+            }
+            MirStmt::Return { value: None, .. } | MirStmt::Const(_) => {}
+        }
+    }
+    false
+}
+
+fn local_is_read_in_expr(local_id: usize, expr: &MirExpr) -> bool {
+    match &expr.kind {
+        MirExprKind::Local(id) => id.0 == local_id,
+        MirExprKind::Unary { operand, .. } | MirExprKind::Try(operand) => {
+            local_is_read_in_expr(local_id, operand)
+        }
+        MirExprKind::Binary { left, right, .. } => {
+            local_is_read_in_expr(local_id, left) || local_is_read_in_expr(local_id, right)
+        }
+        MirExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            local_is_read_in_expr(local_id, condition)
+                || local_is_mentioned_in_block(local_id, then_branch)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(|e| local_is_read_in_expr(local_id, e))
+        }
+        MirExprKind::Block(b) | MirExprKind::AsyncBlock(b) => {
+            local_is_mentioned_in_block(local_id, b)
+        }
+        MirExprKind::StructLit { fields, .. } => fields
+            .iter()
+            .any(|f| local_is_read_in_expr(local_id, &f.value)),
+        MirExprKind::Field { base, .. } => local_is_read_in_expr(local_id, base),
+        MirExprKind::ListLit(es) | MirExprKind::TupleLit(es) => {
+            es.iter().any(|e| local_is_read_in_expr(local_id, e))
+        }
+        MirExprKind::MapLit(entries) => entries.iter().any(|e| {
+            local_is_read_in_expr(local_id, &e.key) || local_is_read_in_expr(local_id, &e.value)
+        }),
+        MirExprKind::Index { base, index } => {
+            local_is_read_in_expr(local_id, base) || local_is_read_in_expr(local_id, index)
+        }
+        MirExprKind::Match { scrutinee, arms } => {
+            local_is_read_in_expr(local_id, scrutinee)
+                || arms.iter().any(|a| {
+                    a.guard
+                        .as_ref()
+                        .is_some_and(|g| local_is_read_in_expr(local_id, g))
+                        || local_is_read_in_expr(local_id, &a.body)
+                })
+        }
+        MirExprKind::StringInterp(parts) => parts.iter().any(|p| match p {
+            MirStringPart::Expr { expr: e, .. } => local_is_read_in_expr(local_id, e),
+            MirStringPart::Literal(_) => false,
+        }),
+        MirExprKind::Lambda { body, .. } => local_is_read_in_expr(local_id, body),
+        MirExprKind::Call { callee, args } => {
+            let callee_reads = match callee {
+                MirCallee::Method { receiver, .. } => local_is_read_in_expr(local_id, receiver),
+                MirCallee::Dynamic(inner) => local_is_read_in_expr(local_id, inner),
+                _ => false,
+            };
+            callee_reads
+                || args
+                    .iter()
+                    .any(|a| local_is_read_in_expr(local_id, &a.expr))
+        }
+        _ => false,
+    }
+}
+
+/// Extracts verified bounds facts from a function's `requires` contracts and monotone non-negative
+/// local definitions so Cranelift can eliminate redundant bounds checks & merge blocks.
+#[allow(clippy::type_complexity)]
+fn extract_contract_bce_facts(
+    mir_fn: &MirFn,
+    cached_lists: &HashMap<usize, (Value, Value)>,
+) -> (
+    HashSet<usize>,
+    HashMap<usize, HashSet<usize>>,
+    HashMap<usize, HashSet<usize>>,
+    HashSet<(usize, usize)>,
+) {
+    let mut non_neg: HashSet<usize> = HashSet::new();
+    let mut list_le_len: HashMap<usize, HashSet<usize>> = HashMap::new();
+    let mut list_lt_len: HashMap<usize, HashSet<usize>> = HashMap::new();
+    let mut entry_in_bounds: HashSet<(usize, usize)> = HashSet::new();
+
+    if cached_lists.is_empty() {
+        return (non_neg, list_le_len, list_lt_len, entry_in_bounds);
+    }
+
+    let mutated = collect_assigned_locals_in_block(&mir_fn.body);
+
+    // 1. Harvest facts from runtime-checked `requires` preconditions.
+    let mut param_le_pairs: Vec<(usize, usize)> = Vec::new();
+    for clause in &mir_fn.contracts {
+        if clause.kind != ContractKind::Requires {
+            continue;
+        }
+        if let HirExprKind::Binary { op, left, right } = &clause.condition.kind {
+            match (&left.kind, *op, &right.kind) {
+                (HirExprKind::Local(id), BinaryOp::Ge | BinaryOp::Gt, HirExprKind::IntLit(s))
+                    if parse_int_literal(s).is_ok_and(|v| v >= 0) =>
+                {
+                    if !mutated.contains(&id.0) {
+                        non_neg.insert(id.0);
+                    }
+                }
+                (
+                    HirExprKind::Local(bound_id),
+                    BinaryOp::Le | BinaryOp::Eq,
+                    HirExprKind::Field { base, field, .. },
+                ) if field == "len" => {
+                    if let HirExprKind::Local(list_id) = base.kind
+                        && cached_lists.contains_key(&list_id.0)
+                        && !mutated.contains(&bound_id.0)
+                    {
+                        list_le_len.entry(list_id.0).or_default().insert(bound_id.0);
+                    }
+                }
+                (
+                    HirExprKind::Local(bound_id),
+                    BinaryOp::Lt,
+                    HirExprKind::Field { base, field, .. },
+                ) if field == "len" => {
+                    if let HirExprKind::Local(list_id) = base.kind
+                        && cached_lists.contains_key(&list_id.0)
+                        && !mutated.contains(&bound_id.0)
+                    {
+                        list_lt_len.entry(list_id.0).or_default().insert(bound_id.0);
+                        list_le_len.entry(list_id.0).or_default().insert(bound_id.0);
+                    }
+                }
+                (HirExprKind::Local(a), BinaryOp::Le, HirExprKind::Local(b)) => {
+                    param_le_pairs.push((a.0, b.0));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Propagate `non_neg` across `requires a <= b` when `a >= 0` and `b` is immutable.
+    for &(a, b) in &param_le_pairs {
+        if non_neg.contains(&a) && !mutated.contains(&b) {
+            non_neg.insert(b);
+        }
+    }
+
+    // 2. Greatest-fixpoint `non_neg` inference over non-parameter integer locals.
+    //    Handles mutually-dependent cycles like `root = start | swap_idx`,
+    //    `left = root * 2 + 1`, `right = left + 1`, `swap_idx = root | left | right`!
+    let mut writes: HashMap<usize, Vec<(AssignOp, &MirExpr)>> = HashMap::new();
+    collect_local_writes_in_block(&mir_fn.body, &mut writes);
+    let param_count = mir_fn.sig.params.len();
+    let mut candidate_non_neg: Vec<usize> = Vec::new();
+    for (idx, info) in mir_fn.locals.iter().enumerate() {
+        if idx >= param_count
+            && matches!(
+                info.ty,
+                Ty::I64 | Ty::I32 | Ty::I16 | Ty::I8 | Ty::U64 | Ty::U32 | Ty::U16 | Ty::U8
+            )
+            && writes.get(&idx).is_some_and(|w| !w.is_empty())
+        {
+            non_neg.insert(idx);
+            candidate_non_neg.push(idx);
+        }
+    }
+    loop {
+        let mut removed = false;
+        for &lid in &candidate_non_neg {
+            if !non_neg.contains(&lid) {
+                continue;
+            }
+            let wlist = &writes[&lid];
+            let all_non_neg = wlist.iter().all(|(op, expr)| match op {
+                AssignOp::Assign | AssignOp::AddAssign => expr_is_non_neg(expr, &non_neg, lid),
+                _ => false,
+            });
+            if !all_non_neg {
+                non_neg.remove(&lid);
+                removed = true;
+            }
+        }
+        if !removed {
+            break;
+        }
+    }
+
+    // 3. Seed `entry_in_bounds` from `requires start >= 0`, `requires start <= end`, `requires end < xs.len`.
+    for (&list_id, lt_vars) in &list_lt_len {
+        for &v in lt_vars {
+            if non_neg.contains(&v) {
+                entry_in_bounds.insert((list_id, v));
+            }
+        }
+        for &(a, b) in &param_le_pairs {
+            if non_neg.contains(&a) && lt_vars.contains(&b) {
+                entry_in_bounds.insert((list_id, a));
+            }
+        }
+    }
+
+    (non_neg, list_le_len, list_lt_len, entry_in_bounds)
+}
+
+fn expr_is_non_neg(expr: &MirExpr, non_neg: &HashSet<usize>, self_id: usize) -> bool {
+    match &expr.kind {
+        MirExprKind::IntLit(s) => parse_int_literal(s).is_ok_and(|v| v >= 0),
+        MirExprKind::Local(id) => id.0 == self_id || non_neg.contains(&id.0),
+        MirExprKind::Binary {
+            op: BinaryOp::Add | BinaryOp::Mul,
+            left,
+            right,
+        } => expr_is_non_neg(left, non_neg, self_id) && expr_is_non_neg(right, non_neg, self_id),
+        _ => false,
+    }
+}
+
+fn collect_assigned_locals_in_block(block: &MirBlock) -> HashSet<usize> {
+    let mut out = HashSet::new();
+    fn visit_block(block: &MirBlock, out: &mut HashSet<usize>) {
+        for stmt in &block.stmts {
+            match stmt {
+                MirStmt::Assign { target, value, .. } => {
+                    if let MirExprKind::Local(id) = target.kind {
+                        out.insert(id.0);
+                    }
+                    visit_expr(value, out);
+                }
+                MirStmt::Let { value, .. } => visit_expr(value, out),
+                MirStmt::While { body, .. } | MirStmt::For { body, .. } => visit_block(body, out),
+                MirStmt::Expr(e) => visit_expr(e, out),
+                _ => {}
+            }
+        }
+        if let Some(t) = &block.tail_expr {
+            visit_expr(t, out);
+        }
+    }
+    fn visit_expr(expr: &MirExpr, out: &mut HashSet<usize>) {
+        match &expr.kind {
+            MirExprKind::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                visit_block(then_branch, out);
+                if let Some(e) = else_branch {
+                    visit_expr(e, out);
+                }
+            }
+            MirExprKind::Block(b) => visit_block(b, out),
+            _ => {}
+        }
+    }
+    visit_block(block, &mut out);
+    out
+}
+
+fn collect_local_writes_in_block<'a>(
+    block: &'a MirBlock,
+    out: &mut HashMap<usize, Vec<(AssignOp, &'a MirExpr)>>,
+) {
+    for stmt in &block.stmts {
+        match stmt {
+            MirStmt::Let {
+                local_id, value, ..
+            } => {
+                out.entry(local_id.0)
+                    .or_default()
+                    .push((AssignOp::Assign, value));
+                collect_local_writes_in_expr(value, out);
+            }
+            MirStmt::Assign {
+                target, op, value, ..
+            } => {
+                if let MirExprKind::Local(id) = target.kind {
+                    out.entry(id.0).or_default().push((*op, value));
+                }
+                collect_local_writes_in_expr(value, out);
+            }
+            MirStmt::While { body, .. } | MirStmt::For { body, .. } => {
+                collect_local_writes_in_block(body, out);
+            }
+            MirStmt::Expr(e) => collect_local_writes_in_expr(e, out),
+            _ => {}
+        }
+    }
+    if let Some(t) = &block.tail_expr {
+        collect_local_writes_in_expr(t, out);
+    }
+}
+
+fn collect_local_writes_in_expr<'a>(
+    expr: &'a MirExpr,
+    out: &mut HashMap<usize, Vec<(AssignOp, &'a MirExpr)>>,
+) {
+    match &expr.kind {
+        MirExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_local_writes_in_block(then_branch, out);
+            if let Some(e) = else_branch {
+                collect_local_writes_in_expr(e, out);
+            }
+        }
+        MirExprKind::Block(b) => collect_local_writes_in_block(b, out),
+        _ => {}
+    }
+}
+
+/// Verifies whether every reassignment to `var_id` inside `body` assigns a local that is
+/// itself proven `0 <= x <= end < list.len` (e.g. `root = swap_idx` in Heapsort `sift_down`!).
+fn loop_writes_stay_in_bounds(
+    list_id: usize,
+    var_id: usize,
+    body: &MirBlock,
+    non_neg: &HashSet<usize>,
+    list_lt_len: &HashMap<usize, HashSet<usize>>,
+) -> bool {
+    let Some(lt_vars) = list_lt_len.get(&list_id) else {
+        return false;
+    };
+    let mut writes: HashMap<usize, Vec<(AssignOp, &MirExpr)>> = HashMap::new();
+    collect_local_writes_in_block(body, &mut writes);
+    let Some(var_writes) = writes.get(&var_id) else {
+        return true;
+    };
+    // Check if every write to `var_id` is `var = src` where every write to `src` inside `body`
+    // is either `var_id` itself OR guarded by `src <= end` (i.e. inside an `if src <= end` or
+    // `else` of `if src > end`).
+    var_writes.iter().all(|(op, expr)| {
+        if *op != AssignOp::Assign {
+            return false;
+        }
+        let MirExprKind::Local(src_id) = expr.kind else {
+            return false;
+        };
+        let mut bounded_here = HashSet::new();
+        bounded_here.insert(var_id);
+        verify_local_writes_bounded_in_block(src_id.0, body, &bounded_here, non_neg, lt_vars)
+    })
+}
+
+fn verify_local_writes_bounded_in_block(
+    target_id: usize,
+    block: &MirBlock,
+    bounded: &HashSet<usize>,
+    non_neg: &HashSet<usize>,
+    lt_vars: &HashSet<usize>,
+) -> bool {
+    let mut cur = bounded.clone();
+    for stmt in &block.stmts {
+        match stmt {
+            MirStmt::Let {
+                local_id, value, ..
+            } => {
+                let ok_src = matches!(value.kind, MirExprKind::Local(s) if cur.contains(&s.0));
+                if local_id.0 == target_id && !ok_src {
+                    return false;
+                }
+                if ok_src {
+                    cur.insert(local_id.0);
+                } else {
+                    cur.remove(&local_id.0);
+                }
+            }
+            MirStmt::Assign {
+                target, op, value, ..
+            } => {
+                if let MirExprKind::Local(id) = target.kind {
+                    let ok_src = *op == AssignOp::Assign
+                        && matches!(value.kind, MirExprKind::Local(s) if cur.contains(&s.0));
+                    if id.0 == target_id && !ok_src {
+                        return false;
+                    }
+                    if ok_src {
+                        cur.insert(id.0);
+                    } else {
+                        cur.remove(&id.0);
+                    }
+                }
+            }
+            MirStmt::Expr(e) => {
+                if !verify_local_writes_bounded_in_expr(target_id, e, &cur, non_neg, lt_vars) {
+                    return false;
+                }
+            }
+            MirStmt::While { body, .. } | MirStmt::For { body, .. } => {
+                if !verify_local_writes_bounded_in_block(target_id, body, &cur, non_neg, lt_vars) {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+fn verify_local_writes_bounded_in_expr(
+    target_id: usize,
+    expr: &MirExpr,
+    bounded: &HashSet<usize>,
+    non_neg: &HashSet<usize>,
+    lt_vars: &HashSet<usize>,
+) -> bool {
+    match &expr.kind {
+        MirExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            let mut then_b = bounded.clone();
+            let mut else_b = bounded.clone();
+            if let MirExprKind::Binary { op, left, right } = &condition.kind
+                && let (MirExprKind::Local(idx), MirExprKind::Local(bound)) =
+                    (&left.kind, &right.kind)
+                && non_neg.contains(&idx.0)
+                && lt_vars.contains(&bound.0)
+            {
+                if matches!(op, BinaryOp::Le | BinaryOp::Lt) {
+                    then_b.insert(idx.0);
+                } else if *op == BinaryOp::Gt {
+                    else_b.insert(idx.0);
+                }
+            }
+            verify_local_writes_bounded_in_block(target_id, then_branch, &then_b, non_neg, lt_vars)
+                && else_branch.as_deref().is_none_or(|e| {
+                    verify_local_writes_bounded_in_expr(target_id, e, &else_b, non_neg, lt_vars)
+                })
+        }
+        MirExprKind::Block(b) => {
+            verify_local_writes_bounded_in_block(target_id, b, bounded, non_neg, lt_vars)
+        }
+        _ => true,
+    }
+}
+
 // Keep unused import check satisfied
 const _: Option<HirContract> = None;
+
+/// Finds non-parameter struct locals in `mir_fn` statically proven to have unique ownership
+/// (`rc == 0`, `ThreadLocal`, unpinned) at every call site `x = fbip_fn(x, ...)`:
+/// - initialized once via `StructLit` (freshly allocated with `rc == 0`)
+/// - never address-taken, never aliased/escaped/copied/returned
+/// - only mutated via `x = fbip_fn(x, ...)` for `fbip_fn in unique_fbip_fns`
+/// - only otherwise read via scalar primitive field projections (e.g. `x.val`)
+fn find_unique_owned_fbip_locals(
+    mir_fn: &MirFn,
+    addr_taken: &HashSet<usize>,
+    unique_fbip_fns: &HashMap<usize, FuncId>,
+) -> HashSet<usize> {
+    let param_count = mir_fn.sig.params.len();
+    let mut candidates: HashSet<usize> = HashSet::new();
+    let mut disqualified: HashSet<usize> = HashSet::new();
+    for (idx, info) in mir_fn.locals.iter().enumerate() {
+        if idx >= param_count && !addr_taken.contains(&idx) && matches!(info.ty, Ty::Named { .. }) {
+            candidates.insert(idx);
+        }
+    }
+    if candidates.is_empty() {
+        return HashSet::new();
+    }
+
+    let mut initialized_fresh: HashSet<usize> = HashSet::new();
+
+    fn is_scalar_ty(ty: &Ty) -> bool {
+        matches!(
+            ty,
+            Ty::I8
+                | Ty::I16
+                | Ty::I32
+                | Ty::I64
+                | Ty::U8
+                | Ty::U16
+                | Ty::U32
+                | Ty::U64
+                | Ty::F32
+                | Ty::F64
+                | Ty::Bool
+                | Ty::Unit
+        )
+    }
+
+    fn visit_block(
+        block: &MirBlock,
+        candidates: &HashSet<usize>,
+        unique_fbip_fns: &HashMap<usize, FuncId>,
+        initialized_fresh: &mut HashSet<usize>,
+        disqualified: &mut HashSet<usize>,
+    ) {
+        for stmt in &block.stmts {
+            match stmt {
+                MirStmt::Let {
+                    local_id, value, ..
+                } => {
+                    if candidates.contains(&local_id.0) {
+                        if matches!(value.kind, MirExprKind::StructLit { .. }) {
+                            initialized_fresh.insert(local_id.0);
+                        } else {
+                            disqualified.insert(local_id.0);
+                        }
+                    }
+                    visit_expr(
+                        value,
+                        candidates,
+                        unique_fbip_fns,
+                        initialized_fresh,
+                        disqualified,
+                    );
+                }
+                MirStmt::Assign {
+                    target, op, value, ..
+                } => {
+                    if *op == AssignOp::Assign
+                        && let MirExprKind::Local(dst) = target.kind
+                        && candidates.contains(&dst.0)
+                        && let MirExprKind::Call {
+                            callee: MirCallee::Function(FnId(fid)),
+                            args,
+                        } = &value.kind
+                        && unique_fbip_fns.contains_key(fid)
+                        && let Some(first_arg) = args.first()
+                        && !first_arg.pass_by_mut
+                        && matches!(first_arg.expr.kind, MirExprKind::Local(a0) if a0 == dst)
+                    {
+                        for extra in &args[1..] {
+                            visit_expr(
+                                &extra.expr,
+                                candidates,
+                                unique_fbip_fns,
+                                initialized_fresh,
+                                disqualified,
+                            );
+                        }
+                        continue;
+                    }
+                    visit_expr(
+                        target,
+                        candidates,
+                        unique_fbip_fns,
+                        initialized_fresh,
+                        disqualified,
+                    );
+                    visit_expr(
+                        value,
+                        candidates,
+                        unique_fbip_fns,
+                        initialized_fresh,
+                        disqualified,
+                    );
+                }
+                MirStmt::While {
+                    condition, body, ..
+                } => {
+                    visit_expr(
+                        condition,
+                        candidates,
+                        unique_fbip_fns,
+                        initialized_fresh,
+                        disqualified,
+                    );
+                    visit_block(
+                        body,
+                        candidates,
+                        unique_fbip_fns,
+                        initialized_fresh,
+                        disqualified,
+                    );
+                }
+                MirStmt::For { iterable, body, .. } => {
+                    visit_expr(
+                        iterable,
+                        candidates,
+                        unique_fbip_fns,
+                        initialized_fresh,
+                        disqualified,
+                    );
+                    visit_block(
+                        body,
+                        candidates,
+                        unique_fbip_fns,
+                        initialized_fresh,
+                        disqualified,
+                    );
+                }
+                MirStmt::Return { value: Some(v), .. } | MirStmt::Expr(v) => {
+                    visit_expr(
+                        v,
+                        candidates,
+                        unique_fbip_fns,
+                        initialized_fresh,
+                        disqualified,
+                    );
+                }
+                MirStmt::Assert {
+                    condition, message, ..
+                } => {
+                    visit_expr(
+                        condition,
+                        candidates,
+                        unique_fbip_fns,
+                        initialized_fresh,
+                        disqualified,
+                    );
+                    if let Some(m) = message {
+                        visit_expr(
+                            m,
+                            candidates,
+                            unique_fbip_fns,
+                            initialized_fresh,
+                            disqualified,
+                        );
+                    }
+                }
+                MirStmt::Defer { body, .. } => {
+                    visit_expr(
+                        body,
+                        candidates,
+                        unique_fbip_fns,
+                        initialized_fresh,
+                        disqualified,
+                    );
+                }
+                MirStmt::Return { value: None, .. } | MirStmt::Const(_) => {}
+            }
+        }
+        if let Some(tail) = &block.tail_expr {
+            visit_expr(
+                tail,
+                candidates,
+                unique_fbip_fns,
+                initialized_fresh,
+                disqualified,
+            );
+        }
+    }
+
+    fn visit_expr(
+        expr: &MirExpr,
+        candidates: &HashSet<usize>,
+        unique_fbip_fns: &HashMap<usize, FuncId>,
+        initialized_fresh: &mut HashSet<usize>,
+        disqualified: &mut HashSet<usize>,
+    ) {
+        match &expr.kind {
+            MirExprKind::Local(id) => {
+                if candidates.contains(&id.0) {
+                    disqualified.insert(id.0);
+                }
+            }
+            MirExprKind::Field { base, .. } => {
+                if matches!(base.kind, MirExprKind::Local(id) if candidates.contains(&id.0))
+                    && is_scalar_ty(&expr.ty)
+                {
+                    return;
+                }
+                visit_expr(
+                    base,
+                    candidates,
+                    unique_fbip_fns,
+                    initialized_fresh,
+                    disqualified,
+                );
+            }
+            MirExprKind::Unary { operand, .. } | MirExprKind::Try(operand) => {
+                visit_expr(
+                    operand,
+                    candidates,
+                    unique_fbip_fns,
+                    initialized_fresh,
+                    disqualified,
+                );
+            }
+            MirExprKind::Binary { left, right, .. } => {
+                visit_expr(
+                    left,
+                    candidates,
+                    unique_fbip_fns,
+                    initialized_fresh,
+                    disqualified,
+                );
+                visit_expr(
+                    right,
+                    candidates,
+                    unique_fbip_fns,
+                    initialized_fresh,
+                    disqualified,
+                );
+            }
+            MirExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                visit_expr(
+                    condition,
+                    candidates,
+                    unique_fbip_fns,
+                    initialized_fresh,
+                    disqualified,
+                );
+                visit_block(
+                    then_branch,
+                    candidates,
+                    unique_fbip_fns,
+                    initialized_fresh,
+                    disqualified,
+                );
+                if let Some(eb) = else_branch {
+                    visit_expr(
+                        eb,
+                        candidates,
+                        unique_fbip_fns,
+                        initialized_fresh,
+                        disqualified,
+                    );
+                }
+            }
+            MirExprKind::Block(b) | MirExprKind::AsyncBlock(b) => {
+                visit_block(
+                    b,
+                    candidates,
+                    unique_fbip_fns,
+                    initialized_fresh,
+                    disqualified,
+                );
+            }
+            MirExprKind::StructLit { fields, .. } => {
+                for f in fields {
+                    visit_expr(
+                        &f.value,
+                        candidates,
+                        unique_fbip_fns,
+                        initialized_fresh,
+                        disqualified,
+                    );
+                }
+            }
+            MirExprKind::ListLit(es) | MirExprKind::TupleLit(es) => {
+                for e in es {
+                    visit_expr(
+                        e,
+                        candidates,
+                        unique_fbip_fns,
+                        initialized_fresh,
+                        disqualified,
+                    );
+                }
+            }
+            MirExprKind::MapLit(entries) => {
+                for e in entries {
+                    visit_expr(
+                        &e.key,
+                        candidates,
+                        unique_fbip_fns,
+                        initialized_fresh,
+                        disqualified,
+                    );
+                    visit_expr(
+                        &e.value,
+                        candidates,
+                        unique_fbip_fns,
+                        initialized_fresh,
+                        disqualified,
+                    );
+                }
+            }
+            MirExprKind::Index { base, index } => {
+                visit_expr(
+                    base,
+                    candidates,
+                    unique_fbip_fns,
+                    initialized_fresh,
+                    disqualified,
+                );
+                visit_expr(
+                    index,
+                    candidates,
+                    unique_fbip_fns,
+                    initialized_fresh,
+                    disqualified,
+                );
+            }
+            MirExprKind::Match { scrutinee, arms } => {
+                visit_expr(
+                    scrutinee,
+                    candidates,
+                    unique_fbip_fns,
+                    initialized_fresh,
+                    disqualified,
+                );
+                for arm in arms {
+                    if let Some(g) = &arm.guard {
+                        visit_expr(
+                            g,
+                            candidates,
+                            unique_fbip_fns,
+                            initialized_fresh,
+                            disqualified,
+                        );
+                    }
+                    visit_expr(
+                        &arm.body,
+                        candidates,
+                        unique_fbip_fns,
+                        initialized_fresh,
+                        disqualified,
+                    );
+                }
+            }
+            MirExprKind::StringInterp(parts) => {
+                for p in parts {
+                    if let MirStringPart::Expr { expr: e, .. } = p {
+                        visit_expr(
+                            e,
+                            candidates,
+                            unique_fbip_fns,
+                            initialized_fresh,
+                            disqualified,
+                        );
+                    }
+                }
+            }
+            MirExprKind::Lambda { body, .. } => {
+                visit_expr(
+                    body,
+                    candidates,
+                    unique_fbip_fns,
+                    initialized_fresh,
+                    disqualified,
+                );
+            }
+            MirExprKind::Call { callee, args } => {
+                match callee {
+                    MirCallee::Method { receiver, .. } => {
+                        visit_expr(
+                            receiver,
+                            candidates,
+                            unique_fbip_fns,
+                            initialized_fresh,
+                            disqualified,
+                        );
+                    }
+                    MirCallee::Dynamic(inner) => {
+                        visit_expr(
+                            inner,
+                            candidates,
+                            unique_fbip_fns,
+                            initialized_fresh,
+                            disqualified,
+                        );
+                    }
+                    _ => {}
+                }
+                for a in args {
+                    visit_expr(
+                        &a.expr,
+                        candidates,
+                        unique_fbip_fns,
+                        initialized_fresh,
+                        disqualified,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    visit_block(
+        &mir_fn.body,
+        &candidates,
+        unique_fbip_fns,
+        &mut initialized_fresh,
+        &mut disqualified,
+    );
+    initialized_fresh
+        .difference(&disqualified)
+        .copied()
+        .collect()
+}

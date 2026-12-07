@@ -5,7 +5,10 @@ pub fn is_digit(ch: i64) -> bool {
     return ch >= 48 and ch <= 57
 }
 
-pub fn parse_stream(buf: [i64], n: i64) -> i64 {
+pub fn parse_stream(buf: [i64], n: i64) -> i64
+    requires n >= 0
+    requires n <= buf.len
+{
     let mut pos = 0
     let mut total = 0
     while pos < n {

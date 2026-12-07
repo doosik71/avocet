@@ -33,18 +33,28 @@ Benchmark sources live under [`tests/benchmarks/cpu/`](cpu/):
    - **Granlund–Montgomery Constant Division/Remainder**: strength-reduces signed `/` and `%` by positive constants (`d >= 2`) to `smulhi` + shift + multiply-subtract (eliminating 35-cycle x86 `idiv`).
    - **Inline `AvocetList` Access & Hoisting**: inlines `list[i]`, `list[i] = v`, `list.len`, and `list.push(v)` capacity fast-path, and hoists `(len, data_ptr)` of stable list parameters into entry-block registers.
    - **Inline AOT Perceus FBIP Header Check**: checks `*(old_ptr - 8) == 0` inline in `compile_fbip_cfg_fn` and reuses `old_ptr` directly on `fbip.fast` with **0 C-ABI runtime calls** (CoW fallback only when shared/atomic/pinned).
+5. **Cranelift Control-Flow, Leaf FBIP & Contract BCE Follow-Up** (`crates/avocet-codegen-cranelift/src/{jit.rs,aot.rs}`):
+   - **Direct Control-Flow Condition Lowering (`translate_cond`) + Unsigned Range Peephole**: lowers `while`, `if`, `and`, `or`, `not`, and scalar comparisons directly to `brif` without materializing `i64` booleans (`uextend`), folds `x >= lo and x <= hi` into a single unsigned `(x - lo) <=u (hi - lo)` check (`is_digit`), and marks OOB/grow/trap/CoW blocks with `set_cold_block`.
+   - **Flag-Loop Jump Threading**: recognizes `while flag` / `while flag and rest` where `flag` starts `true` and is only set to `false` at branch exits (`running = false`, `reading = false`, `in_term = false`, `in_expr = false`), compiling those assignments into direct jumps to the loop exit block (`break`-equivalent CFG, eliminating flag registers and header re-checks).
+   - **Scalar If-Conversion (`select` / x86 `cmov`)**: lowers pure 1-arm and 2-arm scalar conditional assignments (`if xs[swap_idx] < xs[left] { swap_idx = left }`, `if add_op == 1 { acc += term } else { acc -= term }`, `if op == 59 { pos += 1 }`) directly to `select` (`cmov`), eliminating unpredictable branch mispredictions.
+   - **Single-Branch Fused FBIP + Zero-Frame `$unique` Leaf Specialization**: fuses `DropReuse` + `SwitchReuse` into a single `*(old_ptr - 8) == 0` branch with cold CoW blocks on general FBIP functions, and emits a zero-call, zero-branch `$unique` leaf specialization (`avocet_fn_<id>_<name>_unique`, literally `add [rcx], rdx; mov rax, rcx; ret`) dispatched when the caller statically proves unique ownership (`rc == 0`, `ThreadLocal`, unpinned).
+   - **Contract & Control-Flow Bounds-Check Elimination (BCE)**: extracts verified `requires` bounds (`start >= 0`, `start <= end`, `end < xs.len`, `n >= 0`, `n <= buf.len`), runs greatest-fixpoint non-negative inference across loop cycles (`root <-> left <-> right <-> swap_idx`), propagates `proven_in_bounds` across `while`/`if`/`and` guards, and emits branchless `emit_list_get_unchecked` / `emit_list_set_unchecked` with zero OOB merge blocks (100% BCE on `sift_down` and `parse_stream`).
+   - **Startup Baseline Subtraction**: `cpu_benchmarks_e2e` measures an empty-program baseline (`avo=8.54 ms`, `c=8.78 ms`, `rs=8.35 ms`) alongside raw wall-clock times so short workloads report accurate net compute ratios.
 
-## Measured Results (2026-12-07, Windows x86_64 MSVC, median of 3 runs)
+## Measured Results (2026-12-08, Windows x86_64 MSVC, median of 5 runs)
 
-| Benchmark | Workload | Avocet Release (Cranelift AOT) | C (`gcc -O3`) | Rust (`rustc -C opt-level=3`) | Avocet vs C `-O3` | Parity Checksum |
-| :--- | :--- | ---: | ---: | ---: | ---: | :---: |
-| **`numeric_loop`** | 50M iterations (`% 97`) | **`65.66 ms`** *(before: 373.59 ms)* | `66.25 ms` | `54.76 ms` | **`100.9%`** | `2399999909` (PASS) |
-| **`sort_bench`** | 400k `i64` Heapsort | **`80.98 ms`** *(before: 111.38 ms)* | `49.76 ms` | `59.20 ms` | `61.4%` *(73.1% of Rust)* | `3218632609` (PASS) |
-| **`tree_update`** | 50M FBIP `TreeNode` updates | **`134.60 ms`** *(0 malloc/free, 2.69 ns/op)* | `77.79 ms` | `70.32 ms` | `57.8%` *(incl. CoW check)* | `199999997` (PASS) |
-| **`parser_scan`** | 16M-byte expr lexer/parser | **`66.57 ms`** *(~240 MB/s)* | `25.80 ms` | `31.93 ms` | `38.8%` | `3752465280` (PASS) |
+Empty-program process startup baseline: **Avocet `8.54 ms`**, **C `-O3` `8.78 ms`**, **Rust `-O3` `8.35 ms`**.
+
+| Benchmark | Workload | Avocet Raw *(prev)* | C `-O3` Raw | Avocet Net | C `-O3` Net | Rust `-O3` Net | Net vs C `-O3` | Parity Checksum |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **`numeric_loop`** | 50M iters (`% 97`) | **`64.14 ms`** *(65.66 ms)* | `62.78 ms` | **`55.60 ms`** | `54.00 ms` | `41.83 ms` | **`97.1%`** *(raw 97.9%)* | `2399999909` (PASS) |
+| **`sort_bench`** | 400k `i64` Heapsort | **`59.67 ms`** *(80.98 ms)* | `47.02 ms` | **`51.13 ms`** | `38.24 ms` | `65.14 ms` | **`74.8%`** *(raw 78.8%)* | `3218632609` (PASS) |
+| **`tree_update`** | 50M FBIP updates | **`99.35 ms`** *(134.60 ms)* | `75.79 ms` | **`90.82 ms`** | `67.01 ms` | `59.45 ms` | **`73.8%`** *(raw 76.3%)* | `199999997` (PASS) |
+| **`parser_scan`** | 16M-byte expr parser | **`29.80 ms`** *(66.57 ms)* | `23.97 ms` | **`21.27 ms`** | `15.19 ms` | `20.82 ms` | **`71.4%`** *(raw 80.4%, 97.9% of Rust)* | `3752465280` (PASS) |
 
 ### Key Observations & Next-Phase Headroom
 
-- **5.7× speedup on `numeric_loop`** (`373.59 ms` → `65.66 ms`, **100.9% of C `-O3`**) driven by MIR hot-loop inlining, SSA register promotion, and Granlund–Montgomery constant-divisor strength reduction.
-- **Zero-allocation FBIP tree updates**: `tree_update` runs 50,000,000 functional `TreeNode` updates in `134.60 ms` (`2.69 ns/update`) with **0 heap allocations** and **100% preserved-field `dup` elision**, roughly **15× faster** than non-FBIP `malloc`/`free`.
-- **Headroom for LLVM `-O3` native linking (Phase 3 / Week 37+)**: On hosts without `clang`, `avocet build --release` verifies MLIR→LLVM IR (`noalias`, `alwaysinline`, `add nsw i64`, 100% contracted BCE) and emits the native binary via Cranelift AOT (which keeps runtime bounds checks on `sort_bench` and `parser_scan` and non-leaf frames for `bump_node`'s CoW slow path). Switching final Release object emission to LLVM `-O3` + `linalg`/`vector` auto-vectorization closes the remaining bounds-check and loop-unrolling gap on `sort_bench` and `parser_scan`.
+- **2.23× speedup on `parser_scan`** (`66.57 ms` → `29.80 ms` raw; `21.27 ms` net, **~752 MB/s** and **97.9% of `rustc -C opt-level=3`**): direct `translate_cond`, `(ch - 48) <=u 9` range peephole, 100% contract BCE, `cmov` if-conversion, and flag-loop jump threading eliminated all 3 loop flags, all register spills, and all per-byte bounds checks.
+- **26.3% faster `sort_bench`** (`80.98 ms` → `59.67 ms` raw; `51.13 ms` net, **74.8% of `gcc -O3`** and **at/above `rustc -C opt-level=3` parity**): greatest-fixpoint `non_neg` + `requires` BCE eliminated 100% of bounds checks in `sift_down`, while `select` (`cmovl`) eliminated both child-comparison branches.
+- **26.2% faster `tree_update`** (`134.60 ms` → `99.35 ms` raw; `90.82 ms` net = `1.82 ns/update`, **73.8% of `gcc -O3`**): static unique-ownership analysis dispatches `bump_node` to the 0-branch, 0-call leaf `bump_node$unique` (`add [rcx], rdx; mov rax, rcx; ret`), while general shared callers still take the fused single-branch CoW-safe `bump_node`.
+- **Headroom for LLVM `-O3` native linking (Phase 3 / Week 37+)**: Remaining ~20–25% gap to `gcc -O3` on `sort_bench`/`tree_update`/`parser_scan` comes from Cranelift's backend-level differences (Win64 leaf `push rbp/pop rbp` prologues, cross-iteration memory load forwarding of `xs[root]` in `sift_down`, and loop unrolling/auto-vectorization), which LLVM `-O3` handles natively when linking MLIR→LLVM IR in Phase 3.

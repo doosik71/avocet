@@ -244,12 +244,71 @@ fn cpu_benchmarks_parity_and_timing_against_c_o3_and_rust_o3() {
         ("parser_scan", "938116320"),
     ];
 
-    println!("\n=== Phase 2 CPU Benchmark Results (median of 3 runs) ===");
+    // Measure empty-program process startup baseline for each toolchain so short-benchmark
+    // ratios are not skewed by Windows/CRT process launch overhead.
+    let noop_avo_src = std::env::temp_dir().join(format!("avocet_noop_{}.avo", std::process::id()));
+    let noop_avo_bin = temp_bin("noop_avo");
+    fs::write(&noop_avo_src, "pub fn main() { }\n").unwrap();
+    let nb = Command::new(avocet_bin())
+        .args(["build", "--release"])
+        .arg(&noop_avo_src)
+        .arg("-o")
+        .arg(&noop_avo_bin)
+        .output()
+        .expect("build noop avo");
+    assert!(nb.status.success());
+    let (_, avo_startup_ms) = measure_median_ms(&noop_avo_bin, 5);
+    let _ = fs::remove_file(&noop_avo_src);
+    let _ = fs::remove_file(&noop_avo_bin);
+
+    let c_startup_ms = c_compiler.map(|cc| {
+        let p = std::env::temp_dir().join(format!("avocet_noop_{}.c", std::process::id()));
+        let b = temp_bin("noop_c");
+        fs::write(&p, "int main(void) { return 0; }\n").unwrap();
+        let out = Command::new(cc)
+            .args(["-O3"])
+            .arg(&p)
+            .arg("-o")
+            .arg(&b)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let (_, ms) = measure_median_ms(&b, 5);
+        let _ = fs::remove_file(&p);
+        let _ = fs::remove_file(&b);
+        ms
+    });
+
+    let rs_startup_ms = if has_rustc {
+        let p = std::env::temp_dir().join(format!("avocet_noop_{}.rs", std::process::id()));
+        let b = temp_bin("noop_rs");
+        fs::write(&p, "fn main() {}\n").unwrap();
+        let out = Command::new("rustc")
+            .args(["-C", "opt-level=3", "--edition", "2024"])
+            .arg(&p)
+            .arg("-o")
+            .arg(&b)
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let (_, ms) = measure_median_ms(&b, 5);
+        let _ = fs::remove_file(&p);
+        let _ = fs::remove_file(&b);
+        Some(ms)
+    } else {
+        None
+    };
+
     println!(
-        "{:<16} | {:>11} | {:>11} | {:>11} | {:>10}",
-        "Benchmark", "Avocet(ms)", "C -O3(ms)", "Rust -O3", "vs C -O3"
+        "\n=== Phase 2 CPU Benchmark Results (median of 5 runs; startup: avo={avo_startup_ms:.2}ms, c={}, rs={}) ===",
+        c_startup_ms.map_or_else(|| "n/a".into(), |v| format!("{v:.2}ms")),
+        rs_startup_ms.map_or_else(|| "n/a".into(), |v| format!("{v:.2}ms")),
     );
-    println!("{}", "-".repeat(72));
+    println!(
+        "{:<14} | {:>10} | {:>10} | {:>10} | {:>10} | {:>10}",
+        "Benchmark", "Avo raw", "C -O3 raw", "Avo net", "C net", "Net vs C"
+    );
+    println!("{}", "-".repeat(82));
 
     for (name, expected_hint) in benches {
         let avo_src = cpu_dir.join(format!("{name}.avo"));
@@ -270,7 +329,7 @@ fn cpu_benchmarks_parity_and_timing_against_c_o3_and_rust_o3() {
             String::from_utf8_lossy(&build.stderr)
         );
 
-        let (avo_out, avo_ms) = measure_median_ms(&avo_bin, 3);
+        let (avo_out, avo_ms) = measure_median_ms(&avo_bin, 5);
         let _ = fs::remove_file(&avo_bin);
 
         // 2. Compile & run C `-O3` reference if clang/gcc is installed.
@@ -289,7 +348,7 @@ fn cpu_benchmarks_parity_and_timing_against_c_o3_and_rust_o3() {
                 "{cc} -O3 failed for {name}:\n{}",
                 String::from_utf8_lossy(&c_build.stderr)
             );
-            let res = measure_median_ms(&c_bin, 3);
+            let res = measure_median_ms(&c_bin, 5);
             let _ = fs::remove_file(&c_bin);
             assert_eq!(
                 avo_out, res.0,
@@ -316,7 +375,7 @@ fn cpu_benchmarks_parity_and_timing_against_c_o3_and_rust_o3() {
                 "rustc -C opt-level=3 failed for {name}:\n{}",
                 String::from_utf8_lossy(&rs_build.stderr)
             );
-            let res = measure_median_ms(&rs_bin, 3);
+            let res = measure_median_ms(&rs_bin, 5);
             let _ = fs::remove_file(&rs_bin);
             assert_eq!(
                 avo_out, res.0,
@@ -327,16 +386,19 @@ fn cpu_benchmarks_parity_and_timing_against_c_o3_and_rust_o3() {
             None
         };
 
-        // Keep expected_hint logged (exact parity is enforced against C & Rust above).
         let _ = expected_hint;
+        let avo_net = (avo_ms - avo_startup_ms).max(0.1);
+        let c_net = c_res.zip(c_startup_ms).map(|(v, st)| (v - st).max(0.1));
+        let rs_net = rs_res.zip(rs_startup_ms).map(|(v, st)| (v - st).max(0.1));
         let c_str = c_res.map_or_else(|| "n/a".to_string(), |v| format!("{v:.2}"));
-        let rs_str = rs_res.map_or_else(|| "n/a".to_string(), |v| format!("{v:.2}"));
-        let ratio_str = c_res.map_or_else(
+        let c_net_str = c_net.map_or_else(|| "n/a".to_string(), |v| format!("{v:.2}"));
+        let rs_net_str = rs_net.map_or_else(|| "n/a".to_string(), |v| format!("{v:.2}"));
+        let ratio_str = c_net.map_or_else(
             || "n/a".to_string(),
-            |c_ms| format!("{:.1}%", (c_ms / avo_ms.max(0.01)) * 100.0),
+            |cn| format!("{:.1}%", (cn / avo_net) * 100.0),
         );
         println!(
-            "{name:<16} | {avo_ms:>11.2} | {c_str:>11} | {rs_str:>11} | {ratio_str:>10}  (out={avo_out})"
+            "{name:<14} | {avo_ms:>10.2} | {c_str:>10} | {avo_net:>10.2} | {c_net_str:>10} | {ratio_str:>10}  (rs_net={rs_net_str}, out={avo_out})"
         );
     }
 }

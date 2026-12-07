@@ -19,8 +19,9 @@ use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
 use crate::jit::{
-    ConstVal, ProgramMeta, StringSource, clif_val_ty, compile_fbip_cfg_fn, compile_user_fn,
-    declare_runtime_funcs, eval_consts, target_type_name,
+    ConstVal, ProgramMeta, StringSource, clif_val_ty, compile_fbip_cfg_fn,
+    compile_fbip_unique_leaf_fn, compile_user_fn, declare_runtime_funcs, eval_consts,
+    is_leaf_fbip_candidate, target_type_name,
 };
 use crate::monomorph::monomorphize_program;
 use crate::runtime::TrapTable;
@@ -74,6 +75,9 @@ pub(crate) fn compile_to_object(
     flag_builder
         .set("opt_level", "speed")
         .map_err(|e| format!("cranelift flag error: {e}"))?;
+    flag_builder
+        .set("preserve_frame_pointers", "false")
+        .map_err(|e| format!("cranelift flag error: {e}"))?;
 
     let isa_builder =
         cranelift_native::builder().map_err(|e| format!("host ISA unavailable: {e}"))?;
@@ -107,10 +111,12 @@ pub(crate) fn compile_to_object(
         enum_by_name.insert(e.name.clone(), i);
     }
 
-    // Declare all concrete (non-generic) user functions.
+    // Declare all concrete (non-generic) user functions (plus zero-frame `$unique` leaf
+    // specializations for pure FBIP updaters called with statically proven unique owners).
     let mut fn_ids: Vec<Option<FuncId>> = Vec::with_capacity(mir.functions.len());
+    let mut unique_fbip_fns: HashMap<usize, FuncId> = HashMap::new();
     let mut main_fn_entry: Option<(FuncId, &MirFn)> = None;
-    for f in &mir.functions {
+    for (f_idx, f) in mir.functions.iter().enumerate() {
         if !f.sig.generic_params.is_empty() {
             fn_ids.push(None);
             continue;
@@ -126,6 +132,15 @@ pub(crate) fn compile_to_object(
         let id = module
             .declare_function(&symbol, Linkage::Local, &sig)
             .map_err(|e| format!("failed to declare AOT function '{}': {e}", f.sig.name))?;
+        if f.sig.name != "main" && is_leaf_fbip_candidate(f) {
+            let uniq_sym = format!("avocet_fn_{}_{}_unique", f.sig.id.0, f.sig.name);
+            let uniq_id = module
+                .declare_function(&uniq_sym, Linkage::Local, &sig)
+                .map_err(|e| {
+                    format!("failed to declare AOT unique FBIP fn '{}': {e}", f.sig.name)
+                })?;
+            unique_fbip_fns.insert(f_idx, uniq_id);
+        }
         if f.sig.name == "main" {
             if !f.sig.params.is_empty() {
                 return Err("'fn main()' must not take parameters in AOT build".to_string());
@@ -185,6 +200,7 @@ pub(crate) fn compile_to_object(
         methods,
         imported_fns: HashMap::new(),
         fn_ids,
+        unique_fbip_fns: unique_fbip_fns.clone(),
     };
 
     let mut traps = TrapTable::default();
@@ -196,6 +212,18 @@ pub(crate) fn compile_to_object(
         let Some(func_id) = meta.fn_ids[idx] else {
             continue;
         };
+        if let Some(&uniq_id) = unique_fbip_fns.get(&idx) {
+            compile_fbip_unique_leaf_fn(
+                &mut module,
+                &mut ctx,
+                &mut builder_ctx,
+                uniq_id,
+                f,
+                &meta,
+                &string_data_ids,
+                ptr_ty,
+            )?;
+        }
         if f.cfg.rc_stats().reuse_sites > 0 && f.contracts.is_empty() {
             compile_fbip_cfg_fn(
                 &mut module,
@@ -297,6 +325,9 @@ pub(crate) fn compile_module_object(
         .map_err(|e| format!("cranelift flag error: {e}"))?;
     flag_builder
         .set("opt_level", "speed")
+        .map_err(|e| format!("cranelift flag error: {e}"))?;
+    flag_builder
+        .set("preserve_frame_pointers", "false")
         .map_err(|e| format!("cranelift flag error: {e}"))?;
 
     let isa_builder =
@@ -447,6 +478,7 @@ pub(crate) fn compile_module_object(
         methods,
         imported_fns,
         fn_ids,
+        unique_fbip_fns: HashMap::new(),
     };
 
     let mut traps = TrapTable::default();
@@ -552,6 +584,9 @@ pub(crate) fn compile_single_unit_object(
         .map_err(|e| format!("cranelift flag error: {e}"))?;
     flag_builder
         .set("opt_level", "speed")
+        .map_err(|e| format!("cranelift flag error: {e}"))?;
+    flag_builder
+        .set("preserve_frame_pointers", "false")
         .map_err(|e| format!("cranelift flag error: {e}"))?;
 
     let isa_builder =
@@ -718,6 +753,7 @@ pub(crate) fn compile_single_unit_object(
         methods,
         imported_fns,
         fn_ids,
+        unique_fbip_fns: HashMap::new(),
     };
 
     let mut traps = TrapTable::default();
