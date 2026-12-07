@@ -10,6 +10,7 @@ avocet-diag.workspace = true
 avocet-hir.workspace = true
 avocet-mir.workspace = true
 avocet-parser.workspace = true
+avocet-rt.workspace = true
 cranelift-codegen.workspace = true
 cranelift-frontend.workspace = true
 cranelift-jit.workspace = true

@@ -52,6 +52,9 @@ fn mir_passes_bank_ok_and_week8_trait_impls_with_zero_diagnostics() {
         "perceus_liveness_and_borrowing.avo",
         "perceus_fbip_and_elision.avo",
         "escape_analysis_stack_promotion.avo",
+        "jit_temperature_and_generics.avo",
+        "jit_node_fbip_native.avo",
+        "jit_load_config_native.avo",
     ] {
         let path = pass_dir.join(file_name);
         let content = fs::read_to_string(&path).unwrap();

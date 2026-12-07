@@ -1,0 +1,344 @@
+//! Perceus-managed runtime representations for Avocet strings, dynamic lists/slices,
+//! and tagged unions (`enum`, `Option<T>`, `Result<T, E>`) backed by `avocet_alloc`
+//! and the 8-byte RFC-0001 `ObjHeader` (Week 21).
+
+use std::alloc::{Layout, alloc, dealloc, handle_alloc_error};
+use std::mem::{align_of, size_of};
+use std::ptr;
+use std::slice;
+
+use crate::alloc::{avocet_alloc, avocet_drop, avocet_drop_with_dtor};
+
+// ============================================================================
+// 1. Heap Strings: `[ObjHeader (8B) | len: u64 (8B) | utf8 bytes (len B)]`
+// ============================================================================
+
+/// Allocates a new Perceus heap string copying `len` UTF-8 bytes from `ptr`.
+///
+/// # Safety
+/// If `len > 0`, `ptr` must be valid for reads of `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_str_new(ptr: *const u8, len: usize) -> *mut u8 {
+    let payload_size = size_of::<u64>() + len;
+    let payload = avocet_alloc(payload_size, align_of::<u64>());
+    unsafe {
+        *(payload as *mut u64) = len as u64;
+        if len > 0 && !ptr.is_null() {
+            ptr::copy_nonoverlapping(ptr, payload.add(size_of::<u64>()), len);
+        }
+    }
+    payload
+}
+
+/// Returns the byte length of an Avocet heap string (`0` if null).
+///
+/// # Safety
+/// `s` must be null or a valid payload pointer returned by [`avocet_str_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_str_len(s: *const u8) -> i64 {
+    if s.is_null() {
+        return 0;
+    }
+    unsafe { *(s as *const u64) as i64 }
+}
+
+/// Helper returning a Rust `&[u8]` view over an Avocet heap string payload.
+///
+/// # Safety
+/// `s` must be null or a valid payload pointer returned by [`avocet_str_new`].
+#[inline]
+pub unsafe fn avocet_str_bytes<'a>(s: *const u8) -> &'a [u8] {
+    if s.is_null() {
+        return &[];
+    }
+    unsafe {
+        let len = *(s as *const u64) as usize;
+        let data = s.add(size_of::<u64>());
+        slice::from_raw_parts(data, len)
+    }
+}
+
+/// Returns `1` if two Avocet heap strings have identical UTF-8 bytes, `0` otherwise.
+///
+/// # Safety
+/// `a` and `b` must be null or valid Avocet string pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_str_eq(a: *const u8, b: *const u8) -> i64 {
+    let ba = unsafe { avocet_str_bytes(a) };
+    let bb = unsafe { avocet_str_bytes(b) };
+    i64::from(ba == bb)
+}
+
+/// Concatenates two Avocet heap strings into a freshly allocated Perceus heap string.
+///
+/// # Safety
+/// `a` and `b` must be null or valid Avocet string pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_str_concat(a: *const u8, b: *const u8) -> *mut u8 {
+    let ba = unsafe { avocet_str_bytes(a) };
+    let bb = unsafe { avocet_str_bytes(b) };
+    let total = ba.len() + bb.len();
+    let payload = avocet_alloc(size_of::<u64>() + total, align_of::<u64>());
+    unsafe {
+        *(payload as *mut u64) = total as u64;
+        let dst = payload.add(size_of::<u64>());
+        if !ba.is_empty() {
+            ptr::copy_nonoverlapping(ba.as_ptr(), dst, ba.len());
+        }
+        if !bb.is_empty() {
+            ptr::copy_nonoverlapping(bb.as_ptr(), dst.add(ba.len()), bb.len());
+        }
+    }
+    payload
+}
+
+/// Formats an `i64` into a Perceus heap string.
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_str_from_i64(val: i64) -> *mut u8 {
+    let s = val.to_string();
+    unsafe { avocet_str_new(s.as_ptr(), s.len()) }
+}
+
+/// Formats an `f64` into a Perceus heap string (matching Avocet canonical display).
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_str_from_f64(val: f64) -> *mut u8 {
+    let s = val.to_string();
+    unsafe { avocet_str_new(s.as_ptr(), s.len()) }
+}
+
+/// Formats a `bool` (`0` = false, non-zero = true) into a Perceus heap string.
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_str_from_bool(val: i64) -> *mut u8 {
+    let s = if val != 0 { "true" } else { "false" };
+    unsafe { avocet_str_new(s.as_ptr(), s.len()) }
+}
+
+/// Returns `1` if `haystack` contains `needle`, `0` otherwise.
+///
+/// # Safety
+/// `haystack` and `needle` must be null or valid Avocet string pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_str_contains(haystack: *const u8, needle: *const u8) -> i64 {
+    let h = std::str::from_utf8(unsafe { avocet_str_bytes(haystack) }).unwrap_or("");
+    let n = std::str::from_utf8(unsafe { avocet_str_bytes(needle) }).unwrap_or("");
+    i64::from(h.contains(n))
+}
+
+/// Returns `1` if `s` starts with `prefix`, `0` otherwise.
+///
+/// # Safety
+/// `s` and `prefix` must be null or valid Avocet string pointers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_str_starts_with(s: *const u8, prefix: *const u8) -> i64 {
+    let hs = std::str::from_utf8(unsafe { avocet_str_bytes(s) }).unwrap_or("");
+    let p = std::str::from_utf8(unsafe { avocet_str_bytes(prefix) }).unwrap_or("");
+    i64::from(hs.starts_with(p))
+}
+
+/// Drops a Perceus heap string, freeing its buffer if last owner.
+///
+/// # Safety
+/// `s` must be null or a valid payload pointer returned by [`avocet_str_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_str_drop(s: *mut u8) -> bool {
+    if s.is_null() {
+        return false;
+    }
+    let len = unsafe { *(s as *const u64) as usize };
+    unsafe { avocet_drop(s, size_of::<u64>() + len, align_of::<u64>()) }
+}
+
+// ============================================================================
+// 2. Heap Dynamic Lists / Slices: `AvocetList { len, cap, data: *mut i64 }`
+// ============================================================================
+
+#[repr(C)]
+struct AvocetList {
+    len: usize,
+    cap: usize,
+    data: *mut i64,
+}
+
+/// Allocates a new Perceus heap list with initial capacity `cap`.
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_list_new(cap: usize) -> *mut u8 {
+    let payload = avocet_alloc(size_of::<AvocetList>(), align_of::<AvocetList>());
+    let data = if cap > 0 {
+        let layout = Layout::array::<i64>(cap).expect("avocet-rt: list capacity overflow");
+        let raw = unsafe { alloc(layout) as *mut i64 };
+        if raw.is_null() {
+            handle_alloc_error(layout);
+        }
+        raw
+    } else {
+        ptr::null_mut()
+    };
+    unsafe {
+        ptr::write(payload as *mut AvocetList, AvocetList { len: 0, cap, data });
+    }
+    payload
+}
+
+/// Appends a 64-bit value to `list`, growing its backing buffer if necessary.
+///
+/// # Safety
+/// `list` must be a valid pointer returned by [`avocet_list_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_list_push(list: *mut u8, val: i64) {
+    if list.is_null() {
+        return;
+    }
+    let l = unsafe { &mut *(list as *mut AvocetList) };
+    if l.len == l.cap {
+        let new_cap = if l.cap == 0 { 4 } else { l.cap * 2 };
+        let new_layout = Layout::array::<i64>(new_cap).expect("avocet-rt: list grow overflow");
+        let new_data = unsafe { alloc(new_layout) as *mut i64 };
+        if new_data.is_null() {
+            handle_alloc_error(new_layout);
+        }
+        if l.len > 0 && !l.data.is_null() {
+            unsafe { ptr::copy_nonoverlapping(l.data, new_data, l.len) };
+        }
+        if l.cap > 0 && !l.data.is_null() {
+            let old_layout = Layout::array::<i64>(l.cap).expect("valid old list layout");
+            unsafe { dealloc(l.data as *mut u8, old_layout) };
+        }
+        l.data = new_data;
+        l.cap = new_cap;
+    }
+    unsafe {
+        *l.data.add(l.len) = val;
+    }
+    l.len += 1;
+}
+
+/// Returns the number of elements in `list` (`0` if null).
+///
+/// # Safety
+/// `list` must be null or a valid pointer returned by [`avocet_list_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_list_len(list: *const u8) -> i64 {
+    if list.is_null() {
+        return 0;
+    }
+    unsafe { (*(list as *const AvocetList)).len as i64 }
+}
+
+/// Reads the element at `idx` from `list` (returns `0` on out-of-bounds/null).
+///
+/// # Safety
+/// `list` must be null or a valid pointer returned by [`avocet_list_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_list_get(list: *const u8, idx: i64) -> i64 {
+    if list.is_null() || idx < 0 {
+        return 0;
+    }
+    let l = unsafe { &*(list as *const AvocetList) };
+    let u = idx as usize;
+    if u >= l.len {
+        return 0;
+    }
+    unsafe { *l.data.add(u) }
+}
+
+/// Writes `val` at `idx` in `list` (no-op on out-of-bounds/null).
+///
+/// # Safety
+/// `list` must be null or a valid pointer returned by [`avocet_list_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_list_set(list: *mut u8, idx: i64, val: i64) {
+    if list.is_null() || idx < 0 {
+        return;
+    }
+    let l = unsafe { &mut *(list as *mut AvocetList) };
+    let u = idx as usize;
+    if u >= l.len {
+        return;
+    }
+    unsafe {
+        *l.data.add(u) = val;
+    }
+}
+
+unsafe extern "C" fn drop_list_buffer(payload: *mut u8) {
+    let l = unsafe { &mut *(payload as *mut AvocetList) };
+    if l.cap > 0 && !l.data.is_null() {
+        let layout = Layout::array::<i64>(l.cap).expect("valid list buffer layout");
+        unsafe { dealloc(l.data as *mut u8, layout) };
+        l.data = ptr::null_mut();
+        l.cap = 0;
+        l.len = 0;
+    }
+}
+
+/// Drops a Perceus heap list, freeing its backing buffer when the last owner drops.
+///
+/// # Safety
+/// `list` must be null or a valid pointer returned by [`avocet_list_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_list_drop(list: *mut u8) -> bool {
+    unsafe {
+        avocet_drop_with_dtor(
+            list,
+            size_of::<AvocetList>(),
+            align_of::<AvocetList>(),
+            Some(drop_list_buffer),
+        )
+    }
+}
+
+// ============================================================================
+// 3. Uniform Tagged Union Boxes (`enum`, `Option<T>`, `Result<T, E>`)
+//    Layout: `[ObjHeader (8B) | tag: i64 (8B) | field_0: i64 ... field_{k-1}: i64]`
+// ============================================================================
+
+/// Allocates a tagged union box with `tag` and `arity` 64-bit payload slots initialized to `0`.
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_tagged_alloc(tag: i64, arity: usize) -> *mut u8 {
+    let words = 1 + arity;
+    let payload = avocet_alloc(words * size_of::<i64>(), align_of::<i64>());
+    unsafe {
+        let slots = payload as *mut i64;
+        *slots = tag;
+        for i in 1..words {
+            *slots.add(i) = 0;
+        }
+    }
+    payload
+}
+
+/// Allocates a 1-field tagged union box (e.g., `Some(v)`, `Ok(v)`, `Err(e)`, 1-arg enum variant).
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_tagged_new1(tag: i64, p0: i64) -> *mut u8 {
+    let payload = avocet_alloc(2 * size_of::<i64>(), align_of::<i64>());
+    unsafe {
+        let slots = payload as *mut i64;
+        *slots = tag;
+        *slots.add(1) = p0;
+    }
+    payload
+}
+
+/// Reads the discriminant tag of a tagged union box (`-1` if null).
+///
+/// # Safety
+/// `ptr` must be null or a valid pointer returned by [`avocet_tagged_alloc`] / [`avocet_tagged_new1`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_tagged_tag(ptr: *const u8) -> i64 {
+    if ptr.is_null() {
+        return -1;
+    }
+    unsafe { *(ptr as *const i64) }
+}
+
+/// Reads field `field_idx` (`0`-based, stored at word `1 + field_idx`) from a tagged union box.
+///
+/// # Safety
+/// `ptr` must be a valid pointer with at least `field_idx + 1` payload fields.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_tagged_field(ptr: *const u8, field_idx: usize) -> i64 {
+    if ptr.is_null() {
+        return 0;
+    }
+    unsafe { *(ptr as *const i64).add(1 + field_idx) }
+}

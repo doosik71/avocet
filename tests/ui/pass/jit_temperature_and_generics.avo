@@ -1,0 +1,60 @@
+pub struct Temperature {
+    pub celsius: f64
+    invariant celsius >= -273.15
+}
+
+pub trait Printable {
+    fn format(self) -> str
+}
+
+impl Temperature {
+    pub fn to_kelvin(self) -> f64 {
+        return self.celsius + 273.15
+    }
+
+    pub fn warm(mut self, delta: f64) {
+        self.celsius += delta
+    }
+}
+
+impl Printable for Temperature {
+    fn format(self) -> str {
+        return "{self.celsius}C"
+    }
+}
+
+pub fn identity<T>(x: T) -> T {
+    return x
+}
+
+pub fn render_item<T: Printable>(item: T) -> str {
+    return item.format()
+}
+
+test "temperature struct methods and trait format" {
+    let mut t = Temperature { celsius: 25.0 }
+    assert(t.to_kelvin() == 298.15)
+    assert(t.format() == "25C")
+
+    t.warm(10.5)
+    assert(t.celsius == 35.5)
+    assert(t.format() == "35.5C")
+    assert(t.format().starts_with("35"))
+    assert(t.format().contains(".5"))
+}
+
+test "generic monomorphization for primitives and bounded trait" {
+    let i: i64 = identity(42)
+    let f: f64 = identity(3.5)
+    let s: str = identity("avocet")
+    assert(i == 42)
+    assert(f == 3.5)
+    assert(s == "avocet")
+
+    let t = Temperature { celsius: 20.0 }
+    let t2: Temperature = identity(t)
+    assert(t2.celsius == 20.0)
+
+    let rendered: str = render_item(t2)
+    assert(rendered == "20C")
+}

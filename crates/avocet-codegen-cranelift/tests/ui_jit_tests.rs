@@ -44,6 +44,9 @@ fn jit_executes_all_passing_inline_test_files() {
         "tests/ui/pass/explicit_numeric_casts.avo",
         "tests/ui/pass/float_temperature_contract.avo",
         "tests/ui/pass/const_with_casts.avo",
+        "tests/ui/pass/jit_temperature_and_generics.avo",
+        "tests/ui/pass/jit_node_fbip_native.avo",
+        "tests/ui/pass/jit_load_config_native.avo",
     ];
 
     for rel in pass_files {
@@ -129,4 +132,20 @@ fn jit_runtime_contract_and_assert_failure_snapshots() {
             insta::assert_json_snapshot!(format!("jit_{stem}"), ai_json);
         }
     });
+}
+
+#[test]
+fn jit_node_fbip_hits_real_perceus_reuse_fast_path() {
+    let before = avocet_rt::alloc_stats().reuse_hits;
+    let report = run_file("tests/ui/pass/jit_node_fbip_native.avo");
+    assert!(
+        report.all_passed(),
+        "expected jit_node_fbip_native.avo to pass:\n{}",
+        report.format_human()
+    );
+    let after = avocet_rt::alloc_stats().reuse_hits;
+    assert!(
+        after >= before + 2,
+        "expected >= 2 real Perceus FBIP reuse_hits from two increment_head calls (before={before}, after={after})"
+    );
 }

@@ -81,6 +81,9 @@ fn hir_typechecks_self_contained_pass_files() {
         "perceus_liveness_and_borrowing.avo",
         "perceus_fbip_and_elision.avo",
         "escape_analysis_stack_promotion.avo",
+        "jit_temperature_and_generics.avo",
+        "jit_node_fbip_native.avo",
+        "jit_load_config_native.avo",
     ];
 
     for file_name in self_contained {

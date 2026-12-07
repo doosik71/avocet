@@ -1,0 +1,98 @@
+pub enum ConfigError {
+    NotFound(str)
+    ParseFailed(str)
+    InvalidPort(i64)
+}
+
+pub struct Config {
+    pub host: str
+    pub port: i64
+}
+
+fn read_host(path: str) -> Result<str, ConfigError> {
+    if path == "" {
+        return Err(ConfigError.NotFound("missing path"))
+    }
+    if path == "bad.json" {
+        return Err(ConfigError.ParseFailed("invalid json"))
+    }
+    return Ok("localhost")
+}
+
+fn validate_port(port: i64) -> Result<i64, ConfigError> {
+    if port < 1 or port > 65535 {
+        return Err(ConfigError.InvalidPort(port))
+    }
+    return Ok(port)
+}
+
+pub fn load_config(path: str, port: i64) -> Result<Config, ConfigError> {
+    let host = read_host(path)?
+    let valid_port = validate_port(port)?
+    return Ok(Config { host: host, port: valid_port })
+}
+
+fn lookup_override(flag: bool) -> i64? {
+    if flag {
+        return Some(9090)
+    }
+    return none
+}
+
+fn run_with_defer(log: mut [i64]) -> i64 {
+    defer log.push(2)
+    defer log.push(1)
+    log.push(0)
+    return log.len
+}
+
+test "load_config result try match and coalesce" {
+    let ok_port = match load_config("app.json", 8080) {
+        Ok(cfg) => cfg.port
+        Err(ConfigError.NotFound(_)) => -1
+        Err(ConfigError.ParseFailed(_)) => -2
+        Err(ConfigError.InvalidPort(_)) => -3
+    }
+    assert(ok_port == 8080)
+
+    let not_found = match load_config("", 8080) {
+        Ok(_) => "ok"
+        Err(ConfigError.NotFound(msg)) => msg
+        Err(ConfigError.ParseFailed(msg)) => msg
+        Err(ConfigError.InvalidPort(_)) => "port"
+    }
+    assert(not_found == "missing path")
+
+    let bad_port = match load_config("app.json", 99999) {
+        Ok(_) => 0
+        Err(ConfigError.NotFound(_)) => -1
+        Err(ConfigError.ParseFailed(_)) => -2
+        Err(ConfigError.InvalidPort(p)) => p
+    }
+    assert(bad_port == 99999)
+
+    let chosen_a: i64 = lookup_override(true) ?? 3000
+    let chosen_b: i64 = lookup_override(false) ?? 3000
+    assert(chosen_a == 9090)
+    assert(chosen_b == 3000)
+}
+
+test "lists for loop and lifo defer unwinding" {
+    let nums: [i64] = [10, 20, 30, 40]
+    assert(nums.len == 4)
+    assert(nums[2] == 30)
+
+    let mut total: i64 = 0
+    for x in nums {
+        total += x
+    }
+    assert(total == 100)
+
+    let mut trace: [i64] = []
+    let before_defer_len = run_with_defer(trace)
+    assert(before_defer_len == 1)
+    assert(trace.len == 3)
+    assert(trace[0] == 0)
+    assert(trace[1] == 1)
+    assert(trace[2] == 2)
+}

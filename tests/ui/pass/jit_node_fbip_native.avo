@@ -1,0 +1,23 @@
+pub struct Node {
+    pub val: i64
+    pub next: Node?
+}
+
+pub fn increment_head(node: Node) -> Node {
+    return Node { val: node.val + 1, next: node.next }
+}
+
+test "perceus fbip native in-place node update" {
+    let tail = Node { val: 100, next: none }
+    let head = Node { val: 10, next: Some(tail) }
+
+    let updated = increment_head(head)
+    let updated2 = increment_head(updated)
+    assert(updated2.val == 12)
+
+    let tail_val = match updated2.next {
+        Some(n) => n.val
+        none => -1
+    }
+    assert(tail_val == 100)
+}

@@ -11,6 +11,7 @@
 #![allow(unsafe_code)]
 
 pub mod alloc;
+pub mod collections;
 pub mod deferred;
 pub mod header;
 
@@ -20,6 +21,13 @@ pub use alloc::{
     avocet_free, avocet_header_raw, avocet_is_pinned, avocet_is_unique, avocet_pin,
     avocet_promote_atomic, avocet_unpin, drop_reuse_typed, drop_typed, dup_typed, header_ptr_const,
     header_ptr_mut, object_layout, reset_alloc_stats,
+};
+pub use collections::{
+    avocet_list_drop, avocet_list_get, avocet_list_len, avocet_list_new, avocet_list_push,
+    avocet_list_set, avocet_str_bytes, avocet_str_concat, avocet_str_contains, avocet_str_drop,
+    avocet_str_eq, avocet_str_from_bool, avocet_str_from_f64, avocet_str_from_i64, avocet_str_len,
+    avocet_str_new, avocet_str_starts_with, avocet_tagged_alloc, avocet_tagged_field,
+    avocet_tagged_new1, avocet_tagged_tag,
 };
 pub use deferred::{
     ChildScanFn, DeferredDropStats, avocet_deferred_pending, avocet_drain_deferred,

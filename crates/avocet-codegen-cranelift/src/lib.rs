@@ -2,6 +2,7 @@
 //! (`requires` / `old(...)` / `ensures`) and inline `test` execution.
 
 mod jit;
+mod monomorph;
 mod runtime;
 
 use std::fmt::Write;

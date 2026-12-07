@@ -120,6 +120,7 @@ dependencies = [
  "avocet-hir",
  "avocet-mir",
  "avocet-parser",
+ "avocet-rt",
  "cranelift-codegen",
  "cranelift-frontend",
  "cranelift-jit",
