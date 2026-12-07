@@ -1,0 +1,307 @@
+//! Cross-platform native linker integration for `avocet build` / `avocet run` (Week 23).
+//!
+//! Links Cranelift `cranelift-object` `.o`/`.obj` artifacts statically with `avocet-rt`
+//! into standalone native executables on Linux, macOS, and Windows.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime};
+
+use avocet_mir::MirProgram;
+
+use crate::aot::{ObjectOptions, compile_to_object};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Configuration for building a native executable or relocatable object file.
+#[derive(Clone, Debug)]
+pub struct BuildOptions {
+    /// Destination path for the resulting executable (or `.o`/`.obj` when `emit_object_only`).
+    pub output_path: PathBuf,
+    /// When `true`, writes the native `.o`/`.obj` object file without invoking the linker.
+    pub emit_object_only: bool,
+}
+
+/// Summary of a completed AOT build.
+#[derive(Clone, Debug)]
+pub struct BuildReport {
+    pub output_path: PathBuf,
+    pub object_bytes: usize,
+    pub compile_ms: f64,
+    pub link_ms: f64,
+    pub total_ms: f64,
+    pub linker_used: String,
+}
+
+/// Discovered `avocet-rt` library artifacts on disk.
+#[derive(Clone, Debug)]
+struct RtArtifacts {
+    rlib: Option<PathBuf>,
+    staticlib: Option<PathBuf>,
+    deps_dir: Option<PathBuf>,
+}
+
+/// Compiles `mir` via `cranelift-object` and (unless `emit_object_only`) statically links it
+/// with `avocet-rt` into a standalone native executable.
+pub(crate) fn build_native(mir: &MirProgram, opts: &BuildOptions) -> Result<BuildReport, String> {
+    let total_start = Instant::now();
+
+    if let Some(parent) = opts.output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create output directory '{}': {e}",
+                parent.display()
+            )
+        })?;
+    }
+
+    if opts.emit_object_only {
+        let obj = compile_to_object(
+            mir,
+            &ObjectOptions {
+                module_name: opts
+                    .output_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("avocet_obj")
+                    .to_string(),
+                require_main: false,
+                emit_c_main: false,
+            },
+        )?;
+        fs::write(&opts.output_path, &obj.bytes).map_err(|e| {
+            format!(
+                "failed to write object file '{}': {e}",
+                opts.output_path.display()
+            )
+        })?;
+        return Ok(BuildReport {
+            output_path: opts.output_path.clone(),
+            object_bytes: obj.bytes.len(),
+            compile_ms: obj.compile_ms,
+            link_ms: 0.0,
+            total_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+            linker_used: "none (--emit-obj)".to_string(),
+        });
+    }
+
+    let rt = find_rt_artifacts()?;
+    let prefer_direct_cc = cfg!(unix) && rt.staticlib.is_some() && has_cc_linker();
+
+    let obj = compile_to_object(
+        mir,
+        &ObjectOptions {
+            module_name: opts
+                .output_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("avocet_aot")
+                .to_string(),
+            require_main: true,
+            emit_c_main: prefer_direct_cc,
+        },
+    )?;
+
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let obj_ext = if cfg!(windows) { "obj" } else { "o" };
+    let tmp_obj = std::env::temp_dir().join(format!("avocet_aot_{pid}_{seq}.{obj_ext}"));
+    fs::write(&tmp_obj, &obj.bytes).map_err(|e| {
+        format!(
+            "failed to write temporary object '{}': {e}",
+            tmp_obj.display()
+        )
+    })?;
+
+    let link_start = Instant::now();
+    let link_result = if prefer_direct_cc {
+        let staticlib = rt.staticlib.as_ref().expect("checked is_some above");
+        link_with_cc(&tmp_obj, staticlib, &opts.output_path).map(|()| "cc (staticlib)".to_string())
+    } else if let Some(rlib) = &rt.rlib {
+        link_with_rustc(&tmp_obj, rlib, rt.deps_dir.as_deref(), &opts.output_path)
+            .map(|()| "rustc (native linker + avocet-rt)".to_string())
+    } else {
+        Err(
+            "could not locate `libavocet_rt.rlib` or `libavocet_rt.a`; build `avocet-rt` first (`cargo build -p avocet-rt`) or set AVOCET_RT_DIR"
+                .to_string(),
+        )
+    };
+    let _ = fs::remove_file(&tmp_obj);
+    let linker_used = link_result?;
+    let link_ms = link_start.elapsed().as_secs_f64() * 1000.0;
+
+    Ok(BuildReport {
+        output_path: opts.output_path.clone(),
+        object_bytes: obj.bytes.len(),
+        compile_ms: obj.compile_ms,
+        link_ms,
+        total_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+        linker_used,
+    })
+}
+
+fn has_cc_linker() -> bool {
+    Command::new("cc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn link_with_cc(obj_path: &Path, staticlib: &Path, output_path: &Path) -> Result<(), String> {
+    let mut cmd = Command::new("cc");
+    cmd.arg(obj_path).arg(staticlib).arg("-o").arg(output_path);
+    if cfg!(target_os = "macos") {
+        cmd.args(["-lpthread", "-lm", "-liconv"]);
+    } else {
+        cmd.args(["-lpthread", "-ldl", "-lm"]);
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to invoke system linker 'cc': {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("system linker 'cc' failed:\n{stderr}"));
+    }
+    Ok(())
+}
+
+fn link_with_rustc(
+    obj_path: &Path,
+    rlib_path: &Path,
+    deps_dir: Option<&Path>,
+    output_path: &Path,
+) -> Result<(), String> {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let shim_path = std::env::temp_dir().join(format!("avocet_entry_{pid}_{seq}.rs"));
+    let shim_src = r#"unsafe extern "C" {
+    fn avocet_user_main() -> i64;
+}
+
+fn main() {
+    avocet_rt::force_link();
+    let code = unsafe { avocet_user_main() };
+    if code != 0 {
+        std::process::exit(code as i32);
+    }
+}
+"#;
+    fs::write(&shim_path, shim_src).map_err(|e| {
+        format!(
+            "failed to write AOT entry shim '{}': {e}",
+            shim_path.display()
+        )
+    })?;
+
+    let mut cmd = Command::new("rustc");
+    cmd.arg("--edition")
+        .arg("2024")
+        .arg("--crate-type")
+        .arg("bin")
+        .arg("-C")
+        .arg("debuginfo=0")
+        .arg("--extern")
+        .arg(format!("avocet_rt={}", rlib_path.display()))
+        .arg("-C")
+        .arg(format!("link-arg={}", obj_path.display()));
+    if let Some(deps) = deps_dir {
+        cmd.arg("-L").arg(format!("dependency={}", deps.display()));
+    }
+    cmd.arg("-o").arg(output_path).arg(&shim_path);
+
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to invoke linker driver 'rustc': {e}"))?;
+    let _ = fs::remove_file(&shim_path);
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("linker driver failed:\n{stderr}"));
+    }
+    Ok(())
+}
+
+fn find_rt_artifacts() -> Result<RtArtifacts, String> {
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+
+    if let Ok(custom) = std::env::var("AVOCET_RT_DIR") {
+        let p = PathBuf::from(custom);
+        search_dirs.push(p.clone());
+        search_dirs.push(p.join("deps"));
+    }
+
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        search_dirs.push(dir.to_path_buf());
+        search_dirs.push(dir.join("deps"));
+        if let Some(parent) = dir.parent() {
+            search_dirs.push(parent.to_path_buf());
+            search_dirs.push(parent.join("deps"));
+        }
+    }
+
+    if let Ok(target_dir) = std::env::var("CARGO_TARGET_DIR") {
+        let base = PathBuf::from(target_dir);
+        for profile in ["debug", "release"] {
+            search_dirs.push(base.join(profile));
+            search_dirs.push(base.join(profile).join("deps"));
+        }
+    }
+
+    if let Ok(cwd) = std::env::current_dir() {
+        for ancestor in cwd.ancestors().take(4) {
+            let target = ancestor.join("target");
+            if target.is_dir() {
+                for profile in ["debug", "release"] {
+                    search_dirs.push(target.join(profile));
+                    search_dirs.push(target.join(profile).join("deps"));
+                }
+            }
+        }
+    }
+
+    let mut rlib: Option<(PathBuf, SystemTime)> = None;
+    let mut staticlib: Option<(PathBuf, SystemTime)> = None;
+
+    for dir in &search_dirs {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let mtime = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+
+            if (name == "libavocet_rt.rlib"
+                || (name.starts_with("libavocet_rt-") && name.ends_with(".rlib")))
+                && rlib.as_ref().is_none_or(|(_, t)| mtime >= *t)
+            {
+                rlib = Some((path.clone(), mtime));
+            } else if (name == "libavocet_rt.a" || name == "avocet_rt.lib")
+                && staticlib.as_ref().is_none_or(|(_, t)| mtime >= *t)
+            {
+                staticlib = Some((path.clone(), mtime));
+            }
+        }
+    }
+
+    let deps_dir = rlib
+        .as_ref()
+        .and_then(|(p, _)| p.parent().map(Path::to_path_buf));
+
+    Ok(RtArtifacts {
+        rlib: rlib.map(|(p, _)| p),
+        staticlib: staticlib.map(|(p, _)| p),
+        deps_dir,
+    })
+}

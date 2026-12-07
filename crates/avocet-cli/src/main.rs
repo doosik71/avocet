@@ -1,10 +1,14 @@
 use std::fs;
 use std::io;
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use avocet_codegen_cranelift::BuildOptions;
 use avocet_diag::{AiJsonReport, ReportStatus, SourceFile};
 use clap::{Parser, Subcommand, ValueEnum};
+
+static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Parser, Debug)]
 #[command(
@@ -53,6 +57,31 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
         error_format: ErrorFormat,
     },
+    /// Compile an Avocet (`.avo`) program via Cranelift AOT into a standalone native binary.
+    Build {
+        /// Path to the `.avo` entry source file.
+        file: PathBuf,
+        /// Output binary (or object) path. Defaults to `<stem>` (`.exe` on Windows) or `<stem>.o`/`.obj`.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Emit only the relocatable native `.o`/`.obj` object file without linking.
+        #[arg(long)]
+        emit_obj: bool,
+        /// Diagnostic output format.
+        #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
+        error_format: ErrorFormat,
+    },
+    /// Build a standalone native binary via Cranelift AOT and execute it immediately.
+    Run {
+        /// Path to the `.avo` entry source file.
+        file: PathBuf,
+        /// Diagnostic output format.
+        #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
+        error_format: ErrorFormat,
+        /// Arguments forwarded to the compiled binary after `--`.
+        #[arg(last = true)]
+        args: Vec<String>,
+    },
     /// Format Avocet (`.avo`) source files into canonical ("One Obvious Way") style.
     Fmt {
         /// Paths to `.avo` files or directories to format.
@@ -90,6 +119,17 @@ fn main() -> ExitCode {
             filter,
             error_format,
         } => run_test(&file, filter.as_deref(), error_format),
+        Commands::Build {
+            file,
+            output,
+            emit_obj,
+            error_format,
+        } => run_build(&file, output.as_deref(), emit_obj, error_format),
+        Commands::Run {
+            file,
+            error_format,
+            args,
+        } => run_aot(&file, error_format, &args),
         Commands::Fmt {
             paths,
             check,
@@ -214,6 +254,138 @@ fn run_test(path: &PathBuf, filter: Option<&str>, error_format: ErrorFormat) -> 
         },
         Err(err) => {
             eprintln!("error: Cranelift JIT failed: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn default_build_output(file: &Path, emit_obj: bool) -> PathBuf {
+    let stem = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("avocet_out");
+    let ext = if emit_obj {
+        if cfg!(windows) { ".obj" } else { ".o" }
+    } else if cfg!(windows) {
+        ".exe"
+    } else {
+        ""
+    };
+    let file_name = format!("{stem}{ext}");
+    file.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from(&file_name), |p| p.join(&file_name))
+}
+
+fn compile_to_mir_or_emit(
+    path: &PathBuf,
+    error_format: ErrorFormat,
+) -> Result<avocet_mir::MirProgram, ExitCode> {
+    let source = load_source(path)?;
+    let parsed = avocet_parser::parse(&source);
+    let mut diagnostics = parsed.diagnostics;
+    if !diagnostics.is_empty() {
+        return Err(emit_report(
+            &AiJsonReport::from_diagnostics(diagnostics),
+            error_format,
+        ));
+    }
+    let hir = avocet_hir::lower_and_check(&source, &parsed.program);
+    diagnostics.extend(hir.diagnostics);
+    let mir = avocet_mir::lower_and_check(&source, &hir.program);
+    diagnostics.extend(mir.diagnostics);
+    if !diagnostics.is_empty() {
+        return Err(emit_report(
+            &AiJsonReport::from_diagnostics(diagnostics),
+            error_format,
+        ));
+    }
+    Ok(mir.program)
+}
+
+fn run_build(
+    path: &PathBuf,
+    output: Option<&Path>,
+    emit_obj: bool,
+    error_format: ErrorFormat,
+) -> ExitCode {
+    let mir = match compile_to_mir_or_emit(path, error_format) {
+        Ok(m) => m,
+        Err(code) => return code,
+    };
+
+    let output_path = output
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| default_build_output(path, emit_obj));
+
+    let opts = BuildOptions {
+        output_path,
+        emit_object_only: emit_obj,
+    };
+
+    match avocet_codegen_cranelift::build_executable(&mir, &opts) {
+        Ok(report) => {
+            match error_format {
+                ErrorFormat::AiJson => {
+                    let ok = AiJsonReport::from_diagnostics(Vec::new());
+                    let _ = emit_report(&ok, error_format);
+                }
+                ErrorFormat::Human => {
+                    println!(
+                        "Built {} ({} bytes obj, compile {:.2} ms, link {:.2} ms, total {:.2} ms via {})",
+                        report.output_path.display(),
+                        report.object_bytes,
+                        report.compile_ms,
+                        report.link_ms,
+                        report.total_ms,
+                        report.linker_used,
+                    );
+                }
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: AOT build failed: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_aot(path: &PathBuf, error_format: ErrorFormat, args: &[String]) -> ExitCode {
+    let mir = match compile_to_mir_or_emit(path, error_format) {
+        Ok(m) => m,
+        Err(code) => return code,
+    };
+
+    let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let tmp_exe = std::env::temp_dir().join(format!("avocet_run_{pid}_{seq}{ext}"));
+
+    let opts = BuildOptions {
+        output_path: tmp_exe.clone(),
+        emit_object_only: false,
+    };
+
+    if let Err(err) = avocet_codegen_cranelift::build_executable(&mir, &opts) {
+        eprintln!("error: AOT build failed: {err}");
+        return ExitCode::from(2);
+    }
+
+    let status = Command::new(&tmp_exe).args(args).status();
+    let _ = fs::remove_file(&tmp_exe);
+
+    match status {
+        Ok(st) => {
+            if st.success() {
+                ExitCode::SUCCESS
+            } else {
+                let code = st.code().unwrap_or(1).clamp(1, 255) as u8;
+                ExitCode::from(code)
+            }
+        }
+        Err(err) => {
+            eprintln!("error: failed to execute built binary: {err}");
             ExitCode::from(2)
         }
     }

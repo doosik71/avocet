@@ -20,13 +20,13 @@ use avocet_rt::{
 };
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
-    AbiParam, Block, FuncRef, InstBuilder, MemFlags, StackSlot, StackSlotData, StackSlotKind, Type,
-    Value, types,
+    AbiParam, Block, FuncRef, GlobalValue, InstBuilder, MemFlags, StackSlot, StackSlotData,
+    StackSlotKind, Type, Value, types,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::{FuncId, Linkage, Module};
+use cranelift_module::{DataId, FuncId, Linkage, Module};
 
 use crate::TestOutcome;
 use crate::TestRunReport;
@@ -36,10 +36,14 @@ use crate::runtime::{
     take_trap,
 };
 
-struct RtFuncs {
+pub(crate) struct RtFuncs {
     set_call_site: FuncId,
     trap: FuncId,
     has_trap: FuncId,
+    print_str: Option<FuncId>,
+    print_i64: Option<FuncId>,
+    print_f64: Option<FuncId>,
+    print_bool: Option<FuncId>,
     alloc: FuncId,
     dup: FuncId,
     drop: FuncId,
@@ -70,6 +74,10 @@ struct LocalRtRefs {
     set_cs: FuncRef,
     trap: FuncRef,
     has_trap: FuncRef,
+    print_str: Option<FuncRef>,
+    print_i64: Option<FuncRef>,
+    print_f64: Option<FuncRef>,
+    print_bool: Option<FuncRef>,
     alloc: FuncRef,
     dup: FuncRef,
     drop: FuncRef,
@@ -96,15 +104,27 @@ struct LocalRtRefs {
 }
 
 impl RtFuncs {
-    fn import_into(
+    fn import_into<M: Module>(
         &self,
-        module: &mut JITModule,
+        module: &mut M,
         func: &mut cranelift_codegen::ir::Function,
     ) -> LocalRtRefs {
         LocalRtRefs {
             set_cs: module.declare_func_in_func(self.set_call_site, func),
             trap: module.declare_func_in_func(self.trap, func),
             has_trap: module.declare_func_in_func(self.has_trap, func),
+            print_str: self
+                .print_str
+                .map(|id| module.declare_func_in_func(id, func)),
+            print_i64: self
+                .print_i64
+                .map(|id| module.declare_func_in_func(id, func)),
+            print_f64: self
+                .print_f64
+                .map(|id| module.declare_func_in_func(id, func)),
+            print_bool: self
+                .print_bool
+                .map(|id| module.declare_func_in_func(id, func)),
             alloc: module.declare_func_in_func(self.alloc, func),
             dup: module.declare_func_in_func(self.dup, func),
             drop: module.declare_func_in_func(self.drop, func),
@@ -134,7 +154,7 @@ impl RtFuncs {
 
 /// Stable backing buffer for UTF-8 string literals embedded in JIT-compiled code.
 #[derive(Default)]
-struct StringPool {
+pub(crate) struct StringPool {
     buffers: Vec<Box<[u8]>>,
 }
 
@@ -148,6 +168,63 @@ impl StringPool {
     }
 }
 
+/// Strategy for emitting UTF-8 string literal pointers in JIT (host heap pool) vs AOT (`.rodata` `DataId`).
+pub(crate) enum StringSource<'b> {
+    Jit(&'b mut StringPool),
+    Aot(&'b HashMap<String, DataId>),
+}
+
+enum LocalStringSource<'b> {
+    Jit(&'b mut StringPool),
+    Aot(HashMap<String, GlobalValue>),
+}
+
+impl<'b> StringSource<'b> {
+    fn bind_in_func<M: Module>(
+        self,
+        module: &mut M,
+        func: &mut cranelift_codegen::ir::Function,
+    ) -> LocalStringSource<'b> {
+        match self {
+            StringSource::Jit(pool) => LocalStringSource::Jit(pool),
+            StringSource::Aot(ids) => {
+                let mut gvs = HashMap::with_capacity(ids.len());
+                for (s, &data_id) in ids {
+                    let gv = module.declare_data_in_func(data_id, func);
+                    gvs.insert(s.clone(), gv);
+                }
+                LocalStringSource::Aot(gvs)
+            }
+        }
+    }
+}
+
+impl LocalStringSource<'_> {
+    fn emit_ptr_and_len(
+        &mut self,
+        builder: &mut FunctionBuilder<'_>,
+        ptr_ty: Type,
+        s: &str,
+    ) -> Result<(Value, Value), String> {
+        match self {
+            LocalStringSource::Jit(pool) => {
+                let (ptr, len) = pool.intern(s);
+                let pv = builder.ins().iconst(types::I64, ptr as i64);
+                let lv = builder.ins().iconst(types::I64, len as i64);
+                Ok((pv, lv))
+            }
+            LocalStringSource::Aot(gvs) => {
+                let &gv = gvs
+                    .get(s)
+                    .ok_or_else(|| format!("missing AOT .rodata entry for string literal {s:?}"))?;
+                let pv = builder.ins().symbol_value(ptr_ty, gv);
+                let lv = builder.ins().iconst(types::I64, s.len() as i64);
+                Ok((pv, lv))
+            }
+        }
+    }
+}
+
 #[derive(Copy, Clone)]
 enum LocalStorage {
     /// Owned value stored in an 8-byte stack slot (addressable for `mut` arg passing).
@@ -157,7 +234,7 @@ enum LocalStorage {
 }
 
 #[derive(Clone, Debug)]
-enum ConstVal {
+pub(crate) enum ConstVal {
     Int(i64),
     F32(f32),
     F64(f64),
@@ -165,14 +242,14 @@ enum ConstVal {
 }
 
 /// Metadata table for struct/enum layouts and compiled impl methods shared across the module.
-struct ProgramMeta<'a> {
-    structs: &'a [HirStruct],
-    struct_by_name: HashMap<String, usize>,
-    enums: &'a [HirEnum],
-    enum_by_name: HashMap<String, usize>,
+pub(crate) struct ProgramMeta<'a> {
+    pub(crate) structs: &'a [HirStruct],
+    pub(crate) struct_by_name: HashMap<String, usize>,
+    pub(crate) enums: &'a [HirEnum],
+    pub(crate) enum_by_name: HashMap<String, usize>,
     /// `(type_name, method_name) -> (FuncId, return_ty, is_mut_self)`
-    methods: HashMap<(String, String), (FuncId, Ty, bool)>,
-    fn_ids: Vec<Option<FuncId>>,
+    pub(crate) methods: HashMap<(String, String), (FuncId, Ty, bool)>,
+    pub(crate) fn_ids: Vec<Option<FuncId>>,
 }
 
 impl<'a> ProgramMeta<'a> {
@@ -261,7 +338,7 @@ impl<'a> ProgramMeta<'a> {
     }
 }
 
-fn clif_val_ty(ty: &Ty) -> Type {
+pub(crate) fn clif_val_ty(ty: &Ty) -> Type {
     match ty {
         Ty::F32 => types::F32,
         Ty::F64 => types::F64,
@@ -269,7 +346,7 @@ fn clif_val_ty(ty: &Ty) -> Type {
     }
 }
 
-fn target_type_name(ty: &Ty) -> String {
+pub(crate) fn target_type_name(ty: &Ty) -> String {
     match ty {
         Ty::Named { name, .. } => name.clone(),
         other => other.to_string(),
@@ -308,7 +385,7 @@ pub(crate) fn compile_and_run_tests(
 
     let mut module = JITModule::new(jit_builder);
     let ptr_ty = module.target_config().pointer_type();
-    let rt_funcs = declare_runtime_funcs(&mut module)?;
+    let rt_funcs = declare_runtime_funcs(&mut module, false)?;
 
     // Evaluate top-level compile-time constants
     let const_values = eval_consts(&mir)?;
@@ -424,7 +501,7 @@ pub(crate) fn compile_and_run_tests(
                 f,
                 &meta,
                 &rt_funcs,
-                &mut string_pool,
+                StringSource::Jit(&mut string_pool),
                 ptr_ty,
             )?;
         } else {
@@ -438,7 +515,7 @@ pub(crate) fn compile_and_run_tests(
                 &rt_funcs,
                 &const_values,
                 &mut traps,
-                &mut string_pool,
+                StringSource::Jit(&mut string_pool),
                 ptr_ty,
             )?;
         }
@@ -456,7 +533,7 @@ pub(crate) fn compile_and_run_tests(
             &rt_funcs,
             &const_values,
             &mut traps,
-            &mut string_pool,
+            StringSource::Jit(&mut string_pool),
             ptr_ty,
         )?;
     }
@@ -567,8 +644,8 @@ fn register_runtime_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol("avocet_tagged_field", avocet_tagged_field as *const u8);
 }
 
-fn declare_import(
-    module: &mut JITModule,
+fn declare_import<M: Module>(
+    module: &mut M,
     name: &str,
     params: &[Type],
     ret: Option<Type>,
@@ -585,13 +662,63 @@ fn declare_import(
         .map_err(|e| format!("failed to import {name}: {e}"))
 }
 
-fn declare_runtime_funcs(module: &mut JITModule) -> Result<RtFuncs, String> {
+pub(crate) fn declare_runtime_funcs<M: Module>(
+    module: &mut M,
+    is_aot: bool,
+) -> Result<RtFuncs, String> {
     let i64t = types::I64;
     let f64t = types::F64;
+    let (set_cs_name, trap_name, has_trap_name) = if is_aot {
+        (
+            "avocet_aot_set_call_site",
+            "avocet_aot_trap",
+            "avocet_aot_has_trap",
+        )
+    } else {
+        (
+            "avocet_rt_set_call_site",
+            "avocet_rt_trap",
+            "avocet_rt_has_trap",
+        )
+    };
+    let (print_str, print_i64, print_f64, print_bool) = if is_aot {
+        (
+            Some(declare_import(
+                module,
+                "avocet_aot_print_str",
+                &[i64t],
+                None,
+            )?),
+            Some(declare_import(
+                module,
+                "avocet_aot_print_i64",
+                &[i64t],
+                None,
+            )?),
+            Some(declare_import(
+                module,
+                "avocet_aot_print_f64",
+                &[f64t],
+                None,
+            )?),
+            Some(declare_import(
+                module,
+                "avocet_aot_print_bool",
+                &[i64t],
+                None,
+            )?),
+        )
+    } else {
+        (None, None, None, None)
+    };
     Ok(RtFuncs {
-        set_call_site: declare_import(module, "avocet_rt_set_call_site", &[i64t], None)?,
-        trap: declare_import(module, "avocet_rt_trap", &[i64t], None)?,
-        has_trap: declare_import(module, "avocet_rt_has_trap", &[], Some(i64t))?,
+        set_call_site: declare_import(module, set_cs_name, &[i64t], None)?,
+        trap: declare_import(module, trap_name, &[i64t], None)?,
+        has_trap: declare_import(module, has_trap_name, &[], Some(i64t))?,
+        print_str,
+        print_i64,
+        print_f64,
+        print_bool,
         alloc: declare_import(module, "avocet_alloc", &[i64t, i64t], Some(i64t))?,
         dup: declare_import(module, "avocet_dup", &[i64t], None)?,
         drop: declare_import(module, "avocet_drop", &[i64t, i64t, i64t], Some(types::I8))?,
@@ -627,15 +754,15 @@ fn declare_runtime_funcs(module: &mut JITModule) -> Result<RtFuncs, String> {
 /// (`DropReuse` + `SwitchReuse` + `AllocAt`) directly to native Cranelift machine code
 /// calling `avocet_drop_reuse`, `avocet_alloc_at`, and `avocet_dup`!
 #[allow(clippy::too_many_arguments)]
-fn compile_fbip_cfg_fn(
-    module: &mut JITModule,
+pub(crate) fn compile_fbip_cfg_fn<M: Module>(
+    module: &mut M,
     ctx: &mut cranelift_codegen::Context,
     builder_ctx: &mut FunctionBuilderContext,
     func_id: FuncId,
     mir_fn: &MirFn,
     meta: &ProgramMeta<'_>,
     rt_funcs: &RtFuncs,
-    string_pool: &mut StringPool,
+    string_src: StringSource<'_>,
     ptr_ty: Type,
 ) -> Result<(), String> {
     let cfg: &MirCfgBody = &mir_fn.cfg;
@@ -650,6 +777,7 @@ fn compile_fbip_cfg_fn(
     ctx.func.signature.returns.push(AbiParam::new(ret_clif_ty));
 
     let rt = rt_funcs.import_into(module, &mut ctx.func);
+    let mut local_strings = string_src.bind_in_func(module, &mut ctx.func);
 
     {
         let mut builder = FunctionBuilder::new(&mut ctx.func, builder_ctx);
@@ -734,7 +862,7 @@ fn compile_fbip_cfg_fn(
 
         let eval_op = |builder: &mut FunctionBuilder<'_>,
                        op: &MirOperand,
-                       string_pool: &mut StringPool,
+                       strings: &mut LocalStringSource<'_>,
                        local_vars: &HashMap<usize, (Variable, Type, Ty)>,
                        temp_vars: &HashMap<usize, (Variable, Type, Ty)>|
          -> Result<(Value, Ty), String> {
@@ -754,9 +882,7 @@ fn compile_fbip_cfg_fn(
                     Ok((builder.ins().iconst(types::I64, 0), Ty::I64))
                 }
                 MirOperand::ConstStr(s) => {
-                    let (p, l) = string_pool.intern(s);
-                    let pv = builder.ins().iconst(types::I64, p as i64);
-                    let lv = builder.ins().iconst(types::I64, l as i64);
+                    let (pv, lv) = strings.emit_ptr_and_len(builder, ptr_ty, s)?;
                     let call = builder.ins().call(rt.str_new, &[pv, lv]);
                     Ok((builder.inst_results(call)[0], Ty::Str))
                 }
@@ -788,20 +914,27 @@ fn compile_fbip_cfg_fn(
                     MirInst::Assign { place, rvalue, .. } => {
                         let val = match rvalue {
                             MirRvalue::Use(op) => {
-                                eval_op(&mut builder, op, string_pool, &local_vars, &temp_vars)?.0
+                                eval_op(
+                                    &mut builder,
+                                    op,
+                                    &mut local_strings,
+                                    &local_vars,
+                                    &temp_vars,
+                                )?
+                                .0
                             }
                             MirRvalue::Binary { op, left, right } => {
                                 let (lv, lty) = eval_op(
                                     &mut builder,
                                     left,
-                                    string_pool,
+                                    &mut local_strings,
                                     &local_vars,
                                     &temp_vars,
                                 )?;
                                 let (rv, _) = eval_op(
                                     &mut builder,
                                     right,
-                                    string_pool,
+                                    &mut local_strings,
                                     &local_vars,
                                     &temp_vars,
                                 )?;
@@ -825,7 +958,7 @@ fn compile_fbip_cfg_fn(
                                     let (fval, _) = eval_op(
                                         &mut builder,
                                         fop,
-                                        string_pool,
+                                        &mut local_strings,
                                         &local_vars,
                                         &temp_vars,
                                     )?;
@@ -853,7 +986,7 @@ fn compile_fbip_cfg_fn(
                                         eval_op(
                                             &mut builder,
                                             tok_op,
-                                            string_pool,
+                                            &mut local_strings,
                                             &local_vars,
                                             &temp_vars,
                                         )?
@@ -872,7 +1005,7 @@ fn compile_fbip_cfg_fn(
                                     let (fval, _) = eval_op(
                                         &mut builder,
                                         fop,
-                                        string_pool,
+                                        &mut local_strings,
                                         &local_vars,
                                         &temp_vars,
                                     )?;
@@ -920,8 +1053,13 @@ fn compile_fbip_cfg_fn(
                     reuse_bb,
                     cow_bb,
                 } => {
-                    let (tok_v, _) =
-                        eval_op(&mut builder, token, string_pool, &local_vars, &temp_vars)?;
+                    let (tok_v, _) = eval_op(
+                        &mut builder,
+                        token,
+                        &mut local_strings,
+                        &local_vars,
+                        &temp_vars,
+                    )?;
                     builder
                         .ins()
                         .brif(tok_v, blocks[reuse_bb.0], &[], blocks[cow_bb.0], &[]);
@@ -931,14 +1069,20 @@ fn compile_fbip_cfg_fn(
                     then_bb,
                     else_bb,
                 } => {
-                    let (cv, _) =
-                        eval_op(&mut builder, cond, string_pool, &local_vars, &temp_vars)?;
+                    let (cv, _) = eval_op(
+                        &mut builder,
+                        cond,
+                        &mut local_strings,
+                        &local_vars,
+                        &temp_vars,
+                    )?;
                     builder
                         .ins()
                         .brif(cv, blocks[then_bb.0], &[], blocks[else_bb.0], &[]);
                 }
                 MirTerminator::Return { value: Some(v) } => {
-                    let (rv, _) = eval_op(&mut builder, v, string_pool, &local_vars, &temp_vars)?;
+                    let (rv, _) =
+                        eval_op(&mut builder, v, &mut local_strings, &local_vars, &temp_vars)?;
                     builder.ins().return_(&[rv]);
                 }
                 MirTerminator::Return { value: None } => {
@@ -993,8 +1137,8 @@ fn emit_cfg_binop(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compile_user_fn(
-    module: &mut JITModule,
+pub(crate) fn compile_user_fn<M: Module>(
+    module: &mut M,
     ctx: &mut cranelift_codegen::Context,
     builder_ctx: &mut FunctionBuilderContext,
     func_id: FuncId,
@@ -1003,7 +1147,7 @@ fn compile_user_fn(
     rt_funcs: &RtFuncs,
     const_values: &HashMap<String, ConstVal>,
     traps: &mut TrapTable,
-    string_pool: &mut StringPool,
+    string_src: StringSource<'_>,
     ptr_ty: Type,
 ) -> Result<(), String> {
     let ret_clif_ty = clif_val_ty(&mir_fn.sig.return_type);
@@ -1016,6 +1160,7 @@ fn compile_user_fn(
     ctx.func.signature.returns.push(AbiParam::new(ret_clif_ty));
 
     let rt = rt_funcs.import_into(module, &mut ctx.func);
+    let local_strings = string_src.bind_in_func(module, &mut ctx.func);
     let local_fn_refs: Vec<Option<FuncRef>> = meta
         .fn_ids
         .iter()
@@ -1077,7 +1222,7 @@ fn compile_user_fn(
             rt,
             const_values: const_values.clone(),
             traps,
-            string_pool,
+            strings: local_strings,
             epilogue_block,
             ret_clif_ty,
             old_vars: Vec::new(),
@@ -1193,6 +1338,7 @@ fn compile_test_fn(
     ctx.func.signature.returns.push(AbiParam::new(types::I64));
 
     let rt = rt_funcs.import_into(module, &mut ctx.func);
+    let local_strings = StringSource::Jit(string_pool).bind_in_func(module, &mut ctx.func);
     let local_fn_refs: Vec<Option<FuncRef>> = meta
         .fn_ids
         .iter()
@@ -1233,7 +1379,7 @@ fn compile_test_fn(
             rt,
             const_values: const_values.clone(),
             traps,
-            string_pool,
+            strings: local_strings,
             epilogue_block,
             ret_clif_ty: types::I64,
             old_vars: Vec::new(),
@@ -1340,7 +1486,7 @@ struct FnTranslator<'a, 'b, 'c> {
     rt: LocalRtRefs,
     const_values: HashMap<String, ConstVal>,
     traps: &'b mut TrapTable,
-    string_pool: &'b mut StringPool,
+    strings: LocalStringSource<'b>,
     epilogue_block: Block,
     ret_clif_ty: Type,
     old_vars: Vec<Variable>,
@@ -1386,12 +1532,12 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
         }
     }
 
-    fn emit_string_literal(&mut self, s: &str) -> Value {
-        let (ptr, len) = self.string_pool.intern(s);
-        let pv = self.builder.ins().iconst(types::I64, ptr as i64);
-        let lv = self.builder.ins().iconst(types::I64, len as i64);
+    fn emit_string_literal(&mut self, s: &str) -> Result<Value, String> {
+        let (pv, lv) = self
+            .strings
+            .emit_ptr_and_len(&mut self.builder, self.ptr_ty, s)?;
         let call = self.builder.ins().call(self.rt.str_new, &[pv, lv]);
-        self.builder.inst_results(call)[0]
+        Ok(self.builder.inst_results(call)[0])
     }
 
     fn local_clif_ty(&self, id: LocalId) -> Type {
@@ -1807,12 +1953,12 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
             }
             MirExprKind::BoolLit(b) => Ok(self.builder.ins().iconst(types::I64, i64::from(*b))),
             MirExprKind::NoneLit => Ok(self.builder.ins().iconst(types::I64, 0)),
-            MirExprKind::StringLit(s) => Ok(self.emit_string_literal(s)),
+            MirExprKind::StringLit(s) => self.emit_string_literal(s),
             MirExprKind::StringInterp(parts) => {
-                let mut acc = self.emit_string_literal("");
+                let mut acc = self.emit_string_literal("")?;
                 for part in parts {
                     let piece = match part {
-                        MirStringPart::Literal(lit) => self.emit_string_literal(lit),
+                        MirStringPart::Literal(lit) => self.emit_string_literal(lit)?,
                         MirStringPart::Expr { expr: inner, .. } => {
                             let val = self.translate_expr(inner)?;
                             if self.terminated {
@@ -1856,7 +2002,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     ConstVal::Int(n) => self.builder.ins().iconst(types::I64, n),
                     ConstVal::F32(f) => self.builder.ins().f32const(f),
                     ConstVal::F64(f) => self.builder.ins().f64const(f),
-                    ConstVal::Str(s) => self.emit_string_literal(&s),
+                    ConstVal::Str(s) => self.emit_string_literal(&s)?,
                 })
             }
             MirExprKind::ResultRef => self
@@ -2242,7 +2388,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 Ok(self.builder.ins().uextend(types::I64, eq))
             }
             HirPatternKind::StringLit(s) => {
-                let lit = self.emit_string_literal(s);
+                let lit = self.emit_string_literal(s)?;
                 let call = self.builder.ins().call(self.rt.str_eq, &[val, lit]);
                 Ok(self.builder.inst_results(call)[0])
             }
@@ -2820,7 +2966,43 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     Ok(self.zero_val(clif_val_ty(target_ty)))
                 }
             }
-            MirCallee::BuiltinPrint => Ok(self.builder.ins().iconst(types::I64, 0)),
+            MirCallee::BuiltinPrint => {
+                if let Some(arg) = args.first() {
+                    let val = self.translate_expr(&arg.expr)?;
+                    if self.terminated {
+                        return Ok(Value::from_u32(0));
+                    }
+                    match arg.expr.ty {
+                        Ty::Str => {
+                            if let Some(f) = self.rt.print_str {
+                                self.builder.ins().call(f, &[val]);
+                            }
+                        }
+                        Ty::F64 => {
+                            if let Some(f) = self.rt.print_f64 {
+                                self.builder.ins().call(f, &[val]);
+                            }
+                        }
+                        Ty::F32 => {
+                            if let Some(f) = self.rt.print_f64 {
+                                let d = self.builder.ins().fpromote(types::F64, val);
+                                self.builder.ins().call(f, &[d]);
+                            }
+                        }
+                        Ty::Bool => {
+                            if let Some(f) = self.rt.print_bool {
+                                self.builder.ins().call(f, &[val]);
+                            }
+                        }
+                        _ => {
+                            if let Some(f) = self.rt.print_i64 {
+                                self.builder.ins().call(f, &[val]);
+                            }
+                        }
+                    }
+                }
+                Ok(self.builder.ins().iconst(types::I64, 0))
+            }
             MirCallee::BuiltinOk => {
                 let v = self.translate_expr(&args[0].expr)?;
                 if self.terminated {
@@ -2980,7 +3162,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 }
             }
             HirExprKind::BoolLit(b) => Ok(self.builder.ins().iconst(types::I64, i64::from(*b))),
-            HirExprKind::StringLit(s) => Ok(self.emit_string_literal(s)),
+            HirExprKind::StringLit(s) => self.emit_string_literal(s),
             HirExprKind::NoneLit => Ok(self.builder.ins().iconst(types::I64, 0)),
             HirExprKind::Local(id) => Ok(self.load_local(*id)),
             HirExprKind::ConstRef { name, .. } => {
@@ -2993,7 +3175,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     ConstVal::Int(n) => self.builder.ins().iconst(types::I64, n),
                     ConstVal::F32(f) => self.builder.ins().f32const(f),
                     ConstVal::F64(f) => self.builder.ins().f64const(f),
-                    ConstVal::Str(s) => self.emit_string_literal(&s),
+                    ConstVal::Str(s) => self.emit_string_literal(&s)?,
                 })
             }
             HirExprKind::ResultRef => self
@@ -3099,7 +3281,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
     }
 }
 
-fn eval_consts(mir: &MirProgram) -> Result<HashMap<String, ConstVal>, String> {
+pub(crate) fn eval_consts(mir: &MirProgram) -> Result<HashMap<String, ConstVal>, String> {
     let mut map = HashMap::new();
     for c in &mir.consts {
         let val = eval_const_expr(&c.value, &map)?;

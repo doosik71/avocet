@@ -11,6 +11,7 @@
 #![allow(unsafe_code)]
 
 pub mod alloc;
+pub mod aot;
 pub mod collections;
 pub mod deferred;
 pub mod header;
@@ -21,6 +22,10 @@ pub use alloc::{
     avocet_drop_with_dtor, avocet_dup, avocet_free, avocet_header_raw, avocet_is_pinned,
     avocet_is_unique, avocet_pin, avocet_promote_atomic, avocet_unpin, drop_reuse_typed,
     drop_typed, dup_typed, header_ptr_const, header_ptr_mut, object_layout, reset_alloc_stats,
+};
+pub use aot::{
+    avocet_aot_has_trap, avocet_aot_print_bool, avocet_aot_print_f64, avocet_aot_print_i64,
+    avocet_aot_print_str, avocet_aot_set_call_site, avocet_aot_trap, force_link,
 };
 pub use collections::{
     avocet_list_drop, avocet_list_get, avocet_list_len, avocet_list_new, avocet_list_push,

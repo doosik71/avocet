@@ -1,0 +1,135 @@
+//! Standalone AOT executable runtime entry points for `avocet-rt` (Week 23).
+//!
+//! Linked statically into native binaries produced by `avocet build` / `avocet run`
+//! (Cranelift `cranelift-object` `.o`/`.obj` + `avocet-rt`).
+
+use std::cell::Cell;
+use std::hint::black_box;
+use std::process;
+
+use crate::alloc::{
+    avocet_alloc, avocet_alloc_at, avocet_drop, avocet_drop_reuse, avocet_dup, avocet_free,
+    avocet_pin, avocet_promote_atomic, avocet_unpin,
+};
+use crate::collections::{
+    avocet_list_drop, avocet_list_get, avocet_list_len, avocet_list_new, avocet_list_push,
+    avocet_list_set, avocet_str_bytes, avocet_str_concat, avocet_str_contains, avocet_str_drop,
+    avocet_str_eq, avocet_str_from_bool, avocet_str_from_f64, avocet_str_from_i64, avocet_str_len,
+    avocet_str_new, avocet_str_starts_with, avocet_tagged_alloc, avocet_tagged_drop,
+    avocet_tagged_field, avocet_tagged_new1, avocet_tagged_tag,
+};
+use crate::deferred::{
+    avocet_deferred_pending, avocet_drain_deferred, avocet_drain_deferred_all,
+    avocet_drop_deferred, avocet_drop_deferred_budget, avocet_enqueue_deferred_child,
+};
+
+thread_local! {
+    static LAST_CALL_SITE: Cell<i64> = const { Cell::new(0) };
+}
+
+/// Records the active call-site ID before a function call in AOT binaries.
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_aot_set_call_site(call_site: i64) {
+    LAST_CALL_SITE.with(|c| c.set(call_site));
+}
+
+/// Handles a runtime contract (`requires`/`ensures`/`invariant`) or `assert` trap in an AOT binary.
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_aot_trap(trap_id: i64) {
+    let cs = LAST_CALL_SITE.with(Cell::get);
+    eprintln!(
+        "avocet runtime error: contract or assertion failed (trap_id={trap_id}, call_site={cs})"
+    );
+    process::exit(101);
+}
+
+/// Returns `0` in AOT binaries (`avocet_aot_trap` terminates immediately on trap).
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_aot_has_trap() -> i64 {
+    0
+}
+
+/// Prints a Perceus heap string (`*const u8`) followed by a newline to stdout.
+///
+/// # Safety
+/// `s` must be null or a valid Avocet string pointer returned by [`avocet_str_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_aot_print_str(s: *const u8) {
+    let bytes = unsafe { avocet_str_bytes(s) };
+    match std::str::from_utf8(bytes) {
+        Ok(text) => println!("{text}"),
+        Err(_) => println!("{}", String::from_utf8_lossy(bytes)),
+    }
+}
+
+/// Prints a signed 64-bit integer followed by a newline to stdout.
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_aot_print_i64(val: i64) {
+    println!("{val}");
+}
+
+/// Prints a 64-bit floating-point number followed by a newline to stdout.
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_aot_print_f64(val: f64) {
+    println!("{val}");
+}
+
+/// Prints a boolean (`0` = false, non-zero = true) followed by a newline to stdout.
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_aot_print_bool(val: i64) {
+    println!("{}", val != 0);
+}
+
+/// Retains every C-ABI runtime symbol in the link unit so object files linked alongside
+/// `avocet-rt` (`rlib` or `staticlib`) resolve all `avocet_*` references reliably.
+#[inline(never)]
+pub fn force_link() {
+    let syms: [*const u8; 35] = [
+        avocet_alloc as *const u8,
+        avocet_free as *const u8,
+        avocet_dup as *const u8,
+        avocet_drop as *const u8,
+        avocet_drop_reuse as *const u8,
+        avocet_alloc_at as *const u8,
+        avocet_promote_atomic as *const u8,
+        avocet_pin as *const u8,
+        avocet_unpin as *const u8,
+        avocet_str_new as *const u8,
+        avocet_str_len as *const u8,
+        avocet_str_eq as *const u8,
+        avocet_str_concat as *const u8,
+        avocet_str_from_i64 as *const u8,
+        avocet_str_from_f64 as *const u8,
+        avocet_str_from_bool as *const u8,
+        avocet_str_contains as *const u8,
+        avocet_str_starts_with as *const u8,
+        avocet_str_drop as *const u8,
+        avocet_list_new as *const u8,
+        avocet_list_push as *const u8,
+        avocet_list_len as *const u8,
+        avocet_list_get as *const u8,
+        avocet_list_set as *const u8,
+        avocet_list_drop as *const u8,
+        avocet_tagged_alloc as *const u8,
+        avocet_tagged_new1 as *const u8,
+        avocet_tagged_tag as *const u8,
+        avocet_tagged_field as *const u8,
+        avocet_tagged_drop as *const u8,
+        avocet_deferred_pending as *const u8,
+        avocet_drain_deferred as *const u8,
+        avocet_drain_deferred_all as *const u8,
+        avocet_drop_deferred as *const u8,
+        avocet_enqueue_deferred_child as *const u8,
+    ];
+    let aot_syms: [*const u8; 8] = [
+        avocet_aot_set_call_site as *const u8,
+        avocet_aot_trap as *const u8,
+        avocet_aot_has_trap as *const u8,
+        avocet_aot_print_str as *const u8,
+        avocet_aot_print_i64 as *const u8,
+        avocet_aot_print_f64 as *const u8,
+        avocet_aot_print_bool as *const u8,
+        avocet_drop_deferred_budget as *const u8,
+    ];
+    black_box((syms, aot_syms));
+}

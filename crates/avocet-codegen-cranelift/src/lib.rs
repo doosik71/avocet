@@ -1,9 +1,14 @@
 //! Avocet Cranelift JIT debug backend with native `mut` pointer passing and runtime contract
 //! (`requires` / `old(...)` / `ensures`) and inline `test` execution.
 
+mod aot;
 mod jit;
+mod linker;
 mod monomorph;
 mod runtime;
+
+pub use aot::{AotObjectArtifact, ObjectOptions};
+pub use linker::{BuildOptions, BuildReport};
 
 use std::fmt::Write;
 
@@ -95,6 +100,17 @@ pub fn run_tests(
     filter: Option<&str>,
 ) -> Result<TestRunReport, String> {
     jit::compile_and_run_tests(source, mir, filter)
+}
+
+/// Compiles `mir` via `cranelift-object` into a native relocatable `.o` / `.obj` artifact.
+pub fn compile_object(mir: &MirProgram, opts: &ObjectOptions) -> Result<AotObjectArtifact, String> {
+    aot::compile_to_object(mir, opts)
+}
+
+/// Compiles `mir` via `cranelift-object` and statically links it with `avocet-rt` into a
+/// standalone native executable (or writes `.o`/`.obj` when `opts.emit_object_only == true`).
+pub fn build_executable(mir: &MirProgram, opts: &BuildOptions) -> Result<BuildReport, String> {
+    linker::build_native(mir, opts)
 }
 
 #[cfg(test)]
