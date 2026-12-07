@@ -1,0 +1,51 @@
+---
+source: crates/avocet-hir/tests/ui_hir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 2,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E4014",
+      "severity": "error",
+      "category": "trait_bound_unsatisfied",
+      "message": "Type 'i64' does not implement trait 'Printable' required by generic parameter 'T' of 'render'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_trait_bound_unsatisfied.avo",
+          "line": 15,
+          "col_start": 14,
+          "col_end": 29,
+          "snippet": "let _a = render<i64>(42)",
+          "label": "'i64' does not implement 'Printable'"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E4014",
+      "severity": "error",
+      "category": "trait_bound_unsatisfied",
+      "message": "Type 'Plain' does not implement trait 'Printable' required by generic parameter 'T' of 'render'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_trait_bound_unsatisfied.avo",
+          "line": 16,
+          "col_start": 12,
+          "col_end": 21,
+          "snippet": "return render(p)",
+          "label": "'Plain' does not implement 'Printable'"
+        }
+      ]
+    }
+  ]
+}

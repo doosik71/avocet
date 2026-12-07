@@ -60,6 +60,9 @@ pub enum ErrorCode {
     E4009,
     E4010,
     E4011,
+    E4012,
+    W4013,
+    E4014,
 
     // E5xxx: GPU / Parallel
     E5010,
@@ -114,6 +117,9 @@ impl ErrorCode {
             Self::E4009 => "E4009",
             Self::E4010 => "E4010",
             Self::E4011 => "E4011",
+            Self::E4012 => "E4012",
+            Self::W4013 => "W4013",
+            Self::E4014 => "E4014",
             Self::E5010 => "E5010",
             Self::E6010 => "E6010",
             Self::E6022 => "E6022",
@@ -124,7 +130,7 @@ impl ErrorCode {
 
     pub const fn severity(self) -> Severity {
         match self {
-            Self::W6030 | Self::W9001 => Severity::Warning,
+            Self::W4013 | Self::W6030 | Self::W9001 => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -166,6 +172,9 @@ impl ErrorCode {
             Self::E4009 => "missing_field",
             Self::E4010 => "missing_trait_method",
             Self::E4011 => "private_symbol",
+            Self::E4012 => "non_exhaustive_match",
+            Self::W4013 => "unreachable_match_arm",
+            Self::E4014 => "trait_bound_unsatisfied",
             Self::E5010 => "dynamic_rc_in_kernel",
             Self::E6010 => "ffi_view_escape",
             Self::E6022 => "ffi_unchecked_null",

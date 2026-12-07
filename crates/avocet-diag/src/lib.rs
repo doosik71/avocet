@@ -11,9 +11,10 @@ pub use ai_json::{
 };
 pub use code::ErrorCode;
 pub use patches::{
-    ImmutableBindingPatchSite, TypeMismatchFix, build_aliasing_violation,
-    build_assertion_violation, build_immutability_violation, build_postcondition_violation,
-    build_precondition_violation, build_type_mismatch,
+    ImmutableBindingPatchSite, MissingMatchArm, TypeMismatchFix, build_aliasing_violation,
+    build_assertion_violation, build_immutability_violation, build_non_exhaustive_match,
+    build_postcondition_violation, build_precondition_violation, build_type_mismatch,
+    build_unreachable_match_arm,
 };
 pub use span::{ByteSpan, LineCol, SourceFile};
 

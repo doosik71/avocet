@@ -6,9 +6,9 @@ expression: report
   "schema_version": "1.0",
   "status": "error",
   "summary": {
-    "errors": 6,
+    "errors": 7,
     "warnings": 0,
-    "auto_fixable": 0
+    "auto_fixable": 1
   },
   "diagnostics": [
     {
@@ -85,6 +85,44 @@ expression: report
     },
     {
       "id": "diag_05",
+      "code": "E4012",
+      "severity": "error",
+      "category": "non_exhaustive_match",
+      "message": "Non-exhaustive 'match' on type 'Color'; missing pattern(s): Color.Blue.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_try_and_match_errors.avo",
+          "line": 15,
+          "col_start": 14,
+          "col_end": 23,
+          "snippet": "let _v = match c {",
+          "label": "missing pattern(s): Color.Blue"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Add missing match arm(s): Color.Blue",
+          "strategy": "insert_missing_match_arms",
+          "confidence": 0.96,
+          "safe_auto_apply": true,
+          "hint": "Inserts placeholder arm(s) for Color.Blue to satisfy exhaustive matching.",
+          "edits": [
+            {
+              "file": "tests/ui/fail_hir/err_try_and_match_errors.avo",
+              "line_start": 18,
+              "col_start": 1,
+              "line_end": 18,
+              "col_end": 1,
+              "replacement": "        Color.Blue => 0\n"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_06",
       "code": "E4008",
       "severity": "error",
       "category": "unknown_member",
@@ -102,7 +140,7 @@ expression: report
       ]
     },
     {
-      "id": "diag_06",
+      "id": "diag_07",
       "code": "E4001",
       "severity": "error",
       "category": "type_mismatch",

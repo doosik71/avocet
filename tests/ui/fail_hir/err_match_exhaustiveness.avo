@@ -1,0 +1,48 @@
+pub enum Unit {
+    Celsius
+    Fahrenheit
+    Kelvin
+}
+
+pub enum ConfigError {
+    NotFound(str)
+    ParseFailed(str)
+    InvalidPort(i32)
+}
+
+fn missing_enum_branch(u: Unit) -> f64 {
+    return match u {
+        Unit.Celsius => 0.0
+        Unit.Fahrenheit => 32.0
+    }
+}
+
+fn missing_nested_result_branches(res: Result<i64, ConfigError>) -> i64 {
+    return match res {
+        Ok(v) => v
+        Err(ConfigError.NotFound(_)) => -1
+    }
+}
+
+fn missing_optional_and_bool(opt: str?, flag: bool) -> str {
+    let _b = match flag {
+        true => 1
+    }
+    return match opt {
+        Some(s) => s
+    }
+}
+
+fn unreachable_after_wildcard(u: Unit, active: bool) -> i64 {
+    let _guarded = match u {
+        Unit.Celsius if active => 10
+        Unit.Celsius => 1
+        Unit.Fahrenheit => 2
+        Unit.Kelvin => 3
+    }
+    return match u {
+        Unit.Celsius => 1
+        _ => 0
+        Unit.Kelvin => 2
+    }
+}

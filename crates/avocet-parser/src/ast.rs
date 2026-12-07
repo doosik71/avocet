@@ -20,10 +20,19 @@ pub enum Item {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GenericBound {
+    pub param: Ident,
+    pub traits: Vec<Path>,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraitDecl {
     pub is_pub: bool,
     pub name: Ident,
     pub generic_params: Vec<Ident>,
+    #[serde(default)]
+    pub generic_bounds: Vec<GenericBound>,
     pub methods: Vec<FnSignature>,
     pub span: ByteSpan,
 }
@@ -33,6 +42,8 @@ pub struct FnSignature {
     pub is_async: bool,
     pub name: Ident,
     pub generic_params: Vec<Ident>,
+    #[serde(default)]
+    pub generic_bounds: Vec<GenericBound>,
     pub params: Vec<Param>,
     pub return_type: Option<TypeExpr>,
     pub contracts: Vec<ContractClause>,
@@ -42,6 +53,8 @@ pub struct FnSignature {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImplDecl {
     pub generic_params: Vec<Ident>,
+    #[serde(default)]
+    pub generic_bounds: Vec<GenericBound>,
     pub trait_path: Option<Path>,
     pub trait_generic_args: Vec<TypeExpr>,
     pub target_type: TypeExpr,
@@ -54,6 +67,8 @@ pub struct StructDecl {
     pub is_pub: bool,
     pub name: Ident,
     pub generic_params: Vec<Ident>,
+    #[serde(default)]
+    pub generic_bounds: Vec<GenericBound>,
     pub fields: Vec<StructField>,
     pub invariants: Vec<InvariantClause>,
     pub span: ByteSpan,
@@ -81,6 +96,8 @@ pub struct EnumDecl {
     pub is_pub: bool,
     pub name: Ident,
     pub generic_params: Vec<Ident>,
+    #[serde(default)]
+    pub generic_bounds: Vec<GenericBound>,
     pub variants: Vec<EnumVariant>,
     pub span: ByteSpan,
 }
@@ -133,6 +150,8 @@ pub struct FnDecl {
     pub is_async: bool,
     pub name: Ident,
     pub generic_params: Vec<Ident>,
+    #[serde(default)]
+    pub generic_bounds: Vec<GenericBound>,
     pub params: Vec<Param>,
     pub return_type: Option<TypeExpr>,
     pub contracts: Vec<ContractClause>,

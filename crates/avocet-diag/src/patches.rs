@@ -332,6 +332,122 @@ pub fn build_type_mismatch(
     builder.build()
 }
 
+/// A single missing pattern arm to insert in a `non_exhaustive_match` (`E4012`) auto-fix patch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissingMatchArm {
+    pub pattern: String,
+    pub body: String,
+}
+
+/// Builds an RFC-0002 `E4012` (`non_exhaustive_match`) diagnostic with a deterministic
+/// `safe_auto_apply: true` patch that inserts all missing `match` arms before the closing `}`.
+pub fn build_non_exhaustive_match(
+    source: &SourceFile,
+    scrutinee_ty: &str,
+    match_span: ByteSpan,
+    missing_arms: &[MissingMatchArm],
+) -> Diagnostic {
+    let missing_names: Vec<&str> = missing_arms.iter().map(|a| a.pattern.as_str()).collect();
+    let missing_list = missing_names.join(", ");
+
+    let mut builder = Diagnostic::builder(
+        ErrorCode::E4012,
+        format!(
+            "Non-exhaustive 'match' on type '{scrutinee_ty}'; missing pattern(s): {missing_list}."
+        ),
+    )
+    .with_span(source.diagnostic_span(
+        match_span,
+        SpanRole::Primary,
+        Some(format!("missing pattern(s): {missing_list}")),
+        true,
+    ));
+
+    if !missing_arms.is_empty() && match_span.end > match_span.start {
+        let close_brace_pos = match_span.end.saturating_sub(1);
+        let close_lc = source.line_col(close_brace_pos);
+        let close_line = source.line_text(close_lc.line);
+        let base_indent: String = close_line
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .collect();
+        let arm_indent = format!("{base_indent}    ");
+
+        // Determine whether closing `}` is on its own line or inline with previous content.
+        let prefix_before_brace: String = close_line
+            .chars()
+            .take(close_lc.col.saturating_sub(1))
+            .collect();
+        let mut insertion = String::new();
+        if !prefix_before_brace.trim().is_empty() {
+            insertion.push('\n');
+        }
+        for arm in missing_arms {
+            insertion.push_str(&format!("{arm_indent}{} => {}\n", arm.pattern, arm.body));
+        }
+
+        let insert_offset = if prefix_before_brace.trim().is_empty() {
+            // Insert at column 1 of the closing `}` line so indentation stays clean.
+            close_brace_pos.saturating_sub(base_indent.len())
+        } else {
+            insertion.push_str(&base_indent);
+            close_brace_pos
+        };
+
+        builder = builder.with_patch(Patch {
+            patch_id: "p1".to_string(),
+            title: format!("Add missing match arm(s): {missing_list}"),
+            strategy: "insert_missing_match_arms".to_string(),
+            confidence: 0.96,
+            safe_auto_apply: true,
+            hint: Some(format!(
+                "Inserts placeholder arm(s) for {missing_list} to satisfy exhaustive matching."
+            )),
+            edits: vec![source.text_edit(ByteSpan::point(insert_offset), insertion)],
+        });
+    }
+
+    builder.build()
+}
+
+/// Builds an RFC-0002 `W4013` (`unreachable_match_arm`) warning for a dead/redundant match arm.
+pub fn build_unreachable_match_arm(
+    source: &SourceFile,
+    arm_span: ByteSpan,
+    covered_by_span: ByteSpan,
+    pattern_desc: &str,
+) -> Diagnostic {
+    Diagnostic::builder(
+        ErrorCode::W4013,
+        format!("Unreachable match arm '{pattern_desc}'; already covered by an earlier arm."),
+    )
+    .with_span(source.diagnostic_span(
+        arm_span,
+        SpanRole::Primary,
+        Some("this arm can never be reached".to_string()),
+        true,
+    ))
+    .with_span(source.diagnostic_span(
+        covered_by_span,
+        SpanRole::Secondary,
+        Some("already covered here".to_string()),
+        false,
+    ))
+    .with_patch(Patch {
+        patch_id: "p1".to_string(),
+        title: format!("Remove unreachable match arm '{pattern_desc}'"),
+        strategy: "remove_unreachable_arm".to_string(),
+        confidence: 0.90,
+        safe_auto_apply: false,
+        hint: Some(
+            "Check whether this arm should be moved above the catch-all arm or deleted."
+                .to_string(),
+        ),
+        edits: vec![source.text_edit(arm_span, "")],
+    })
+    .build()
+}
+
 /// Builds an RFC-0002 `E3012` (`contract_unmet`) diagnostic for a runtime `requires` violation.
 pub fn build_precondition_violation(
     source: &SourceFile,

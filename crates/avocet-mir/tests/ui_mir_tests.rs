@@ -46,6 +46,7 @@ fn mir_passes_bank_ok_and_week8_trait_impls_with_zero_diagnostics() {
         "generic_pair_and_trait.avo",
         "optional_try_propagation.avo",
         "bidirectional_inference_and_unification.avo",
+        "generic_trait_bounds.avo",
     ] {
         let path = pass_dir.join(file_name);
         let content = fs::read_to_string(&path).unwrap();

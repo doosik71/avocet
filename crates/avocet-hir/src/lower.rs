@@ -1,7 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use avocet_diag::{ByteSpan, Diagnostic, ErrorCode, SourceFile, SpanRole, build_type_mismatch};
 use avocet_parser as ast;
+
+use crate::exhaustiveness::{EnumShape, VariantPatternShape, check_match_exhaustiveness};
 
 use crate::hir::{
     BindingOrigin, EnumId, FnId, FnSig, HirBlock, HirCallee, HirConst, HirContract, HirEnum,
@@ -91,6 +93,7 @@ pub(crate) struct Lowerer<'a> {
     traits: Vec<TraitMeta>,
     trait_map: HashMap<String, TraitId>,
     type_methods: HashMap<String, Vec<MethodMeta>>,
+    trait_impls: HashSet<(String, String)>,
     current_self_ty: Option<Ty>,
     pub(crate) diagnostics: Vec<Diagnostic>,
 }
@@ -112,6 +115,7 @@ impl<'a> Lowerer<'a> {
             traits: Vec::new(),
             trait_map: HashMap::new(),
             type_methods: HashMap::new(),
+            trait_impls: HashSet::new(),
             current_self_ty: None,
             diagnostics: Vec::new(),
         }
@@ -139,6 +143,10 @@ impl<'a> Lowerer<'a> {
 
                 if let Some(reg) = self.registry {
                     if let Some(export) = reg.get(&full_path) {
+                        for (ty_name, trait_name) in &export.trait_impls {
+                            self.trait_impls
+                                .insert((ty_name.clone(), trait_name.clone()));
+                        }
                         for (ty_name, methods) in &export.methods_by_type {
                             let entry = self.type_methods.entry(ty_name.clone()).or_default();
                             for m in methods {
@@ -314,7 +322,7 @@ impl<'a> Lowerer<'a> {
             }
         }
 
-        // Pass 1b: collect impl method signatures onto target types so forward method calls resolve.
+        // Pass 1b: collect impl method signatures and trait impl relationships.
         for item in &program.items {
             if let ast::Item::Impl(imp) = item {
                 let target_type = self.resolve_type(&imp.target_type);
@@ -322,6 +330,11 @@ impl<'a> Lowerer<'a> {
                 let impl_generics: Vec<String> =
                     imp.generic_params.iter().map(|g| g.name.clone()).collect();
                 if let Some(type_name) = target_type.named_type_name().map(str::to_string) {
+                    if let Some(tpath) = &imp.trait_path {
+                        let canonical_trait = self.canonicalize_trait_path_name(tpath);
+                        self.trait_impls
+                            .insert((type_name.clone(), canonical_trait));
+                    }
                     for (idx, m) in imp.methods.iter().enumerate() {
                         let sig = self.build_fn_sig(FnId(idx), m);
                         let is_pub = imp.trait_path.is_some() || sig.is_pub;
@@ -452,17 +465,114 @@ impl<'a> Lowerer<'a> {
             .as_ref()
             .map_or(Ty::Unit, |t| self.resolve_type(t));
         let contract_texts = f.contracts.iter().map(|c| c.raw_text.clone()).collect();
+        let generic_bounds = self.collect_generic_bounds(&f.generic_bounds);
         FnSig {
             id,
             is_pub: f.is_pub,
             is_async: f.is_async,
             name: f.name.name.clone(),
             generic_params: f.generic_params.iter().map(|g| g.name.clone()).collect(),
+            generic_bounds,
             params,
             return_type,
             contract_texts,
             span: f.name.span,
         }
+    }
+
+    fn canonicalize_trait_path_name(&self, path: &ast::Path) -> String {
+        if path.segments.len() == 2
+            && let Some((mod_path, _)) = self.import_aliases.get(&path.segments[0].name)
+        {
+            return format!("{mod_path}.{}", path.segments[1].name);
+        }
+        path.segments
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect::<Vec<_>>()
+            .join(".")
+    }
+
+    fn collect_generic_bounds(&self, bounds: &[ast::GenericBound]) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for b in bounds {
+            for tpath in &b.traits {
+                out.push((
+                    b.param.name.clone(),
+                    self.canonicalize_trait_path_name(tpath),
+                ));
+            }
+        }
+        out
+    }
+
+    fn lookup_trait_methods(&self, canonical_trait_name: &str) -> Option<Vec<FnSig>> {
+        if let Some(&tid) = self.trait_map.get(canonical_trait_name) {
+            return Some(self.traits[tid.0].methods.clone());
+        }
+        if let Some(reg) = self.registry
+            && let Some((mod_path, tname)) = canonical_trait_name.rsplit_once('.')
+            && let Some(export) = reg.get(mod_path)
+            && let Some((_, ht)) = export.traits.get(tname)
+        {
+            return Some(ht.methods.clone());
+        }
+        None
+    }
+
+    fn lookup_enum_shape(&self, canonical_enum_name: &str) -> Option<EnumShape> {
+        if let Some(&eid) = self.enum_map.get(canonical_enum_name) {
+            let emeta = &self.enums[eid.0];
+            let variants = emeta
+                .variants
+                .iter()
+                .map(|v| {
+                    let shape = match &v.kind {
+                        EnumVariantMetaKind::Unit => VariantPatternShape::Unit,
+                        EnumVariantMetaKind::Tuple(tys) => VariantPatternShape::Tuple(tys.len()),
+                        EnumVariantMetaKind::Struct(fields) => VariantPatternShape::Struct(
+                            fields.iter().map(|f| f.name.clone()).collect(),
+                        ),
+                    };
+                    (v.name.clone(), shape)
+                })
+                .collect();
+            return Some(EnumShape {
+                display_name: emeta.name.clone(),
+                variants,
+            });
+        }
+        if let Some(reg) = self.registry
+            && let Some((mod_path, ename)) = canonical_enum_name.rsplit_once('.')
+            && let Some(export) = reg.get(mod_path)
+            && let Some((_, he)) = export.enums.get(ename)
+        {
+            let display_prefix = self
+                .import_aliases
+                .iter()
+                .find(|(_, (mp, _))| mp == mod_path)
+                .map(|(alias, _)| format!("{alias}.{}", he.name))
+                .unwrap_or_else(|| format!("{mod_path}.{}", he.name));
+            let variants = he
+                .variants
+                .iter()
+                .map(|v| {
+                    let shape = match &v.kind {
+                        HirEnumVariantKind::Unit => VariantPatternShape::Unit,
+                        HirEnumVariantKind::Tuple(tys) => VariantPatternShape::Tuple(tys.len()),
+                        HirEnumVariantKind::Struct(fields) => VariantPatternShape::Struct(
+                            fields.iter().map(|f| f.name.clone()).collect(),
+                        ),
+                    };
+                    (v.name.clone(), shape)
+                })
+                .collect();
+            return Some(EnumShape {
+                display_name: display_prefix,
+                variants,
+            });
+        }
+        None
     }
 
     fn build_trait_method_sig(&mut self, id: FnId, m: &ast::FnSignature) -> FnSig {
@@ -496,12 +606,14 @@ impl<'a> Lowerer<'a> {
             .as_ref()
             .map_or(Ty::Unit, |t| self.resolve_type(t));
         let contract_texts = m.contracts.iter().map(|c| c.raw_text.clone()).collect();
+        let generic_bounds = self.collect_generic_bounds(&m.generic_bounds);
         FnSig {
             id,
             is_pub: true,
             is_async: m.is_async,
             name: m.name.name.clone(),
             generic_params: m.generic_params.iter().map(|g| g.name.clone()).collect(),
+            generic_bounds,
             params,
             return_type,
             contract_texts,
@@ -817,7 +929,14 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_fn(&mut self, f: &ast::FnDecl, sig: FnSig) -> HirFn {
+        // Validate that every trait referenced in generic bounds exists and is visible.
+        for b in &f.generic_bounds {
+            for tpath in &b.traits {
+                let _ = self.resolve_trait_path(tpath);
+            }
+        }
         let mut ctx = BodyChecker::new(self, sig.return_type.clone(), false);
+        ctx.active_generic_bounds = sig.generic_bounds.clone();
         ctx.push_scope();
         for p in &sig.params {
             ctx.add_local(
@@ -1091,6 +1210,7 @@ struct BodyChecker<'a, 'b> {
     lowerer: &'b mut Lowerer<'a>,
     return_type: Ty,
     in_ensures: bool,
+    active_generic_bounds: Vec<(String, String)>,
     locals: Vec<LocalInfo>,
     scopes: Vec<HashMap<String, LocalId>>,
     local_consts: Vec<HashMap<String, ConstSymbol>>,
@@ -1102,6 +1222,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             lowerer,
             return_type,
             in_ensures,
+            active_generic_bounds: Vec::new(),
             locals: Vec::new(),
             scopes: Vec::new(),
             local_consts: Vec::new(),
@@ -3043,6 +3164,50 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         };
                     }
 
+                    // Check methods from active generic trait bounds (e.g. `x.format()` where `T: Printable`)
+                    let bound_traits: Vec<String> = self
+                        .active_generic_bounds
+                        .iter()
+                        .filter(|(p, _)| p == name)
+                        .map(|(_, t)| t.clone())
+                        .collect();
+                    for trait_name in bound_traits {
+                        if let Some(tmethods) = self.lowerer.lookup_trait_methods(&trait_name)
+                            && let Some(tmethod) = tmethods.iter().find(|m| m.name == field.name)
+                        {
+                            let mut call_sig = tmethod.clone();
+                            let is_mut_self = call_sig
+                                .params
+                                .first()
+                                .is_some_and(|p| p.is_self && p.is_mut);
+                            if call_sig.params.first().is_some_and(|p| p.is_self) {
+                                call_sig.params.remove(0);
+                            }
+                            let mut initial_subst = HashMap::new();
+                            initial_subst.insert("Self".to_string(), checked_base.ty.clone());
+                            let (lowered_args, ret_ty, param_muts) = self.check_sig_call_args(
+                                &call_sig,
+                                &resolved_generic_args,
+                                args,
+                                span,
+                                initial_subst,
+                            );
+                            return HirExpr {
+                                kind: HirExprKind::Call {
+                                    callee: HirCallee::Method {
+                                        receiver: Box::new(checked_base),
+                                        method: field.name.clone(),
+                                        is_mut_self,
+                                        param_muts,
+                                    },
+                                    args: lowered_args,
+                                },
+                                ty: ret_ty,
+                                span,
+                            };
+                        }
+                    }
+
                     // If it's not a callable struct field, report E4008 unknown method
                     let is_struct_fn_field = self
                         .lowerer
@@ -3387,6 +3552,40 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             lowered_args.push(checked);
         }
 
+        // Verify generic trait bounds (`E4014: trait_bound_unsatisfied`)
+        for (param_name, req_trait) in &sig.generic_bounds {
+            if let Some(concrete_ty) = subst.get(param_name)
+                && !concrete_ty.is_error()
+            {
+                let satisfied = match concrete_ty.named_type_name() {
+                    Some(tname) => {
+                        self.lowerer
+                            .trait_impls
+                            .contains(&(tname.to_string(), req_trait.clone()))
+                            || self
+                                .active_generic_bounds
+                                .iter()
+                                .any(|(p, tr)| p == tname && tr == req_trait)
+                    }
+                    None => self
+                        .lowerer
+                        .trait_impls
+                        .contains(&(concrete_ty.to_string(), req_trait.clone())),
+                };
+                if !satisfied {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4014,
+                        format!(
+                            "Type '{concrete_ty}' does not implement trait '{req_trait}' required by generic parameter '{param_name}' of '{}'.",
+                            sig.name
+                        ),
+                        span,
+                        format!("'{concrete_ty}' does not implement '{req_trait}'"),
+                    );
+                }
+            }
+        }
+
         let ret_ty = sig.return_type.substitute(&subst);
         let param_muts = sig.params.iter().map(|p| p.is_mut).collect();
         (lowered_args, ret_ty, param_muts)
@@ -3503,6 +3702,20 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         }
 
         let ty = inferred_ty.unwrap_or(Ty::Unit);
+
+        // Run match exhaustiveness (`E4012` + auto-fix patch) and reachability (`W4013`) checks.
+        let mut exhaust_diags = Vec::new();
+        check_match_exhaustiveness(
+            self.lowerer.source,
+            &scrut_ty,
+            &ty,
+            span,
+            &hir_arms,
+            |enum_name| self.lowerer.lookup_enum_shape(enum_name),
+            &mut exhaust_diags,
+        );
+        self.lowerer.diagnostics.extend(exhaust_diags);
+
         HirExpr {
             kind: HirExprKind::Match {
                 scrutinee: Box::new(checked_scrutinee),

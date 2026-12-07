@@ -64,6 +64,8 @@ pub struct FnSig {
     pub is_async: bool,
     pub name: String,
     pub generic_params: Vec<String>,
+    #[serde(default)]
+    pub generic_bounds: Vec<(String, String)>,
     pub params: Vec<HirParam>,
     pub return_type: Ty,
     pub contract_texts: Vec<String>,
@@ -83,7 +85,22 @@ impl FnSig {
         out.push_str(&self.name);
         if !self.generic_params.is_empty() {
             out.push('<');
-            out.push_str(&self.generic_params.join(", "));
+            for (i, g) in self.generic_params.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(g);
+                let traits: Vec<&str> = self
+                    .generic_bounds
+                    .iter()
+                    .filter(|(p, _)| p == g)
+                    .map(|(_, t)| t.as_str())
+                    .collect();
+                if !traits.is_empty() {
+                    out.push_str(": ");
+                    out.push_str(&traits.join(" + "));
+                }
+            }
             out.push('>');
         }
         out.push('(');

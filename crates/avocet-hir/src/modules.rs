@@ -25,6 +25,7 @@ pub struct ModuleExport {
     pub enums: HashMap<String, (bool, HirEnum)>,
     pub traits: HashMap<String, (bool, HirTrait)>,
     pub methods_by_type: HashMap<String, Vec<ExportedMethod>>,
+    pub trait_impls: HashSet<(String, String)>,
 }
 
 impl ModuleExport {
@@ -98,6 +99,14 @@ impl ModuleExport {
         for imp in &hir.impls {
             let q_target = qualify_ty(&imp.target_type, &local_types, &module_path);
             if let Some(type_name) = q_target.named_type_name() {
+                if let Some(tname) = &imp.trait_name {
+                    let q_trait = if local_types.contains(tname) {
+                        format!("{module_path}.{tname}")
+                    } else {
+                        tname.clone()
+                    };
+                    export.trait_impls.insert((type_name.to_string(), q_trait));
+                }
                 let entry = export
                     .methods_by_type
                     .entry(type_name.to_string())

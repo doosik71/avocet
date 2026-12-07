@@ -1,0 +1,17 @@
+pub trait Printable {
+    fn format(self) -> str
+}
+
+pub struct Plain {
+    pub x: i64
+}
+
+pub fn render<T: Printable>(item: T) -> str {
+    return item.format()
+}
+
+fn bad_calls() -> str {
+    let p = Plain { x: 1 }
+    let _a = render<i64>(42)
+    return render(p)
+}

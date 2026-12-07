@@ -1,0 +1,53 @@
+pub trait Printable {
+    fn format(self) -> str
+}
+
+pub trait Describable {
+    fn summary(self) -> str
+}
+
+pub enum Unit {
+    Celsius
+    Fahrenheit
+    Kelvin
+}
+
+pub struct Temperature {
+    pub celsius: f64
+}
+
+impl Printable for Temperature {
+    fn format(self) -> str {
+        return "{self.celsius}C"
+    }
+}
+
+impl Describable for Temperature {
+    fn summary(self) -> str {
+        return "Temperature({self.celsius}C)"
+    }
+}
+
+pub fn render_item<T: Printable>(item: T) -> str {
+    return item.format()
+}
+
+pub fn render_detailed<T: Printable + Describable>(item: T) -> str {
+    let _short = render_item(item)
+    return item.summary()
+}
+
+pub fn unit_offset(u: Unit) -> f64 {
+    return match u {
+        Unit.Celsius => 0.0
+        Unit.Fahrenheit => 32.0
+        Unit.Kelvin => 273.15
+    }
+}
+
+pub fn demo(t: Temperature, u: Unit) -> str {
+    let _a = render_item(t)
+    let _b = render_item<Temperature>(t)
+    let _c = unit_offset(u)
+    return render_detailed(t)
+}

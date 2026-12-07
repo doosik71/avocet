@@ -388,3 +388,94 @@ fn e4001_type_conversion_and_result_patches_self_heal_via_mcp() {
         "expected 'Ok(...)' patch in:\n{current}"
     );
 }
+
+#[test]
+fn e4012_non_exhaustive_match_safe_auto_apply_self_heals_via_mcp() {
+    let mut server = McpServer::new();
+    let src = r#"pub enum Unit {
+    Celsius
+    Fahrenheit
+    Kelvin
+}
+
+pub enum ConfigError {
+    NotFound(str)
+    ParseFailed(str)
+    InvalidPort(i32)
+}
+
+pub fn unit_offset(u: Unit) -> f64 {
+    return match u {
+        Unit.Celsius => 0.0
+        Unit.Fahrenheit => 32.0
+    }
+}
+
+pub fn handle_cfg(res: Result<i64, ConfigError>) -> i64 {
+    return match res {
+        Ok(v) => v
+        Err(ConfigError.NotFound(_)) => -1
+    }
+}
+"#;
+
+    let mut current = src.to_string();
+    for step in 0..4 {
+        let report = server
+            .tool_check(json!({
+                "files": [{ "path": "virtual/match_heal.avo", "content": current }],
+                "include_patches": true
+            }))
+            .unwrap();
+        assert_eq!(validate_v1_schema(&report), Ok(()));
+        if report["status"] == "ok" {
+            break;
+        }
+        let diag = &report["diagnostics"][0];
+        assert_eq!(
+            diag["code"], "E4012",
+            "step {step}: expected E4012, got {diag}"
+        );
+        let patch = &diag["patches"][0];
+        assert_eq!(
+            patch["strategy"], "insert_missing_match_arms",
+            "step {step}: expected insert_missing_match_arms patch"
+        );
+        assert_eq!(
+            patch["safe_auto_apply"], true,
+            "step {step}: expected safe_auto_apply patch on {diag}"
+        );
+        let applied = server
+            .tool_apply_patch(json!({
+                "file": "virtual/match_heal.avo",
+                "patch_id": format!("{}:{}", diag["id"].as_str().unwrap(), patch["patch_id"].as_str().unwrap()),
+                "run_tests": false
+            }))
+            .unwrap();
+        assert_eq!(applied["applied"], true);
+        current = applied["content"].as_str().unwrap().to_string();
+    }
+
+    let final_check = server
+        .tool_check(json!({
+            "files": [{ "path": "virtual/match_heal.avo", "content": current }],
+            "include_patches": true
+        }))
+        .unwrap();
+    assert_eq!(
+        final_check["status"], "ok",
+        "expected healed match code to pass with 0 errors:\n{current}\nreport: {final_check}"
+    );
+    assert!(
+        current.contains("Unit.Kelvin => 0.0"),
+        "expected inserted Unit.Kelvin arm in:\n{current}"
+    );
+    assert!(
+        current.contains("Err(ConfigError.ParseFailed(_)) => 0"),
+        "expected inserted ConfigError.ParseFailed arm in:\n{current}"
+    );
+    assert!(
+        current.contains("Err(ConfigError.InvalidPort(_)) => 0"),
+        "expected inserted ConfigError.InvalidPort arm in:\n{current}"
+    );
+}

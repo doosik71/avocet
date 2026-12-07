@@ -75,6 +75,7 @@ fn hir_typechecks_self_contained_pass_files() {
         "generic_pair_and_trait.avo",
         "optional_try_propagation.avo",
         "bidirectional_inference_and_unification.avo",
+        "generic_trait_bounds.avo",
     ];
 
     for file_name in self_contained {
@@ -121,8 +122,8 @@ fn ui_fail_hir_suite_emits_e4xxx_ai_json_snapshots() {
             assert_eq!(report.status, ReportStatus::Error);
             for diag in &report.diagnostics {
                 assert!(
-                    diag.code.starts_with("E4"),
-                    "expected E4xxx diagnostic in {rel}, got {}",
+                    diag.code.starts_with("E4") || diag.code.starts_with("W4"),
+                    "expected E4xxx/W4xxx diagnostic in {rel}, got {}",
                     diag.code
                 );
             }

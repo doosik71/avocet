@@ -5,9 +5,9 @@ use avocet_diag::{Diagnostic, SourceFile};
 use crate::ast::{
     AssertStmt, AssignOp, AssignStmt, BinaryOp, Block, ConstDecl, ContractClause, ContractKind,
     DeferStmt, ElseBranch, EnumDecl, EnumVariant, EnumVariantKind, Expr, ExprKind, FieldPattern,
-    FnDecl, FnSignature, ForStmt, Ident, ImplDecl, Item, LambdaParam, LetStmt, MapEntry, MatchArm,
-    Param, Path, Pattern, PatternKind, Program, ReturnStmt, Stmt, StringPart, StructDecl,
-    StructField, TestDecl, TraitDecl, TypeExpr, TypeKind, UnaryOp, UseDecl, WhileStmt,
+    FnDecl, FnSignature, ForStmt, GenericBound, Ident, ImplDecl, Item, LambdaParam, LetStmt,
+    MapEntry, MatchArm, Param, Path, Pattern, PatternKind, Program, ReturnStmt, Stmt, StringPart,
+    StructDecl, StructField, TestDecl, TraitDecl, TypeExpr, TypeKind, UnaryOp, UseDecl, WhileStmt,
 };
 
 /// Parses and formats an Avocet source file into canonical form.
@@ -120,7 +120,7 @@ impl Formatter {
         self.fmt_expr(&c.value);
     }
 
-    fn fmt_generic_params(&mut self, params: &[Ident]) {
+    fn fmt_generic_params(&mut self, params: &[Ident], bounds: &[GenericBound]) {
         if params.is_empty() {
             return;
         }
@@ -130,6 +130,17 @@ impl Formatter {
                 self.push(", ");
             }
             self.push(&g.name);
+            if let Some(b) = bounds.iter().find(|b| b.param.name == g.name)
+                && !b.traits.is_empty()
+            {
+                self.push(": ");
+                for (j, tp) in b.traits.iter().enumerate() {
+                    if j > 0 {
+                        self.push(" + ");
+                    }
+                    self.fmt_path(tp);
+                }
+            }
         }
         self.push_char('>');
     }
@@ -141,7 +152,7 @@ impl Formatter {
         }
         self.push("struct ");
         self.push(&s.name.name);
-        self.fmt_generic_params(&s.generic_params);
+        self.fmt_generic_params(&s.generic_params, &s.generic_bounds);
         if s.fields.is_empty() && s.invariants.is_empty() {
             self.push(" {}");
             return;
@@ -184,7 +195,7 @@ impl Formatter {
         }
         self.push("enum ");
         self.push(&e.name.name);
-        self.fmt_generic_params(&e.generic_params);
+        self.fmt_generic_params(&e.generic_params, &e.generic_bounds);
         if e.variants.is_empty() {
             self.push(" {}");
             return;
@@ -239,7 +250,7 @@ impl Formatter {
         }
         self.push("trait ");
         self.push(&t.name.name);
-        self.fmt_generic_params(&t.generic_params);
+        self.fmt_generic_params(&t.generic_params, &t.generic_bounds);
         if t.methods.is_empty() {
             self.push(" {}");
             return;
@@ -262,7 +273,7 @@ impl Formatter {
         }
         self.push("fn ");
         self.push(&m.name.name);
-        self.fmt_generic_params(&m.generic_params);
+        self.fmt_generic_params(&m.generic_params, &m.generic_bounds);
         self.fmt_param_list(&m.params);
         if let Some(ret) = &m.return_type {
             self.push(" -> ");
@@ -274,7 +285,7 @@ impl Formatter {
     fn fmt_impl(&mut self, imp: &ImplDecl) {
         self.write_indent();
         self.push("impl");
-        self.fmt_generic_params(&imp.generic_params);
+        self.fmt_generic_params(&imp.generic_params, &imp.generic_bounds);
         self.push_char(' ');
         if let Some(tpath) = &imp.trait_path {
             self.fmt_path(tpath);
@@ -319,7 +330,7 @@ impl Formatter {
         }
         self.push("fn ");
         self.push(&f.name.name);
-        self.fmt_generic_params(&f.generic_params);
+        self.fmt_generic_params(&f.generic_params, &f.generic_bounds);
         self.fmt_param_list(&f.params);
         if let Some(ret) = &f.return_type {
             self.push(" -> ");

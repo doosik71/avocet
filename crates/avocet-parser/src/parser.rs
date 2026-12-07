@@ -4,10 +4,10 @@ use avocet_lexer::{Token, TokenKind};
 use crate::ast::{
     AssertStmt, AssignOp, AssignStmt, BinaryOp, Block, ConstDecl, ContractClause, ContractKind,
     DeferStmt, ElseBranch, EnumDecl, EnumVariant, EnumVariantKind, Expr, ExprKind, FieldPattern,
-    FnDecl, FnSignature, ForStmt, Ident, ImplDecl, InvariantClause, Item, LambdaParam, LetStmt,
-    MapEntry, MatchArm, Param, Path, Pattern, PatternKind, Program, ReturnStmt, Stmt, StringPart,
-    StructDecl, StructField, StructLitField, TestDecl, TraitDecl, TypeExpr, TypeKind, UnaryOp,
-    UseDecl, WhileStmt,
+    FnDecl, FnSignature, ForStmt, GenericBound, Ident, ImplDecl, InvariantClause, Item,
+    LambdaParam, LetStmt, MapEntry, MatchArm, Param, Path, Pattern, PatternKind, Program,
+    ReturnStmt, Stmt, StringPart, StructDecl, StructField, StructLitField, TestDecl, TraitDecl,
+    TypeExpr, TypeKind, UnaryOp, UseDecl, WhileStmt,
 };
 
 pub(crate) struct Parser<'a> {
@@ -346,10 +346,10 @@ impl<'a> Parser<'a> {
     fn parse_struct_decl(&mut self, is_pub: bool, start: ByteSpan) -> Option<StructDecl> {
         self.expect(&TokenKind::Struct, ErrorCode::E1020)?;
         let name = self.parse_ident("struct name")?;
-        let generic_params = if self.check(&TokenKind::Lt) {
+        let (generic_params, generic_bounds) = if self.check(&TokenKind::Lt) {
             self.parse_generic_params()
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
 
         let Some(open) = self.expect(&TokenKind::LBrace, ErrorCode::E1024) else {
@@ -358,6 +358,7 @@ impl<'a> Parser<'a> {
                 span: start.merge(name.span),
                 name,
                 generic_params,
+                generic_bounds,
                 fields: Vec::new(),
                 invariants: Vec::new(),
             });
@@ -414,6 +415,7 @@ impl<'a> Parser<'a> {
             is_pub,
             name,
             generic_params,
+            generic_bounds,
             fields,
             invariants,
             span: start.merge(close),
@@ -465,10 +467,10 @@ impl<'a> Parser<'a> {
     fn parse_enum_decl(&mut self, is_pub: bool, start: ByteSpan) -> Option<EnumDecl> {
         self.expect(&TokenKind::Enum, ErrorCode::E1020)?;
         let name = self.parse_ident("enum name")?;
-        let generic_params = if self.check(&TokenKind::Lt) {
+        let (generic_params, generic_bounds) = if self.check(&TokenKind::Lt) {
             self.parse_generic_params()
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
 
         let Some(open) = self.expect(&TokenKind::LBrace, ErrorCode::E1024) else {
@@ -477,6 +479,7 @@ impl<'a> Parser<'a> {
                 span: start.merge(name.span),
                 name,
                 generic_params,
+                generic_bounds,
                 variants: Vec::new(),
             });
         };
@@ -508,6 +511,7 @@ impl<'a> Parser<'a> {
             is_pub,
             name,
             generic_params,
+            generic_bounds,
             variants,
             span: start.merge(close),
         })
@@ -556,10 +560,10 @@ impl<'a> Parser<'a> {
     fn parse_trait_decl(&mut self, is_pub: bool, start: ByteSpan) -> Option<TraitDecl> {
         self.expect(&TokenKind::Trait, ErrorCode::E1020)?;
         let name = self.parse_ident("trait name")?;
-        let generic_params = if self.check(&TokenKind::Lt) {
+        let (generic_params, generic_bounds) = if self.check(&TokenKind::Lt) {
             self.parse_generic_params()
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
 
         let Some(open) = self.expect(&TokenKind::LBrace, ErrorCode::E1024) else {
@@ -568,6 +572,7 @@ impl<'a> Parser<'a> {
                 span: start.merge(name.span),
                 name,
                 generic_params,
+                generic_bounds,
                 methods: Vec::new(),
             });
         };
@@ -605,6 +610,7 @@ impl<'a> Parser<'a> {
             is_pub,
             name,
             generic_params,
+            generic_bounds,
             methods,
             span: start.merge(close),
         })
@@ -623,10 +629,10 @@ impl<'a> Parser<'a> {
             },
         };
 
-        let generic_params = if self.check(&TokenKind::Lt) {
+        let (generic_params, generic_bounds) = if self.check(&TokenKind::Lt) {
             self.parse_generic_params()
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
 
         let params = self.parse_param_list();
@@ -644,6 +650,7 @@ impl<'a> Parser<'a> {
             is_async,
             name,
             generic_params,
+            generic_bounds,
             params,
             return_type,
             contracts,
@@ -653,10 +660,10 @@ impl<'a> Parser<'a> {
 
     fn parse_impl_decl(&mut self, start: ByteSpan) -> Option<ImplDecl> {
         self.expect(&TokenKind::Impl, ErrorCode::E1020)?;
-        let generic_params = if self.check(&TokenKind::Lt) {
+        let (generic_params, generic_bounds) = if self.check(&TokenKind::Lt) {
             self.parse_generic_params()
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
 
         let first_ty = self.parse_type();
@@ -683,6 +690,7 @@ impl<'a> Parser<'a> {
             return Some(ImplDecl {
                 span: start.merge(target_type.span),
                 generic_params,
+                generic_bounds,
                 trait_path,
                 trait_generic_args,
                 target_type,
@@ -742,6 +750,7 @@ impl<'a> Parser<'a> {
         let close = self.expect_closing(&TokenKind::RBrace, open.span, "'{'");
         Some(ImplDecl {
             generic_params,
+            generic_bounds,
             trait_path,
             trait_generic_args,
             target_type,
@@ -856,10 +865,10 @@ impl<'a> Parser<'a> {
             },
         };
 
-        let generic_params = if self.check(&TokenKind::Lt) {
+        let (generic_params, generic_bounds) = if self.check(&TokenKind::Lt) {
             self.parse_generic_params()
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
 
         let params = self.parse_param_list();
@@ -898,6 +907,7 @@ impl<'a> Parser<'a> {
             is_async,
             name,
             generic_params,
+            generic_bounds,
             params,
             return_type,
             contracts,
@@ -906,14 +916,38 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_generic_params(&mut self) -> Vec<Ident> {
+    fn parse_generic_params(&mut self) -> (Vec<Ident>, Vec<GenericBound>) {
         let mut params = Vec::new();
+        let mut bounds = Vec::new();
         let Some(open) = self.eat(&TokenKind::Lt) else {
-            return params;
+            return (params, bounds);
         };
         while !self.is_eof() && !self.check(&TokenKind::Gt) {
             let before = self.pos;
             if let Some(id) = self.parse_ident("generic type parameter") {
+                if self.eat(&TokenKind::Colon).is_some() {
+                    let mut traits = Vec::new();
+                    let mut bound_end = id.span;
+                    if let Some(first_trait) = self.parse_path() {
+                        bound_end = first_trait.span;
+                        traits.push(first_trait);
+                        while self.eat(&TokenKind::Plus).is_some() {
+                            if let Some(next_trait) = self.parse_path() {
+                                bound_end = next_trait.span;
+                                traits.push(next_trait);
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    if !traits.is_empty() {
+                        bounds.push(GenericBound {
+                            span: id.span.merge(bound_end),
+                            param: id.clone(),
+                            traits,
+                        });
+                    }
+                }
                 params.push(id);
             } else if self.pos == before {
                 self.bump();
@@ -923,7 +957,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_closing(&TokenKind::Gt, open.span, "'<'");
-        params
+        (params, bounds)
     }
 
     fn parse_param(&mut self) -> Option<Param> {
