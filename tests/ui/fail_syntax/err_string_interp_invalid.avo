@@ -1,0 +1,6 @@
+fn bad_interp(x: i64) {
+    let a = "empty {}"
+    let b = "unclosed {x"
+    let c = "stray } brace"
+    let d = "empty spec {x:}"
+}

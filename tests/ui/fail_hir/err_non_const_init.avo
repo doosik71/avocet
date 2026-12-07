@@ -1,0 +1,10 @@
+fn runtime_val() -> i64 {
+    return 42
+}
+
+const BAD_GLOBAL: i64 = runtime_val()
+
+fn bad_local_const(x: i64) -> i64 {
+    const BAD_LOCAL: i64 = x + 1
+    return BAD_LOCAL
+}

@@ -1,0 +1,15 @@
+pub const GLOBAL_SCALE: i64 = 10
+const GLOBAL_PI: f64 = 3.14159
+const GLOBAL_TAG: str = "avocet"
+
+pub fn compute_with_local_const(x: i64) -> i64 {
+    const OFFSET: i64 = GLOBAL_SCALE * 2 + 5
+    return x + OFFSET
+}
+
+test "global and local const values" {
+    const LOCAL_FLAG: bool = true
+    assert LOCAL_FLAG
+    assert compute_with_local_const(15) == 40
+    assert GLOBAL_PI > 3.0
+}

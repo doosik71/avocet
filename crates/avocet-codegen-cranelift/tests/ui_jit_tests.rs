@@ -38,6 +38,12 @@ fn jit_executes_all_passing_inline_test_files() {
         "tests/ui/pass/while_loop.avo",
         "tests/ui/pass/unicode_and_comments.avo",
         "tests/ui/pass/jit_recursion_and_short_circuit.avo",
+        "tests/ui/pass/const_global_and_local.avo",
+        "tests/ui/pass/float_f64_arithmetic.avo",
+        "tests/ui/pass/float_f32_arithmetic.avo",
+        "tests/ui/pass/explicit_numeric_casts.avo",
+        "tests/ui/pass/float_temperature_contract.avo",
+        "tests/ui/pass/const_with_casts.avo",
     ];
 
     for rel in pass_files {

@@ -14,7 +14,12 @@ pub struct LexResult {
 
 /// Tokenizes an Avocet source file without panicking on malformed input.
 pub fn lex(source: &SourceFile) -> LexResult {
-    let mut lexer = Lexer::new(source);
+    lex_range(source, 0, source.content().len())
+}
+
+/// Tokenizes a byte sub-range `[start..end]` of `source`, preserving original `source` offsets.
+pub fn lex_range(source: &SourceFile, start: usize, end: usize) -> LexResult {
+    let mut lexer = Lexer::new_range(source, start, end);
     lexer.run();
     LexResult {
         tokens: lexer.tokens,
@@ -26,17 +31,22 @@ struct Lexer<'a> {
     source: &'a SourceFile,
     text: &'a str,
     pos: usize,
+    end: usize,
     tokens: Vec<Token>,
     diagnostics: Vec<Diagnostic>,
     saw_newline: bool,
 }
 
 impl<'a> Lexer<'a> {
-    fn new(source: &'a SourceFile) -> Self {
+    fn new_range(source: &'a SourceFile, start: usize, end: usize) -> Self {
+        let len = source.content().len();
+        let clamped_start = start.min(len);
+        let clamped_end = end.min(len).max(clamped_start);
         Self {
             source,
             text: source.content(),
-            pos: 0,
+            pos: clamped_start,
+            end: clamped_end,
             tokens: Vec::new(),
             diagnostics: Vec::new(),
             saw_newline: false,
@@ -51,20 +61,20 @@ impl<'a> Lexer<'a> {
             }
             self.next_token();
         }
-        let eof_span = ByteSpan::point(self.text.len());
+        let eof_span = ByteSpan::point(self.end);
         self.push_token(TokenKind::Eof, eof_span);
     }
 
     fn is_eof(&self) -> bool {
-        self.pos >= self.text.len()
+        self.pos >= self.end
     }
 
     fn peek(&self) -> Option<char> {
-        self.text[self.pos..].chars().next()
+        self.text[self.pos..self.end].chars().next()
     }
 
     fn peek_second(&self) -> Option<char> {
-        let mut chars = self.text[self.pos..].chars();
+        let mut chars = self.text[self.pos..self.end].chars();
         chars.next()?;
         chars.next()
     }
@@ -99,7 +109,7 @@ impl<'a> Lexer<'a> {
             }
 
             // Line comment `// ...`
-            if self.text[self.pos..].starts_with("//") {
+            if self.text[self.pos..self.end].starts_with("//") {
                 self.pos += 2;
                 while let Some(ch) = self.peek() {
                     if ch == '\n' {
@@ -111,21 +121,19 @@ impl<'a> Lexer<'a> {
             }
 
             // Nested block comment `/* ... */`
-            if self.text[self.pos..].starts_with("/*") {
+            if self.text[self.pos..self.end].starts_with("/*") {
                 let start = self.pos;
                 self.pos += 2;
                 let mut depth = 1usize;
                 while !self.is_eof() && depth > 0 {
-                    if self.text[self.pos..].starts_with("/*") {
+                    if self.text[self.pos..self.end].starts_with("/*") {
                         depth += 1;
                         self.pos += 2;
-                    } else if self.text[self.pos..].starts_with("*/") {
+                    } else if self.text[self.pos..self.end].starts_with("*/") {
                         depth -= 1;
                         self.pos += 2;
-                    } else {
-                        if let Some('\n') = self.bump() {
-                            self.saw_newline = true;
-                        }
+                    } else if let Some('\n') = self.bump() {
+                        self.saw_newline = true;
                     }
                 }
                 if depth > 0 {

@@ -1,0 +1,16 @@
+pub fn scale_mut(val: mut f64, factor: f64) -> f64
+    requires factor > 0.0
+    ensures  result == val
+{
+    val *= factor
+    return val
+}
+
+test "f64 arithmetic and mut param" {
+    let mut x: f64 = 2.5
+    let y = scale_mut(x, 4.0)
+    assert y == 10.0
+    assert x == 10.0
+    assert -x == -10.0
+    assert (x - 2.5) / 3.0 == 2.5
+}

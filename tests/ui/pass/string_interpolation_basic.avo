@@ -1,0 +1,4 @@
+fn greet(name: str, count: i64) -> str {
+    let summary = "hello {name}, next={count + 1}"
+    return summary
+}

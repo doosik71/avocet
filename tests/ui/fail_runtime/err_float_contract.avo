@@ -1,0 +1,12 @@
+const ABSOLUTE_ZERO: f64 = -273.15
+
+pub fn to_kelvin(celsius: f64) -> f64
+    requires celsius >= ABSOLUTE_ZERO
+    ensures  result >= 0.0
+{
+    return celsius + 273.15
+}
+
+test "below absolute zero violates float precondition" {
+    let _k = to_kelvin(-300.0)
+}

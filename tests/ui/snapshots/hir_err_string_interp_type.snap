@@ -1,0 +1,51 @@
+---
+source: crates/avocet-hir/tests/ui_hir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 2,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E4002",
+      "severity": "error",
+      "category": "undefined_symbol",
+      "message": "Undefined symbol 'missing'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_string_interp_type.avo",
+          "line": 2,
+          "col_start": 18,
+          "col_end": 25,
+          "snippet": "return \"val={missing}, bad={x + true}\"",
+          "label": "'missing' is not defined in this scope"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Type mismatch in arithmetic operation: expected 'i64', found 'bool'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_string_interp_type.avo",
+          "line": 2,
+          "col_start": 37,
+          "col_end": 41,
+          "snippet": "return \"val={missing}, bad={x + true}\"",
+          "label": "expected 'i64', found 'bool'"
+        }
+      ]
+    }
+  ]
+}

@@ -5,7 +5,7 @@ use avocet_parser as ast;
 
 use crate::hir::{
     BindingOrigin, FnId, FnSig, HirBlock, HirCallee, HirConst, HirContract, HirExpr, HirExprKind,
-    HirFn, HirParam, HirProgram, HirStmt, HirTest, LocalId, LocalInfo,
+    HirFn, HirParam, HirProgram, HirStmt, HirStringPart, HirTest, LocalId, LocalInfo,
 };
 use crate::ty::Ty;
 
@@ -114,6 +114,7 @@ impl<'a> Lowerer<'a> {
                     let mut ctx = BodyChecker::new(self, Ty::Unit, false);
                     let value = ctx.check_expr(&c.value, Some(&expected_ty));
                     ctx.expect_assignable(&expected_ty, &value.ty, value.span, "constant value");
+                    ctx.validate_const_expr(&value);
                     consts.push(HirConst {
                         is_pub: c.is_pub,
                         name: c.name.name.clone(),
@@ -325,6 +326,7 @@ struct BodyChecker<'a, 'b> {
     in_ensures: bool,
     locals: Vec<LocalInfo>,
     scopes: Vec<HashMap<String, LocalId>>,
+    local_consts: Vec<HashMap<String, ConstSymbol>>,
 }
 
 impl<'a, 'b> BodyChecker<'a, 'b> {
@@ -335,15 +337,71 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             in_ensures,
             locals: Vec::new(),
             scopes: Vec::new(),
+            local_consts: Vec::new(),
         }
     }
 
     fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
+        self.local_consts.push(HashMap::new());
     }
 
     fn pop_scope(&mut self) {
         self.scopes.pop();
+        self.local_consts.pop();
+    }
+
+    fn lookup_local_const(&self, name: &str) -> Option<&ConstSymbol> {
+        for scope in self.local_consts.iter().rev() {
+            if let Some(c) = scope.get(name) {
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    fn validate_const_expr(&mut self, expr: &HirExpr) {
+        match &expr.kind {
+            HirExprKind::IntLit(_)
+            | HirExprKind::FloatLit(_)
+            | HirExprKind::StringLit(_)
+            | HirExprKind::BoolLit(_)
+            | HirExprKind::NoneLit
+            | HirExprKind::ConstRef { .. }
+            | HirExprKind::Error => {}
+            HirExprKind::Unary { op, operand } => {
+                if matches!(op, ast::UnaryOp::Await) {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4007,
+                        "'await' cannot be used inside a compile-time 'const' initializer.",
+                        expr.span,
+                        "non-constant expression",
+                    );
+                } else {
+                    self.validate_const_expr(operand);
+                }
+            }
+            HirExprKind::Binary { left, right, .. } => {
+                self.validate_const_expr(left);
+                self.validate_const_expr(right);
+            }
+            HirExprKind::Call {
+                callee: HirCallee::BuiltinCast(_),
+                args,
+            } => {
+                for a in args {
+                    self.validate_const_expr(a);
+                }
+            }
+            _ => {
+                self.lowerer.emit_error(
+                    ErrorCode::E4007,
+                    "Initializer of 'const' must be a compile-time constant expression.",
+                    expr.span,
+                    "not a compile-time constant expression",
+                );
+            }
+        }
     }
 
     fn add_local(
@@ -443,6 +501,28 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     value,
                     span: l.span,
                 }
+            }
+            ast::Stmt::Const(c) => {
+                let expected_ty = self.lowerer.resolve_type(&c.ty);
+                let value = self.check_expr(&c.value, Some(&expected_ty));
+                self.expect_assignable(&expected_ty, &value.ty, value.span, "constant value");
+                self.validate_const_expr(&value);
+                if let Some(scope) = self.local_consts.last_mut() {
+                    scope.insert(
+                        c.name.name.clone(),
+                        ConstSymbol {
+                            ty: expected_ty.clone(),
+                            decl_span: c.name.span,
+                        },
+                    );
+                }
+                HirStmt::Const(HirConst {
+                    is_pub: c.is_pub,
+                    name: c.name.name.clone(),
+                    ty: expected_ty,
+                    value,
+                    span: c.span,
+                })
             }
             ast::Stmt::Return(r) => {
                 let expected = self.return_type.clone();
@@ -587,6 +667,33 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 ty: Ty::Str,
                 span: expr.span,
             },
+            ast::ExprKind::StringInterp(parts) => {
+                let mut lowered = Vec::with_capacity(parts.len());
+                for part in parts {
+                    match part {
+                        ast::StringPart::Literal(lit) => {
+                            lowered.push(HirStringPart::Literal(lit.clone()));
+                        }
+                        ast::StringPart::Expr {
+                            expr: inner,
+                            format_spec,
+                            span: pspan,
+                        } => {
+                            let checked = self.check_expr(inner, None);
+                            lowered.push(HirStringPart::Expr {
+                                expr: Box::new(checked),
+                                format_spec: format_spec.clone(),
+                                span: *pspan,
+                            });
+                        }
+                    }
+                }
+                HirExpr {
+                    kind: HirExprKind::StringInterp(lowered),
+                    ty: Ty::Str,
+                    span: expr.span,
+                }
+            }
             ast::ExprKind::BoolLit(b) => HirExpr {
                 kind: HirExprKind::BoolLit(*b),
                 ty: Ty::Bool,
@@ -831,6 +938,16 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 span: id.span,
             };
         }
+        if let Some(c) = self.lookup_local_const(&id.name).cloned() {
+            return HirExpr {
+                kind: HirExprKind::ConstRef {
+                    name: id.name.clone(),
+                    decl_span: c.decl_span,
+                },
+                ty: c.ty,
+                span: id.span,
+            };
+        }
         if self.in_ensures && id.name == "result" {
             return HirExpr {
                 kind: HirExprKind::ResultRef,
@@ -967,7 +1084,17 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             | ast::BinaryOp::Mod => {
                 let l = self.check_expr(left, expect_ty);
                 let r = self.check_expr(right, Some(&l.ty));
-                if !l.ty.is_error() && !l.ty.is_numeric() {
+                if matches!(op, ast::BinaryOp::Mod) && !l.ty.is_error() && !l.ty.is_int() {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4001,
+                        format!(
+                            "Modulo operator '%' requires integer operands, found '{}'.",
+                            l.ty
+                        ),
+                        l.span,
+                        "expected integer type",
+                    );
+                } else if !l.ty.is_error() && !l.ty.is_numeric() {
                     self.lowerer.emit_error(
                         ErrorCode::E4001,
                         format!(
@@ -1013,6 +1140,16 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         ),
                         span,
                         "expected 1 argument",
+                    );
+                } else if !lowered_args[0].ty.is_error() && !lowered_args[0].ty.is_numeric() {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4001,
+                        format!(
+                            "Cannot convert '{}' to numeric type '{}'; expected a numeric operand.",
+                            lowered_args[0].ty, target_ty
+                        ),
+                        lowered_args[0].span,
+                        format!("expected numeric value for '{target_ty}(...)'"),
                     );
                 }
                 return HirExpr {

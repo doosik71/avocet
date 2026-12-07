@@ -46,6 +46,16 @@ fn hir_typechecks_self_contained_pass_files() {
         "const_and_use.avo",
         "unicode_and_comments.avo",
         "default_params_and_trailing_comma.avo",
+        "const_global_and_local.avo",
+        "float_f64_arithmetic.avo",
+        "float_f32_arithmetic.avo",
+        "explicit_numeric_casts.avo",
+        "float_temperature_contract.avo",
+        "string_interpolation_basic.avo",
+        "string_interpolation_format_spec.avo",
+        "string_escaped_braces.avo",
+        "const_with_casts.avo",
+        "mixed_const_float_interp.avo",
     ];
 
     for file_name in self_contained {

@@ -124,6 +124,7 @@ pub struct Block {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Stmt {
     Let(LetStmt),
+    Const(ConstDecl),
     Return(ReturnStmt),
     Assert(AssertStmt),
     While(WhileStmt),
@@ -184,10 +185,21 @@ pub struct Expr {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StringPart {
+    Literal(String),
+    Expr {
+        expr: Box<Expr>,
+        format_spec: Option<String>,
+        span: ByteSpan,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExprKind {
     IntLit(String),
     FloatLit(String),
     StringLit(String),
+    StringInterp(Vec<StringPart>),
     BoolLit(bool),
     NoneLit,
     Ident(Ident),

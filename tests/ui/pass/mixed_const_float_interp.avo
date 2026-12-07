@@ -1,0 +1,9 @@
+const TAX_RATE: f64 = 0.1
+
+pub fn format_total(price_cents: i64) -> str
+    requires price_cents >= 0
+{
+    let dollars = f64(price_cents) / 100.0
+    let total = dollars * (1.0 + TAX_RATE)
+    return "total=${total:.2}"
+}

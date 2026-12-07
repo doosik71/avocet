@@ -1,0 +1,69 @@
+---
+source: crates/avocet-hir/tests/ui_hir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 3,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Type mismatch in arithmetic operation: expected 'f32', found 'f64'. Avocet forbids implicit numeric casts; convert explicitly with 'f32(...)'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_float_cast_and_mod.avo",
+          "line": 2,
+          "col_start": 19,
+          "col_end": 20,
+          "snippet": "let mix = a + b",
+          "label": "expected 'f32', found 'f64'"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Cannot convert 'str' to numeric type 'f64'; expected a numeric operand.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_float_cast_and_mod.avo",
+          "line": 3,
+          "col_start": 24,
+          "col_end": 25,
+          "snippet": "let bad_cast = f64(s)",
+          "label": "expected numeric value for 'f64(...)'"
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Modulo operator '%' requires integer operands, found 'f64'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_float_cast_and_mod.avo",
+          "line": 4,
+          "col_start": 19,
+          "col_end": 20,
+          "snippet": "let bad_mod = b % 2.0",
+          "label": "expected integer type"
+        }
+      ]
+    }
+  ]
+}

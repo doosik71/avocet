@@ -45,5 +45,11 @@ jobs:
           INSTA_UPDATE: "no"
         run: cargo nextest run --workspace --profile ci
 
+      - name: Build avocet CLI and run Python prototype regression parity
+        run: |
+          cargo build -p avocet-cli
+          python3 tools/proto-py/avocet_proto.py
+          python3 tools/proto-py/compare_regression.py target/debug/avocet
+
       - name: Verify sccache stats
         run: sccache --show-stats

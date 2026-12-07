@@ -1,0 +1,20 @@
+pub fn lerp_f32(a: f32, b: f32, t: f32) -> f32
+    requires t >= 0.0
+    requires t <= 1.0
+{
+    return a + (b - a) * t
+}
+
+pub fn add_f32_mut(acc: mut f32, delta: f32)
+    ensures acc == old(acc) + delta
+{
+    acc += delta
+}
+
+test "f32 arithmetic and mut update" {
+    let mid = lerp_f32(10.0, 20.0, 0.5)
+    assert mid == 15.0
+    let mut v: f32 = 1.25
+    add_f32_mut(v, 2.75)
+    assert v == 4.0
+}

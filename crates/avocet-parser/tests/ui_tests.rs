@@ -70,6 +70,23 @@ fn ui_pass_suite_parses_at_least_20_files_without_errors() {
     }
 
     assert!(saw_bank_ok, "tests/ui/pass/bank_ok.avo must exist");
+
+    // Verify Week 5 exit criteria: at least 40 total UI test `.avo` files across all suites.
+    let ui_root = workspace_root().join("tests").join("ui");
+    let total_ui_files: usize = [
+        "pass",
+        "fail_syntax",
+        "fail_hir",
+        "fail_mir",
+        "fail_runtime",
+    ]
+    .iter()
+    .map(|sub| collect_avo_files(&ui_root.join(sub)).len())
+    .sum();
+    assert!(
+        total_ui_files >= 40,
+        "Week 5 exit criteria requires >= 40 UI test files, found {total_ui_files}"
+    );
 }
 
 #[test]

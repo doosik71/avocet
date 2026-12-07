@@ -1,0 +1,4 @@
+pub fn format_reading(celsius: f64, ratio: f32, code: i64) -> str {
+    let msg = "temp={celsius:.1} C, ratio={ratio:.2}, hex={code:x}"
+    return msg
+}

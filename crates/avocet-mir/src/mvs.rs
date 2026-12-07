@@ -5,13 +5,13 @@ use avocet_diag::{
     build_immutability_violation,
 };
 use avocet_hir::{
-    BindingOrigin, FnSig, HirBlock, HirCallee, HirExpr, HirExprKind, HirProgram, HirStmt, LocalId,
-    LocalInfo,
+    BindingOrigin, FnSig, HirBlock, HirCallee, HirExpr, HirExprKind, HirProgram, HirStmt,
+    HirStringPart, LocalId, LocalInfo,
 };
 
 use crate::mir::{
-    MirBlock, MirCallArg, MirCallee, MirExpr, MirExprKind, MirFn, MirProgram, MirStmt, MirTest,
-    RootPlace,
+    MirBlock, MirCallArg, MirCallee, MirExpr, MirExprKind, MirFn, MirProgram, MirStmt,
+    MirStringPart, MirTest, RootPlace,
 };
 
 pub(crate) struct MirBuilder<'a> {
@@ -89,6 +89,7 @@ impl<'a> MirBuilder<'a> {
                 value: self.lower_expr(value, locals),
                 span: *span,
             },
+            HirStmt::Const(c) => MirStmt::Const(c.clone()),
             HirStmt::Assign {
                 target,
                 op,
@@ -136,6 +137,23 @@ impl<'a> MirBuilder<'a> {
             HirExprKind::IntLit(v) => MirExprKind::IntLit(v.clone()),
             HirExprKind::FloatLit(v) => MirExprKind::FloatLit(v.clone()),
             HirExprKind::StringLit(v) => MirExprKind::StringLit(v.clone()),
+            HirExprKind::StringInterp(parts) => MirExprKind::StringInterp(
+                parts
+                    .iter()
+                    .map(|p| match p {
+                        HirStringPart::Literal(lit) => MirStringPart::Literal(lit.clone()),
+                        HirStringPart::Expr {
+                            expr,
+                            format_spec,
+                            span,
+                        } => MirStringPart::Expr {
+                            expr: Box::new(self.lower_expr(expr, locals)),
+                            format_spec: format_spec.clone(),
+                            span: *span,
+                        },
+                    })
+                    .collect(),
+            ),
             HirExprKind::BoolLit(b) => MirExprKind::BoolLit(*b),
             HirExprKind::NoneLit => MirExprKind::NoneLit,
             HirExprKind::Local(id) => MirExprKind::Local(*id),

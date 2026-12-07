@@ -2,12 +2,12 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use avocet_diag::SourceFile;
-use avocet_hir::{FnId, HirContract, HirExpr, HirExprKind, LocalId, LocalInfo};
+use avocet_hir::{FnId, HirCallee, HirContract, HirExpr, HirExprKind, LocalId, LocalInfo, Ty};
 use avocet_mir::{
     MirBlock, MirCallArg, MirCallee, MirExpr, MirExprKind, MirFn, MirProgram, MirStmt, MirTest,
 };
 use avocet_parser::{AssignOp, BinaryOp, ContractKind, UnaryOp};
-use cranelift_codegen::ir::condcodes::IntCC;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
     AbiParam, Block, FuncRef, InstBuilder, MemFlags, StackSlot, StackSlotData, StackSlotKind, Type,
     Value, types,
@@ -33,9 +33,25 @@ struct RtFuncs {
 #[derive(Copy, Clone)]
 enum LocalStorage {
     /// Owned value stored in an 8-byte stack slot (addressable for `mut` arg passing).
-    Slot(StackSlot),
-    /// Mutable parameter passed by pointer; holds the pointer `Variable`.
-    MutPtr(Variable),
+    Slot(StackSlot, Type),
+    /// Mutable parameter passed by pointer; holds the pointer `Variable` and pointee Cranelift type.
+    MutPtr(Variable, Type),
+}
+
+#[derive(Clone, Debug)]
+enum ConstVal {
+    Int(i64),
+    F32(f32),
+    F64(f64),
+    Str,
+}
+
+fn clif_val_ty(ty: &Ty) -> Type {
+    match ty {
+        Ty::F32 => types::F32,
+        Ty::F64 => types::F64,
+        _ => types::I64,
+    }
 }
 
 pub(crate) fn compile_and_run_tests(
@@ -74,7 +90,7 @@ pub(crate) fn compile_and_run_tests(
     let ptr_ty = module.target_config().pointer_type();
     let rt_funcs = declare_runtime_funcs(&mut module)?;
 
-    // Evaluate compile-time constants
+    // Evaluate top-level compile-time constants
     let const_values = eval_consts(mir)?;
 
     // Declare all user functions
@@ -82,10 +98,11 @@ pub(crate) fn compile_and_run_tests(
     for f in &mir.functions {
         let mut sig = module.make_signature();
         for p in &f.sig.params {
-            let param_ty = if p.is_mut { ptr_ty } else { types::I64 };
+            let param_ty = if p.is_mut { ptr_ty } else { clif_val_ty(&p.ty) };
             sig.params.push(AbiParam::new(param_ty));
         }
-        sig.returns.push(AbiParam::new(types::I64));
+        sig.returns
+            .push(AbiParam::new(clif_val_ty(&f.sig.return_type)));
         let symbol = format!("avocet_fn_{}_{}", f.sig.id.0, f.sig.name);
         let id = module
             .declare_function(&symbol, Linkage::Local, &sig)
@@ -222,17 +239,18 @@ fn compile_user_fn(
     mir_fn: &MirFn,
     fn_ids: &[FuncId],
     rt_funcs: &RtFuncs,
-    const_values: &HashMap<String, i64>,
+    const_values: &HashMap<String, ConstVal>,
     traps: &mut TrapTable,
     ptr_ty: Type,
 ) -> Result<(), String> {
+    let ret_clif_ty = clif_val_ty(&mir_fn.sig.return_type);
     ctx.clear();
     ctx.func.signature = module.make_signature();
     for p in &mir_fn.sig.params {
-        let param_ty = if p.is_mut { ptr_ty } else { types::I64 };
+        let param_ty = if p.is_mut { ptr_ty } else { clif_val_ty(&p.ty) };
         ctx.func.signature.params.push(AbiParam::new(param_ty));
     }
-    ctx.func.signature.returns.push(AbiParam::new(types::I64));
+    ctx.func.signature.returns.push(AbiParam::new(ret_clif_ty));
 
     let rt_set_cs = module.declare_func_in_func(rt_funcs.set_call_site, &mut ctx.func);
     let rt_trap = module.declare_func_in_func(rt_funcs.trap, &mut ctx.func);
@@ -249,7 +267,7 @@ fn compile_user_fn(
         builder.switch_to_block(entry_block);
 
         let epilogue_block = builder.create_block();
-        builder.append_block_param(epilogue_block, types::I64);
+        builder.append_block_param(epilogue_block, ret_clif_ty);
 
         let mut next_var = 0u32;
         let storage = allocate_locals(
@@ -265,10 +283,10 @@ fn compile_user_fn(
         for (idx, param) in mir_fn.sig.params.iter().enumerate() {
             let val = entry_params[idx];
             match storage[param.local_id.0] {
-                LocalStorage::Slot(slot) => {
+                LocalStorage::Slot(slot, _) => {
                     builder.ins().stack_store(val, slot, 0);
                 }
-                LocalStorage::MutPtr(var) => {
+                LocalStorage::MutPtr(var, _) => {
                     builder.def_var(var, val);
                 }
             }
@@ -281,9 +299,10 @@ fn compile_user_fn(
             rt_set_cs,
             rt_trap,
             rt_has_trap,
-            const_values,
+            const_values: const_values.clone(),
             traps,
             epilogue_block,
+            ret_clif_ty,
             old_vars: Vec::new(),
             old_cursor: 0,
             result_val: None,
@@ -320,9 +339,10 @@ fn compile_user_fn(
         }
         for old_inner in old_exprs {
             let val = tr.translate_hir_expr(old_inner)?;
+            let var_ty = clif_val_ty(&old_inner.ty);
             let var = Variable::from_u32(next_var);
             next_var += 1;
-            tr.builder.declare_var(var, types::I64);
+            tr.builder.declare_var(var, var_ty);
             tr.builder.def_var(var, val);
             tr.old_vars.push(var);
         }
@@ -330,7 +350,7 @@ fn compile_user_fn(
         // 3. Translate function body
         let body_val = tr.translate_block(&mir_fn.body)?;
         if !tr.terminated {
-            let ret_v = body_val.unwrap_or_else(|| tr.builder.ins().iconst(types::I64, 0));
+            let ret_v = body_val.unwrap_or_else(|| tr.zero_val(tr.ret_clif_ty));
             tr.builder.ins().jump(tr.epilogue_block, &[ret_v]);
             tr.terminated = true;
         }
@@ -381,7 +401,7 @@ fn compile_test_fn(
     test: &MirTest,
     fn_ids: &[FuncId],
     rt_funcs: &RtFuncs,
-    const_values: &HashMap<String, i64>,
+    const_values: &HashMap<String, ConstVal>,
     traps: &mut TrapTable,
     ptr_ty: Type,
 ) -> Result<(), String> {
@@ -415,9 +435,10 @@ fn compile_test_fn(
             rt_set_cs,
             rt_trap,
             rt_has_trap,
-            const_values,
+            const_values: const_values.clone(),
             traps,
             epilogue_block,
+            ret_clif_ty: types::I64,
             old_vars: Vec::new(),
             old_cursor: 0,
             result_val: None,
@@ -456,18 +477,19 @@ fn allocate_locals(
         .iter()
         .enumerate()
         .map(|(idx, info)| {
+            let val_ty = clif_val_ty(&info.ty);
             if idx < param_count && info.is_mut {
                 let var = Variable::from_u32(*next_var);
                 *next_var += 1;
                 builder.declare_var(var, ptr_ty);
-                LocalStorage::MutPtr(var)
+                LocalStorage::MutPtr(var, val_ty)
             } else {
                 let slot = builder.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
                     3,
                 ));
-                LocalStorage::Slot(slot)
+                LocalStorage::Slot(slot, val_ty)
             }
         })
         .collect()
@@ -514,9 +536,10 @@ struct FnTranslator<'a, 'b> {
     rt_set_cs: FuncRef,
     rt_trap: FuncRef,
     rt_has_trap: FuncRef,
-    const_values: &'b HashMap<String, i64>,
+    const_values: HashMap<String, ConstVal>,
     traps: &'b mut TrapTable,
     epilogue_block: Block,
+    ret_clif_ty: Type,
     old_vars: Vec<Variable>,
     old_cursor: usize,
     result_val: Option<Value>,
@@ -526,22 +549,38 @@ struct FnTranslator<'a, 'b> {
 }
 
 impl<'a, 'b> FnTranslator<'a, 'b> {
+    fn zero_val(&mut self, ty: Type) -> Value {
+        if ty == types::F32 {
+            self.builder.ins().f32const(0.0)
+        } else if ty == types::F64 {
+            self.builder.ins().f64const(0.0)
+        } else {
+            self.builder.ins().iconst(types::I64, 0)
+        }
+    }
+
+    fn local_clif_ty(&self, id: LocalId) -> Type {
+        match self.storage[id.0] {
+            LocalStorage::Slot(_, ty) | LocalStorage::MutPtr(_, ty) => ty,
+        }
+    }
+
     fn load_local(&mut self, id: LocalId) -> Value {
         match self.storage[id.0] {
-            LocalStorage::Slot(slot) => self.builder.ins().stack_load(types::I64, slot, 0),
-            LocalStorage::MutPtr(var) => {
+            LocalStorage::Slot(slot, ty) => self.builder.ins().stack_load(ty, slot, 0),
+            LocalStorage::MutPtr(var, ty) => {
                 let ptr = self.builder.use_var(var);
-                self.builder.ins().load(types::I64, MemFlags::new(), ptr, 0)
+                self.builder.ins().load(ty, MemFlags::new(), ptr, 0)
             }
         }
     }
 
     fn store_local(&mut self, id: LocalId, val: Value) {
         match self.storage[id.0] {
-            LocalStorage::Slot(slot) => {
+            LocalStorage::Slot(slot, _) => {
                 self.builder.ins().stack_store(val, slot, 0);
             }
-            LocalStorage::MutPtr(var) => {
+            LocalStorage::MutPtr(var, _) => {
                 let ptr = self.builder.use_var(var);
                 self.builder.ins().store(MemFlags::new(), val, ptr, 0);
             }
@@ -550,8 +589,8 @@ impl<'a, 'b> FnTranslator<'a, 'b> {
 
     fn addr_of_local(&mut self, id: LocalId) -> Value {
         match self.storage[id.0] {
-            LocalStorage::Slot(slot) => self.builder.ins().stack_addr(self.ptr_ty, slot, 0),
-            LocalStorage::MutPtr(var) => self.builder.use_var(var),
+            LocalStorage::Slot(slot, _) => self.builder.ins().stack_addr(self.ptr_ty, slot, 0),
+            LocalStorage::MutPtr(var, _) => self.builder.use_var(var),
         }
     }
 
@@ -565,7 +604,7 @@ impl<'a, 'b> FnTranslator<'a, 'b> {
         self.builder.switch_to_block(fail_block);
         let id_val = self.builder.ins().iconst(types::I64, i64::from(trap_id));
         self.builder.ins().call(self.rt_trap, &[id_val]);
-        let zero = self.builder.ins().iconst(types::I64, 0);
+        let zero = self.zero_val(self.ret_clif_ty);
         self.builder.ins().return_(&[zero]);
 
         self.builder.switch_to_block(pass_block);
@@ -582,7 +621,7 @@ impl<'a, 'b> FnTranslator<'a, 'b> {
             .brif(trapped, abort_block, &[], cont_block, &[]);
 
         self.builder.switch_to_block(abort_block);
-        let zero = self.builder.ins().iconst(types::I64, 0);
+        let zero = self.zero_val(self.ret_clif_ty);
         self.builder.ins().return_(&[zero]);
 
         self.builder.switch_to_block(cont_block);
@@ -617,36 +656,57 @@ impl<'a, 'b> FnTranslator<'a, 'b> {
                     self.store_local(*local_id, val);
                 }
             }
+            MirStmt::Const(c) => {
+                let val = eval_const_expr(&c.value, &self.const_values)?;
+                self.const_values.insert(c.name.clone(), val);
+            }
             MirStmt::Assign {
                 target, op, value, ..
             } => {
                 let MirExprKind::Local(local_id) = target.kind else {
                     return Err(
-                        "Cranelift Week 3 JIT only supports assignments to local variables"
-                            .to_string(),
+                        "Cranelift JIT only supports assignments to local variables".to_string()
                     );
                 };
                 let rhs = self.translate_expr(value)?;
                 if self.terminated {
                     return Ok(());
                 }
+                let local_ty = self.local_clif_ty(local_id);
+                let is_float = local_ty == types::F32 || local_ty == types::F64;
                 let new_val = match op {
                     AssignOp::Assign => rhs,
                     AssignOp::AddAssign => {
                         let lhs = self.load_local(local_id);
-                        self.builder.ins().iadd(lhs, rhs)
+                        if is_float {
+                            self.builder.ins().fadd(lhs, rhs)
+                        } else {
+                            self.builder.ins().iadd(lhs, rhs)
+                        }
                     }
                     AssignOp::SubAssign => {
                         let lhs = self.load_local(local_id);
-                        self.builder.ins().isub(lhs, rhs)
+                        if is_float {
+                            self.builder.ins().fsub(lhs, rhs)
+                        } else {
+                            self.builder.ins().isub(lhs, rhs)
+                        }
                     }
                     AssignOp::MulAssign => {
                         let lhs = self.load_local(local_id);
-                        self.builder.ins().imul(lhs, rhs)
+                        if is_float {
+                            self.builder.ins().fmul(lhs, rhs)
+                        } else {
+                            self.builder.ins().imul(lhs, rhs)
+                        }
                     }
                     AssignOp::DivAssign => {
                         let lhs = self.load_local(local_id);
-                        self.builder.ins().sdiv(lhs, rhs)
+                        if is_float {
+                            self.builder.ins().fdiv(lhs, rhs)
+                        } else {
+                            self.builder.ins().sdiv(lhs, rhs)
+                        }
                     }
                 };
                 self.store_local(local_id, new_val);
@@ -654,7 +714,7 @@ impl<'a, 'b> FnTranslator<'a, 'b> {
             MirStmt::Return { value, .. } => {
                 let val = match value {
                     Some(expr) => self.translate_expr(expr)?,
-                    None => self.builder.ins().iconst(types::I64, 0),
+                    None => self.zero_val(self.ret_clif_ty),
                 };
                 if !self.terminated {
                     self.builder.ins().jump(self.epilogue_block, &[val]);
@@ -722,29 +782,63 @@ impl<'a, 'b> FnTranslator<'a, 'b> {
                 let n = parse_int_literal(raw)?;
                 Ok(self.builder.ins().iconst(types::I64, n))
             }
+            MirExprKind::FloatLit(raw) => {
+                let f = parse_float_literal(raw)?;
+                if expr.ty == Ty::F32 {
+                    Ok(self.builder.ins().f32const(f as f32))
+                } else {
+                    Ok(self.builder.ins().f64const(f))
+                }
+            }
             MirExprKind::BoolLit(b) => Ok(self.builder.ins().iconst(types::I64, i64::from(*b))),
+            MirExprKind::StringLit(_) => Ok(self.builder.ins().iconst(types::I64, 0)),
+            MirExprKind::StringInterp(parts) => {
+                for part in parts {
+                    if let avocet_mir::MirStringPart::Expr { expr: inner, .. } = part {
+                        let _ = self.translate_expr(inner)?;
+                        if self.terminated {
+                            return Ok(Value::from_u32(0));
+                        }
+                    }
+                }
+                Ok(self.builder.ins().iconst(types::I64, 0))
+            }
             MirExprKind::Local(id) => Ok(self.load_local(*id)),
             MirExprKind::ConstRef { name, .. } => {
                 let val = self
                     .const_values
                     .get(name)
-                    .copied()
+                    .cloned()
                     .ok_or_else(|| format!("unresolved constant '{name}' in JIT"))?;
-                Ok(self.builder.ins().iconst(types::I64, val))
+                Ok(match val {
+                    ConstVal::Int(n) => self.builder.ins().iconst(types::I64, n),
+                    ConstVal::F32(f) => self.builder.ins().f32const(f),
+                    ConstVal::F64(f) => self.builder.ins().f64const(f),
+                    ConstVal::Str => self.builder.ins().iconst(types::I64, 0),
+                })
             }
             MirExprKind::ResultRef => self
                 .result_val
                 .ok_or_else(|| "'result' is only valid inside 'ensures' clauses".to_string()),
             MirExprKind::Unary { op, operand } => {
                 let val = self.translate_expr(operand)?;
+                if self.terminated {
+                    return Ok(Value::from_u32(0));
+                }
                 match op {
-                    UnaryOp::Neg => Ok(self.builder.ins().ineg(val)),
+                    UnaryOp::Neg => {
+                        if operand.ty.is_float() {
+                            Ok(self.builder.ins().fneg(val))
+                        } else {
+                            Ok(self.builder.ins().ineg(val))
+                        }
+                    }
                     UnaryOp::Not => {
                         let zero = self.builder.ins().iconst(types::I64, 0);
                         let cmp = self.builder.ins().icmp(IntCC::Equal, val, zero);
                         Ok(self.builder.ins().uextend(types::I64, cmp))
                     }
-                    UnaryOp::Await => Err("'await' is not supported in Week 3 JIT".to_string()),
+                    UnaryOp::Await => Err("'await' is not supported in Phase 1 JIT".to_string()),
                 }
             }
             MirExprKind::Binary { op, left, right } => self.translate_binary(*op, left, right),
@@ -753,17 +847,18 @@ impl<'a, 'b> FnTranslator<'a, 'b> {
                 condition,
                 then_branch,
                 else_branch,
-            } => self.translate_if(condition, then_branch, else_branch.as_deref()),
+            } => self.translate_if(condition, then_branch, else_branch.as_deref(), &expr.ty),
             MirExprKind::Block(block) => {
                 let val = self.translate_block(block)?;
                 if self.terminated {
                     Ok(Value::from_u32(0))
                 } else {
-                    Ok(val.unwrap_or_else(|| self.builder.ins().iconst(types::I64, 0)))
+                    let bty = clif_val_ty(&block.ty);
+                    Ok(val.unwrap_or_else(|| self.zero_val(bty)))
                 }
             }
             other => Err(format!(
-                "unsupported MIR expression in Week 3 Cranelift JIT: {other:?}"
+                "unsupported MIR expression in Phase 1 Cranelift JIT: {other:?}"
             )),
         }
     }
@@ -824,48 +919,114 @@ impl<'a, 'b> FnTranslator<'a, 'b> {
             return Ok(Value::from_u32(0));
         }
 
-        let val = match op {
-            BinaryOp::Add => self.builder.ins().iadd(lhs, rhs),
-            BinaryOp::Sub => self.builder.ins().isub(lhs, rhs),
-            BinaryOp::Mul => self.builder.ins().imul(lhs, rhs),
-            BinaryOp::Div => self.builder.ins().sdiv(lhs, rhs),
-            BinaryOp::Mod => self.builder.ins().srem(lhs, rhs),
-            BinaryOp::Eq => {
-                let c = self.builder.ins().icmp(IntCC::Equal, lhs, rhs);
-                self.builder.ins().uextend(types::I64, c)
+        self.emit_scalar_binary(op, lhs, rhs, left.ty.is_float())
+    }
+
+    fn emit_scalar_binary(
+        &mut self,
+        op: BinaryOp,
+        lhs: Value,
+        rhs: Value,
+        is_float: bool,
+    ) -> Result<Value, String> {
+        let val = if is_float {
+            match op {
+                BinaryOp::Add => self.builder.ins().fadd(lhs, rhs),
+                BinaryOp::Sub => self.builder.ins().fsub(lhs, rhs),
+                BinaryOp::Mul => self.builder.ins().fmul(lhs, rhs),
+                BinaryOp::Div => self.builder.ins().fdiv(lhs, rhs),
+                BinaryOp::Eq => {
+                    let c = self.builder.ins().fcmp(FloatCC::Equal, lhs, rhs);
+                    self.builder.ins().uextend(types::I64, c)
+                }
+                BinaryOp::Ne => {
+                    let c = self.builder.ins().fcmp(FloatCC::NotEqual, lhs, rhs);
+                    self.builder.ins().uextend(types::I64, c)
+                }
+                BinaryOp::Lt => {
+                    let c = self.builder.ins().fcmp(FloatCC::LessThan, lhs, rhs);
+                    self.builder.ins().uextend(types::I64, c)
+                }
+                BinaryOp::Le => {
+                    let c = self.builder.ins().fcmp(FloatCC::LessThanOrEqual, lhs, rhs);
+                    self.builder.ins().uextend(types::I64, c)
+                }
+                BinaryOp::Gt => {
+                    let c = self.builder.ins().fcmp(FloatCC::GreaterThan, lhs, rhs);
+                    self.builder.ins().uextend(types::I64, c)
+                }
+                BinaryOp::Ge => {
+                    let c = self
+                        .builder
+                        .ins()
+                        .fcmp(FloatCC::GreaterThanOrEqual, lhs, rhs);
+                    self.builder.ins().uextend(types::I64, c)
+                }
+                BinaryOp::Mod => return Err("modulo '%' is not supported on floats".to_string()),
+                BinaryOp::Coalesce | BinaryOp::And | BinaryOp::Or => {
+                    return Err("invalid binary op on floats".to_string());
+                }
             }
-            BinaryOp::Ne => {
-                let c = self.builder.ins().icmp(IntCC::NotEqual, lhs, rhs);
-                self.builder.ins().uextend(types::I64, c)
+        } else {
+            match op {
+                BinaryOp::Add => self.builder.ins().iadd(lhs, rhs),
+                BinaryOp::Sub => self.builder.ins().isub(lhs, rhs),
+                BinaryOp::Mul => self.builder.ins().imul(lhs, rhs),
+                BinaryOp::Div => self.builder.ins().sdiv(lhs, rhs),
+                BinaryOp::Mod => self.builder.ins().srem(lhs, rhs),
+                BinaryOp::Eq => {
+                    let c = self.builder.ins().icmp(IntCC::Equal, lhs, rhs);
+                    self.builder.ins().uextend(types::I64, c)
+                }
+                BinaryOp::Ne => {
+                    let c = self.builder.ins().icmp(IntCC::NotEqual, lhs, rhs);
+                    self.builder.ins().uextend(types::I64, c)
+                }
+                BinaryOp::Lt => {
+                    let c = self.builder.ins().icmp(IntCC::SignedLessThan, lhs, rhs);
+                    self.builder.ins().uextend(types::I64, c)
+                }
+                BinaryOp::Le => {
+                    let c = self
+                        .builder
+                        .ins()
+                        .icmp(IntCC::SignedLessThanOrEqual, lhs, rhs);
+                    self.builder.ins().uextend(types::I64, c)
+                }
+                BinaryOp::Gt => {
+                    let c = self.builder.ins().icmp(IntCC::SignedGreaterThan, lhs, rhs);
+                    self.builder.ins().uextend(types::I64, c)
+                }
+                BinaryOp::Ge => {
+                    let c = self
+                        .builder
+                        .ins()
+                        .icmp(IntCC::SignedGreaterThanOrEqual, lhs, rhs);
+                    self.builder.ins().uextend(types::I64, c)
+                }
+                BinaryOp::Coalesce => {
+                    return Err("'??' operator is not yet supported in Phase 1 JIT".to_string());
+                }
+                BinaryOp::And | BinaryOp::Or => unreachable!(),
             }
-            BinaryOp::Lt => {
-                let c = self.builder.ins().icmp(IntCC::SignedLessThan, lhs, rhs);
-                self.builder.ins().uextend(types::I64, c)
-            }
-            BinaryOp::Le => {
-                let c = self
-                    .builder
-                    .ins()
-                    .icmp(IntCC::SignedLessThanOrEqual, lhs, rhs);
-                self.builder.ins().uextend(types::I64, c)
-            }
-            BinaryOp::Gt => {
-                let c = self.builder.ins().icmp(IntCC::SignedGreaterThan, lhs, rhs);
-                self.builder.ins().uextend(types::I64, c)
-            }
-            BinaryOp::Ge => {
-                let c = self
-                    .builder
-                    .ins()
-                    .icmp(IntCC::SignedGreaterThanOrEqual, lhs, rhs);
-                self.builder.ins().uextend(types::I64, c)
-            }
-            BinaryOp::Coalesce => {
-                return Err("'??' operator is not yet supported in Week 3 JIT".to_string());
-            }
-            BinaryOp::And | BinaryOp::Or => unreachable!(),
         };
         Ok(val)
+    }
+
+    fn emit_numeric_cast(&mut self, val: Value, from_ty: &Ty, to_ty: &Ty) -> Value {
+        let from_clif = clif_val_ty(from_ty);
+        let to_clif = clif_val_ty(to_ty);
+        match (from_clif, to_clif) {
+            (a, b) if a == b => val,
+            (types::I64, types::F64) => self.builder.ins().fcvt_from_sint(types::F64, val),
+            (types::I64, types::F32) => self.builder.ins().fcvt_from_sint(types::F32, val),
+            (types::F64, types::I64) | (types::F32, types::I64) => {
+                self.builder.ins().fcvt_to_sint_sat(types::I64, val)
+            }
+            (types::F32, types::F64) => self.builder.ins().fpromote(types::F64, val),
+            (types::F64, types::F32) => self.builder.ins().fdemote(types::F32, val),
+            _ => val,
+        }
     }
 
     fn translate_call(
@@ -905,16 +1066,20 @@ impl<'a, 'b> FnTranslator<'a, 'b> {
                 self.emit_trap_unwind_check();
                 Ok(result)
             }
-            MirCallee::BuiltinCast(_) => {
+            MirCallee::BuiltinCast(target_ty) => {
                 if let Some(arg) = args.first() {
-                    self.translate_expr(&arg.expr)
+                    let val = self.translate_expr(&arg.expr)?;
+                    if self.terminated {
+                        return Ok(Value::from_u32(0));
+                    }
+                    Ok(self.emit_numeric_cast(val, &arg.expr.ty, target_ty))
                 } else {
-                    Ok(self.builder.ins().iconst(types::I64, 0))
+                    Ok(self.zero_val(clif_val_ty(target_ty)))
                 }
             }
             MirCallee::BuiltinPrint => Ok(self.builder.ins().iconst(types::I64, 0)),
             MirCallee::Dynamic(_) => {
-                Err("indirect function calls are not yet supported in Week 3 JIT".to_string())
+                Err("indirect function calls are not yet supported in Phase 1 JIT".to_string())
             }
         }
     }
@@ -924,16 +1089,18 @@ impl<'a, 'b> FnTranslator<'a, 'b> {
         condition: &MirExpr,
         then_branch: &MirBlock,
         else_branch: Option<&MirExpr>,
+        result_ty: &Ty,
     ) -> Result<Value, String> {
         let cond = self.translate_expr(condition)?;
         if self.terminated {
             return Ok(Value::from_u32(0));
         }
 
+        let merge_ty = clif_val_ty(result_ty);
         let then_block = self.builder.create_block();
         let else_block = self.builder.create_block();
         let merge_block = self.builder.create_block();
-        self.builder.append_block_param(merge_block, types::I64);
+        self.builder.append_block_param(merge_block, merge_ty);
 
         self.builder
             .ins()
@@ -945,7 +1112,7 @@ impl<'a, 'b> FnTranslator<'a, 'b> {
         let then_val = self.translate_block(then_branch)?;
         let then_fell_through = !self.terminated;
         if then_fell_through {
-            let v = then_val.unwrap_or_else(|| self.builder.ins().iconst(types::I64, 0));
+            let v = then_val.unwrap_or_else(|| self.zero_val(merge_ty));
             self.builder.ins().jump(merge_block, &[v]);
         }
 
@@ -958,7 +1125,7 @@ impl<'a, 'b> FnTranslator<'a, 'b> {
         };
         let else_fell_through = !self.terminated;
         if else_fell_through {
-            let v = else_val.unwrap_or_else(|| self.builder.ins().iconst(types::I64, 0));
+            let v = else_val.unwrap_or_else(|| self.zero_val(merge_ty));
             self.builder.ins().jump(merge_block, &[v]);
         }
 
@@ -969,8 +1136,8 @@ impl<'a, 'b> FnTranslator<'a, 'b> {
         } else {
             // Both branches terminated (e.g. returned); terminate unreachable merge block cleanly.
             self.builder.switch_to_block(merge_block);
-            let dummy = self.builder.block_params(merge_block)[0];
-            self.builder.ins().return_(&[dummy]);
+            let zero = self.zero_val(self.ret_clif_ty);
+            self.builder.ins().return_(&[zero]);
             self.terminated = true;
             Ok(Value::from_u32(0))
         }
@@ -983,15 +1150,28 @@ impl<'a, 'b> FnTranslator<'a, 'b> {
                 let n = parse_int_literal(raw)?;
                 Ok(self.builder.ins().iconst(types::I64, n))
             }
+            HirExprKind::FloatLit(raw) => {
+                let f = parse_float_literal(raw)?;
+                if expr.ty == Ty::F32 {
+                    Ok(self.builder.ins().f32const(f as f32))
+                } else {
+                    Ok(self.builder.ins().f64const(f))
+                }
+            }
             HirExprKind::BoolLit(b) => Ok(self.builder.ins().iconst(types::I64, i64::from(*b))),
             HirExprKind::Local(id) => Ok(self.load_local(*id)),
             HirExprKind::ConstRef { name, .. } => {
                 let val = self
                     .const_values
                     .get(name)
-                    .copied()
+                    .cloned()
                     .ok_or_else(|| format!("unresolved constant '{name}' in contract"))?;
-                Ok(self.builder.ins().iconst(types::I64, val))
+                Ok(match val {
+                    ConstVal::Int(n) => self.builder.ins().iconst(types::I64, n),
+                    ConstVal::F32(f) => self.builder.ins().f32const(f),
+                    ConstVal::F64(f) => self.builder.ins().f64const(f),
+                    ConstVal::Str => self.builder.ins().iconst(types::I64, 0),
+                })
             }
             HirExprKind::ResultRef => self
                 .result_val
@@ -1008,7 +1188,13 @@ impl<'a, 'b> FnTranslator<'a, 'b> {
             HirExprKind::Unary { op, operand } => {
                 let val = self.translate_hir_expr(operand)?;
                 match op {
-                    UnaryOp::Neg => Ok(self.builder.ins().ineg(val)),
+                    UnaryOp::Neg => {
+                        if operand.ty.is_float() {
+                            Ok(self.builder.ins().fneg(val))
+                        } else {
+                            Ok(self.builder.ins().ineg(val))
+                        }
+                    }
                     UnaryOp::Not => {
                         let zero = self.builder.ins().iconst(types::I64, 0);
                         let cmp = self.builder.ins().icmp(IntCC::Equal, val, zero);
@@ -1018,6 +1204,16 @@ impl<'a, 'b> FnTranslator<'a, 'b> {
                 }
             }
             HirExprKind::Binary { op, left, right } => self.translate_hir_binary(*op, left, right),
+            HirExprKind::Call {
+                callee: HirCallee::BuiltinCast(target_ty),
+                args,
+            } => {
+                let arg = args
+                    .first()
+                    .ok_or_else(|| "cast in contract requires 1 argument".to_string())?;
+                let val = self.translate_hir_expr(arg)?;
+                Ok(self.emit_numeric_cast(val, &arg.ty, target_ty))
+            }
             other => Err(format!(
                 "unsupported expression in contract clause: {other:?}"
             )),
@@ -1062,52 +1258,11 @@ impl<'a, 'b> FnTranslator<'a, 'b> {
 
         let lhs = self.translate_hir_expr(left)?;
         let rhs = self.translate_hir_expr(right)?;
-        let val = match op {
-            BinaryOp::Add => self.builder.ins().iadd(lhs, rhs),
-            BinaryOp::Sub => self.builder.ins().isub(lhs, rhs),
-            BinaryOp::Mul => self.builder.ins().imul(lhs, rhs),
-            BinaryOp::Div => self.builder.ins().sdiv(lhs, rhs),
-            BinaryOp::Mod => self.builder.ins().srem(lhs, rhs),
-            BinaryOp::Eq => {
-                let c = self.builder.ins().icmp(IntCC::Equal, lhs, rhs);
-                self.builder.ins().uextend(types::I64, c)
-            }
-            BinaryOp::Ne => {
-                let c = self.builder.ins().icmp(IntCC::NotEqual, lhs, rhs);
-                self.builder.ins().uextend(types::I64, c)
-            }
-            BinaryOp::Lt => {
-                let c = self.builder.ins().icmp(IntCC::SignedLessThan, lhs, rhs);
-                self.builder.ins().uextend(types::I64, c)
-            }
-            BinaryOp::Le => {
-                let c = self
-                    .builder
-                    .ins()
-                    .icmp(IntCC::SignedLessThanOrEqual, lhs, rhs);
-                self.builder.ins().uextend(types::I64, c)
-            }
-            BinaryOp::Gt => {
-                let c = self.builder.ins().icmp(IntCC::SignedGreaterThan, lhs, rhs);
-                self.builder.ins().uextend(types::I64, c)
-            }
-            BinaryOp::Ge => {
-                let c = self
-                    .builder
-                    .ins()
-                    .icmp(IntCC::SignedGreaterThanOrEqual, lhs, rhs);
-                self.builder.ins().uextend(types::I64, c)
-            }
-            BinaryOp::Coalesce => {
-                return Err("'??' is not yet supported in contract expressions".to_string());
-            }
-            BinaryOp::And | BinaryOp::Or => unreachable!(),
-        };
-        Ok(val)
+        self.emit_scalar_binary(op, lhs, rhs, left.ty.is_float())
     }
 }
 
-fn eval_consts(mir: &MirProgram) -> Result<HashMap<String, i64>, String> {
+fn eval_consts(mir: &MirProgram) -> Result<HashMap<String, ConstVal>, String> {
     let mut map = HashMap::new();
     for c in &mir.consts {
         let val = eval_const_expr(&c.value, &map)?;
@@ -1116,42 +1271,98 @@ fn eval_consts(mir: &MirProgram) -> Result<HashMap<String, i64>, String> {
     Ok(map)
 }
 
-fn eval_const_expr(expr: &HirExpr, env: &HashMap<String, i64>) -> Result<i64, String> {
+fn eval_const_expr(expr: &HirExpr, env: &HashMap<String, ConstVal>) -> Result<ConstVal, String> {
     match &expr.kind {
-        HirExprKind::IntLit(raw) => parse_int_literal(raw),
-        HirExprKind::BoolLit(b) => Ok(i64::from(*b)),
+        HirExprKind::IntLit(raw) => Ok(ConstVal::Int(parse_int_literal(raw)?)),
+        HirExprKind::FloatLit(raw) => {
+            let f = parse_float_literal(raw)?;
+            if expr.ty == Ty::F32 {
+                Ok(ConstVal::F32(f as f32))
+            } else {
+                Ok(ConstVal::F64(f))
+            }
+        }
+        HirExprKind::BoolLit(b) => Ok(ConstVal::Int(i64::from(*b))),
+        HirExprKind::StringLit(_) => Ok(ConstVal::Str),
         HirExprKind::ConstRef { name, .. } => env
             .get(name)
-            .copied()
+            .cloned()
             .ok_or_else(|| format!("unknown constant '{name}' in const expression")),
         HirExprKind::Unary { op, operand } => {
             let v = eval_const_expr(operand, env)?;
-            match op {
-                UnaryOp::Neg => Ok(-v),
-                UnaryOp::Not => Ok(i64::from(v == 0)),
-                UnaryOp::Await => Err("'await' is not valid in const expression".to_string()),
+            match (op, v) {
+                (UnaryOp::Neg, ConstVal::Int(n)) => Ok(ConstVal::Int(-n)),
+                (UnaryOp::Neg, ConstVal::F32(f)) => Ok(ConstVal::F32(-f)),
+                (UnaryOp::Neg, ConstVal::F64(f)) => Ok(ConstVal::F64(-f)),
+                (UnaryOp::Not, ConstVal::Int(n)) => Ok(ConstVal::Int(i64::from(n == 0))),
+                _ => Err("unsupported unary op in const expression".to_string()),
             }
         }
         HirExprKind::Binary { op, left, right } => {
             let l = eval_const_expr(left, env)?;
             let r = eval_const_expr(right, env)?;
-            Ok(match op {
-                BinaryOp::Add => l.wrapping_add(r),
-                BinaryOp::Sub => l.wrapping_sub(r),
-                BinaryOp::Mul => l.wrapping_mul(r),
-                BinaryOp::Div => l / r,
-                BinaryOp::Mod => l % r,
-                BinaryOp::Eq => i64::from(l == r),
-                BinaryOp::Ne => i64::from(l != r),
-                BinaryOp::Lt => i64::from(l < r),
-                BinaryOp::Le => i64::from(l <= r),
-                BinaryOp::Gt => i64::from(l > r),
-                BinaryOp::Ge => i64::from(l >= r),
-                BinaryOp::And => i64::from(l != 0 && r != 0),
-                BinaryOp::Or => i64::from(l != 0 || r != 0),
-                BinaryOp::Coalesce => {
-                    return Err("'??' is not valid in const expression".to_string());
-                }
+            match (l, r) {
+                (ConstVal::Int(a), ConstVal::Int(b)) => Ok(ConstVal::Int(match op {
+                    BinaryOp::Add => a.wrapping_add(b),
+                    BinaryOp::Sub => a.wrapping_sub(b),
+                    BinaryOp::Mul => a.wrapping_mul(b),
+                    BinaryOp::Div => a / b,
+                    BinaryOp::Mod => a % b,
+                    BinaryOp::Eq => i64::from(a == b),
+                    BinaryOp::Ne => i64::from(a != b),
+                    BinaryOp::Lt => i64::from(a < b),
+                    BinaryOp::Le => i64::from(a <= b),
+                    BinaryOp::Gt => i64::from(a > b),
+                    BinaryOp::Ge => i64::from(a >= b),
+                    BinaryOp::And => i64::from(a != 0 && b != 0),
+                    BinaryOp::Or => i64::from(a != 0 || b != 0),
+                    BinaryOp::Coalesce => return Err("'??' not valid in const".to_string()),
+                })),
+                (ConstVal::F64(a), ConstVal::F64(b)) => Ok(match op {
+                    BinaryOp::Add => ConstVal::F64(a + b),
+                    BinaryOp::Sub => ConstVal::F64(a - b),
+                    BinaryOp::Mul => ConstVal::F64(a * b),
+                    BinaryOp::Div => ConstVal::F64(a / b),
+                    BinaryOp::Eq => ConstVal::Int(i64::from(a == b)),
+                    BinaryOp::Ne => ConstVal::Int(i64::from(a != b)),
+                    BinaryOp::Lt => ConstVal::Int(i64::from(a < b)),
+                    BinaryOp::Le => ConstVal::Int(i64::from(a <= b)),
+                    BinaryOp::Gt => ConstVal::Int(i64::from(a > b)),
+                    BinaryOp::Ge => ConstVal::Int(i64::from(a >= b)),
+                    _ => return Err("unsupported float op in const".to_string()),
+                }),
+                (ConstVal::F32(a), ConstVal::F32(b)) => Ok(match op {
+                    BinaryOp::Add => ConstVal::F32(a + b),
+                    BinaryOp::Sub => ConstVal::F32(a - b),
+                    BinaryOp::Mul => ConstVal::F32(a * b),
+                    BinaryOp::Div => ConstVal::F32(a / b),
+                    BinaryOp::Eq => ConstVal::Int(i64::from(a == b)),
+                    BinaryOp::Ne => ConstVal::Int(i64::from(a != b)),
+                    BinaryOp::Lt => ConstVal::Int(i64::from(a < b)),
+                    BinaryOp::Le => ConstVal::Int(i64::from(a <= b)),
+                    BinaryOp::Gt => ConstVal::Int(i64::from(a > b)),
+                    BinaryOp::Ge => ConstVal::Int(i64::from(a >= b)),
+                    _ => return Err("unsupported f32 op in const".to_string()),
+                }),
+                _ => Err("mismatched operand types in const expression".to_string()),
+            }
+        }
+        HirExprKind::Call {
+            callee: HirCallee::BuiltinCast(target_ty),
+            args,
+        } => {
+            let arg = args
+                .first()
+                .ok_or_else(|| "cast in const requires 1 argument".to_string())?;
+            let val = eval_const_expr(arg, env)?;
+            Ok(match (val, target_ty) {
+                (ConstVal::Int(n), Ty::F64) => ConstVal::F64(n as f64),
+                (ConstVal::Int(n), Ty::F32) => ConstVal::F32(n as f32),
+                (ConstVal::F64(f), t) if t.is_int() => ConstVal::Int(f as i64),
+                (ConstVal::F32(f), t) if t.is_int() => ConstVal::Int(f as i64),
+                (ConstVal::F32(f), Ty::F64) => ConstVal::F64(f64::from(f)),
+                (ConstVal::F64(f), Ty::F32) => ConstVal::F32(f as f32),
+                (v, _) => v,
             })
         }
         other => Err(format!("unsupported const expression: {other:?}")),
@@ -1179,6 +1390,13 @@ fn parse_int_literal(raw: &str) -> Result<i64, String> {
         cleaned.parse::<i64>()
     };
     parsed.map_err(|e| format!("invalid integer literal '{raw}': {e}"))
+}
+
+fn parse_float_literal(raw: &str) -> Result<f64, String> {
+    let cleaned = raw.replace('_', "");
+    cleaned
+        .parse::<f64>()
+        .map_err(|e| format!("invalid float literal '{raw}': {e}"))
 }
 
 // Keep unused import check satisfied if HirContract is only referenced via MirFn

@@ -1,0 +1,7 @@
+const NUMERATOR: i64 = 9
+const DENOMINATOR: i64 = 4
+const RATIO: f64 = f64(NUMERATOR) / f64(DENOMINATOR)
+
+test "const expressions with explicit casts" {
+    assert RATIO == 2.25
+}

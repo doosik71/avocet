@@ -1,0 +1,6 @@
+fn bad_floats(a: f32, b: f64, s: str) -> f64 {
+    let mix = a + b
+    let bad_cast = f64(s)
+    let bad_mod = b % 2.0
+    return bad_cast
+}

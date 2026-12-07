@@ -1,0 +1,4 @@
+pub fn format_json_like(key: str, val: i64) -> str {
+    let escaped = "{{\"key\": \"{key}\", \"val\": {val}}}"
+    return escaped
+}

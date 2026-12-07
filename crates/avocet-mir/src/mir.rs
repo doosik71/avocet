@@ -42,6 +42,7 @@ pub enum MirStmt {
         value: MirExpr,
         span: ByteSpan,
     },
+    Const(HirConst),
     Assign {
         target: MirExpr,
         op: AssignOp,
@@ -88,10 +89,21 @@ pub struct MirExpr {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MirStringPart {
+    Literal(String),
+    Expr {
+        expr: Box<MirExpr>,
+        format_spec: Option<String>,
+        span: ByteSpan,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MirExprKind {
     IntLit(String),
     FloatLit(String),
     StringLit(String),
+    StringInterp(Vec<MirStringPart>),
     BoolLit(bool),
     NoneLit,
     Local(LocalId),

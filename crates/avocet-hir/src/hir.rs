@@ -166,6 +166,7 @@ pub enum HirStmt {
         value: HirExpr,
         span: ByteSpan,
     },
+    Const(HirConst),
     Return {
         value: Option<HirExpr>,
         span: ByteSpan,
@@ -205,10 +206,21 @@ pub enum HirCallee {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HirStringPart {
+    Literal(String),
+    Expr {
+        expr: Box<HirExpr>,
+        format_spec: Option<String>,
+        span: ByteSpan,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HirExprKind {
     IntLit(String),
     FloatLit(String),
     StringLit(String),
+    StringInterp(Vec<HirStringPart>),
     BoolLit(bool),
     NoneLit,
     Local(LocalId),

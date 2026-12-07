@@ -4,7 +4,7 @@ use avocet_lexer::{Token, TokenKind};
 use crate::ast::{
     AssertStmt, AssignOp, AssignStmt, BinaryOp, Block, ConstDecl, ContractClause, ContractKind,
     ElseBranch, Expr, ExprKind, FnDecl, Ident, Item, LetStmt, Param, Path, Program, ReturnStmt,
-    Stmt, TestDecl, TypeExpr, TypeKind, UnaryOp, UseDecl, WhileStmt,
+    Stmt, StringPart, TestDecl, TypeExpr, TypeKind, UnaryOp, UseDecl, WhileStmt,
 };
 
 pub(crate) struct Parser<'a> {
@@ -723,6 +723,14 @@ impl<'a> Parser<'a> {
                         self.synchronize_stmt();
                     }
                 }
+                TokenKind::Const => {
+                    let start = self.current().span;
+                    if let Some(decl) = self.parse_const_decl(false, start) {
+                        stmts.push(Stmt::Const(decl));
+                    } else {
+                        self.synchronize_stmt();
+                    }
+                }
                 TokenKind::Return => {
                     let stmt = self.parse_return_stmt();
                     stmts.push(Stmt::Return(stmt));
@@ -1112,10 +1120,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::StringLit(v) => {
                 let tok = self.bump();
-                Expr {
-                    kind: ExprKind::StringLit(v),
-                    span: tok.span,
-                }
+                self.parse_string_or_interp(v, tok.span)
             }
             TokenKind::True => {
                 let tok = self.bump();
@@ -1371,4 +1376,237 @@ impl<'a> Parser<'a> {
             span: if_tok.span.merge(end),
         }
     }
+
+    /// Parses string literals with native `{expr}` / `{expr:fmt}` interpolation and `{{`/`}}` escapes.
+    fn parse_string_or_interp(&mut self, fallback_val: String, span: ByteSpan) -> Expr {
+        let raw = self.source.slice(span);
+        // If string contains no braces at all, fast-path plain StringLit.
+        if !raw.contains('{') && !raw.contains('}') {
+            return Expr {
+                kind: ExprKind::StringLit(fallback_val),
+                span,
+            };
+        }
+
+        let inner_start = if raw.starts_with('"') {
+            span.start + 1
+        } else {
+            span.start
+        };
+        let inner_end = if raw.len() >= 2 && raw.ends_with('"') {
+            span.end - 1
+        } else {
+            span.end
+        };
+        if inner_start > inner_end {
+            return Expr {
+                kind: ExprKind::StringLit(fallback_val),
+                span,
+            };
+        }
+
+        let content = self.source.content();
+        let inner = &content[inner_start..inner_end];
+        let mut parts: Vec<StringPart> = Vec::new();
+        let mut lit_buf = String::new();
+        let mut has_expr = false;
+
+        let mut i = 0usize;
+        let bytes = inner.as_bytes();
+        while i < inner.len() {
+            let ch = inner[i..].chars().next().unwrap();
+            match ch {
+                '\\' => {
+                    i += 1;
+                    if let Some(esc) = inner[i..].chars().next() {
+                        i += esc.len_utf8();
+                        match esc {
+                            'n' => lit_buf.push('\n'),
+                            'r' => lit_buf.push('\r'),
+                            't' => lit_buf.push('\t'),
+                            '0' => lit_buf.push('\0'),
+                            '"' => lit_buf.push('"'),
+                            '\\' => lit_buf.push('\\'),
+                            '{' => lit_buf.push('{'),
+                            '}' => lit_buf.push('}'),
+                            other => {
+                                lit_buf.push('\\');
+                                lit_buf.push(other);
+                            }
+                        }
+                    }
+                }
+                '{' => {
+                    // Escaped `{{` -> literal `{`
+                    if i + 1 < inner.len() && bytes[i + 1] == b'{' {
+                        lit_buf.push('{');
+                        i += 2;
+                        continue;
+                    }
+                    let open_abs = inner_start + i;
+                    // Find matching closing `}`
+                    let mut j = i + 1;
+                    let mut brace_depth = 1usize;
+                    let mut in_nested_str = false;
+                    while j < inner.len() && brace_depth > 0 {
+                        let c = inner[j..].chars().next().unwrap();
+                        if in_nested_str {
+                            if c == '\\' {
+                                j += 1;
+                                if let Some(next_c) = inner[j..].chars().next() {
+                                    j += next_c.len_utf8();
+                                }
+                                continue;
+                            }
+                            if c == '"' {
+                                in_nested_str = false;
+                            }
+                        } else {
+                            match c {
+                                '"' => in_nested_str = true,
+                                '{' => brace_depth += 1,
+                                '}' => brace_depth -= 1,
+                                _ => {}
+                            }
+                        }
+                        j += c.len_utf8();
+                    }
+
+                    if brace_depth > 0 {
+                        let err_span = ByteSpan::new(open_abs, inner_end);
+                        self.emit_error(
+                            ErrorCode::E1030,
+                            "Unclosed '{' in string interpolation; expected closing '}' or escape as '{{'.",
+                            err_span,
+                            "missing closing '}'",
+                        );
+                        break;
+                    }
+
+                    let close_rel = j - 1; // index of `}`
+                    let interp_span = ByteSpan::new(open_abs, inner_start + j);
+                    let expr_abs_start = inner_start + i + 1;
+                    let expr_abs_end = inner_start + close_rel;
+                    let segment = &content[expr_abs_start..expr_abs_end];
+
+                    // Split optional top-level `:format_spec`
+                    let (expr_end_abs, format_spec) = match find_top_level_colon(segment) {
+                        Some(colon_rel) => {
+                            let spec = segment[colon_rel + 1..].trim().to_string();
+                            if spec.is_empty() {
+                                self.emit_error(
+                                    ErrorCode::E1030,
+                                    "Empty format specifier after ':' in string interpolation.",
+                                    ByteSpan::new(expr_abs_start + colon_rel, expr_abs_end),
+                                    "expected format specifier such as '.2'",
+                                );
+                            }
+                            (expr_abs_start + colon_rel, Some(spec))
+                        }
+                        None => (expr_abs_end, None),
+                    };
+
+                    let expr_slice = &content[expr_abs_start..expr_end_abs];
+                    if expr_slice.trim().is_empty() {
+                        self.emit_error(
+                            ErrorCode::E1030,
+                            "Empty string interpolation '{}'; expected an expression.",
+                            interp_span,
+                            "expected expression inside '{...}'",
+                        );
+                    } else {
+                        if !lit_buf.is_empty() {
+                            parts.push(StringPart::Literal(std::mem::take(&mut lit_buf)));
+                        }
+                        let sub_lex =
+                            avocet_lexer::lex_range(self.source, expr_abs_start, expr_end_abs);
+                        let mut sub_parser =
+                            Parser::new(self.source, sub_lex.tokens, sub_lex.diagnostics);
+                        let expr = sub_parser.parse_expr();
+                        if !sub_parser.is_eof() {
+                            let extra = sub_parser.current().clone();
+                            sub_parser.emit_error(
+                                ErrorCode::E1030,
+                                format!("Unexpected {} inside string interpolation.", extra.kind),
+                                extra.span,
+                                "unexpected token in interpolation",
+                            );
+                        }
+                        self.diagnostics.extend(sub_parser.diagnostics);
+                        parts.push(StringPart::Expr {
+                            expr: Box::new(expr),
+                            format_spec,
+                            span: interp_span,
+                        });
+                        has_expr = true;
+                    }
+
+                    i = j;
+                }
+                '}' => {
+                    if i + 1 < inner.len() && bytes[i + 1] == b'}' {
+                        lit_buf.push('}');
+                        i += 2;
+                        continue;
+                    }
+                    let err_span = ByteSpan::new(inner_start + i, inner_start + i + 1);
+                    self.emit_error(
+                        ErrorCode::E1030,
+                        "Unmatched '}' in string literal; escape literal braces as '}}'.",
+                        err_span,
+                        "unexpected '}'",
+                    );
+                    lit_buf.push('}');
+                    i += 1;
+                }
+                other => {
+                    lit_buf.push(other);
+                    i += other.len_utf8();
+                }
+            }
+        }
+
+        if !has_expr {
+            return Expr {
+                kind: ExprKind::StringLit(lit_buf),
+                span,
+            };
+        }
+        if !lit_buf.is_empty() {
+            parts.push(StringPart::Literal(lit_buf));
+        }
+        Expr {
+            kind: ExprKind::StringInterp(parts),
+            span,
+        }
+    }
+}
+
+fn find_top_level_colon(segment: &str) -> Option<usize> {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut in_str = false;
+    let mut prev_escape = false;
+    for (idx, ch) in segment.char_indices() {
+        if in_str {
+            if prev_escape {
+                prev_escape = false;
+            } else if ch == '\\' {
+                prev_escape = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            ':' if paren == 0 && bracket == 0 => return Some(idx),
+            _ => {}
+        }
+    }
+    None
 }

@@ -1,0 +1,19 @@
+pub fn avg_as_f64(sum: i64, count: i64) -> f64
+    requires count > 0
+{
+    return f64(sum) / f64(count)
+}
+
+pub fn truncate_to_i64(v: f64) -> i64 {
+    return i64(v)
+}
+
+test "explicit numeric casts work natively" {
+    assert avg_as_f64(7, 2) == 3.5
+    assert truncate_to_i64(9.75) == 9
+    let narrow: f32 = f32(6.5)
+    let wide: f64 = f64(narrow)
+    assert wide == 6.5
+    let back: f32 = f32(wide)
+    assert back == 6.5
+}

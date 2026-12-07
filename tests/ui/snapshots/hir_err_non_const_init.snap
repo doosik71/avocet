@@ -1,0 +1,51 @@
+---
+source: crates/avocet-hir/tests/ui_hir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 2,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E4007",
+      "severity": "error",
+      "category": "non_const_expression",
+      "message": "Initializer of 'const' must be a compile-time constant expression.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_non_const_init.avo",
+          "line": 5,
+          "col_start": 25,
+          "col_end": 38,
+          "snippet": "const BAD_GLOBAL: i64 = runtime_val()",
+          "label": "not a compile-time constant expression"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E4007",
+      "severity": "error",
+      "category": "non_const_expression",
+      "message": "Initializer of 'const' must be a compile-time constant expression.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_non_const_init.avo",
+          "line": 8,
+          "col_start": 28,
+          "col_end": 29,
+          "snippet": "const BAD_LOCAL: i64 = x + 1",
+          "label": "not a compile-time constant expression"
+        }
+      ]
+    }
+  ]
+}

@@ -34,6 +34,7 @@ pub enum ErrorCode {
     E1027,
     E1028,
     E1029,
+    E1030,
 
     // E2xxx: Memory & Mutability
     E2041,
@@ -51,6 +52,7 @@ pub enum ErrorCode {
     E4004,
     E4005,
     E4006,
+    E4007,
 
     // E5xxx: GPU / Parallel
     E5010,
@@ -85,6 +87,7 @@ impl ErrorCode {
             Self::E1027 => "E1027",
             Self::E1028 => "E1028",
             Self::E1029 => "E1029",
+            Self::E1030 => "E1030",
             Self::E2041 => "E2041",
             Self::E2042 => "E2042",
             Self::E3012 => "E3012",
@@ -96,6 +99,7 @@ impl ErrorCode {
             Self::E4004 => "E4004",
             Self::E4005 => "E4005",
             Self::E4006 => "E4006",
+            Self::E4007 => "E4007",
             Self::E5010 => "E5010",
             Self::E6010 => "E6010",
             Self::E6022 => "E6022",
@@ -124,7 +128,8 @@ impl ErrorCode {
             | Self::E1026
             | Self::E1027
             | Self::E1028
-            | Self::E1029 => "syntax_error",
+            | Self::E1029
+            | Self::E1030 => "syntax_error",
             Self::E2041 => "aliasing_violation",
             Self::E2042 => "immutability_violation",
             Self::E3012 => "contract_unmet",
@@ -136,6 +141,7 @@ impl ErrorCode {
             Self::E4004 => "duplicate_definition",
             Self::E4005 => "not_callable",
             Self::E4006 => "missing_return",
+            Self::E4007 => "non_const_expression",
             Self::E5010 => "dynamic_rc_in_kernel",
             Self::E6010 => "ffi_view_escape",
             Self::E6022 => "ffi_unchecked_null",

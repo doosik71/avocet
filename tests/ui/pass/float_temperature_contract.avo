@@ -1,0 +1,20 @@
+const ABSOLUTE_ZERO: f64 = -273.15
+
+pub fn to_kelvin(celsius: f64) -> f64
+    requires celsius >= ABSOLUTE_ZERO
+    ensures  result >= 0.0
+{
+    return celsius + 273.15
+}
+
+pub fn to_fahrenheit(celsius: f64) -> f64
+    requires celsius >= ABSOLUTE_ZERO
+{
+    return celsius * 1.8 + 32.0
+}
+
+test "temperature conversions with float contracts" {
+    assert to_kelvin(0.0) == 273.15
+    assert to_kelvin(-273.15) == 0.0
+    assert to_fahrenheit(100.0) == 212.0
+}
