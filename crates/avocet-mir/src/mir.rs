@@ -1,7 +1,7 @@
 use avocet_diag::ByteSpan;
 use avocet_hir::{
-    EnumId, FnId, FnSig, HirConst, HirContract, HirEnum, HirStruct, HirTrait, HirUse, LocalId,
-    LocalInfo, StructId, TraitId, Ty,
+    EnumId, FnId, FnSig, HirConst, HirContract, HirEnum, HirLambdaParam, HirPattern, HirStruct,
+    HirTrait, HirUse, LocalId, LocalInfo, StructId, TraitId, Ty,
 };
 use avocet_parser::{AssignOp, BinaryOp, UnaryOp};
 use serde::{Deserialize, Serialize};
@@ -105,6 +105,9 @@ pub enum MirCallee {
     },
     BuiltinCast(Ty),
     BuiltinPrint,
+    BuiltinOk,
+    BuiltinErr,
+    BuiltinSome,
     Dynamic(Box<MirExpr>),
 }
 
@@ -133,6 +136,21 @@ pub struct MirStructLitField {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirMapEntry {
+    pub key: MirExpr,
+    pub value: MirExpr,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirMatchArm {
+    pub pattern: HirPattern,
+    pub guard: Option<MirExpr>,
+    pub body: MirExpr,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MirExprKind {
     IntLit(String),
     FloatLit(String),
@@ -148,6 +166,7 @@ pub enum MirExprKind {
     FnRef(FnId),
     ResultRef,
     ListLit(Vec<MirExpr>),
+    MapLit(Vec<MirMapEntry>),
     TupleLit(Vec<MirExpr>),
     StructLit {
         struct_id: Option<StructId>,
@@ -157,6 +176,14 @@ pub enum MirExprKind {
     EnumVariant {
         enum_id: EnumId,
         variant: String,
+    },
+    Lambda {
+        params: Vec<HirLambdaParam>,
+        body: Box<MirExpr>,
+    },
+    Match {
+        scrutinee: Box<MirExpr>,
+        arms: Vec<MirMatchArm>,
     },
     Unary {
         op: UnaryOp,

@@ -6,8 +6,9 @@ use avocet_parser as ast;
 use crate::hir::{
     BindingOrigin, EnumId, FnId, FnSig, HirBlock, HirCallee, HirConst, HirContract, HirEnum,
     HirEnumVariant, HirEnumVariantKind, HirExpr, HirExprKind, HirFn, HirImpl, HirInvariant,
-    HirParam, HirProgram, HirStmt, HirStringPart, HirStruct, HirStructField, HirStructLitField,
-    HirTest, HirTrait, HirUse, LocalId, LocalInfo, StructId, TraitId,
+    HirLambdaParam, HirMapEntry, HirMatchArm, HirParam, HirPattern, HirPatternKind, HirProgram,
+    HirStmt, HirStringPart, HirStruct, HirStructField, HirStructLitField, HirTest, HirTrait,
+    HirUse, LocalId, LocalInfo, StructId, TraitId,
 };
 use crate::modules::ModuleRegistry;
 use crate::ty::Ty;
@@ -971,6 +972,18 @@ impl<'a> Lowerer<'a> {
                 {
                     return prim;
                 }
+                if full_name == "Option" && args.len() == 1 {
+                    return Ty::Optional(Box::new(args.into_iter().next().unwrap()));
+                }
+                if full_name == "Result" && args.len() == 2 {
+                    let mut it = args.into_iter();
+                    let ok = it.next().unwrap();
+                    let err = it.next().unwrap();
+                    return Ty::Result {
+                        ok: Box::new(ok),
+                        err: Box::new(err),
+                    };
+                }
                 Ty::Named {
                     name: full_name,
                     args,
@@ -1492,6 +1505,43 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     span: expr.span,
                 }
             }
+            ast::ExprKind::MapLit(entries) => {
+                let (key_expect, val_expect) = match expect_ty {
+                    Some(Ty::Map { key, value }) => (Some(key.as_ref()), Some(value.as_ref())),
+                    _ => (None, None),
+                };
+                let mut lowered = Vec::with_capacity(entries.len());
+                let mut inferred_key: Option<Ty> = key_expect.cloned();
+                let mut inferred_val: Option<Ty> = val_expect.cloned();
+                for entry in entries {
+                    let k = self.check_expr(&entry.key, inferred_key.as_ref());
+                    if let Some(exp_k) = &inferred_key {
+                        self.expect_assignable(exp_k, &k.ty, k.span, "map key");
+                    } else if !k.ty.is_error() {
+                        inferred_key = Some(k.ty.clone());
+                    }
+                    let v = self.check_expr(&entry.value, inferred_val.as_ref());
+                    if let Some(exp_v) = &inferred_val {
+                        self.expect_assignable(exp_v, &v.ty, v.span, "map value");
+                    } else if !v.ty.is_error() {
+                        inferred_val = Some(v.ty.clone());
+                    }
+                    lowered.push(HirMapEntry {
+                        key: k,
+                        value: v,
+                        span: entry.span,
+                    });
+                }
+                let ty = Ty::Map {
+                    key: Box::new(inferred_key.unwrap_or(Ty::Error)),
+                    value: Box::new(inferred_val.unwrap_or(Ty::Error)),
+                };
+                HirExpr {
+                    kind: HirExprKind::MapLit(lowered),
+                    ty,
+                    span: expr.span,
+                }
+            }
             ast::ExprKind::TupleLit(elems) => {
                 let mut lowered = Vec::with_capacity(elems.len());
                 let mut tys = Vec::with_capacity(elems.len());
@@ -1517,6 +1567,12 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             }
             ast::ExprKind::StructLit { path, fields } => {
                 self.check_struct_lit(path, fields, expr.span)
+            }
+            ast::ExprKind::Lambda { params, body } => {
+                self.check_lambda(params, body, expect_ty, expr.span)
+            }
+            ast::ExprKind::Match { scrutinee, arms } => {
+                self.check_match(scrutinee, arms, expect_ty, expr.span)
             }
             ast::ExprKind::Unary { op, operand } => match op {
                 ast::UnaryOp::Not => {
@@ -1574,16 +1630,19 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 callee,
                 generic_args,
                 args,
-            } => self.check_call(callee, generic_args, args, expr.span),
+            } => self.check_call(callee, generic_args, args, expect_ty, expr.span),
             ast::ExprKind::Field { base, field } => self.check_field_access(base, field, expr.span),
             ast::ExprKind::Index { base, index } => {
                 let checked_base = self.check_expr(base, None);
-                let checked_index = self.check_expr(index, Some(&Ty::I64));
-                let elem_ty = match &checked_base.ty {
-                    Ty::List(inner) => inner.as_ref().clone(),
-                    Ty::Map { value, .. } => value.as_ref().clone(),
-                    _ => Ty::Error,
+                let (index_expect, elem_ty) = match &checked_base.ty {
+                    Ty::List(inner) => (Some(Ty::I64), inner.as_ref().clone()),
+                    Ty::Map { key, value } => (Some(key.as_ref().clone()), value.as_ref().clone()),
+                    _ => (Some(Ty::I64), Ty::Error),
                 };
+                let checked_index = self.check_expr(index, index_expect.as_ref());
+                if let Some(exp_idx) = &index_expect {
+                    self.expect_assignable(exp_idx, &checked_index.ty, checked_index.span, "index");
+                }
                 HirExpr {
                     kind: HirExprKind::Index {
                         base: Box::new(checked_base),
@@ -1595,9 +1654,64 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             }
             ast::ExprKind::Try(inner) => {
                 let checked = self.check_expr(inner, None);
+                let fn_ret = self.return_type.clone();
                 let ty = match &checked.ty {
-                    Ty::Optional(t) => t.as_ref().clone(),
-                    _ => Ty::Error,
+                    Ty::Optional(t) => {
+                        if !matches!(fn_ret, Ty::Optional(_) | Ty::Error) {
+                            self.lowerer.emit_error(
+                                ErrorCode::E4001,
+                                format!(
+                                    "Cannot use '?' on optional type '{}' in a function returning '{}'.",
+                                    checked.ty, fn_ret
+                                ),
+                                expr.span,
+                                "enclosing function must return an optional type 'T?'",
+                            );
+                        }
+                        t.as_ref().clone()
+                    }
+                    Ty::Result { ok, err } => {
+                        match &fn_ret {
+                            Ty::Result { err: fn_err, .. } => {
+                                if !fn_err.is_assignable_from(err) {
+                                    self.lowerer.emit_error(
+                                        ErrorCode::E4001,
+                                        format!(
+                                            "Cannot propagate error type '{}' with '?' in function returning '{}'.",
+                                            err, fn_ret
+                                        ),
+                                        expr.span,
+                                        format!("error type '{err}' does not match '{fn_err}'"),
+                                    );
+                                }
+                            }
+                            Ty::Error => {}
+                            _ => {
+                                self.lowerer.emit_error(
+                                    ErrorCode::E4001,
+                                    format!(
+                                        "Cannot use '?' on '{}' in a function returning '{}'.",
+                                        checked.ty, fn_ret
+                                    ),
+                                    expr.span,
+                                    "enclosing function must return 'Result<T, E>'",
+                                );
+                            }
+                        }
+                        ok.as_ref().clone()
+                    }
+                    Ty::Error => Ty::Error,
+                    other => {
+                        self.lowerer.emit_error(
+                            ErrorCode::E4001,
+                            format!(
+                                "Operator '?' can only be applied to 'Option<T>' ('T?') or 'Result<T, E>', found '{other}'."
+                            ),
+                            expr.span,
+                            format!("cannot apply '?' to '{other}'"),
+                        );
+                        Ty::Error
+                    }
                 };
                 HirExpr {
                     kind: HirExprKind::Try(Box::new(checked)),
@@ -1663,6 +1777,16 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 }
             }
             ast::ExprKind::Block(b) => {
+                if b.stmts.is_empty()
+                    && b.tail_expr.is_none()
+                    && let Some(map_ty @ Ty::Map { .. }) = expect_ty
+                {
+                    return HirExpr {
+                        kind: HirExprKind::MapLit(Vec::new()),
+                        ty: map_ty.clone(),
+                        span: expr.span,
+                    };
+                }
                 let blk = self.check_block(b, expect_ty);
                 let ty = blk.ty.clone();
                 HirExpr {
@@ -1964,7 +2088,36 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     Ty::Error
                 }
             }
-            Ty::List(_) | Ty::Str if field.name == "len" => Ty::I64,
+            Ty::List(_) | Ty::Map { .. } | Ty::Str if field.name == "len" => Ty::I64,
+            Ty::Tuple(elems) => {
+                if let Ok(idx) = field.name.parse::<usize>() {
+                    if let Some(elem_ty) = elems.get(idx) {
+                        elem_ty.clone()
+                    } else {
+                        self.lowerer.emit_error(
+                            ErrorCode::E4008,
+                            format!(
+                                "Tuple index '.{idx}' out of bounds for tuple of length {}.",
+                                elems.len()
+                            ),
+                            field.span,
+                            format!("tuple only has {} element(s)", elems.len()),
+                        );
+                        Ty::Error
+                    }
+                } else {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4008,
+                        format!(
+                            "Unknown field '{}' on tuple '{}'.",
+                            field.name, checked_base.ty
+                        ),
+                        field.span,
+                        "expected numeric tuple index (e.g. '.0')",
+                    );
+                    Ty::Error
+                }
+            }
             _ => Ty::Error,
         };
 
@@ -2382,6 +2535,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 let l = self.check_expr(left, None);
                 let inner_expect = match &l.ty {
                     Ty::Optional(inner) if !inner.is_error() => Some(inner.as_ref()),
+                    Ty::Result { ok, .. } if !ok.is_error() => Some(ok.as_ref()),
                     _ => expect_ty,
                 };
                 let r = self.check_expr(right, inner_expect);
@@ -2390,7 +2544,22 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         self.expect_assignable(inner, &r.ty, r.span, "'??' fallback");
                         inner.as_ref().clone()
                     }
-                    _ => r.ty.clone(),
+                    Ty::Result { ok, .. } if !ok.is_error() => {
+                        self.expect_assignable(ok, &r.ty, r.span, "'??' fallback");
+                        ok.as_ref().clone()
+                    }
+                    Ty::Optional(_) | Ty::Result { .. } | Ty::Error => r.ty.clone(),
+                    other => {
+                        self.lowerer.emit_error(
+                            ErrorCode::E4001,
+                            format!(
+                                "Operator '??' requires 'Option<T>' ('T?') or 'Result<T, E>' on left-hand side, found '{other}'."
+                            ),
+                            l.span,
+                            format!("expected optional or Result type, found '{other}'"),
+                        );
+                        r.ty.clone()
+                    }
                 };
                 HirExpr {
                     kind: HirExprKind::Binary {
@@ -2489,6 +2658,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         callee: &ast::Expr,
         generic_args: &[ast::TypeExpr],
         args: &[ast::Expr],
+        expect_ty: Option<&Ty>,
         span: ByteSpan,
     ) -> HirExpr {
         let resolved_generic_args: Vec<Ty> = generic_args
@@ -2581,6 +2751,172 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
 
             if !is_local_enum && !is_imported_enum {
                 let checked_base = self.check_expr(base, None);
+                // Built-in combinator methods on `Result<T, E>` and `Option<T>` (`T?`)
+                match &checked_base.ty {
+                    Ty::Result { ok, err } if field.name == "map_err" => {
+                        let ok_ty = ok.as_ref().clone();
+                        let err_ty = err.as_ref().clone();
+                        let fn_hint = Ty::Fn {
+                            params: vec![err_ty],
+                            ret: Box::new(Ty::Error),
+                        };
+                        let mut lowered_args = Vec::with_capacity(args.len());
+                        if args.len() != 1 {
+                            self.lowerer.emit_error(
+                                ErrorCode::E4003,
+                                format!(
+                                    "Method 'map_err' expects 1 argument, found {}.",
+                                    args.len()
+                                ),
+                                span,
+                                "expected 1 mapper function argument",
+                            );
+                        }
+                        let mut new_err = Ty::Error;
+                        for (i, arg) in args.iter().enumerate() {
+                            let hint = if i == 0 { Some(&fn_hint) } else { None };
+                            let checked = self.check_expr(arg, hint);
+                            if i == 0 {
+                                match &checked.ty {
+                                    Ty::Fn { ret, .. } => new_err = ret.as_ref().clone(),
+                                    Ty::Error => {}
+                                    other => {
+                                        self.lowerer.emit_error(
+                                            ErrorCode::E4001,
+                                            format!("Method 'map_err' expects a function, found '{other}'."),
+                                            checked.span,
+                                            "expected lambda or function",
+                                        );
+                                    }
+                                }
+                            }
+                            lowered_args.push(checked);
+                        }
+                        return HirExpr {
+                            kind: HirExprKind::Call {
+                                callee: HirCallee::Method {
+                                    receiver: Box::new(checked_base),
+                                    method: field.name.clone(),
+                                    is_mut_self: false,
+                                    param_muts: vec![false],
+                                },
+                                args: lowered_args,
+                            },
+                            ty: Ty::Result {
+                                ok: Box::new(ok_ty),
+                                err: Box::new(new_err),
+                            },
+                            span,
+                        };
+                    }
+                    Ty::Result { ok, err } if field.name == "map" => {
+                        let ok_ty = ok.as_ref().clone();
+                        let err_ty = err.as_ref().clone();
+                        let fn_hint = Ty::Fn {
+                            params: vec![ok_ty],
+                            ret: Box::new(Ty::Error),
+                        };
+                        let mut lowered_args = Vec::with_capacity(args.len());
+                        if args.len() != 1 {
+                            self.lowerer.emit_error(
+                                ErrorCode::E4003,
+                                format!("Method 'map' expects 1 argument, found {}.", args.len()),
+                                span,
+                                "expected 1 mapper function argument",
+                            );
+                        }
+                        let mut new_ok = Ty::Error;
+                        for (i, arg) in args.iter().enumerate() {
+                            let hint = if i == 0 { Some(&fn_hint) } else { None };
+                            let checked = self.check_expr(arg, hint);
+                            if i == 0 {
+                                match &checked.ty {
+                                    Ty::Fn { ret, .. } => new_ok = ret.as_ref().clone(),
+                                    Ty::Error => {}
+                                    other => {
+                                        self.lowerer.emit_error(
+                                            ErrorCode::E4001,
+                                            format!(
+                                                "Method 'map' expects a function, found '{other}'."
+                                            ),
+                                            checked.span,
+                                            "expected lambda or function",
+                                        );
+                                    }
+                                }
+                            }
+                            lowered_args.push(checked);
+                        }
+                        return HirExpr {
+                            kind: HirExprKind::Call {
+                                callee: HirCallee::Method {
+                                    receiver: Box::new(checked_base),
+                                    method: field.name.clone(),
+                                    is_mut_self: false,
+                                    param_muts: vec![false],
+                                },
+                                args: lowered_args,
+                            },
+                            ty: Ty::Result {
+                                ok: Box::new(new_ok),
+                                err: Box::new(err_ty),
+                            },
+                            span,
+                        };
+                    }
+                    Ty::Optional(inner) if field.name == "map" => {
+                        let inner_ty = inner.as_ref().clone();
+                        let fn_hint = Ty::Fn {
+                            params: vec![inner_ty],
+                            ret: Box::new(Ty::Error),
+                        };
+                        let mut lowered_args = Vec::with_capacity(args.len());
+                        if args.len() != 1 {
+                            self.lowerer.emit_error(
+                                ErrorCode::E4003,
+                                format!("Method 'map' expects 1 argument, found {}.", args.len()),
+                                span,
+                                "expected 1 mapper function argument",
+                            );
+                        }
+                        let mut new_inner = Ty::Error;
+                        for (i, arg) in args.iter().enumerate() {
+                            let hint = if i == 0 { Some(&fn_hint) } else { None };
+                            let checked = self.check_expr(arg, hint);
+                            if i == 0 {
+                                match &checked.ty {
+                                    Ty::Fn { ret, .. } => new_inner = ret.as_ref().clone(),
+                                    Ty::Error => {}
+                                    other => {
+                                        self.lowerer.emit_error(
+                                            ErrorCode::E4001,
+                                            format!(
+                                                "Method 'map' expects a function, found '{other}'."
+                                            ),
+                                            checked.span,
+                                            "expected lambda or function",
+                                        );
+                                    }
+                                }
+                            }
+                            lowered_args.push(checked);
+                        }
+                        return HirExpr {
+                            kind: HirExprKind::Call {
+                                callee: HirCallee::Method {
+                                    receiver: Box::new(checked_base),
+                                    method: field.name.clone(),
+                                    is_mut_self: false,
+                                    param_muts: vec![false],
+                                },
+                                args: lowered_args,
+                            },
+                            ty: Ty::Optional(Box::new(new_inner)),
+                            span,
+                        };
+                    }
+                    _ => {}
+                }
                 if let Ty::Named { name, .. } = &checked_base.ty {
                     if let Some(methods) = self.lowerer.type_methods.get(name).cloned()
                         && let Some(mmeta) = methods.iter().find(|m| m.sig.name == field.name)
@@ -2723,6 +3059,83 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         args: lowered_args,
                     },
                     ty: Ty::Unit,
+                    span,
+                };
+            }
+
+            if matches!(id.name.as_str(), "Ok" | "Err" | "Some")
+                && self.lookup_local(&id.name).is_none()
+                && !self.lowerer.fn_map.contains_key(&id.name)
+            {
+                if args.len() != 1 {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4003,
+                        format!(
+                            "Constructor '{}' expects 1 argument, found {}.",
+                            id.name,
+                            args.len()
+                        ),
+                        span,
+                        "expected 1 argument",
+                    );
+                }
+                let inner_hint = match (id.name.as_str(), expect_ty) {
+                    ("Ok", Some(Ty::Result { ok, .. })) => Some(ok.as_ref()),
+                    ("Err", Some(Ty::Result { err, .. })) => Some(err.as_ref()),
+                    ("Some", Some(Ty::Optional(inner))) => Some(inner.as_ref()),
+                    _ => None,
+                };
+                let mut lowered_args = Vec::with_capacity(args.len());
+                for (i, a) in args.iter().enumerate() {
+                    let checked = self.check_expr(a, if i == 0 { inner_hint } else { None });
+                    if i == 0
+                        && let Some(exp) = inner_hint
+                    {
+                        self.expect_assignable(
+                            exp,
+                            &checked.ty,
+                            checked.span,
+                            &format!("argument to '{}'", id.name),
+                        );
+                    }
+                    lowered_args.push(checked);
+                }
+                let val_ty = lowered_args.first().map_or(Ty::Error, |e| e.ty.clone());
+                let (builtin_callee, out_ty) = match id.name.as_str() {
+                    "Ok" => {
+                        let err_ty = match expect_ty {
+                            Some(Ty::Result { err, .. }) => err.as_ref().clone(),
+                            _ => Ty::Error,
+                        };
+                        (
+                            HirCallee::BuiltinOk,
+                            Ty::Result {
+                                ok: Box::new(val_ty),
+                                err: Box::new(err_ty),
+                            },
+                        )
+                    }
+                    "Err" => {
+                        let ok_ty = match expect_ty {
+                            Some(Ty::Result { ok, .. }) => ok.as_ref().clone(),
+                            _ => Ty::Error,
+                        };
+                        (
+                            HirCallee::BuiltinErr,
+                            Ty::Result {
+                                ok: Box::new(ok_ty),
+                                err: Box::new(val_ty),
+                            },
+                        )
+                    }
+                    _ => (HirCallee::BuiltinSome, Ty::Optional(Box::new(val_ty))),
+                };
+                return HirExpr {
+                    kind: HirExprKind::Call {
+                        callee: builtin_callee,
+                        args: lowered_args,
+                    },
+                    ty: out_ty,
                     span,
                 };
             }
@@ -2910,6 +3323,588 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         let param_muts = sig.params.iter().map(|p| p.is_mut).collect();
         (lowered_args, ret_ty, param_muts)
     }
+
+    fn check_lambda(
+        &mut self,
+        params: &[ast::LambdaParam],
+        body: &ast::Expr,
+        expect_ty: Option<&Ty>,
+        span: ByteSpan,
+    ) -> HirExpr {
+        let (exp_params, exp_ret) = match expect_ty {
+            Some(Ty::Fn { params, ret }) => (Some(params.as_slice()), Some(ret.as_ref())),
+            _ => (None, None),
+        };
+
+        self.push_scope();
+        let mut hir_params = Vec::with_capacity(params.len());
+        let mut param_tys = Vec::with_capacity(params.len());
+
+        for (i, p) in params.iter().enumerate() {
+            let ty = if let Some(t) = &p.ty {
+                self.lowerer.resolve_type(t)
+            } else if let Some(ep) = exp_params.and_then(|ps| ps.get(i)) {
+                ep.clone()
+            } else {
+                Ty::Error
+            };
+            let local_id = self.add_local(
+                p.name.name.clone(),
+                p.is_mut,
+                ty.clone(),
+                p.span,
+                BindingOrigin::Param {
+                    insert_mut_at: p.ty.as_ref().map_or(p.name.span.start, |t| t.span.start),
+                },
+            );
+            param_tys.push(ty.clone());
+            hir_params.push(HirLambdaParam {
+                local_id,
+                name: p.name.name.clone(),
+                is_mut: p.is_mut,
+                ty,
+                span: p.span,
+            });
+        }
+
+        let prev_ret = self.return_type.clone();
+        if let Some(er) = exp_ret
+            && !er.is_error()
+        {
+            self.return_type = er.clone();
+        }
+        let checked_body = self.check_expr(body, exp_ret);
+        self.return_type = prev_ret;
+        self.pop_scope();
+
+        let ret_ty = checked_body.ty.clone();
+        HirExpr {
+            kind: HirExprKind::Lambda {
+                params: hir_params,
+                body: Box::new(checked_body),
+            },
+            ty: Ty::Fn {
+                params: param_tys,
+                ret: Box::new(ret_ty),
+            },
+            span,
+        }
+    }
+
+    fn check_match(
+        &mut self,
+        scrutinee: &ast::Expr,
+        arms: &[ast::MatchArm],
+        expect_ty: Option<&Ty>,
+        span: ByteSpan,
+    ) -> HirExpr {
+        let checked_scrutinee = self.check_expr(scrutinee, None);
+        let scrut_ty = checked_scrutinee.ty.clone();
+
+        let mut hir_arms = Vec::with_capacity(arms.len());
+        let mut inferred_ty: Option<Ty> = expect_ty.cloned();
+
+        for arm in arms {
+            self.push_scope();
+            let pattern = self.check_pattern(&arm.pattern, &scrut_ty);
+            let guard = arm.guard.as_ref().map(|g| {
+                let checked = self.check_expr(g, Some(&Ty::Bool));
+                self.expect_assignable(&Ty::Bool, &checked.ty, checked.span, "match guard");
+                checked
+            });
+            let body = self.check_expr(&arm.body, inferred_ty.as_ref());
+            if let Some(exp) = &inferred_ty {
+                if *exp != Ty::Unit && body.ty != Ty::Unit && !expr_always_returns(&body) {
+                    self.expect_assignable(exp, &body.ty, body.span, "match arm");
+                }
+            } else if !body.ty.is_error() && !expr_always_returns(&body) {
+                inferred_ty = Some(body.ty.clone());
+            }
+            self.pop_scope();
+
+            hir_arms.push(HirMatchArm {
+                pattern,
+                guard,
+                body,
+                span: arm.span,
+            });
+        }
+
+        let ty = inferred_ty.unwrap_or(Ty::Unit);
+        HirExpr {
+            kind: HirExprKind::Match {
+                scrutinee: Box::new(checked_scrutinee),
+                arms: hir_arms,
+            },
+            ty,
+            span,
+        }
+    }
+
+    fn check_pattern(&mut self, pat: &ast::Pattern, expected: &Ty) -> HirPattern {
+        match &pat.kind {
+            ast::PatternKind::Wildcard => HirPattern {
+                kind: HirPatternKind::Wildcard,
+                ty: expected.clone(),
+                span: pat.span,
+            },
+            ast::PatternKind::IntLit(v) => {
+                let lit_ty = if expected.is_int() {
+                    expected.clone()
+                } else {
+                    Ty::I64
+                };
+                self.expect_assignable(expected, &lit_ty, pat.span, "integer pattern");
+                HirPattern {
+                    kind: HirPatternKind::IntLit(v.clone()),
+                    ty: lit_ty,
+                    span: pat.span,
+                }
+            }
+            ast::PatternKind::FloatLit(v) => {
+                let lit_ty = if expected.is_float() {
+                    expected.clone()
+                } else {
+                    Ty::F64
+                };
+                self.expect_assignable(expected, &lit_ty, pat.span, "float pattern");
+                HirPattern {
+                    kind: HirPatternKind::FloatLit(v.clone()),
+                    ty: lit_ty,
+                    span: pat.span,
+                }
+            }
+            ast::PatternKind::StringLit(v) => {
+                self.expect_assignable(expected, &Ty::Str, pat.span, "string pattern");
+                HirPattern {
+                    kind: HirPatternKind::StringLit(v.clone()),
+                    ty: Ty::Str,
+                    span: pat.span,
+                }
+            }
+            ast::PatternKind::BoolLit(b) => {
+                self.expect_assignable(expected, &Ty::Bool, pat.span, "boolean pattern");
+                HirPattern {
+                    kind: HirPatternKind::BoolLit(*b),
+                    ty: Ty::Bool,
+                    span: pat.span,
+                }
+            }
+            ast::PatternKind::NoneLit => {
+                if !matches!(expected, Ty::Optional(_) | Ty::Error) {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4001,
+                        format!(
+                            "Pattern 'none' only matches optional types ('T?'), found '{expected}'."
+                        ),
+                        pat.span,
+                        format!("expected optional type, found '{expected}'"),
+                    );
+                }
+                HirPattern {
+                    kind: HirPatternKind::NoneLit,
+                    ty: expected.clone(),
+                    span: pat.span,
+                }
+            }
+            ast::PatternKind::Ident(id) => {
+                let local_id = self.add_local(
+                    id.name.clone(),
+                    false,
+                    expected.clone(),
+                    id.span,
+                    BindingOrigin::Let {
+                        insert_mut_at: id.span.start,
+                    },
+                );
+                HirPattern {
+                    kind: HirPatternKind::Binding(local_id),
+                    ty: expected.clone(),
+                    span: pat.span,
+                }
+            }
+            ast::PatternKind::Tuple(elems) => {
+                let mut lowered = Vec::with_capacity(elems.len());
+                match expected {
+                    Ty::Tuple(exp_tys) => {
+                        if elems.len() != exp_tys.len() {
+                            self.lowerer.emit_error(
+                                ErrorCode::E4003,
+                                format!(
+                                    "Tuple pattern has {} element(s), but scrutinee tuple has {}.",
+                                    elems.len(),
+                                    exp_tys.len()
+                                ),
+                                pat.span,
+                                format!("expected {} tuple pattern element(s)", exp_tys.len()),
+                            );
+                        }
+                        for (i, p) in elems.iter().enumerate() {
+                            let ety = exp_tys.get(i).cloned().unwrap_or(Ty::Error);
+                            lowered.push(self.check_pattern(p, &ety));
+                        }
+                    }
+                    Ty::Error => {
+                        for p in elems {
+                            lowered.push(self.check_pattern(p, &Ty::Error));
+                        }
+                    }
+                    other => {
+                        self.lowerer.emit_error(
+                            ErrorCode::E4001,
+                            format!("Cannot match tuple pattern against type '{other}'."),
+                            pat.span,
+                            format!("expected tuple type, found '{other}'"),
+                        );
+                        for p in elems {
+                            lowered.push(self.check_pattern(p, &Ty::Error));
+                        }
+                    }
+                }
+                HirPattern {
+                    kind: HirPatternKind::Tuple(lowered),
+                    ty: expected.clone(),
+                    span: pat.span,
+                }
+            }
+            ast::PatternKind::Variant { path, args } => {
+                // Built-in `Ok(p)`, `Err(p)`, `Some(p)`
+                if path.segments.len() == 1
+                    && matches!(path.segments[0].name.as_str(), "Ok" | "Err" | "Some")
+                {
+                    let ctor = path.segments[0].name.as_str();
+                    if args.len() != 1 {
+                        self.lowerer.emit_error(
+                            ErrorCode::E4003,
+                            format!(
+                                "Pattern '{ctor}(...)' expects 1 sub-pattern, found {}.",
+                                args.len()
+                            ),
+                            pat.span,
+                            "expected 1 pattern argument",
+                        );
+                    }
+                    let inner_ty = match (ctor, expected) {
+                        ("Ok", Ty::Result { ok, .. }) => ok.as_ref().clone(),
+                        ("Err", Ty::Result { err, .. }) => err.as_ref().clone(),
+                        ("Some", Ty::Optional(inner)) => inner.as_ref().clone(),
+                        (_, Ty::Error) => Ty::Error,
+                        _ => {
+                            self.lowerer.emit_error(
+                                ErrorCode::E4001,
+                                format!(
+                                    "Pattern '{ctor}(...)' does not match scrutinee type '{expected}'."
+                                ),
+                                pat.span,
+                                format!("incompatible with '{expected}'"),
+                            );
+                            Ty::Error
+                        }
+                    };
+                    let inner_pat = if let Some(first) = args.first() {
+                        self.check_pattern(first, &inner_ty)
+                    } else {
+                        HirPattern {
+                            kind: HirPatternKind::Error,
+                            ty: inner_ty,
+                            span: pat.span,
+                        }
+                    };
+                    let kind = match ctor {
+                        "Ok" => HirPatternKind::Ok(Box::new(inner_pat)),
+                        "Err" => HirPatternKind::Err(Box::new(inner_pat)),
+                        _ => HirPatternKind::Some(Box::new(inner_pat)),
+                    };
+                    return HirPattern {
+                        kind,
+                        ty: expected.clone(),
+                        span: pat.span,
+                    };
+                }
+
+                // Enum variant pattern: `Enum.Variant` / `Enum.Variant(p1, ...)` / `mod.Enum.Variant(...)`
+                let Some((enum_id, enum_name, var_name, vkind)) =
+                    self.resolve_enum_variant_pattern(path, pat.span)
+                else {
+                    return HirPattern {
+                        kind: HirPatternKind::Error,
+                        ty: Ty::Error,
+                        span: pat.span,
+                    };
+                };
+
+                let enum_ty = Ty::Named {
+                    name: enum_name.clone(),
+                    args: Vec::new(),
+                };
+                self.expect_assignable(expected, &enum_ty, pat.span, "enum variant pattern");
+
+                let lowered_args = match vkind {
+                    EnumVariantMetaKind::Unit => {
+                        if !args.is_empty() {
+                            self.lowerer.emit_error(
+                                ErrorCode::E4003,
+                                format!(
+                                    "Unit variant '{enum_name}.{var_name}' takes no pattern arguments."
+                                ),
+                                pat.span,
+                                "unexpected pattern arguments",
+                            );
+                        }
+                        Vec::new()
+                    }
+                    EnumVariantMetaKind::Tuple(param_tys) => {
+                        if args.len() != param_tys.len() {
+                            self.lowerer.emit_error(
+                                ErrorCode::E4003,
+                                format!(
+                                    "Variant '{enum_name}.{var_name}' expects {} pattern argument(s), found {}.",
+                                    param_tys.len(),
+                                    args.len()
+                                ),
+                                pat.span,
+                                format!("expected {} pattern argument(s)", param_tys.len()),
+                            );
+                        }
+                        args.iter()
+                            .enumerate()
+                            .map(|(i, p)| {
+                                let pty = param_tys.get(i).cloned().unwrap_or(Ty::Error);
+                                self.check_pattern(p, &pty)
+                            })
+                            .collect()
+                    }
+                    EnumVariantMetaKind::Struct(_) => {
+                        self.lowerer.emit_error(
+                            ErrorCode::E4001,
+                            format!(
+                                "Struct variant '{enum_name}.{var_name}' must be matched with '{{ ... }}' field patterns."
+                            ),
+                            pat.span,
+                            "expected '{ field, ... }' pattern",
+                        );
+                        Vec::new()
+                    }
+                };
+
+                HirPattern {
+                    kind: HirPatternKind::EnumVariant {
+                        enum_id,
+                        enum_name,
+                        variant: var_name,
+                        args: lowered_args,
+                    },
+                    ty: enum_ty,
+                    span: pat.span,
+                }
+            }
+            ast::PatternKind::Struct { path, fields } => {
+                let Some((enum_id, enum_name, var_name, vkind)) =
+                    self.resolve_enum_variant_pattern(path, pat.span)
+                else {
+                    return HirPattern {
+                        kind: HirPatternKind::Error,
+                        ty: Ty::Error,
+                        span: pat.span,
+                    };
+                };
+
+                let enum_ty = Ty::Named {
+                    name: enum_name.clone(),
+                    args: Vec::new(),
+                };
+                self.expect_assignable(expected, &enum_ty, pat.span, "struct variant pattern");
+
+                let EnumVariantMetaKind::Struct(sfields) = vkind else {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4001,
+                        format!("Variant '{enum_name}.{var_name}' is not a struct variant."),
+                        pat.span,
+                        "expected tuple or unit variant pattern",
+                    );
+                    return HirPattern {
+                        kind: HirPatternKind::Error,
+                        ty: enum_ty,
+                        span: pat.span,
+                    };
+                };
+
+                let mut lowered_fields = Vec::with_capacity(fields.len());
+                for fp in fields {
+                    let fty = if let Some(fmeta) = sfields.iter().find(|f| f.name == fp.name.name) {
+                        fmeta.ty.clone()
+                    } else {
+                        self.lowerer.emit_error(
+                            ErrorCode::E4008,
+                            format!(
+                                "Unknown field '{}' on variant '{enum_name}.{var_name}'.",
+                                fp.name.name
+                            ),
+                            fp.name.span,
+                            format!("no field '{}' on variant '{}'", fp.name.name, var_name),
+                        );
+                        Ty::Error
+                    };
+                    let sub_pat = if let Some(inner) = &fp.pattern {
+                        self.check_pattern(inner, &fty)
+                    } else {
+                        let local_id = self.add_local(
+                            fp.name.name.clone(),
+                            false,
+                            fty.clone(),
+                            fp.name.span,
+                            BindingOrigin::Let {
+                                insert_mut_at: fp.name.span.start,
+                            },
+                        );
+                        HirPattern {
+                            kind: HirPatternKind::Binding(local_id),
+                            ty: fty,
+                            span: fp.name.span,
+                        }
+                    };
+                    lowered_fields.push((fp.name.name.clone(), sub_pat));
+                }
+
+                HirPattern {
+                    kind: HirPatternKind::StructVariant {
+                        enum_id,
+                        enum_name,
+                        variant: var_name,
+                        fields: lowered_fields,
+                    },
+                    ty: enum_ty,
+                    span: pat.span,
+                }
+            }
+            ast::PatternKind::Error => HirPattern {
+                kind: HirPatternKind::Error,
+                ty: Ty::Error,
+                span: pat.span,
+            },
+        }
+    }
+
+    fn resolve_enum_variant_pattern(
+        &mut self,
+        path: &ast::Path,
+        span: ByteSpan,
+    ) -> Option<(Option<EnumId>, String, String, EnumVariantMetaKind)> {
+        match path.segments.as_slice() {
+            [enum_seg, var_seg] => {
+                let Some(&eid) = self.lowerer.enum_map.get(&enum_seg.name) else {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4002,
+                        format!("Undefined enum '{}' in pattern.", enum_seg.name),
+                        enum_seg.span,
+                        format!("enum '{}' is not defined", enum_seg.name),
+                    );
+                    return None;
+                };
+                let emeta = self.lowerer.enums[eid.0].clone();
+                let Some(vmeta) = emeta.variants.iter().find(|v| v.name == var_seg.name) else {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4008,
+                        format!(
+                            "Unknown variant '{}' on enum '{}'.",
+                            var_seg.name, emeta.name
+                        ),
+                        var_seg.span,
+                        format!("no variant '{}' on enum '{}'", var_seg.name, emeta.name),
+                    );
+                    return None;
+                };
+                Some((
+                    Some(eid),
+                    emeta.name,
+                    vmeta.name.clone(),
+                    vmeta.kind.clone(),
+                ))
+            }
+            [mod_seg, enum_seg, var_seg] => {
+                let Some((mod_path, _)) = self.lowerer.import_aliases.get(&mod_seg.name).cloned()
+                else {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4002,
+                        format!("Undefined module alias '{}' in pattern.", mod_seg.name),
+                        mod_seg.span,
+                        "module is not imported",
+                    );
+                    return None;
+                };
+                let Some(export) = self.lowerer.registry.and_then(|r| r.get(&mod_path)) else {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4002,
+                        format!("Undefined module '{mod_path}' in pattern."),
+                        mod_seg.span,
+                        "module not found",
+                    );
+                    return None;
+                };
+                let Some((is_pub, he)) = export.enums.get(&enum_seg.name).cloned() else {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4002,
+                        format!("Undefined enum '{}' in module '{mod_path}'.", enum_seg.name),
+                        enum_seg.span,
+                        format!("module '{mod_path}' has no enum '{}'", enum_seg.name),
+                    );
+                    return None;
+                };
+                if !is_pub {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4011,
+                        format!(
+                            "Enum '{}' from module '{}' is private; mark it 'pub enum' to match it here.",
+                            enum_seg.name, mod_path
+                        ),
+                        enum_seg.span,
+                        "private enum cannot be accessed outside its module",
+                    );
+                }
+                let Some(vmeta) = he.variants.iter().find(|v| v.name == var_seg.name) else {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4008,
+                        format!(
+                            "Unknown variant '{}' on enum '{mod_path}.{}'.",
+                            var_seg.name, he.name
+                        ),
+                        var_seg.span,
+                        format!("no variant '{}' on enum '{}'", var_seg.name, he.name),
+                    );
+                    return None;
+                };
+                let kind = match &vmeta.kind {
+                    HirEnumVariantKind::Unit => EnumVariantMetaKind::Unit,
+                    HirEnumVariantKind::Tuple(tys) => EnumVariantMetaKind::Tuple(tys.clone()),
+                    HirEnumVariantKind::Struct(fields) => EnumVariantMetaKind::Struct(
+                        fields
+                            .iter()
+                            .map(|f| StructFieldMeta {
+                                name: f.name.clone(),
+                                ty: f.ty.clone(),
+                                has_default: f.default.is_some(),
+                            })
+                            .collect(),
+                    ),
+                };
+                Some((
+                    None,
+                    format!("{mod_path}.{}", he.name),
+                    vmeta.name.clone(),
+                    kind,
+                ))
+            }
+            _ => {
+                self.lowerer.emit_error(
+                    ErrorCode::E4002,
+                    "Unsupported variant pattern path.",
+                    span,
+                    "expected 'Enum.Variant' or 'module.Enum.Variant'",
+                );
+                None
+            }
+        }
+    }
 }
 
 fn block_always_returns(block: &HirBlock) -> bool {
@@ -2930,6 +3925,9 @@ fn expr_always_returns(expr: &HirExpr) -> bool {
             else_branch: Some(el),
             ..
         } => block_always_returns(then_branch) && expr_always_returns(el),
+        HirExprKind::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|a| expr_always_returns(&a.body))
+        }
         HirExprKind::Block(b) => block_always_returns(b),
         _ => false,
     }

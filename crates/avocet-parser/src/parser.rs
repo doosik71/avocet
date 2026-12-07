@@ -3,10 +3,11 @@ use avocet_lexer::{Token, TokenKind};
 
 use crate::ast::{
     AssertStmt, AssignOp, AssignStmt, BinaryOp, Block, ConstDecl, ContractClause, ContractKind,
-    ElseBranch, EnumDecl, EnumVariant, EnumVariantKind, Expr, ExprKind, FnDecl, FnSignature, Ident,
-    ImplDecl, InvariantClause, Item, LetStmt, Param, Path, Program, ReturnStmt, Stmt, StringPart,
-    StructDecl, StructField, StructLitField, TestDecl, TraitDecl, TypeExpr, TypeKind, UnaryOp,
-    UseDecl, WhileStmt,
+    ElseBranch, EnumDecl, EnumVariant, EnumVariantKind, Expr, ExprKind, FieldPattern, FnDecl,
+    FnSignature, Ident, ImplDecl, InvariantClause, Item, LambdaParam, LetStmt, MapEntry, MatchArm,
+    Param, Path, Pattern, PatternKind, Program, ReturnStmt, Stmt, StringPart, StructDecl,
+    StructField, StructLitField, TestDecl, TraitDecl, TypeExpr, TypeKind, UnaryOp, UseDecl,
+    WhileStmt,
 };
 
 pub(crate) struct Parser<'a> {
@@ -185,6 +186,7 @@ impl<'a> Parser<'a> {
                         | TokenKind::Return
                         | TokenKind::Assert
                         | TokenKind::If
+                        | TokenKind::Match
                         | TokenKind::While
                         | TokenKind::For
                         | TokenKind::Defer
@@ -1590,11 +1592,20 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Dot => {
                 self.bump();
-                let field = match self.parse_ident("field or method name after '.'") {
-                    Some(id) => id,
-                    None => Ident {
-                        name: "<missing>".to_string(),
-                        span: self.current().span,
+                let field = match self.peek_kind().clone() {
+                    TokenKind::IntLit(idx) => {
+                        let tok = self.bump();
+                        Ident {
+                            name: idx,
+                            span: tok.span,
+                        }
+                    }
+                    _ => match self.parse_ident("field or method name after '.'") {
+                        Some(id) => id,
+                        None => Ident {
+                            name: "<missing>".to_string(),
+                            span: self.current().span,
+                        },
                     },
                 };
                 let span = lhs.span.merge(field.span);
@@ -1706,12 +1717,19 @@ impl<'a> Parser<'a> {
     fn parse_prefix_expr(&mut self) -> Expr {
         match self.peek_kind().clone() {
             TokenKind::If => self.parse_if_expr(),
+            TokenKind::Match => self.parse_match_expr(),
+            TokenKind::PipePipe => self.parse_lambda_zero_args(),
+            TokenKind::Pipe => self.parse_lambda_expr(),
             TokenKind::LBrace => {
-                let block = self.parse_block();
-                let span = block.span;
-                Expr {
-                    kind: ExprKind::Block(block),
-                    span,
+                if self.looks_like_map_lit() {
+                    self.parse_map_lit()
+                } else {
+                    let block = self.parse_block();
+                    let span = block.span;
+                    Expr {
+                        kind: ExprKind::Block(block),
+                        span,
+                    }
                 }
             }
             TokenKind::Not => {
@@ -1927,6 +1945,364 @@ impl<'a> Parser<'a> {
                 }
                 Expr {
                     kind: ExprKind::Error,
+                    span: found.span,
+                }
+            }
+        }
+    }
+
+    fn looks_like_map_lit(&self) -> bool {
+        if !self.check(&TokenKind::LBrace) {
+            return false;
+        }
+        match self.peek_offset_kind(1) {
+            // Explicit empty map literal `{:}`
+            TokenKind::Colon => matches!(self.peek_offset_kind(2), TokenKind::RBrace),
+            // Key followed immediately by `:` (e.g. `{"timeout": 30}`, `{1: "a"}`, `{k: v}`)
+            TokenKind::StringLit(_)
+            | TokenKind::IntLit(_)
+            | TokenKind::FloatLit(_)
+            | TokenKind::True
+            | TokenKind::False
+            | TokenKind::Ident(_) => matches!(self.peek_offset_kind(2), TokenKind::Colon),
+            _ => false,
+        }
+    }
+
+    fn parse_map_lit(&mut self) -> Expr {
+        let open = self.bump();
+        let prev_allow = self.allow_struct_lit;
+        self.allow_struct_lit = true;
+
+        // Explicit empty map `{:}`
+        if self.check(&TokenKind::Colon) && matches!(self.peek_offset_kind(1), TokenKind::RBrace) {
+            self.bump();
+            let close = self.bump();
+            self.allow_struct_lit = prev_allow;
+            return Expr {
+                kind: ExprKind::MapLit(Vec::new()),
+                span: open.span.merge(close.span),
+            };
+        }
+
+        let mut entries = Vec::new();
+        while !self.is_eof() && !self.check(&TokenKind::RBrace) {
+            let before = self.pos;
+            let key = self.parse_expr();
+            self.expect(&TokenKind::Colon, ErrorCode::E1020);
+            let value = self.parse_expr();
+            let span = key.span.merge(value.span);
+            entries.push(MapEntry { key, value, span });
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+            if self.pos == before {
+                self.bump();
+            }
+        }
+        self.allow_struct_lit = prev_allow;
+        let close = self.expect_closing(&TokenKind::RBrace, open.span, "'{'");
+        Expr {
+            kind: ExprKind::MapLit(entries),
+            span: open.span.merge(close),
+        }
+    }
+
+    fn parse_lambda_zero_args(&mut self) -> Expr {
+        let pipes = self.bump();
+        let prev_allow = self.allow_struct_lit;
+        self.allow_struct_lit = true;
+        let body = self.parse_expr();
+        self.allow_struct_lit = prev_allow;
+        let span = pipes.span.merge(body.span);
+        Expr {
+            kind: ExprKind::Lambda {
+                params: Vec::new(),
+                body: Box::new(body),
+            },
+            span,
+        }
+    }
+
+    fn parse_lambda_expr(&mut self) -> Expr {
+        let open = self.bump();
+        let mut params = Vec::new();
+        while !self.is_eof() && !self.check(&TokenKind::Pipe) {
+            let before = self.pos;
+            if let Some(name) = self.parse_ident("lambda parameter name") {
+                let (is_mut, ty, end) = if self.eat(&TokenKind::Colon).is_some() {
+                    let is_mut = self.eat(&TokenKind::Mut).is_some();
+                    let ty = self.parse_type();
+                    let end = ty.span;
+                    (is_mut, Some(ty), end)
+                } else {
+                    (false, None, name.span)
+                };
+                params.push(LambdaParam {
+                    span: name.span.merge(end),
+                    name,
+                    is_mut,
+                    ty,
+                });
+            }
+            if self.eat(&TokenKind::Comma).is_none() {
+                break;
+            }
+            if self.pos == before {
+                self.bump();
+            }
+        }
+        self.expect_closing(&TokenKind::Pipe, open.span, "'|'");
+        let prev_allow = self.allow_struct_lit;
+        self.allow_struct_lit = true;
+        let body = self.parse_expr();
+        self.allow_struct_lit = prev_allow;
+        let span = open.span.merge(body.span);
+        Expr {
+            kind: ExprKind::Lambda {
+                params,
+                body: Box::new(body),
+            },
+            span,
+        }
+    }
+
+    fn parse_match_expr(&mut self) -> Expr {
+        let match_tok = self.bump();
+        let scrutinee = self.parse_expr_no_struct_lit();
+        let Some(open) = self.expect(&TokenKind::LBrace, ErrorCode::E1024) else {
+            return Expr {
+                span: match_tok.span.merge(scrutinee.span),
+                kind: ExprKind::Match {
+                    scrutinee: Box::new(scrutinee),
+                    arms: Vec::new(),
+                },
+            };
+        };
+
+        let prev_allow = self.allow_struct_lit;
+        self.allow_struct_lit = true;
+        let mut arms = Vec::new();
+
+        while !self.is_eof() && !self.check(&TokenKind::RBrace) {
+            let before = self.pos;
+            let pattern = self.parse_pattern();
+            let guard = if self.eat(&TokenKind::If).is_some() {
+                Some(self.parse_expr())
+            } else {
+                None
+            };
+            self.expect(&TokenKind::FatArrow, ErrorCode::E1020);
+            let body = self.parse_expr();
+            let arm_span = pattern.span.merge(body.span);
+            arms.push(MatchArm {
+                pattern,
+                guard,
+                body,
+                span: arm_span,
+            });
+            self.eat(&TokenKind::Comma);
+            if self.pos == before {
+                self.bump();
+            }
+        }
+
+        self.allow_struct_lit = prev_allow;
+        let close = self.expect_closing(&TokenKind::RBrace, open.span, "'{'");
+        Expr {
+            kind: ExprKind::Match {
+                scrutinee: Box::new(scrutinee),
+                arms,
+            },
+            span: match_tok.span.merge(close),
+        }
+    }
+
+    fn parse_pattern(&mut self) -> Pattern {
+        let start = self.current().span;
+        match self.peek_kind().clone() {
+            TokenKind::Ident(ref s) if s == "_" => {
+                let tok = self.bump();
+                Pattern {
+                    kind: PatternKind::Wildcard,
+                    span: tok.span,
+                }
+            }
+            TokenKind::IntLit(v) => {
+                let tok = self.bump();
+                Pattern {
+                    kind: PatternKind::IntLit(v),
+                    span: tok.span,
+                }
+            }
+            TokenKind::FloatLit(v) => {
+                let tok = self.bump();
+                Pattern {
+                    kind: PatternKind::FloatLit(v),
+                    span: tok.span,
+                }
+            }
+            TokenKind::Minus => {
+                let minus = self.bump();
+                match self.peek_kind().clone() {
+                    TokenKind::IntLit(v) => {
+                        let tok = self.bump();
+                        Pattern {
+                            kind: PatternKind::IntLit(format!("-{v}")),
+                            span: minus.span.merge(tok.span),
+                        }
+                    }
+                    TokenKind::FloatLit(v) => {
+                        let tok = self.bump();
+                        Pattern {
+                            kind: PatternKind::FloatLit(format!("-{v}")),
+                            span: minus.span.merge(tok.span),
+                        }
+                    }
+                    other => {
+                        let found = self.current().clone();
+                        self.emit_error(
+                            ErrorCode::E1023,
+                            format!(
+                                "Expected numeric literal after '-' in pattern, found {other}."
+                            ),
+                            found.span,
+                            "expected integer or float literal",
+                        );
+                        Pattern {
+                            kind: PatternKind::Error,
+                            span: minus.span.merge(found.span),
+                        }
+                    }
+                }
+            }
+            TokenKind::StringLit(v) => {
+                let tok = self.bump();
+                Pattern {
+                    kind: PatternKind::StringLit(v),
+                    span: tok.span,
+                }
+            }
+            TokenKind::True => {
+                let tok = self.bump();
+                Pattern {
+                    kind: PatternKind::BoolLit(true),
+                    span: tok.span,
+                }
+            }
+            TokenKind::False => {
+                let tok = self.bump();
+                Pattern {
+                    kind: PatternKind::BoolLit(false),
+                    span: tok.span,
+                }
+            }
+            TokenKind::None => {
+                let tok = self.bump();
+                Pattern {
+                    kind: PatternKind::NoneLit,
+                    span: tok.span,
+                }
+            }
+            TokenKind::LParen => {
+                let open = self.bump();
+                let mut elems = Vec::new();
+                while !self.is_eof() && !self.check(&TokenKind::RParen) {
+                    let before = self.pos;
+                    elems.push(self.parse_pattern());
+                    if self.eat(&TokenKind::Comma).is_none() {
+                        break;
+                    }
+                    if self.pos == before {
+                        self.bump();
+                    }
+                }
+                let close = self.expect_closing(&TokenKind::RParen, open.span, "'('");
+                Pattern {
+                    kind: PatternKind::Tuple(elems),
+                    span: open.span.merge(close),
+                }
+            }
+            TokenKind::Ident(_) => {
+                let path = self.parse_path().expect("peeked Ident");
+                if let Some(open) = self.eat(&TokenKind::LParen) {
+                    let mut args = Vec::new();
+                    while !self.is_eof() && !self.check(&TokenKind::RParen) {
+                        let before = self.pos;
+                        args.push(self.parse_pattern());
+                        if self.eat(&TokenKind::Comma).is_none() {
+                            break;
+                        }
+                        if self.pos == before {
+                            self.bump();
+                        }
+                    }
+                    let close = self.expect_closing(&TokenKind::RParen, open.span, "'('");
+                    Pattern {
+                        span: start.merge(close),
+                        kind: PatternKind::Variant { path, args },
+                    }
+                } else if let Some(open) = self.eat(&TokenKind::LBrace) {
+                    let mut fields = Vec::new();
+                    while !self.is_eof() && !self.check(&TokenKind::RBrace) {
+                        let before = self.pos;
+                        if let Some(fname) = self.parse_ident("pattern field name") {
+                            let (pat, end) = if self.eat(&TokenKind::Colon).is_some() {
+                                let p = self.parse_pattern();
+                                let end = p.span;
+                                (Some(p), end)
+                            } else {
+                                (None, fname.span)
+                            };
+                            fields.push(FieldPattern {
+                                span: fname.span.merge(end),
+                                name: fname,
+                                pattern: pat,
+                            });
+                            self.eat(&TokenKind::Comma);
+                        } else if self.pos == before {
+                            self.bump();
+                        }
+                    }
+                    let close = self.expect_closing(&TokenKind::RBrace, open.span, "'{'");
+                    Pattern {
+                        span: start.merge(close),
+                        kind: PatternKind::Struct { path, fields },
+                    }
+                } else if path.segments.len() > 1 {
+                    let span = path.span;
+                    Pattern {
+                        kind: PatternKind::Variant {
+                            path,
+                            args: Vec::new(),
+                        },
+                        span,
+                    }
+                } else {
+                    let ident = path.segments.into_iter().next().expect("non-empty path");
+                    let span = ident.span;
+                    Pattern {
+                        kind: PatternKind::Ident(ident),
+                        span,
+                    }
+                }
+            }
+            _ => {
+                let found = self.current().clone();
+                self.emit_error(
+                    ErrorCode::E1023,
+                    format!("Expected pattern in 'match' arm, found {}.", found.kind),
+                    found.span,
+                    "expected a pattern here",
+                );
+                if !matches!(
+                    found.kind,
+                    TokenKind::FatArrow | TokenKind::RBrace | TokenKind::Eof
+                ) {
+                    self.bump();
+                }
+                Pattern {
+                    kind: PatternKind::Error,
                     span: found.span,
                 }
             }

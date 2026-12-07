@@ -288,6 +288,63 @@ pub struct StructLitField {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MapEntry {
+    pub key: Expr,
+    pub value: Expr,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LambdaParam {
+    pub name: Ident,
+    pub is_mut: bool,
+    pub ty: Option<TypeExpr>,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchArm {
+    pub pattern: Pattern,
+    pub guard: Option<Expr>,
+    pub body: Expr,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldPattern {
+    pub name: Ident,
+    pub pattern: Option<Pattern>,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PatternKind {
+    Wildcard,
+    IntLit(String),
+    FloatLit(String),
+    StringLit(String),
+    BoolLit(bool),
+    NoneLit,
+    Ident(Ident),
+    Tuple(Vec<Pattern>),
+    Variant {
+        path: Path,
+        args: Vec<Pattern>,
+    },
+    Struct {
+        path: Path,
+        fields: Vec<FieldPattern>,
+    },
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ExprKind {
     IntLit(String),
     FloatLit(String),
@@ -297,10 +354,19 @@ pub enum ExprKind {
     NoneLit,
     Ident(Ident),
     ListLit(Vec<Expr>),
+    MapLit(Vec<MapEntry>),
     TupleLit(Vec<Expr>),
     StructLit {
         path: Path,
         fields: Vec<StructLitField>,
+    },
+    Lambda {
+        params: Vec<LambdaParam>,
+        body: Box<Expr>,
+    },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<MatchArm>,
     },
     Unary {
         op: UnaryOp,

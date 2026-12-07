@@ -1,0 +1,47 @@
+pub enum ConfigError {
+    NotFound(str)
+    ParseFailed(str)
+    InvalidPort(i32)
+}
+
+pub struct ParseErr {
+    pub msg: str
+}
+
+pub struct AppConfig {
+    pub host: str
+    pub port: i32
+}
+
+fn read_text(path: str) -> Result<str, str> {
+    if path == "" {
+        return Err("empty path")
+    }
+    return Ok("{{\"host\":\"localhost\",\"port\":8080}}")
+}
+
+fn decode_app_config(raw: str) -> Result<AppConfig, ParseErr> {
+    if raw.len == 0 {
+        return Err(ParseErr { msg: "empty json" })
+    }
+    return Ok(AppConfig { host: "localhost", port: 8080 })
+}
+
+pub fn load_config(path: str) -> Result<AppConfig, ConfigError> {
+    let raw = read_text(path).map_err(|_| ConfigError.NotFound(path))?
+    let cfg = decode_app_config(raw).map_err(|e| ConfigError.ParseFailed(e.msg))?
+
+    if cfg.port < 1 or cfg.port > 65535 {
+        return Err(ConfigError.InvalidPort(cfg.port))
+    }
+    return Ok(cfg)
+}
+
+pub fn startup() {
+    match load_config("config.json") {
+        Ok(cfg)                         => print("Server start: {cfg.host}:{cfg.port}")
+        Err(ConfigError.NotFound(p))    => print("Config not found: {p}")
+        Err(ConfigError.ParseFailed(m)) => print("JSON parse failed: {m}")
+        Err(ConfigError.InvalidPort(n)) => print("Invalid port: {n}")
+    }
+}

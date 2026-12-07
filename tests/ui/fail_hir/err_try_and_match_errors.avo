@@ -1,0 +1,23 @@
+pub enum Color {
+    Red
+    Blue
+}
+
+fn returns_int(x: i64, r: Result<i64, str>) -> i64 {
+    let _a = x?
+    let _b = r?
+    let _c = x ?? 0
+    return 0
+}
+
+fn bad_match_and_map(c: Color, n: i64) -> i64 {
+    let _m = {"a": 1, "b": "wrong"}
+    let _v = match c {
+        Color.Red => 1
+        Color.Green => 2
+    }
+    return match n {
+        x if x + 1 => x
+        _ => 0
+    }
+}

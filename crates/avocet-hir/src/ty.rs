@@ -26,6 +26,10 @@ pub enum Ty {
     },
     Tuple(Vec<Ty>),
     Optional(Box<Ty>),
+    Result {
+        ok: Box<Ty>,
+        err: Box<Ty>,
+    },
     Fn {
         params: Vec<Ty>,
         ret: Box<Ty>,
@@ -92,13 +96,44 @@ impl Ty {
         if self == actual {
             return true;
         }
-        // `T?` accepts `T` as well as `Optional(T)`
-        if let Self::Optional(inner) = self
-            && inner.is_assignable_from(actual)
-        {
-            return true;
+        match (self, actual) {
+            // `T?` accepts `U?` when `T` accepts `U`, as well as bare `T`
+            (Self::Optional(inner1), Self::Optional(inner2)) => inner1.is_assignable_from(inner2),
+            (Self::Optional(inner), other) => inner.is_assignable_from(other),
+            (Self::Result { ok: o1, err: e1 }, Self::Result { ok: o2, err: e2 }) => {
+                o1.is_assignable_from(o2) && e1.is_assignable_from(e2)
+            }
+            (Self::List(a), Self::List(b)) => a.is_assignable_from(b),
+            (Self::Map { key: k1, value: v1 }, Self::Map { key: k2, value: v2 }) => {
+                k1.is_assignable_from(k2) && v1.is_assignable_from(v2)
+            }
+            (Self::Tuple(a), Self::Tuple(b)) if a.len() == b.len() => {
+                a.iter().zip(b.iter()).all(|(x, y)| x.is_assignable_from(y))
+            }
+            (
+                Self::Fn {
+                    params: p1,
+                    ret: r1,
+                },
+                Self::Fn {
+                    params: p2,
+                    ret: r2,
+                },
+            ) if p1.len() == p2.len() => {
+                p1.iter()
+                    .zip(p2.iter())
+                    .all(|(x, y)| x.is_assignable_from(y))
+                    && r1.is_assignable_from(r2)
+            }
+            (Self::Named { name: n1, args: a1 }, Self::Named { name: n2, args: a2 })
+                if n1 == n2 && a1.len() == a2.len() =>
+            {
+                a1.iter()
+                    .zip(a2.iter())
+                    .all(|(x, y)| x.is_assignable_from(y))
+            }
+            _ => false,
         }
-        false
     }
 
     /// Returns the base type name if this is a `Ty::Named`.
@@ -135,6 +170,10 @@ impl Ty {
                 Self::Tuple(elems.iter().map(|e| e.substitute(mapping)).collect())
             }
             Self::Optional(inner) => Self::Optional(Box::new(inner.substitute(mapping))),
+            Self::Result { ok, err } => Self::Result {
+                ok: Box::new(ok.substitute(mapping)),
+                err: Box::new(err.substitute(mapping)),
+            },
             Self::Fn { params, ret } => Self::Fn {
                 params: params.iter().map(|p| p.substitute(mapping)).collect(),
                 ret: Box::new(ret.substitute(mapping)),
@@ -170,6 +209,10 @@ impl Ty {
             }
             (Self::List(p), Self::List(a)) | (Self::Optional(p), Self::Optional(a)) => {
                 Self::infer_generic_bindings(p, a, generic_params, bindings);
+            }
+            (Self::Result { ok: po, err: pe }, Self::Result { ok: ao, err: ae }) => {
+                Self::infer_generic_bindings(po, ao, generic_params, bindings);
+                Self::infer_generic_bindings(pe, ae, generic_params, bindings);
             }
             (Self::Map { key: pk, value: pv }, Self::Map { key: ak, value: av }) => {
                 Self::infer_generic_bindings(pk, ak, generic_params, bindings);
@@ -214,6 +257,7 @@ impl fmt::Display for Ty {
                 f.write_str(")")
             }
             Self::Optional(inner) => write!(f, "{inner}?"),
+            Self::Result { ok, err } => write!(f, "Result<{ok}, {err}>"),
             Self::Fn { params, ret } => {
                 f.write_str("fn(")?;
                 for (i, p) in params.iter().enumerate() {

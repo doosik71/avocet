@@ -64,6 +64,9 @@ fn hir_typechecks_self_contained_pass_files() {
         "trait_printable_temperature.avo",
         "generics_fn_and_struct.avo",
         "impl_mut_self_method.avo",
+        "load_config_result_match.avo",
+        "collections_and_optional_coalesce.avo",
+        "match_guards_and_lambdas.avo",
     ];
 
     for file_name in self_contained {

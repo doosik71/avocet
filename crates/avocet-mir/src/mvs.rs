@@ -10,8 +10,8 @@ use avocet_hir::{
 };
 
 use crate::mir::{
-    MirBlock, MirCallArg, MirCallee, MirExpr, MirExprKind, MirFn, MirImpl, MirProgram, MirStmt,
-    MirStringPart, MirStructLitField, MirTest, RootPlace,
+    MirBlock, MirCallArg, MirCallee, MirExpr, MirExprKind, MirFn, MirImpl, MirMapEntry,
+    MirMatchArm, MirProgram, MirStmt, MirStringPart, MirStructLitField, MirTest, RootPlace,
 };
 
 pub(crate) struct MirBuilder<'a> {
@@ -193,6 +193,16 @@ impl<'a> MirBuilder<'a> {
             HirExprKind::ListLit(elems) => {
                 MirExprKind::ListLit(elems.iter().map(|e| self.lower_expr(e, locals)).collect())
             }
+            HirExprKind::MapLit(entries) => MirExprKind::MapLit(
+                entries
+                    .iter()
+                    .map(|e| MirMapEntry {
+                        key: self.lower_expr(&e.key, locals),
+                        value: self.lower_expr(&e.value, locals),
+                        span: e.span,
+                    })
+                    .collect(),
+            ),
             HirExprKind::TupleLit(elems) => {
                 MirExprKind::TupleLit(elems.iter().map(|e| self.lower_expr(e, locals)).collect())
             }
@@ -215,6 +225,22 @@ impl<'a> MirBuilder<'a> {
             HirExprKind::EnumVariant { enum_id, variant } => MirExprKind::EnumVariant {
                 enum_id: *enum_id,
                 variant: variant.clone(),
+            },
+            HirExprKind::Lambda { params, body } => MirExprKind::Lambda {
+                params: params.clone(),
+                body: Box::new(self.lower_expr(body, locals)),
+            },
+            HirExprKind::Match { scrutinee, arms } => MirExprKind::Match {
+                scrutinee: Box::new(self.lower_expr(scrutinee, locals)),
+                arms: arms
+                    .iter()
+                    .map(|a| MirMatchArm {
+                        pattern: a.pattern.clone(),
+                        guard: a.guard.as_ref().map(|g| self.lower_expr(g, locals)),
+                        body: self.lower_expr(&a.body, locals),
+                        span: a.span,
+                    })
+                    .collect(),
             },
             HirExprKind::Unary { op, operand } => MirExprKind::Unary {
                 op: *op,
@@ -356,6 +382,9 @@ impl<'a> MirBuilder<'a> {
             }
             HirCallee::BuiltinCast(t) => (MirCallee::BuiltinCast(t.clone()), None),
             HirCallee::BuiltinPrint => (MirCallee::BuiltinPrint, None),
+            HirCallee::BuiltinOk => (MirCallee::BuiltinOk, None),
+            HirCallee::BuiltinErr => (MirCallee::BuiltinErr, None),
+            HirCallee::BuiltinSome => (MirCallee::BuiltinSome, None),
             HirCallee::Dynamic(expr) => (
                 MirCallee::Dynamic(Box::new(self.lower_expr(expr, locals))),
                 None,

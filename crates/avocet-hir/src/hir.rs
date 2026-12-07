@@ -314,6 +314,9 @@ pub enum HirCallee {
     },
     BuiltinCast(Ty),
     BuiltinPrint,
+    BuiltinOk,
+    BuiltinErr,
+    BuiltinSome,
     Dynamic(Box<HirExpr>),
 }
 
@@ -335,6 +338,65 @@ pub struct HirStructLitField {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirMapEntry {
+    pub key: HirExpr,
+    pub value: HirExpr,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirLambdaParam {
+    pub local_id: LocalId,
+    pub name: String,
+    pub is_mut: bool,
+    pub ty: Ty,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirMatchArm {
+    pub pattern: HirPattern,
+    pub guard: Option<HirExpr>,
+    pub body: HirExpr,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirPattern {
+    pub kind: HirPatternKind,
+    pub ty: Ty,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HirPatternKind {
+    Wildcard,
+    IntLit(String),
+    FloatLit(String),
+    StringLit(String),
+    BoolLit(bool),
+    NoneLit,
+    Binding(LocalId),
+    Tuple(Vec<HirPattern>),
+    Some(Box<HirPattern>),
+    Ok(Box<HirPattern>),
+    Err(Box<HirPattern>),
+    EnumVariant {
+        enum_id: Option<EnumId>,
+        enum_name: String,
+        variant: String,
+        args: Vec<HirPattern>,
+    },
+    StructVariant {
+        enum_id: Option<EnumId>,
+        enum_name: String,
+        variant: String,
+        fields: Vec<(String, HirPattern)>,
+    },
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HirExprKind {
     IntLit(String),
     FloatLit(String),
@@ -350,6 +412,7 @@ pub enum HirExprKind {
     FnRef(FnId),
     ResultRef,
     ListLit(Vec<HirExpr>),
+    MapLit(Vec<HirMapEntry>),
     TupleLit(Vec<HirExpr>),
     StructLit {
         struct_id: Option<StructId>,
@@ -359,6 +422,14 @@ pub enum HirExprKind {
     EnumVariant {
         enum_id: EnumId,
         variant: String,
+    },
+    Lambda {
+        params: Vec<HirLambdaParam>,
+        body: Box<HirExpr>,
+    },
+    Match {
+        scrutinee: Box<HirExpr>,
+        arms: Vec<HirMatchArm>,
     },
     Unary {
         op: UnaryOp,

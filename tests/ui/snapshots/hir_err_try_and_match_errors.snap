@@ -1,0 +1,123 @@
+---
+source: crates/avocet-hir/tests/ui_hir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 6,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Operator '?' can only be applied to 'Option<T>' ('T?') or 'Result<T, E>', found 'i64'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_try_and_match_errors.avo",
+          "line": 7,
+          "col_start": 14,
+          "col_end": 16,
+          "snippet": "let _a = x?",
+          "label": "cannot apply '?' to 'i64'"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Cannot use '?' on 'Result<i64, str>' in a function returning 'i64'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_try_and_match_errors.avo",
+          "line": 8,
+          "col_start": 14,
+          "col_end": 16,
+          "snippet": "let _b = r?",
+          "label": "enclosing function must return 'Result<T, E>'"
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Operator '??' requires 'Option<T>' ('T?') or 'Result<T, E>' on left-hand side, found 'i64'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_try_and_match_errors.avo",
+          "line": 9,
+          "col_start": 14,
+          "col_end": 15,
+          "snippet": "let _c = x ?? 0",
+          "label": "expected optional or Result type, found 'i64'"
+        }
+      ]
+    },
+    {
+      "id": "diag_04",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Type mismatch in map value: expected 'i64', found 'str'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_try_and_match_errors.avo",
+          "line": 14,
+          "col_start": 28,
+          "col_end": 35,
+          "snippet": "let _m = {\"a\": 1, \"b\": \"wrong\"}",
+          "label": "expected 'i64', found 'str'"
+        }
+      ]
+    },
+    {
+      "id": "diag_05",
+      "code": "E4008",
+      "severity": "error",
+      "category": "unknown_member",
+      "message": "Unknown variant 'Green' on enum 'Color'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_try_and_match_errors.avo",
+          "line": 17,
+          "col_start": 15,
+          "col_end": 20,
+          "snippet": "Color.Green => 2",
+          "label": "no variant 'Green' on enum 'Color'"
+        }
+      ]
+    },
+    {
+      "id": "diag_06",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Type mismatch in match guard: expected 'bool', found 'i64'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_try_and_match_errors.avo",
+          "line": 20,
+          "col_start": 14,
+          "col_end": 19,
+          "snippet": "x if x + 1 => x",
+          "label": "expected 'bool', found 'i64'"
+        }
+      ]
+    }
+  ]
+}

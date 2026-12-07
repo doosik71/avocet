@@ -157,6 +157,10 @@ fn qualify_ty(ty: &Ty, local_types: &HashSet<String>, mod_path: &str) -> Ty {
                 .collect(),
         ),
         Ty::Optional(inner) => Ty::Optional(Box::new(qualify_ty(inner, local_types, mod_path))),
+        Ty::Result { ok, err } => Ty::Result {
+            ok: Box::new(qualify_ty(ok, local_types, mod_path)),
+            err: Box::new(qualify_ty(err, local_types, mod_path)),
+        },
         Ty::Fn { params, ret } => Ty::Fn {
             params: params
                 .iter()

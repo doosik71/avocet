@@ -1079,6 +1079,9 @@ impl<'a, 'b> FnTranslator<'a, 'b> {
                 }
             }
             MirCallee::BuiltinPrint => Ok(self.builder.ins().iconst(types::I64, 0)),
+            MirCallee::BuiltinOk | MirCallee::BuiltinErr | MirCallee::BuiltinSome => {
+                Err("Option/Result constructors are not yet supported in Phase 1 JIT".to_string())
+            }
             MirCallee::ImportedFunction { .. } => {
                 Err("cross-module function calls are not yet supported in Phase 1 JIT".to_string())
             }

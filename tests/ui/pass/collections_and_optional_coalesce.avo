@@ -1,0 +1,23 @@
+pub fn collections_demo(flag: bool) -> f64 {
+    let scores: [f64] = [98.5, 87.0, 92.3]
+    let config: {str: i32} = {"timeout": 30, "port": 8080}
+    let empty_a: {str: i64} = {}
+    let empty_b: {str: i64} = {:}
+
+    let pair: (str, i64, bool) = ("avocet", scores.len, flag)
+    let _label: str = pair.0
+    let _count: i64 = pair.1
+    let _ok: bool = pair.2
+    let _cfg_len: i64 = config.len + empty_a.len + empty_b.len
+    let _port: i32 = config["port"]
+
+    let nickname: str? = none
+    let present: str? = Some("Avocet")
+    let _display: str = nickname ?? "default"
+    let _mapped: i64? = present.map(|s| s.len)
+    let _len_or_zero: i64 = _mapped ?? 0
+
+    let res: Result<f64, str> = Ok(scores[0])
+    let first: f64 = res ?? 0.0
+    return first + scores[1]
+}

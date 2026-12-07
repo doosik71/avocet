@@ -1,0 +1,65 @@
+pub struct Temperature {
+    pub celsius: f64
+    invariant celsius >= -273.15
+}
+
+pub enum Unit {
+    Celsius
+    Fahrenheit
+    Kelvin
+}
+
+pub enum ParseEvent {
+    Ok(i64)
+    Error { line: i64, msg: str }
+}
+
+impl Temperature {
+    pub fn to(self, unit: Unit) -> f64 {
+        return match unit {
+            Unit.Celsius    => self.celsius
+            Unit.Fahrenheit => self.celsius * 1.8 + 32.0
+            Unit.Kelvin     => self.celsius + 273.15
+        }
+    }
+}
+
+pub fn classify_number(n: i64) -> str {
+    return match n {
+        0 => "zero"
+        x if x < 0 => "negative"
+        x if x > 100 => "large"
+        _ => "positive"
+    }
+}
+
+pub fn match_tuple_and_struct(pair: (i64, i64), ev: ParseEvent) -> i64 {
+    let a = match pair {
+        (0, y) => y
+        (x, y) if x > y => x - y
+        (x, y) => x + y
+    }
+    let b = match ev {
+        ParseEvent.Ok(v) => v
+        ParseEvent.Error { line, msg } => line + msg.len
+    }
+    return a + b
+}
+
+fn apply(f: fn(i64) -> i64, v: i64) -> i64 {
+    return f(v)
+}
+
+fn run_thunk(t: fn() -> i64) -> i64 {
+    return t()
+}
+
+pub fn lambda_demo() -> i64 {
+    let doubled = apply(|x| x * 2, 21)
+    let thunked = run_thunk(|| 10)
+    let add = |a: i64, b: i64| {
+        let sum = a + b
+        sum
+    }
+    return add(doubled, thunked)
+}

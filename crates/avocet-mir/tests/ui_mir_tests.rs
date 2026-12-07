@@ -35,6 +35,9 @@ fn mir_passes_bank_ok_and_week8_trait_impls_with_zero_diagnostics() {
         "trait_printable_temperature.avo",
         "generics_fn_and_struct.avo",
         "impl_mut_self_method.avo",
+        "load_config_result_match.avo",
+        "collections_and_optional_coalesce.avo",
+        "match_guards_and_lambdas.avo",
     ] {
         let path = pass_dir.join(file_name);
         let content = fs::read_to_string(&path).unwrap();
