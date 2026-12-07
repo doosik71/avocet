@@ -103,6 +103,24 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = McpTransport::Stdio)]
         transport: McpTransport,
     },
+    /// Lower an Avocet (`.avo`) source file into the `avocet` MLIR dialect textual IR
+    /// (requires building `avocet-cli` with `--features mlir`).
+    EmitMlir {
+        /// Path to the `.avo` source file.
+        file: PathBuf,
+        /// Optional output `.mlir` file path (prints to stdout when omitted).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Emit RFC-0003 pretty custom assembly syntax instead of generic `mlir-opt` syntax.
+        #[arg(long)]
+        pretty: bool,
+        /// Also verify emitted MLIR using external `mlir-opt --allow-unregistered-dialect` if installed.
+        #[arg(long)]
+        verify: bool,
+        /// Diagnostic output format on compiler errors.
+        #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
+        error_format: ErrorFormat,
+    },
 }
 
 fn main() -> ExitCode {
@@ -137,6 +155,13 @@ fn main() -> ExitCode {
             error_format,
         } => run_fmt(&paths, check, stdout, error_format),
         Commands::Mcp { transport } => run_mcp(transport),
+        Commands::EmitMlir {
+            file,
+            output,
+            pretty,
+            verify,
+            error_format,
+        } => run_emit_mlir(&file, output.as_deref(), pretty, verify, error_format),
     }
 }
 
@@ -474,4 +499,86 @@ fn run_fmt(paths: &[PathBuf], check: bool, stdout: bool, error_format: ErrorForm
     } else {
         ExitCode::SUCCESS
     }
+}
+
+#[cfg(feature = "mlir")]
+fn run_emit_mlir(
+    path: &PathBuf,
+    output: Option<&Path>,
+    pretty: bool,
+    verify_opt: bool,
+    error_format: ErrorFormat,
+) -> ExitCode {
+    let source = match load_source(path) {
+        Ok(s) => s,
+        Err(code) => return code,
+    };
+    let parsed = avocet_parser::parse(&source);
+    let mut diagnostics = parsed.diagnostics;
+    if !diagnostics.is_empty() {
+        let report = AiJsonReport::from_diagnostics(diagnostics);
+        return emit_report(&report, error_format);
+    }
+    let hir = avocet_hir::lower_and_check(&source, &parsed.program);
+    diagnostics.extend(hir.diagnostics);
+    let mir = avocet_mir::lower_and_check(&source, &hir.program);
+    diagnostics.extend(mir.diagnostics);
+    if !diagnostics.is_empty() {
+        let report = AiJsonReport::from_diagnostics(diagnostics);
+        return emit_report(&report, error_format);
+    }
+
+    let mod_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("avocet_module")
+        .to_string();
+    let opts = avocet_codegen_mlir::MlirLowerOptions {
+        module_name: mod_name,
+        include_tests: false,
+    };
+    let mode = if pretty {
+        avocet_codegen_mlir::MlirPrintMode::Pretty
+    } else {
+        avocet_codegen_mlir::MlirPrintMode::Generic
+    };
+
+    let (module, text) = match avocet_codegen_mlir::emit_avocet_mlir(&mir.program, &opts, mode) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("error: MLIR lowering/verification failed: {err}");
+            return ExitCode::from(1);
+        }
+    };
+
+    if verify_opt {
+        if let Err(err) = avocet_codegen_mlir::verify_mlir_module_full(&module) {
+            eprintln!("error: mlir-opt verification failed: {err}");
+            return ExitCode::from(1);
+        }
+    }
+
+    if let Some(out_path) = output {
+        if let Err(err) = fs::write(out_path, &text) {
+            eprintln!("error: failed to write '{}': {err}", out_path.display());
+            return ExitCode::from(2);
+        }
+    } else {
+        print!("{text}");
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(not(feature = "mlir"))]
+fn run_emit_mlir(
+    _path: &PathBuf,
+    _output: Option<&Path>,
+    _pretty: bool,
+    _verify_opt: bool,
+    _error_format: ErrorFormat,
+) -> ExitCode {
+    eprintln!(
+        "error: MLIR backend is disabled in this build; rebuild with `cargo build -p avocet-cli --features mlir`."
+    );
+    ExitCode::from(2)
 }

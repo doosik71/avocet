@@ -1,0 +1,1839 @@
+//! Avocet MIR → `avocet` MLIR Dialect Lowering Pass (Week 27, RFC-0003 §2–3).
+//!
+//! Lowers a verified [`MirProgram`] into an SSA-valid [`MlirModule`] combining standard MLIR
+//! dialects (`func`, `arith`, `cf`) with the dedicated `avocet` dialect (`avocet.dup`,
+//! `avocet.drop`, `avocet.drop_reuse`, `avocet.alloc_at`, `avocet.promote_atomic`,
+//! `avocet.assume`, `avocet.assert`, `avocet.par_map`, `avocet.par_reduce`,
+//! `avocet.task.scope`, `avocet.task.spawn`).
+//!
+//! ## SSA Dominance Strategy
+//!
+//! Locals and temporaries that are assigned more than once or read across basic-block
+//! boundaries (e.g. `mut` parameters, loop accumulators, `if`/`match` merge values, `_ret`)
+//! receive entry-block `avocet.alloca` slots (`!avocet.ptr`) in `bb0`, guaranteeing strict
+//! MLIR SSA dominance across arbitrary CFGs without requiring manual phi-node insertion at
+//! the high-level `avocet` dialect stage. Read-only parameters and single-block temporaries
+//! use direct SSA values.
+
+use std::collections::{HashMap, HashSet};
+
+use avocet_hir::Ty;
+use avocet_mir::{
+    BlockId, ContractCheckKind, MirCfgBody, MirInst, MirOperand, MirPlace, MirProgram, MirRvalue,
+    MirTerminator, ParamOwnership, PromoteFnSpec, PromoteTypeKind,
+};
+use avocet_parser::{AssignOp, BinaryOp, UnaryOp};
+
+use crate::dialect::{
+    ArithFloatBinOp, ArithIntBinOp, CmpFPred, CmpIPred, MlirAttr, MlirBlock, MlirFunc, MlirModule,
+    MlirOp, MlirParam, MlirTerminator, MlirType, MlirValue,
+};
+
+/// Options controlling MIR → `avocet` MLIR lowering.
+#[derive(Clone, Debug)]
+pub struct MlirLowerOptions {
+    pub module_name: String,
+    pub include_tests: bool,
+}
+
+impl Default for MlirLowerOptions {
+    fn default() -> Self {
+        Self {
+            module_name: "avocet_module".to_string(),
+            include_tests: false,
+        }
+    }
+}
+
+/// Lowers an Avocet [`MirProgram`] into an [`MlirModule`] in the `avocet` MLIR dialect.
+pub fn lower_mir_to_mlir(program: &MirProgram, options: &MlirLowerOptions) -> MlirModule {
+    // Index known function return types for typed `func.call` emission.
+    let mut fn_ret_tys: HashMap<String, Option<MlirType>> = HashMap::new();
+    for f in &program.functions {
+        fn_ret_tys.insert(f.cfg.name.clone(), ty_to_mlir_ret(&f.sig.return_type));
+    }
+    for imp in &program.impls {
+        for m in &imp.methods {
+            let ret = ty_to_mlir_ret(&m.sig.return_type);
+            fn_ret_tys.insert(m.cfg.name.clone(), ret.clone());
+            fn_ret_tys.insert(format!(".{}", m.sig.name), ret);
+        }
+    }
+
+    let mut functions = Vec::new();
+
+    for f in &program.functions {
+        // Skip uninstantiated generic templates? Keep them lowered with concrete placeholder
+        // `!avocet.obj` so generic MLIR inspection also works cleanly.
+        functions.push(lower_cfg_body(&f.cfg, &fn_ret_tys, false));
+    }
+
+    for imp in &program.impls {
+        for m in &imp.methods {
+            functions.push(lower_cfg_body(&m.cfg, &fn_ret_tys, false));
+        }
+    }
+
+    if options.include_tests {
+        for t in &program.tests {
+            functions.push(lower_cfg_body(&t.cfg, &fn_ret_tys, true));
+        }
+    }
+
+    // Emit compiler-generated atomic RC object-tree promotion helpers from Week 26.
+    for spec in &program.promote_fns {
+        functions.push(lower_promote_fn_spec(spec));
+    }
+
+    MlirModule {
+        name: options.module_name.clone(),
+        functions,
+    }
+}
+
+/// Maps an Avocet HIR/MIR [`Ty`] to its corresponding MLIR value [`MlirType`].
+pub fn ty_to_mlir(ty: &Ty) -> MlirType {
+    match ty {
+        Ty::Bool => MlirType::I1,
+        Ty::I8 | Ty::U8 => MlirType::I8,
+        Ty::I16 | Ty::U16 => MlirType::I16,
+        Ty::I32 | Ty::U32 => MlirType::I32,
+        Ty::I64 | Ty::U64 => MlirType::I64,
+        Ty::F32 => MlirType::F32,
+        Ty::F64 => MlirType::F64,
+        Ty::Str => MlirType::AvocetStr,
+        Ty::List(inner) => match inner.as_ref() {
+            Ty::F32 => MlirType::TensorDyn(Box::new(MlirType::F32)),
+            Ty::F64 => MlirType::TensorDyn(Box::new(MlirType::F64)),
+            _ => MlirType::AvocetList,
+        },
+        Ty::Named { name, .. } if name == "TaskHandle" => MlirType::AvocetTaskHandle,
+        Ty::Named { name, .. } if name == "std.arena.Id" => MlirType::I64,
+        Ty::Unit | Ty::Error => MlirType::I64,
+        _ => MlirType::AvocetObj,
+    }
+}
+
+fn ty_to_mlir_ret(ty: &Ty) -> Option<MlirType> {
+    match ty {
+        Ty::Unit => None,
+        other => Some(ty_to_mlir(other)),
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+enum SlotKey {
+    Local(usize),
+    Temp(usize),
+    ReturnSlot,
+}
+
+struct FnLowerer<'a> {
+    fn_ret_tys: &'a HashMap<String, Option<MlirType>>,
+    next_ssa: usize,
+    /// Value types for locals and temps.
+    local_tys: HashMap<usize, MlirType>,
+    temp_tys: HashMap<usize, MlirType>,
+    return_ty: Option<MlirType>,
+    /// Variables stored in entry-block `avocet.alloca` slots for guaranteed SSA dominance.
+    slotted: HashMap<SlotKey, (MlirValue, MlirType)>,
+    /// Direct SSA bindings for immutable params & single-block temps.
+    direct_ssa: HashMap<SlotKey, (MlirValue, MlirType)>,
+    /// Lookup from local variable name -> LocalId index for contract condition lowering.
+    name_to_local: HashMap<String, usize>,
+    /// Extra dispatch blocks synthesized for multi-arm `SwitchMatch`.
+    extra_blocks: Vec<MlirBlock>,
+}
+
+impl<'a> FnLowerer<'a> {
+    fn new(cfg: &'a MirCfgBody, fn_ret_tys: &'a HashMap<String, Option<MlirType>>) -> Self {
+        let mut local_tys = HashMap::new();
+        let mut name_to_local = HashMap::new();
+        for p in &cfg.params {
+            local_tys.insert(p.local.0, ty_to_mlir(&p.ty));
+            name_to_local.insert(p.name.clone(), p.local.0);
+        }
+        for l in &cfg.locals {
+            local_tys.insert(l.id.0, ty_to_mlir(&l.ty));
+            name_to_local.insert(l.name.clone(), l.id.0);
+        }
+        let mut temp_tys = HashMap::new();
+        for t in &cfg.temps {
+            temp_tys.insert(t.id.0, ty_to_mlir(&t.ty));
+        }
+
+        // Determine which locals/temps/ReturnSlot need entry-block `alloca` slots:
+        // Any variable written > 1 time, written in a non-entry block (`bb_idx > 0`),
+        // or mutable param gets an entry-block slot so every load/store strictly dominates!
+        let mut write_counts: HashMap<SlotKey, usize> = HashMap::new();
+        let mut written_outside_entry: HashSet<SlotKey> = HashSet::new();
+        let mut used_blocks: HashMap<SlotKey, HashSet<usize>> = HashMap::new();
+        let mut def_block: HashMap<SlotKey, usize> = HashMap::new();
+        let mut reuse_token_temps: HashSet<usize> = HashSet::new();
+
+        for (bb_idx, bb) in cfg.blocks.iter().enumerate() {
+            for inst in &bb.insts {
+                match inst {
+                    MirInst::Assign { place, rvalue, .. } => {
+                        if let Some(k) = place_root_slot(place) {
+                            *write_counts.entry(k).or_insert(0) += 1;
+                            def_block.entry(k).or_insert(bb_idx);
+                            if bb_idx > 0 {
+                                written_outside_entry.insert(k);
+                            }
+                            if matches!(rvalue, MirRvalue::DropReuse { .. })
+                                && let SlotKey::Temp(tid) = k
+                            {
+                                reuse_token_temps.insert(tid);
+                            }
+                        }
+                        collect_rvalue_slot_uses(rvalue, bb_idx, &mut used_blocks);
+                    }
+                    MirInst::CompoundAssign { place, operand, .. } => {
+                        if let Some(k) = place_root_slot(place) {
+                            *write_counts.entry(k).or_insert(0) += 2;
+                            written_outside_entry.insert(k);
+                            used_blocks.entry(k).or_default().insert(bb_idx);
+                        }
+                        collect_operand_slot_uses(operand, bb_idx, &mut used_blocks);
+                    }
+                    MirInst::Eval { rvalue, .. } => {
+                        collect_rvalue_slot_uses(rvalue, bb_idx, &mut used_blocks);
+                    }
+                    MirInst::Dup { place, .. }
+                    | MirInst::Drop { place, .. }
+                    | MirInst::PromoteAtomic { place, .. } => {
+                        if let Some(k) = place_root_slot(place) {
+                            used_blocks.entry(k).or_default().insert(bb_idx);
+                        }
+                    }
+                    MirInst::StorageLive { .. }
+                    | MirInst::StorageDead { .. }
+                    | MirInst::ContractCheck { .. }
+                    | MirInst::DeferCleanup { .. } => {}
+                }
+            }
+            match &bb.terminator {
+                MirTerminator::SwitchBool { cond: op, .. }
+                | MirTerminator::SwitchTry { scrutinee: op, .. }
+                | MirTerminator::SwitchReuse { token: op, .. }
+                | MirTerminator::SwitchMatch { scrutinee: op, .. }
+                | MirTerminator::Return { value: Some(op) } => {
+                    collect_operand_slot_uses(op, bb_idx, &mut used_blocks);
+                }
+                _ => {}
+            }
+        }
+
+        // Reuse token temporaries always have MLIR type `!avocet.token`.
+        for tid in reuse_token_temps {
+            temp_tys.insert(tid, MlirType::AvocetReuseToken);
+        }
+
+        let mut needs_slot: HashSet<SlotKey> = HashSet::new();
+        for p in &cfg.params {
+            let k = SlotKey::Local(p.local.0);
+            if p.is_mut
+                || write_counts.get(&k).copied().unwrap_or(0) > 0
+                || written_outside_entry.contains(&k)
+            {
+                needs_slot.insert(k);
+            }
+        }
+        for (&k, &count) in &write_counts {
+            let crosses_blocks = def_block.get(&k).is_some_and(|&db| {
+                db > 0
+                    && used_blocks
+                        .get(&k)
+                        .is_some_and(|ub| ub.iter().any(|&b| b != db))
+            });
+            if count > 1 || written_outside_entry.contains(&k) || crosses_blocks {
+                needs_slot.insert(k);
+            }
+        }
+        // Any variable read in a block where it wasn't defined in bb0 also gets a slot.
+        for (&k, ub) in &used_blocks {
+            if !def_block.contains_key(&k)
+                && !cfg.params.iter().any(|p| SlotKey::Local(p.local.0) == k)
+                && !ub.is_empty()
+            {
+                needs_slot.insert(k);
+            }
+        }
+
+        let return_ty = ty_to_mlir_ret(&cfg.return_type);
+        let mut lowerer = Self {
+            fn_ret_tys,
+            next_ssa: 0,
+            local_tys,
+            temp_tys,
+            return_ty,
+            slotted: HashMap::new(),
+            direct_ssa: HashMap::new(),
+            name_to_local,
+            extra_blocks: Vec::new(),
+        };
+
+        // Pre-reserve slot keys (actual `avocet.alloca` ops are emitted in `bb0` prologue).
+        for k in needs_slot {
+            let ty = lowerer.slot_ty(k);
+            let slot_name = match k {
+                SlotKey::Local(id) => format!("slot_l{id}"),
+                SlotKey::Temp(id) => format!("slot_t{id}"),
+                SlotKey::ReturnSlot => "slot_ret".to_string(),
+            };
+            lowerer.slotted.insert(k, (MlirValue(slot_name), ty));
+        }
+
+        lowerer
+    }
+
+    fn fresh_val(&mut self) -> MlirValue {
+        let id = self.next_ssa;
+        self.next_ssa += 1;
+        MlirValue(format!("{id}"))
+    }
+
+    fn slot_ty(&self, k: SlotKey) -> MlirType {
+        match k {
+            SlotKey::Local(id) => self.local_tys.get(&id).cloned().unwrap_or(MlirType::I64),
+            SlotKey::Temp(id) => self.temp_tys.get(&id).cloned().unwrap_or(MlirType::I64),
+            SlotKey::ReturnSlot => self.return_ty.clone().unwrap_or(MlirType::I64),
+        }
+    }
+
+    fn emit_default_value(&mut self, ty: &MlirType, ops: &mut Vec<MlirOp>) -> MlirValue {
+        let res = self.fresh_val();
+        match ty {
+            MlirType::I1 => ops.push(MlirOp::ConstBool {
+                result: res.clone(),
+                value: false,
+            }),
+            MlirType::I8 | MlirType::I16 | MlirType::I32 | MlirType::I64 | MlirType::Index => {
+                ops.push(MlirOp::ConstInt {
+                    result: res.clone(),
+                    value: 0,
+                    ty: ty.clone(),
+                });
+            }
+            MlirType::F32 | MlirType::F64 => ops.push(MlirOp::ConstFloat {
+                result: res.clone(),
+                raw: "0.0".to_string(),
+                ty: ty.clone(),
+            }),
+            other => ops.push(MlirOp::AvocetGeneric {
+                op_name: "avocet.zero".to_string(),
+                result: Some((res.clone(), other.clone())),
+                operands: Vec::new(),
+                attrs: Vec::new(),
+            }),
+        }
+        res
+    }
+
+    fn lower_place_read(
+        &mut self,
+        place: &MirPlace,
+        ops: &mut Vec<MlirOp>,
+    ) -> (MlirValue, MlirType) {
+        match place {
+            MirPlace::Local { id, .. } => self.read_slot_key(SlotKey::Local(id.0), ops),
+            MirPlace::Temp(t) => self.read_slot_key(SlotKey::Temp(t.0), ops),
+            MirPlace::ReturnSlot => self.read_slot_key(SlotKey::ReturnSlot, ops),
+            MirPlace::Field { base, field } => {
+                let (base_v, base_ty) = self.lower_place_read(base, ops);
+                let res = self.fresh_val();
+                let field_ty = MlirType::I64;
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.field_get".to_string(),
+                    result: Some((res.clone(), field_ty.clone())),
+                    operands: vec![(base_v, base_ty)],
+                    attrs: vec![("field".to_string(), MlirAttr::Str(field.clone()))],
+                });
+                (res, field_ty)
+            }
+            MirPlace::Index { base, index } => {
+                let (base_v, base_ty) = self.lower_place_read(base, ops);
+                let (idx_v, idx_ty) = self.lower_operand(index, ops);
+                let elem_ty = match &base_ty {
+                    MlirType::TensorDyn(inner) | MlirType::MemRefDyn(inner) => {
+                        inner.as_ref().clone()
+                    }
+                    _ => MlirType::I64,
+                };
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.index_get".to_string(),
+                    result: Some((res.clone(), elem_ty.clone())),
+                    operands: vec![(base_v, base_ty), (idx_v, idx_ty)],
+                    attrs: Vec::new(),
+                });
+                (res, elem_ty)
+            }
+        }
+    }
+
+    fn read_slot_key(&mut self, key: SlotKey, ops: &mut Vec<MlirOp>) -> (MlirValue, MlirType) {
+        if let Some((slot_ptr, ty)) = self.slotted.get(&key).cloned() {
+            let res = self.fresh_val();
+            ops.push(MlirOp::AvocetGeneric {
+                op_name: "avocet.load".to_string(),
+                result: Some((res.clone(), ty.clone())),
+                operands: vec![(slot_ptr, MlirType::AvocetPtr)],
+                attrs: Vec::new(),
+            });
+            return (res, ty);
+        }
+        if let Some(pair) = self.direct_ssa.get(&key).cloned() {
+            return pair;
+        }
+        let ty = self.slot_ty(key);
+        let val = self.emit_default_value(&ty, ops);
+        (val, ty)
+    }
+
+    fn write_place(
+        &mut self,
+        place: &MirPlace,
+        val: MlirValue,
+        val_ty: MlirType,
+        ops: &mut Vec<MlirOp>,
+    ) {
+        match place {
+            MirPlace::Local { id, .. } => {
+                self.write_slot_key(SlotKey::Local(id.0), val, val_ty, ops)
+            }
+            MirPlace::Temp(t) => self.write_slot_key(SlotKey::Temp(t.0), val, val_ty, ops),
+            MirPlace::ReturnSlot => self.write_slot_key(SlotKey::ReturnSlot, val, val_ty, ops),
+            MirPlace::Field { base, field } => {
+                let (base_v, base_ty) = self.lower_place_read(base, ops);
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.field_set".to_string(),
+                    result: None,
+                    operands: vec![(base_v, base_ty), (val, val_ty)],
+                    attrs: vec![("field".to_string(), MlirAttr::Str(field.clone()))],
+                });
+            }
+            MirPlace::Index { base, index } => {
+                let (base_v, base_ty) = self.lower_place_read(base, ops);
+                let (idx_v, idx_ty) = self.lower_operand(index, ops);
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.index_set".to_string(),
+                    result: None,
+                    operands: vec![(base_v, base_ty), (idx_v, idx_ty), (val, val_ty)],
+                    attrs: Vec::new(),
+                });
+            }
+        }
+    }
+
+    fn write_slot_key(
+        &mut self,
+        key: SlotKey,
+        val: MlirValue,
+        val_ty: MlirType,
+        ops: &mut Vec<MlirOp>,
+    ) {
+        if let Some((slot_ptr, slot_ty)) = self.slotted.get(&key).cloned() {
+            let store_val = self.coerce_type(val, &val_ty, &slot_ty, ops);
+            ops.push(MlirOp::AvocetGeneric {
+                op_name: "avocet.store".to_string(),
+                result: None,
+                operands: vec![(store_val, slot_ty), (slot_ptr, MlirType::AvocetPtr)],
+                attrs: Vec::new(),
+            });
+        } else {
+            self.direct_ssa.insert(key, (val, val_ty));
+        }
+    }
+
+    fn coerce_type(
+        &mut self,
+        val: MlirValue,
+        from: &MlirType,
+        to: &MlirType,
+        ops: &mut Vec<MlirOp>,
+    ) -> MlirValue {
+        if from == to {
+            return val;
+        }
+        let res = self.fresh_val();
+        ops.push(MlirOp::AvocetGeneric {
+            op_name: "avocet.cast".to_string(),
+            result: Some((res.clone(), to.clone())),
+            operands: vec![(val, from.clone())],
+            attrs: Vec::new(),
+        });
+        res
+    }
+
+    fn lower_operand(&mut self, op: &MirOperand, ops: &mut Vec<MlirOp>) -> (MlirValue, MlirType) {
+        match op {
+            MirOperand::Place(place) => self.lower_place_read(place, ops),
+            MirOperand::ConstInt(raw) => {
+                let cleaned: String = raw.chars().filter(|&c| c != '_').collect();
+                let v = cleaned.parse::<i64>().unwrap_or(0);
+                let res = self.fresh_val();
+                ops.push(MlirOp::ConstInt {
+                    result: res.clone(),
+                    value: v,
+                    ty: MlirType::I64,
+                });
+                (res, MlirType::I64)
+            }
+            MirOperand::ConstFloat(raw) => {
+                let res = self.fresh_val();
+                ops.push(MlirOp::ConstFloat {
+                    result: res.clone(),
+                    raw: raw.clone(),
+                    ty: MlirType::F64,
+                });
+                (res, MlirType::F64)
+            }
+            MirOperand::ConstBool(b) => {
+                let res = self.fresh_val();
+                ops.push(MlirOp::ConstBool {
+                    result: res.clone(),
+                    value: *b,
+                });
+                (res, MlirType::I1)
+            }
+            MirOperand::ConstStr(s) => {
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.const_str".to_string(),
+                    result: Some((res.clone(), MlirType::AvocetStr)),
+                    operands: Vec::new(),
+                    attrs: vec![("value".to_string(), MlirAttr::Str(s.clone()))],
+                });
+                (res, MlirType::AvocetStr)
+            }
+            MirOperand::ConstNone => {
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.const_none".to_string(),
+                    result: Some((res.clone(), MlirType::AvocetObj)),
+                    operands: Vec::new(),
+                    attrs: Vec::new(),
+                });
+                (res, MlirType::AvocetObj)
+            }
+            MirOperand::ConstUnit => {
+                let res = self.fresh_val();
+                ops.push(MlirOp::ConstInt {
+                    result: res.clone(),
+                    value: 0,
+                    ty: MlirType::I64,
+                });
+                (res, MlirType::I64)
+            }
+            MirOperand::ConstRef(name) => {
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.const_ref".to_string(),
+                    result: Some((res.clone(), MlirType::I64)),
+                    operands: Vec::new(),
+                    attrs: vec![("name".to_string(), MlirAttr::Str(name.clone()))],
+                });
+                (res, MlirType::I64)
+            }
+            MirOperand::FnRef { name, .. } => {
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.fn_ref".to_string(),
+                    result: Some((res.clone(), MlirType::AvocetPtr)),
+                    operands: Vec::new(),
+                    attrs: vec![("callee".to_string(), MlirAttr::Str(name.clone()))],
+                });
+                (res, MlirType::AvocetPtr)
+            }
+            MirOperand::EnumVariant { name, .. } => {
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.enum_variant".to_string(),
+                    result: Some((res.clone(), MlirType::AvocetObj)),
+                    operands: Vec::new(),
+                    attrs: vec![("variant".to_string(), MlirAttr::Str(name.clone()))],
+                });
+                (res, MlirType::AvocetObj)
+            }
+        }
+    }
+
+    fn lower_rvalue(
+        &mut self,
+        rvalue: &MirRvalue,
+        expected_ty: Option<&MlirType>,
+        ops: &mut Vec<MlirOp>,
+    ) -> (MlirValue, MlirType) {
+        match rvalue {
+            MirRvalue::Use(op) => self.lower_operand(op, ops),
+            MirRvalue::Unary { op, operand } => {
+                let (v, ty) = self.lower_operand(operand, ops);
+                match op {
+                    UnaryOp::Neg => {
+                        let zero = self.emit_default_value(&ty, ops);
+                        let res = self.fresh_val();
+                        if matches!(ty, MlirType::F32 | MlirType::F64) {
+                            ops.push(MlirOp::ArithFloatBin {
+                                result: res.clone(),
+                                op: ArithFloatBinOp::SubF,
+                                lhs: zero,
+                                rhs: v,
+                                ty: ty.clone(),
+                            });
+                        } else {
+                            let ity = ensure_int_ty(&ty);
+                            let zv = self.coerce_type(zero, &ty, &ity, ops);
+                            let vv = self.coerce_type(v, &ty, &ity, ops);
+                            ops.push(MlirOp::ArithIntBin {
+                                result: res.clone(),
+                                op: ArithIntBinOp::SubI,
+                                lhs: zv,
+                                rhs: vv,
+                                ty: ity.clone(),
+                            });
+                            return (res, ity);
+                        }
+                        (res, ty)
+                    }
+                    UnaryOp::Not => {
+                        let b = self.coerce_type(v, &ty, &MlirType::I1, ops);
+                        let one = self.fresh_val();
+                        ops.push(MlirOp::ConstBool {
+                            result: one.clone(),
+                            value: true,
+                        });
+                        let res = self.fresh_val();
+                        ops.push(MlirOp::ArithIntBin {
+                            result: res.clone(),
+                            op: ArithIntBinOp::XorI,
+                            lhs: b,
+                            rhs: one,
+                            ty: MlirType::I1,
+                        });
+                        (res, MlirType::I1)
+                    }
+                    UnaryOp::Await => {
+                        let out_ty = expected_ty.cloned().unwrap_or(MlirType::AvocetObj);
+                        let res = self.fresh_val();
+                        ops.push(MlirOp::AvocetGeneric {
+                            op_name: "avocet.await".to_string(),
+                            result: Some((res.clone(), out_ty.clone())),
+                            operands: vec![(v, ty)],
+                            attrs: Vec::new(),
+                        });
+                        (res, out_ty)
+                    }
+                }
+            }
+            MirRvalue::Binary { op, left, right } => {
+                let (lv, lty) = self.lower_operand(left, ops);
+                let (rv, rty) = self.lower_operand(right, ops);
+                self.lower_binop(*op, lv, lty, rv, rty, ops)
+            }
+            MirRvalue::DropReuse { place, type_name } => {
+                let (val, val_ty) = self.lower_place_read(place, ops);
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetDropReuse {
+                    result: res.clone(),
+                    value: val,
+                    value_ty: val_ty,
+                    avocet_ty: type_name.clone(),
+                });
+                (res, MlirType::AvocetReuseToken)
+            }
+            MirRvalue::AllocAt {
+                token,
+                type_name,
+                fields,
+                preserved_fields,
+                ..
+            } => {
+                let tok_val = token.as_ref().map(|t| {
+                    let (tv, tty) = self.lower_operand(t, ops);
+                    self.coerce_type(tv, &tty, &MlirType::AvocetReuseToken, ops)
+                });
+                let mut lowered_fields = Vec::with_capacity(fields.len());
+                for (fname, fop) in fields {
+                    let (fv, fty) = self.lower_operand(fop, ops);
+                    lowered_fields.push((fname.clone(), fv, fty));
+                }
+                let res = self.fresh_val();
+                let res_ty = MlirType::AvocetObj;
+                ops.push(MlirOp::AvocetAllocAt {
+                    result: res.clone(),
+                    token: tok_val,
+                    type_name: type_name.clone(),
+                    fields: lowered_fields,
+                    preserved_fields: preserved_fields.clone(),
+                    result_ty: res_ty.clone(),
+                });
+                (res, res_ty)
+            }
+            MirRvalue::StructInit {
+                type_name, fields, ..
+            } => {
+                let mut operands = Vec::with_capacity(fields.len());
+                let mut names = Vec::with_capacity(fields.len());
+                for (fname, fop) in fields {
+                    names.push(fname.clone());
+                    operands.push(self.lower_operand(fop, ops));
+                }
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.alloc_struct".to_string(),
+                    result: Some((res.clone(), MlirType::AvocetObj)),
+                    operands,
+                    attrs: vec![
+                        ("ty".to_string(), MlirAttr::Str(type_name.clone())),
+                        ("fields".to_string(), MlirAttr::StrArray(names)),
+                    ],
+                });
+                (res, MlirType::AvocetObj)
+            }
+            MirRvalue::StackStructInit {
+                type_name, fields, ..
+            } => {
+                let mut operands = Vec::with_capacity(fields.len());
+                let mut names = Vec::with_capacity(fields.len());
+                for (fname, fop) in fields {
+                    names.push(fname.clone());
+                    operands.push(self.lower_operand(fop, ops));
+                }
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.stack_struct".to_string(),
+                    result: Some((res.clone(), MlirType::AvocetObj)),
+                    operands,
+                    attrs: vec![
+                        ("ty".to_string(), MlirAttr::Str(type_name.clone())),
+                        ("fields".to_string(), MlirAttr::StrArray(names)),
+                        ("stack_promoted".to_string(), MlirAttr::Bool(true)),
+                    ],
+                });
+                (res, MlirType::AvocetObj)
+            }
+            MirRvalue::ListInit(elems) => {
+                let operands: Vec<_> = elems.iter().map(|e| self.lower_operand(e, ops)).collect();
+                let res_ty = expected_ty.cloned().unwrap_or(MlirType::AvocetList);
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.alloc_list".to_string(),
+                    result: Some((res.clone(), res_ty.clone())),
+                    operands,
+                    attrs: Vec::new(),
+                });
+                (res, res_ty)
+            }
+            MirRvalue::StackListInit(elems) => {
+                let operands: Vec<_> = elems.iter().map(|e| self.lower_operand(e, ops)).collect();
+                let res_ty = expected_ty.cloned().unwrap_or(MlirType::AvocetList);
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.stack_list".to_string(),
+                    result: Some((res.clone(), res_ty.clone())),
+                    operands,
+                    attrs: vec![("stack_promoted".to_string(), MlirAttr::Bool(true))],
+                });
+                (res, res_ty)
+            }
+            MirRvalue::TupleInit(elems) => {
+                let operands: Vec<_> = elems.iter().map(|e| self.lower_operand(e, ops)).collect();
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.tuple".to_string(),
+                    result: Some((res.clone(), MlirType::AvocetObj)),
+                    operands,
+                    attrs: Vec::new(),
+                });
+                (res, MlirType::AvocetObj)
+            }
+            MirRvalue::MapInit(entries) => {
+                let mut operands = Vec::with_capacity(entries.len() * 2);
+                for (k, v) in entries {
+                    operands.push(self.lower_operand(k, ops));
+                    operands.push(self.lower_operand(v, ops));
+                }
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.map".to_string(),
+                    result: Some((res.clone(), MlirType::AvocetObj)),
+                    operands,
+                    attrs: Vec::new(),
+                });
+                (res, MlirType::AvocetObj)
+            }
+            MirRvalue::StringInterp(parts) => {
+                let operands: Vec<_> = parts.iter().map(|p| self.lower_operand(p, ops)).collect();
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.str_interp".to_string(),
+                    result: Some((res.clone(), MlirType::AvocetStr)),
+                    operands,
+                    attrs: Vec::new(),
+                });
+                (res, MlirType::AvocetStr)
+            }
+            MirRvalue::Lambda { params } => {
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.closure".to_string(),
+                    result: Some((res.clone(), MlirType::AvocetObj)),
+                    operands: Vec::new(),
+                    attrs: vec![("params".to_string(), MlirAttr::StrArray(params.clone()))],
+                });
+                (res, MlirType::AvocetObj)
+            }
+            MirRvalue::OldSnapshot(expr_str) => {
+                let res_ty = expected_ty.cloned().unwrap_or(MlirType::I64);
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.old".to_string(),
+                    result: Some((res.clone(), res_ty.clone())),
+                    operands: Vec::new(),
+                    attrs: vec![("expr".to_string(), MlirAttr::Str(expr_str.clone()))],
+                });
+                (res, res_ty)
+            }
+            MirRvalue::UnwrapTry(op) => {
+                let (v, ty) = self.lower_operand(op, ops);
+                let out_ty = expected_ty.cloned().unwrap_or(MlirType::AvocetObj);
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.unwrap_try".to_string(),
+                    result: Some((res.clone(), out_ty.clone())),
+                    operands: vec![(v, ty)],
+                    attrs: Vec::new(),
+                });
+                (res, out_ty)
+            }
+            MirRvalue::PropagateTry(op) => {
+                let (v, ty) = self.lower_operand(op, ops);
+                let out_ty = self.return_ty.clone().unwrap_or(MlirType::AvocetObj);
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.propagate_try".to_string(),
+                    result: Some((res.clone(), out_ty.clone())),
+                    operands: vec![(v, ty)],
+                    attrs: Vec::new(),
+                });
+                (res, out_ty)
+            }
+            MirRvalue::IterNext(op) => {
+                let (v, ty) = self.lower_operand(op, ops);
+                let out_ty = expected_ty.cloned().unwrap_or(MlirType::I64);
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.iter_next".to_string(),
+                    result: Some((res.clone(), out_ty.clone())),
+                    operands: vec![(v, ty)],
+                    attrs: Vec::new(),
+                });
+                (res, out_ty)
+            }
+            MirRvalue::AsyncSpawn(desc) => {
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.async_block".to_string(),
+                    result: Some((res.clone(), MlirType::AvocetTaskHandle)),
+                    operands: Vec::new(),
+                    attrs: vec![("desc".to_string(), MlirAttr::Str(desc.clone()))],
+                });
+                (res, MlirType::AvocetTaskHandle)
+            }
+            MirRvalue::Call { callee, args } => {
+                let lowered_args: Vec<(MlirValue, MlirType)> = args
+                    .iter()
+                    .map(|a| self.lower_operand(&a.operand, ops))
+                    .collect();
+
+                // Dedicated `avocet` dialect calls (RFC-0003 §2):
+                if callee == "std.par.map" || callee == "std.par.zip_map" {
+                    let res_ty = expected_ty
+                        .cloned()
+                        .unwrap_or_else(|| MlirType::TensorDyn(Box::new(MlirType::F32)));
+                    let res = self.fresh_val();
+                    ops.push(MlirOp::AvocetParMap {
+                        result: res.clone(),
+                        inputs: lowered_args,
+                        result_ty: res_ty.clone(),
+                        kernel_desc: callee.clone(),
+                    });
+                    return (res, res_ty);
+                }
+                if callee == "std.par.reduce" {
+                    let res_ty = expected_ty.cloned().unwrap_or(MlirType::F32);
+                    let input = lowered_args.first().cloned().unwrap_or_else(|| {
+                        let z = self.emit_default_value(&MlirType::AvocetList, ops);
+                        (z, MlirType::AvocetList)
+                    });
+                    let init = lowered_args.get(1).cloned().unwrap_or_else(|| {
+                        let z = self.emit_default_value(&res_ty, ops);
+                        (z, res_ty.clone())
+                    });
+                    let res = self.fresh_val();
+                    ops.push(MlirOp::AvocetParReduce {
+                        result: res.clone(),
+                        input,
+                        init,
+                        result_ty: res_ty.clone(),
+                        op_desc: callee.clone(),
+                    });
+                    return (res, res_ty);
+                }
+                if callee == "task.scope" {
+                    let res_ty = expected_ty.cloned().unwrap_or(MlirType::AvocetObj);
+                    let res = self.fresh_val();
+                    ops.push(MlirOp::AvocetTaskScope {
+                        result: Some((res.clone(), res_ty.clone())),
+                        args: lowered_args,
+                    });
+                    return (res, res_ty);
+                }
+                if callee == ".spawn" || callee.ends_with(".spawn") {
+                    let res = self.fresh_val();
+                    ops.push(MlirOp::AvocetTaskSpawn {
+                        result: res.clone(),
+                        args: lowered_args,
+                    });
+                    return (res, MlirType::AvocetTaskHandle);
+                }
+
+                // Known user function in this module -> standard `func.call @callee(...)`
+                if let Some(known_ret) = self.fn_ret_tys.get(callee) {
+                    match known_ret {
+                        Some(rty) => {
+                            let res = self.fresh_val();
+                            ops.push(MlirOp::FuncCall {
+                                result: Some((res.clone(), rty.clone())),
+                                callee: callee.clone(),
+                                args: lowered_args,
+                            });
+                            return (res, rty.clone());
+                        }
+                        None => {
+                            ops.push(MlirOp::FuncCall {
+                                result: None,
+                                callee: callee.clone(),
+                                args: lowered_args,
+                            });
+                            let unit_v = self.emit_default_value(&MlirType::I64, ops);
+                            return (unit_v, MlirType::I64);
+                        }
+                    }
+                }
+
+                // External / builtin call (`Ok`, `Err`, `Some`, `print`, `std.*`, casts)
+                let res_ty = expected_ty.cloned().unwrap_or(MlirType::AvocetObj);
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.call_builtin".to_string(),
+                    result: Some((res.clone(), res_ty.clone())),
+                    operands: lowered_args,
+                    attrs: vec![("callee".to_string(), MlirAttr::Str(callee.clone()))],
+                });
+                (res, res_ty)
+            }
+        }
+    }
+
+    fn lower_binop(
+        &mut self,
+        op: BinaryOp,
+        lv: MlirValue,
+        lty: MlirType,
+        rv: MlirValue,
+        rty: MlirType,
+        ops: &mut Vec<MlirOp>,
+    ) -> (MlirValue, MlirType) {
+        let is_float = matches!(lty, MlirType::F32 | MlirType::F64)
+            || matches!(rty, MlirType::F32 | MlirType::F64);
+        match op {
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
+                if is_float {
+                    let fty = if matches!(lty, MlirType::F32) && matches!(rty, MlirType::F32) {
+                        MlirType::F32
+                    } else {
+                        MlirType::F64
+                    };
+                    let lhs = self.coerce_type(lv, &lty, &fty, ops);
+                    let rhs = self.coerce_type(rv, &rty, &fty, ops);
+                    let fop = match op {
+                        BinaryOp::Add => ArithFloatBinOp::AddF,
+                        BinaryOp::Sub => ArithFloatBinOp::SubF,
+                        BinaryOp::Mul => ArithFloatBinOp::MulF,
+                        BinaryOp::Div | BinaryOp::Mod => ArithFloatBinOp::DivF,
+                        _ => unreachable!(),
+                    };
+                    let res = self.fresh_val();
+                    ops.push(MlirOp::ArithFloatBin {
+                        result: res.clone(),
+                        op: fop,
+                        lhs,
+                        rhs,
+                        ty: fty.clone(),
+                    });
+                    (res, fty)
+                } else {
+                    let ity = ensure_int_ty(&lty);
+                    let lhs = self.coerce_type(lv, &lty, &ity, ops);
+                    let rhs = self.coerce_type(rv, &rty, &ity, ops);
+                    let iop = match op {
+                        BinaryOp::Add => ArithIntBinOp::AddI,
+                        BinaryOp::Sub => ArithIntBinOp::SubI,
+                        BinaryOp::Mul => ArithIntBinOp::MulI,
+                        BinaryOp::Div => ArithIntBinOp::DivSI,
+                        BinaryOp::Mod => ArithIntBinOp::RemSI,
+                        _ => unreachable!(),
+                    };
+                    let res = self.fresh_val();
+                    ops.push(MlirOp::ArithIntBin {
+                        result: res.clone(),
+                        op: iop,
+                        lhs,
+                        rhs,
+                        ty: ity.clone(),
+                    });
+                    (res, ity)
+                }
+            }
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge => {
+                let res = self.fresh_val();
+                if is_float {
+                    let fty = if matches!(lty, MlirType::F32) && matches!(rty, MlirType::F32) {
+                        MlirType::F32
+                    } else {
+                        MlirType::F64
+                    };
+                    let lhs = self.coerce_type(lv, &lty, &fty, ops);
+                    let rhs = self.coerce_type(rv, &rty, &fty, ops);
+                    let pred = match op {
+                        BinaryOp::Eq => CmpFPred::Oeq,
+                        BinaryOp::Ne => CmpFPred::One,
+                        BinaryOp::Lt => CmpFPred::Olt,
+                        BinaryOp::Le => CmpFPred::Ole,
+                        BinaryOp::Gt => CmpFPred::Ogt,
+                        BinaryOp::Ge => CmpFPred::Oge,
+                        _ => unreachable!(),
+                    };
+                    ops.push(MlirOp::CmpF {
+                        result: res.clone(),
+                        pred,
+                        lhs,
+                        rhs,
+                        ty: fty,
+                    });
+                } else if matches!(
+                    lty,
+                    MlirType::I1 | MlirType::I8 | MlirType::I16 | MlirType::I32 | MlirType::I64
+                ) {
+                    let rhs = self.coerce_type(rv, &rty, &lty, ops);
+                    let pred = match op {
+                        BinaryOp::Eq => CmpIPred::Eq,
+                        BinaryOp::Ne => CmpIPred::Ne,
+                        BinaryOp::Lt => CmpIPred::Slt,
+                        BinaryOp::Le => CmpIPred::Sle,
+                        BinaryOp::Gt => CmpIPred::Sgt,
+                        BinaryOp::Ge => CmpIPred::Sge,
+                        _ => unreachable!(),
+                    };
+                    ops.push(MlirOp::CmpI {
+                        result: res.clone(),
+                        pred,
+                        lhs: lv,
+                        rhs,
+                        ty: lty,
+                    });
+                } else {
+                    ops.push(MlirOp::AvocetGeneric {
+                        op_name: "avocet.cmp_eq".to_string(),
+                        result: Some((res.clone(), MlirType::I1)),
+                        operands: vec![(lv, lty), (rv, rty)],
+                        attrs: vec![("op".to_string(), MlirAttr::Str(format!("{op:?}")))],
+                    });
+                }
+                (res, MlirType::I1)
+            }
+            BinaryOp::And | BinaryOp::Or => {
+                let lhs = self.coerce_type(lv, &lty, &MlirType::I1, ops);
+                let rhs = self.coerce_type(rv, &rty, &MlirType::I1, ops);
+                let res = self.fresh_val();
+                let iop = if matches!(op, BinaryOp::And) {
+                    ArithIntBinOp::AndI
+                } else {
+                    ArithIntBinOp::OrI
+                };
+                ops.push(MlirOp::ArithIntBin {
+                    result: res.clone(),
+                    op: iop,
+                    lhs,
+                    rhs,
+                    ty: MlirType::I1,
+                });
+                (res, MlirType::I1)
+            }
+            BinaryOp::Coalesce => {
+                let res_ty = rty.clone();
+                let lhs = self.coerce_type(lv, &lty, &res_ty, ops);
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.coalesce".to_string(),
+                    result: Some((res.clone(), res_ty.clone())),
+                    operands: vec![(lhs, res_ty.clone()), (rv, rty)],
+                    attrs: Vec::new(),
+                });
+                (res, res_ty)
+            }
+        }
+    }
+
+    /// Lowers a contract condition string (`amount > 0`, `a.len == b.len`, `balance >= amount`, etc.)
+    /// into an `i1` SSA value using concrete `arith.cmpi` when possible, or `avocet.contract_cond`
+    /// as a general fallback for compound expressions.
+    fn lower_contract_condition(&mut self, expr: &str, ops: &mut Vec<MlirOp>) -> MlirValue {
+        let trimmed = expr.trim();
+        let cmp_ops = [
+            ("==", CmpIPred::Eq),
+            ("!=", CmpIPred::Ne),
+            (">=", CmpIPred::Sge),
+            ("<=", CmpIPred::Sle),
+            (">", CmpIPred::Sgt),
+            ("<", CmpIPred::Slt),
+        ];
+        for (sym, pred) in cmp_ops {
+            if let Some((lhs_s, rhs_s)) = trimmed.split_once(sym) {
+                let lhs_s = lhs_s.trim();
+                let rhs_s = rhs_s.trim();
+                // Avoid splitting inside compound expressions containing `and`/`or`/`+`/`-`
+                if !lhs_s.contains(' ')
+                    && !rhs_s.contains(' ')
+                    && let Some((lv, lty)) = self.try_lower_simple_contract_atom(lhs_s, ops)
+                    && let Some((rv, rty)) = self.try_lower_simple_contract_atom(rhs_s, ops)
+                    && matches!(
+                        lty,
+                        MlirType::I1 | MlirType::I8 | MlirType::I16 | MlirType::I32 | MlirType::I64
+                    )
+                {
+                    let rv_coerced = self.coerce_type(rv, &rty, &lty, ops);
+                    let res = self.fresh_val();
+                    ops.push(MlirOp::CmpI {
+                        result: res.clone(),
+                        pred,
+                        lhs: lv,
+                        rhs: rv_coerced,
+                        ty: lty,
+                    });
+                    return res;
+                }
+            }
+        }
+
+        let res = self.fresh_val();
+        ops.push(MlirOp::AvocetGeneric {
+            op_name: "avocet.contract_cond".to_string(),
+            result: Some((res.clone(), MlirType::I1)),
+            operands: Vec::new(),
+            attrs: vec![("expr".to_string(), MlirAttr::Str(trimmed.to_string()))],
+        });
+        res
+    }
+
+    fn try_lower_simple_contract_atom(
+        &mut self,
+        atom: &str,
+        ops: &mut Vec<MlirOp>,
+    ) -> Option<(MlirValue, MlirType)> {
+        // Integer literal
+        if let Ok(v) = atom.replace('_', "").parse::<i64>() {
+            let res = self.fresh_val();
+            ops.push(MlirOp::ConstInt {
+                result: res.clone(),
+                value: v,
+                ty: MlirType::I64,
+            });
+            return Some((res, MlirType::I64));
+        }
+        // `var.len`
+        if let Some(base_name) = atom.strip_suffix(".len")
+            && let Some(&lid) = self.name_to_local.get(base_name)
+        {
+            let (base_v, base_ty) = self.read_slot_key(SlotKey::Local(lid), ops);
+            let res = self.fresh_val();
+            ops.push(MlirOp::AvocetGeneric {
+                op_name: "avocet.len".to_string(),
+                result: Some((res.clone(), MlirType::I64)),
+                operands: vec![(base_v, base_ty)],
+                attrs: Vec::new(),
+            });
+            return Some((res, MlirType::I64));
+        }
+        // `result`
+        if atom == "result" && self.return_ty.is_some() {
+            return Some(self.read_slot_key(SlotKey::ReturnSlot, ops));
+        }
+        // Local variable / parameter
+        if let Some(&lid) = self.name_to_local.get(atom) {
+            return Some(self.read_slot_key(SlotKey::Local(lid), ops));
+        }
+        None
+    }
+}
+
+fn lower_cfg_body(
+    cfg: &MirCfgBody,
+    fn_ret_tys: &HashMap<String, Option<MlirType>>,
+    is_private: bool,
+) -> MlirFunc {
+    let mut lowerer = FnLowerer::new(cfg, fn_ret_tys);
+
+    // Build MLIR function parameters carrying MVS ownership & `noalias` attributes.
+    let mut params = Vec::with_capacity(cfg.params.len());
+    for (idx, p) in cfg.params.iter().enumerate() {
+        let arg_val = MlirValue(format!("arg{idx}"));
+        let mlir_ty = ty_to_mlir(&p.ty);
+        let ownership_str = match p.ownership {
+            ParamOwnership::Borrowed => "borrowed",
+            ParamOwnership::Owned => "owned",
+            ParamOwnership::MutRef => "mut",
+        };
+        let mut attrs = vec![(
+            "avocet.ownership".to_string(),
+            MlirAttr::Str(ownership_str.to_string()),
+        )];
+        if p.ownership == ParamOwnership::MutRef {
+            attrs.push(("avocet.noalias".to_string(), MlirAttr::Bool(true)));
+        }
+        params.push(MlirParam {
+            value: arg_val.clone(),
+            ty: mlir_ty.clone(),
+            attrs,
+        });
+        let key = SlotKey::Local(p.local.0);
+        if !lowerer.slotted.contains_key(&key) {
+            lowerer.direct_ssa.insert(key, (arg_val, mlir_ty));
+        }
+    }
+
+    // Check if any block branches back to `bb0` (if so, prepend a tiny entry trampoline).
+    let bb0_has_preds = cfg.blocks.iter().any(|bb| {
+        bb.terminator
+            .successors()
+            .into_iter()
+            .any(|succ| succ == BlockId(0))
+    });
+
+    // Entry prologue: emit deterministic `avocet.alloca` slots and store slotted parameters.
+    let mut entry_prologue: Vec<MlirOp> = Vec::new();
+    let mut sorted_slots: Vec<(SlotKey, MlirValue, MlirType)> = lowerer
+        .slotted
+        .iter()
+        .map(|(&k, (v, ty))| (k, v.clone(), ty.clone()))
+        .collect();
+    sorted_slots.sort_by_key(|(k, _, _)| match *k {
+        SlotKey::Local(id) => (0u8, id),
+        SlotKey::Temp(id) => (1u8, id),
+        SlotKey::ReturnSlot => (2u8, 0),
+    });
+    for (k, slot_val, ty) in sorted_slots {
+        let name = match k {
+            SlotKey::Local(id) => cfg
+                .locals
+                .iter()
+                .find(|l| l.id.0 == id)
+                .map(|l| l.name.clone())
+                .or_else(|| {
+                    cfg.params
+                        .iter()
+                        .find(|p| p.local.0 == id)
+                        .map(|p| p.name.clone())
+                })
+                .unwrap_or_else(|| format!("l{id}")),
+            SlotKey::Temp(id) => format!("_t{id}"),
+            SlotKey::ReturnSlot => "_ret".to_string(),
+        };
+        entry_prologue.push(MlirOp::AvocetGeneric {
+            op_name: "avocet.alloca".to_string(),
+            result: Some((slot_val, MlirType::AvocetPtr)),
+            operands: Vec::new(),
+            attrs: vec![
+                ("name".to_string(), MlirAttr::Str(name)),
+                ("ty".to_string(), MlirAttr::Str(ty.to_string())),
+            ],
+        });
+    }
+    for (idx, p) in cfg.params.iter().enumerate() {
+        let key = SlotKey::Local(p.local.0);
+        if let Some((slot_ptr, slot_ty)) = lowerer.slotted.get(&key).cloned() {
+            entry_prologue.push(MlirOp::AvocetGeneric {
+                op_name: "avocet.store".to_string(),
+                result: None,
+                operands: vec![
+                    (MlirValue(format!("arg{idx}")), slot_ty),
+                    (slot_ptr, MlirType::AvocetPtr),
+                ],
+                attrs: Vec::new(),
+            });
+        }
+    }
+
+    let mut blocks = Vec::with_capacity(cfg.blocks.len() + 1);
+    if bb0_has_preds {
+        blocks.push(MlirBlock {
+            label: "entry".to_string(),
+            ops: std::mem::take(&mut entry_prologue),
+            terminator: MlirTerminator::Br {
+                target: "bb0".to_string(),
+            },
+        });
+    }
+
+    for (bb_idx, bb) in cfg.blocks.iter().enumerate() {
+        let mut ops = if bb_idx == 0 && !bb0_has_preds {
+            std::mem::take(&mut entry_prologue)
+        } else {
+            Vec::new()
+        };
+
+        for inst in &bb.insts {
+            match inst {
+                MirInst::StorageLive { .. } | MirInst::StorageDead { .. } => {}
+                MirInst::Assign { place, rvalue, .. } => {
+                    let expected = place_root_slot(place).map(|k| lowerer.slot_ty(k));
+                    let (val, val_ty) = lowerer.lower_rvalue(rvalue, expected.as_ref(), &mut ops);
+                    lowerer.write_place(place, val, val_ty, &mut ops);
+                }
+                MirInst::CompoundAssign {
+                    place, op, operand, ..
+                } => {
+                    let (cur_v, cur_ty) = lowerer.lower_place_read(place, &mut ops);
+                    let (rhs_v, rhs_ty) = lowerer.lower_operand(operand, &mut ops);
+                    let bin_op = match op {
+                        AssignOp::AddAssign => BinaryOp::Add,
+                        AssignOp::SubAssign => BinaryOp::Sub,
+                        AssignOp::MulAssign => BinaryOp::Mul,
+                        AssignOp::DivAssign => BinaryOp::Div,
+                        AssignOp::Assign => {
+                            lowerer.write_place(place, rhs_v, rhs_ty, &mut ops);
+                            continue;
+                        }
+                    };
+                    let (next_v, next_ty) =
+                        lowerer.lower_binop(bin_op, cur_v, cur_ty, rhs_v, rhs_ty, &mut ops);
+                    lowerer.write_place(place, next_v, next_ty, &mut ops);
+                }
+                MirInst::ContractCheck {
+                    kind, condition, ..
+                } => {
+                    let cond_v = lowerer.lower_contract_condition(condition, &mut ops);
+                    match kind {
+                        ContractCheckKind::Requires => {
+                            ops.push(MlirOp::AvocetAssume {
+                                cond: cond_v,
+                                contract_kind: "requires".to_string(),
+                                expr_text: condition.clone(),
+                            });
+                        }
+                        ContractCheckKind::Ensures => {
+                            ops.push(MlirOp::AvocetAssert {
+                                cond: cond_v,
+                                contract_kind: "ensures".to_string(),
+                                expr_text: condition.clone(),
+                            });
+                        }
+                        ContractCheckKind::Invariant { struct_name, phase } => {
+                            ops.push(MlirOp::AvocetAssert {
+                                cond: cond_v,
+                                contract_kind: format!("invariant:{struct_name}@{phase}"),
+                                expr_text: condition.clone(),
+                            });
+                        }
+                        ContractCheckKind::Assert => {
+                            ops.push(MlirOp::AvocetAssert {
+                                cond: cond_v,
+                                contract_kind: "assert".to_string(),
+                                expr_text: condition.clone(),
+                            });
+                        }
+                    }
+                }
+                MirInst::DeferCleanup {
+                    scope_depth,
+                    defer_index,
+                    summary,
+                    ..
+                } => {
+                    ops.push(MlirOp::AvocetGeneric {
+                        op_name: "avocet.defer_cleanup".to_string(),
+                        result: None,
+                        operands: Vec::new(),
+                        attrs: vec![
+                            (
+                                "scope_depth".to_string(),
+                                MlirAttr::Int(*scope_depth as i64),
+                            ),
+                            (
+                                "defer_index".to_string(),
+                                MlirAttr::Int(*defer_index as i64),
+                            ),
+                            ("summary".to_string(), MlirAttr::Str(summary.clone())),
+                        ],
+                    });
+                }
+                MirInst::Eval { rvalue, .. } => {
+                    let _ = lowerer.lower_rvalue(rvalue, None, &mut ops);
+                }
+                MirInst::Dup { place, ty } => {
+                    let (v, mty) = lowerer.lower_place_read(place, &mut ops);
+                    ops.push(MlirOp::AvocetDup {
+                        value: v,
+                        ty: mty,
+                        avocet_ty: ty.to_string(),
+                    });
+                }
+                MirInst::Drop { place, ty } => {
+                    let (v, mty) = lowerer.lower_place_read(place, &mut ops);
+                    ops.push(MlirOp::AvocetDrop {
+                        value: v,
+                        ty: mty,
+                        avocet_ty: ty.to_string(),
+                    });
+                }
+                MirInst::PromoteAtomic {
+                    place, promote_fn, ..
+                } => {
+                    let (v, mty) = lowerer.lower_place_read(place, &mut ops);
+                    ops.push(MlirOp::AvocetPromoteAtomic {
+                        value: v,
+                        ty: mty,
+                        promote_fn: promote_fn.clone(),
+                    });
+                }
+            }
+        }
+
+        let terminator = match &bb.terminator {
+            MirTerminator::Goto { target } => MlirTerminator::Br {
+                target: format!("bb{}", target.0),
+            },
+            MirTerminator::SwitchBool {
+                cond,
+                then_bb,
+                else_bb,
+            } => {
+                let (cv, cty) = lowerer.lower_operand(cond, &mut ops);
+                let c_bool = lowerer.coerce_type(cv, &cty, &MlirType::I1, &mut ops);
+                MlirTerminator::CondBr {
+                    cond: c_bool,
+                    then_target: format!("bb{}", then_bb.0),
+                    else_target: format!("bb{}", else_bb.0),
+                }
+            }
+            MirTerminator::SwitchTry {
+                scrutinee,
+                ok_bb,
+                err_bb,
+            } => {
+                let (sv, sty) = lowerer.lower_operand(scrutinee, &mut ops);
+                let is_ok = lowerer.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.try_is_ok".to_string(),
+                    result: Some((is_ok.clone(), MlirType::I1)),
+                    operands: vec![(sv, sty)],
+                    attrs: Vec::new(),
+                });
+                MlirTerminator::CondBr {
+                    cond: is_ok,
+                    then_target: format!("bb{}", ok_bb.0),
+                    else_target: format!("bb{}", err_bb.0),
+                }
+            }
+            MirTerminator::SwitchReuse {
+                token,
+                reuse_bb,
+                cow_bb,
+            } => {
+                let (tv, tty) = lowerer.lower_operand(token, &mut ops);
+                let tok = lowerer.coerce_type(tv, &tty, &MlirType::AvocetReuseToken, &mut ops);
+                let is_valid = lowerer.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.token_is_valid".to_string(),
+                    result: Some((is_valid.clone(), MlirType::I1)),
+                    operands: vec![(tok, MlirType::AvocetReuseToken)],
+                    attrs: Vec::new(),
+                });
+                MlirTerminator::CondBr {
+                    cond: is_valid,
+                    then_target: format!("bb{}", reuse_bb.0),
+                    else_target: format!("bb{}", cow_bb.0),
+                }
+            }
+            MirTerminator::SwitchMatch {
+                scrutinee,
+                arms,
+                otherwise,
+            } => lower_switch_match(&mut lowerer, bb_idx, scrutinee, arms, *otherwise, &mut ops),
+            MirTerminator::Return { value } => match (&lowerer.return_ty.clone(), value) {
+                (Some(rty), Some(op)) => {
+                    let (v, vty) = lowerer.lower_operand(op, &mut ops);
+                    let rv = lowerer.coerce_type(v, &vty, rty, &mut ops);
+                    MlirTerminator::Return {
+                        value: Some((rv, rty.clone())),
+                    }
+                }
+                (Some(rty), None) => {
+                    let v = lowerer.emit_default_value(rty, &mut ops);
+                    MlirTerminator::Return {
+                        value: Some((v, rty.clone())),
+                    }
+                }
+                (None, _) => MlirTerminator::Return { value: None },
+            },
+            MirTerminator::Unreachable => {
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.trap".to_string(),
+                    result: None,
+                    operands: Vec::new(),
+                    attrs: vec![(
+                        "reason".to_string(),
+                        MlirAttr::Str("unreachable".to_string()),
+                    )],
+                });
+                match lowerer.return_ty.clone() {
+                    Some(rty) => {
+                        let v = lowerer.emit_default_value(&rty, &mut ops);
+                        MlirTerminator::Return {
+                            value: Some((v, rty)),
+                        }
+                    }
+                    None => MlirTerminator::Return { value: None },
+                }
+            }
+        };
+
+        blocks.push(MlirBlock {
+            label: format!("bb{}", bb.id.0),
+            ops,
+            terminator,
+        });
+    }
+
+    blocks.extend(lowerer.extra_blocks);
+
+    let mut fn_attrs = vec![(
+        "avocet.dialect_version".to_string(),
+        MlirAttr::Str("0.1".to_string()),
+    )];
+    if cfg.elided_rc_pairs > 0 {
+        fn_attrs.push((
+            "avocet.elided_rc_pairs".to_string(),
+            MlirAttr::Int(cfg.elided_rc_pairs as i64),
+        ));
+    }
+
+    MlirFunc {
+        name: cfg.name.clone(),
+        is_private,
+        params,
+        return_ty: lowerer.return_ty,
+        attrs: fn_attrs,
+        blocks,
+    }
+}
+
+fn lower_switch_match(
+    lowerer: &mut FnLowerer<'_>,
+    bb_idx: usize,
+    scrutinee: &MirOperand,
+    arms: &[(String, BlockId)],
+    otherwise: Option<BlockId>,
+    ops: &mut Vec<MlirOp>,
+) -> MlirTerminator {
+    if arms.is_empty() {
+        return match otherwise {
+            Some(target) => MlirTerminator::Br {
+                target: format!("bb{}", target.0),
+            },
+            None => match lowerer.return_ty.clone() {
+                Some(rty) => {
+                    let v = lowerer.emit_default_value(&rty, ops);
+                    MlirTerminator::Return {
+                        value: Some((v, rty)),
+                    }
+                }
+                None => MlirTerminator::Return { value: None },
+            },
+        };
+    }
+
+    if arms.len() == 1 && otherwise.is_none() {
+        return MlirTerminator::Br {
+            target: format!("bb{}", arms[0].1.0),
+        };
+    }
+
+    let (scrut_v, scrut_ty) = lowerer.lower_operand(scrutinee, ops);
+    let fallback_label = match otherwise {
+        Some(target) => format!("bb{}", target.0),
+        None => format!("bb{}", arms.last().unwrap().1.0),
+    };
+
+    let check_count = if otherwise.is_some() {
+        arms.len()
+    } else {
+        arms.len() - 1
+    };
+
+    // Emit the first arm check in the current block, and chain remaining arm checks into
+    // synthetic dispatch blocks `bb{bb_idx}_match_{i}`.
+    let first_cond = lowerer.fresh_val();
+    ops.push(MlirOp::AvocetGeneric {
+        op_name: "avocet.match_pattern".to_string(),
+        result: Some((first_cond.clone(), MlirType::I1)),
+        operands: vec![(scrut_v.clone(), scrut_ty.clone())],
+        attrs: vec![("pattern".to_string(), MlirAttr::Str(arms[0].0.clone()))],
+    });
+    let first_else = if check_count == 1 {
+        fallback_label.clone()
+    } else {
+        format!("bb{bb_idx}_match_1")
+    };
+
+    for (i, (pat, target_bb)) in arms.iter().enumerate().take(check_count).skip(1) {
+        let mut d_ops = Vec::new();
+        let cond = lowerer.fresh_val();
+        d_ops.push(MlirOp::AvocetGeneric {
+            op_name: "avocet.match_pattern".to_string(),
+            result: Some((cond.clone(), MlirType::I1)),
+            operands: vec![(scrut_v.clone(), scrut_ty.clone())],
+            attrs: vec![("pattern".to_string(), MlirAttr::Str(pat.clone()))],
+        });
+        let next_else = if i + 1 == check_count {
+            fallback_label.clone()
+        } else {
+            format!("bb{bb_idx}_match_{}", i + 1)
+        };
+        lowerer.extra_blocks.push(MlirBlock {
+            label: format!("bb{bb_idx}_match_{i}"),
+            ops: d_ops,
+            terminator: MlirTerminator::CondBr {
+                cond,
+                then_target: format!("bb{}", target_bb.0),
+                else_target: next_else,
+            },
+        });
+    }
+
+    MlirTerminator::CondBr {
+        cond: first_cond,
+        then_target: format!("bb{}", arms[0].1.0),
+        else_target: first_else,
+    }
+}
+
+/// Lowers a Week 26 [`PromoteFnSpec`] into a private MLIR helper function in the `avocet` dialect.
+fn lower_promote_fn_spec(spec: &PromoteFnSpec) -> MlirFunc {
+    let arg_ty = ty_to_mlir(&spec.target_ty);
+    let obj = MlirValue("arg0".to_string());
+    let mut ops = Vec::new();
+
+    // Check `kind == 00` and transition `00 -> 01` atomically.
+    let did_promote = MlirValue("0".to_string());
+    ops.push(MlirOp::AvocetGeneric {
+        op_name: "avocet.header_promote_00_to_01".to_string(),
+        result: Some((did_promote.clone(), MlirType::I1)),
+        operands: vec![(obj.clone(), arg_ty.clone())],
+        attrs: vec![("ty".to_string(), MlirAttr::Str(spec.target_ty.to_string()))],
+    });
+
+    let mut child_ops = Vec::new();
+    let mut next_id = 1usize;
+    match &spec.kind {
+        PromoteTypeKind::Struct { rc_fields, .. } => {
+            for f in rc_fields {
+                let child_val = MlirValue(format!("{next_id}"));
+                next_id += 1;
+                let child_ty = ty_to_mlir(&f.field_ty);
+                child_ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.field_get".to_string(),
+                    result: Some((child_val.clone(), child_ty.clone())),
+                    operands: vec![(obj.clone(), arg_ty.clone())],
+                    attrs: vec![("field".to_string(), MlirAttr::Str(f.field_name.clone()))],
+                });
+                child_ops.push(MlirOp::AvocetPromoteAtomic {
+                    value: child_val,
+                    ty: child_ty,
+                    promote_fn: f.child_promote_fn.clone(),
+                });
+            }
+        }
+        PromoteTypeKind::List {
+            elem_promote_fn: Some(elem_fn),
+            ..
+        } => {
+            child_ops.push(MlirOp::AvocetGeneric {
+                op_name: "avocet.promote_list_elems".to_string(),
+                result: None,
+                operands: vec![(obj.clone(), arg_ty.clone())],
+                attrs: vec![(
+                    "elem_promote_fn".to_string(),
+                    MlirAttr::Str(elem_fn.clone()),
+                )],
+            });
+        }
+        PromoteTypeKind::Optional {
+            inner_promote_fn, ..
+        } => {
+            child_ops.push(MlirOp::AvocetGeneric {
+                op_name: "avocet.promote_optional_payload".to_string(),
+                result: None,
+                operands: vec![(obj.clone(), arg_ty.clone())],
+                attrs: vec![(
+                    "inner_promote_fn".to_string(),
+                    MlirAttr::Str(inner_promote_fn.clone()),
+                )],
+            });
+        }
+        _ => {}
+    }
+
+    let blocks = if child_ops.is_empty() {
+        vec![MlirBlock {
+            label: "bb0".to_string(),
+            ops,
+            terminator: MlirTerminator::Return { value: None },
+        }]
+    } else {
+        vec![
+            MlirBlock {
+                label: "bb0".to_string(),
+                ops,
+                terminator: MlirTerminator::CondBr {
+                    cond: did_promote,
+                    then_target: "promote_children".to_string(),
+                    else_target: "done".to_string(),
+                },
+            },
+            MlirBlock {
+                label: "promote_children".to_string(),
+                ops: child_ops,
+                terminator: MlirTerminator::Br {
+                    target: "done".to_string(),
+                },
+            },
+            MlirBlock {
+                label: "done".to_string(),
+                ops: Vec::new(),
+                terminator: MlirTerminator::Return { value: None },
+            },
+        ]
+    };
+
+    MlirFunc {
+        name: spec.fn_name.clone(),
+        is_private: true,
+        params: vec![MlirParam {
+            value: obj,
+            ty: arg_ty,
+            attrs: vec![(
+                "avocet.ownership".to_string(),
+                MlirAttr::Str("borrowed".to_string()),
+            )],
+        }],
+        return_ty: None,
+        attrs: vec![("avocet.promote_helper".to_string(), MlirAttr::Bool(true))],
+        blocks,
+    }
+}
+
+fn ensure_int_ty(ty: &MlirType) -> MlirType {
+    match ty {
+        MlirType::I1 | MlirType::I8 | MlirType::I16 | MlirType::I32 | MlirType::I64 => ty.clone(),
+        _ => MlirType::I64,
+    }
+}
+
+fn place_root_slot(place: &MirPlace) -> Option<SlotKey> {
+    match place {
+        MirPlace::Local { id, .. } => Some(SlotKey::Local(id.0)),
+        MirPlace::Temp(t) => Some(SlotKey::Temp(t.0)),
+        MirPlace::ReturnSlot => Some(SlotKey::ReturnSlot),
+        MirPlace::Field { base, .. } | MirPlace::Index { base, .. } => place_root_slot(base),
+    }
+}
+
+fn collect_operand_slot_uses(
+    op: &MirOperand,
+    bb_idx: usize,
+    used_blocks: &mut HashMap<SlotKey, HashSet<usize>>,
+) {
+    if let MirOperand::Place(p) = op {
+        if let Some(k) = place_root_slot(p) {
+            used_blocks.entry(k).or_default().insert(bb_idx);
+        }
+        if let MirPlace::Index { index, .. } = p {
+            collect_operand_slot_uses(index, bb_idx, used_blocks);
+        }
+    }
+}
+
+fn collect_rvalue_slot_uses(
+    rvalue: &MirRvalue,
+    bb_idx: usize,
+    used_blocks: &mut HashMap<SlotKey, HashSet<usize>>,
+) {
+    match rvalue {
+        MirRvalue::Use(op)
+        | MirRvalue::Unary { operand: op, .. }
+        | MirRvalue::UnwrapTry(op)
+        | MirRvalue::PropagateTry(op)
+        | MirRvalue::IterNext(op) => collect_operand_slot_uses(op, bb_idx, used_blocks),
+        MirRvalue::Binary { left, right, .. } => {
+            collect_operand_slot_uses(left, bb_idx, used_blocks);
+            collect_operand_slot_uses(right, bb_idx, used_blocks);
+        }
+        MirRvalue::Call { args, .. } => {
+            for a in args {
+                collect_operand_slot_uses(&a.operand, bb_idx, used_blocks);
+            }
+        }
+        MirRvalue::StructInit { fields, .. } | MirRvalue::StackStructInit { fields, .. } => {
+            for (_, op) in fields {
+                collect_operand_slot_uses(op, bb_idx, used_blocks);
+            }
+        }
+        MirRvalue::ListInit(ops)
+        | MirRvalue::StackListInit(ops)
+        | MirRvalue::TupleInit(ops)
+        | MirRvalue::StringInterp(ops) => {
+            for op in ops {
+                collect_operand_slot_uses(op, bb_idx, used_blocks);
+            }
+        }
+        MirRvalue::MapInit(entries) => {
+            for (k, v) in entries {
+                collect_operand_slot_uses(k, bb_idx, used_blocks);
+                collect_operand_slot_uses(v, bb_idx, used_blocks);
+            }
+        }
+        MirRvalue::DropReuse { place, .. } => {
+            if let Some(k) = place_root_slot(place) {
+                used_blocks.entry(k).or_default().insert(bb_idx);
+            }
+        }
+        MirRvalue::AllocAt { token, fields, .. } => {
+            if let Some(tok) = token {
+                collect_operand_slot_uses(tok, bb_idx, used_blocks);
+            }
+            for (_, op) in fields {
+                collect_operand_slot_uses(op, bb_idx, used_blocks);
+            }
+        }
+        MirRvalue::Lambda { .. } | MirRvalue::OldSnapshot(_) | MirRvalue::AsyncSpawn(_) => {}
+    }
+}

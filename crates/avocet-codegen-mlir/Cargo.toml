@@ -1,0 +1,27 @@
+[package]
+name = "avocet-codegen-mlir"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Avocet MLIR dialect (`avocet.*`) and Release/heterogeneous progressive lowering backend (RFC-0003)"
+
+[features]
+default = []
+# Enables MLIR dialect pipeline activation across CLI and downstream crates
+mlir = []
+# Enables native C-API `libMLIR-C` / `melior` + `llvm-sys` FFI bridge when system LLVM/MLIR is installed
+mlir-sys = ["mlir"]
+
+[dependencies]
+avocet-diag.workspace = true
+avocet-hir.workspace = true
+avocet-mir.workspace = true
+avocet-parser.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+
+[lints]
+workspace = true

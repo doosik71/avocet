@@ -8,12 +8,12 @@ members = [
     "crates/avocet-hir",
     "crates/avocet-mir",
     "crates/avocet-codegen-cranelift",
+    "crates/avocet-codegen-mlir",
     "crates/avocet-mcp",
     "runtime/avocet-rt",
 ]
-# Phase 3 전까지 무거운 MLIR/FFI/HAL/LSP 크레이트는 기본 빌드에서 제외
+# Phase 3 전까지 무거운 FFI/HAL/LSP 크레이트는 기본 빌드에서 제외
 exclude = [
-    "crates/avocet-codegen-mlir",
     "crates/avocet-ffi",
     "crates/avocet-lsp",
     "runtime/avocet-hal",
@@ -33,6 +33,7 @@ avocet-parser = { path = "crates/avocet-parser" }
 avocet-hir = { path = "crates/avocet-hir" }
 avocet-mir = { path = "crates/avocet-mir" }
 avocet-codegen-cranelift = { path = "crates/avocet-codegen-cranelift" }
+avocet-codegen-mlir = { path = "crates/avocet-codegen-mlir" }
 avocet-mcp = { path = "crates/avocet-mcp" }
 avocet-rt = { path = "runtime/avocet-rt" }
 

@@ -1,0 +1,969 @@
+//! Dedicated `avocet` MLIR Dialect IR Definition & Textual Assembly Printer
+//! (Week 27, RFC-0003 §2).
+//!
+//! Represents lowered Avocet MIR functions using a combination of standard MLIR dialects
+//! (`func`, `arith`, `cf`, `scf`, `tensor`, `memref`) and the dedicated `avocet` dialect:
+//!
+//! - **Perceus Memory**: `avocet.dup`, `avocet.drop`, `avocet.drop_reuse`, `avocet.alloc_at`,
+//!   `avocet.alloc_struct`, `avocet.stack_struct`, `avocet.alloc_list`, `avocet.stack_list`,
+//!   `avocet.field_get`, `avocet.field_set`, `avocet.index_get`, `avocet.index_set`,
+//!   `avocet.promote_atomic`
+//! - **Contracts & Invariants**: `avocet.assume`, `avocet.assert`, `avocet.old`
+//! - **Data Parallelism**: `avocet.par_map`, `avocet.par_reduce`
+//! - **Structured Concurrency**: `avocet.task.scope`, `avocet.task.spawn`, `avocet.defer_cleanup`
+//!
+//! ## Printing Modes
+//!
+//! - [`MlirPrintMode::Generic`] (default): Emits unregistered `avocet.*` operations in canonical
+//!   MLIR generic syntax (`"avocet.dup"(%0) {ty = "Node"} : (!avocet.obj) -> ()`), which passes
+//!   upstream `mlir-opt --allow-unregistered-dialect` verification out of the box.
+//! - [`MlirPrintMode::Pretty`]: Emits RFC-0003 custom assembly syntax (`avocet.assume %0`,
+//!   `avocet.dup %0 : !avocet.obj`) for human/AI inspection and documentation.
+
+use std::fmt::{self, Write};
+
+use serde::{Deserialize, Serialize};
+
+/// Textual printing style for `avocet.*` dialect operations.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum MlirPrintMode {
+    /// Strict MLIR generic op syntax accepted directly by `mlir-opt --allow-unregistered-dialect`.
+    #[default]
+    Generic,
+    /// RFC-0003 pretty custom assembly syntax for human/documentation readability.
+    Pretty,
+}
+
+/// SSA value identifier (`%0`, `%1`, ..., or function argument `%arg0`, `%arg1`, ...).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct MlirValue(pub String);
+
+impl fmt::Display for MlirValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "%{}", self.0)
+    }
+}
+
+/// MLIR type representation for `avocet` + standard MLIR dialects.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum MlirType {
+    I1,
+    I8,
+    I16,
+    I32,
+    I64,
+    F32,
+    F64,
+    Index,
+    /// Dynamic 1D tensor (`tensor<?xT>`) used for `std.par` data-parallel kernels.
+    TensorDyn(Box<MlirType>),
+    /// Dynamic 1D memory buffer (`memref<?xT>`) produced after bufferization.
+    MemRefDyn(Box<MlirType>),
+    /// Perceus heap-managed object pointer (`!avocet.obj`).
+    AvocetObj,
+    /// Perceus heap string (`!avocet.str`).
+    AvocetStr,
+    /// Perceus dynamic list (`!avocet.list`).
+    AvocetList,
+    /// Perceus FBIP reuse token returned by `avocet.drop_reuse` (`!avocet.token`).
+    AvocetReuseToken,
+    /// Scoped structured-concurrency handle (`!avocet.task_handle`).
+    AvocetTaskHandle,
+    /// Opaque pointer/mutable reference passed across MVS `mut` boundary (`!avocet.ptr`).
+    AvocetPtr,
+}
+
+impl fmt::Display for MlirType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MlirType::I1 => write!(f, "i1"),
+            MlirType::I8 => write!(f, "i8"),
+            MlirType::I16 => write!(f, "i16"),
+            MlirType::I32 => write!(f, "i32"),
+            MlirType::I64 => write!(f, "i64"),
+            MlirType::F32 => write!(f, "f32"),
+            MlirType::F64 => write!(f, "f64"),
+            MlirType::Index => write!(f, "index"),
+            MlirType::TensorDyn(elem) => write!(f, "tensor<?x{elem}>"),
+            MlirType::MemRefDyn(elem) => write!(f, "memref<?x{elem}>"),
+            MlirType::AvocetObj => write!(f, "!avocet.obj"),
+            MlirType::AvocetStr => write!(f, "!avocet.str"),
+            MlirType::AvocetList => write!(f, "!avocet.list"),
+            MlirType::AvocetReuseToken => write!(f, "!avocet.token"),
+            MlirType::AvocetTaskHandle => write!(f, "!avocet.task_handle"),
+            MlirType::AvocetPtr => write!(f, "!avocet.ptr"),
+        }
+    }
+}
+
+/// Typed MLIR attribute attached to an operation or function argument.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MlirAttr {
+    Str(String),
+    Int(i64),
+    Bool(bool),
+    StrArray(Vec<String>),
+}
+
+impl fmt::Display for MlirAttr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MlirAttr::Str(s) => write!(f, "\"{}\"", escape_mlir_string(s)),
+            MlirAttr::Int(v) => write!(f, "{v} : i64"),
+            MlirAttr::Bool(b) => write!(f, "{b}"),
+            MlirAttr::StrArray(items) => {
+                write!(f, "[")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "\"{}\"", escape_mlir_string(item))?;
+                }
+                write!(f, "]")
+            }
+        }
+    }
+}
+
+/// Integer comparison predicate for `arith.cmpi`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CmpIPred {
+    Eq,
+    Ne,
+    Slt,
+    Sle,
+    Sgt,
+    Sge,
+}
+
+impl fmt::Display for CmpIPred {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CmpIPred::Eq => write!(f, "eq"),
+            CmpIPred::Ne => write!(f, "ne"),
+            CmpIPred::Slt => write!(f, "slt"),
+            CmpIPred::Sle => write!(f, "sle"),
+            CmpIPred::Sgt => write!(f, "sgt"),
+            CmpIPred::Sge => write!(f, "sge"),
+        }
+    }
+}
+
+/// Floating-point comparison predicate for `arith.cmpf`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CmpFPred {
+    Oeq,
+    One,
+    Olt,
+    Ole,
+    Ogt,
+    Oge,
+}
+
+impl fmt::Display for CmpFPred {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CmpFPred::Oeq => write!(f, "oeq"),
+            CmpFPred::One => write!(f, "one"),
+            CmpFPred::Olt => write!(f, "olt"),
+            CmpFPred::Ole => write!(f, "ole"),
+            CmpFPred::Ogt => write!(f, "ogt"),
+            CmpFPred::Oge => write!(f, "oge"),
+        }
+    }
+}
+
+/// Integer arithmetic binary opcode in the `arith` dialect.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArithIntBinOp {
+    AddI,
+    SubI,
+    MulI,
+    DivSI,
+    RemSI,
+    AndI,
+    OrI,
+    XorI,
+}
+
+impl fmt::Display for ArithIntBinOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ArithIntBinOp::AddI => write!(f, "arith.addi"),
+            ArithIntBinOp::SubI => write!(f, "arith.subi"),
+            ArithIntBinOp::MulI => write!(f, "arith.muli"),
+            ArithIntBinOp::DivSI => write!(f, "arith.divsi"),
+            ArithIntBinOp::RemSI => write!(f, "arith.remsi"),
+            ArithIntBinOp::AndI => write!(f, "arith.andi"),
+            ArithIntBinOp::OrI => write!(f, "arith.ori"),
+            ArithIntBinOp::XorI => write!(f, "arith.xori"),
+        }
+    }
+}
+
+/// Floating-point arithmetic binary opcode in the `arith` dialect.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ArithFloatBinOp {
+    AddF,
+    SubF,
+    MulF,
+    DivF,
+}
+
+impl fmt::Display for ArithFloatBinOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ArithFloatBinOp::AddF => write!(f, "arith.addf"),
+            ArithFloatBinOp::SubF => write!(f, "arith.subf"),
+            ArithFloatBinOp::MulF => write!(f, "arith.mulf"),
+            ArithFloatBinOp::DivF => write!(f, "arith.divf"),
+        }
+    }
+}
+
+/// A single SSA operation inside an [`MlirBlock`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MlirOp {
+    // --- Standard MLIR `arith` Dialect ---
+    ConstInt {
+        result: MlirValue,
+        value: i64,
+        ty: MlirType,
+    },
+    ConstFloat {
+        result: MlirValue,
+        raw: String,
+        ty: MlirType,
+    },
+    ConstBool {
+        result: MlirValue,
+        value: bool,
+    },
+    ArithIntBin {
+        result: MlirValue,
+        op: ArithIntBinOp,
+        lhs: MlirValue,
+        rhs: MlirValue,
+        ty: MlirType,
+    },
+    ArithFloatBin {
+        result: MlirValue,
+        op: ArithFloatBinOp,
+        lhs: MlirValue,
+        rhs: MlirValue,
+        ty: MlirType,
+    },
+    CmpI {
+        result: MlirValue,
+        pred: CmpIPred,
+        lhs: MlirValue,
+        rhs: MlirValue,
+        ty: MlirType,
+    },
+    CmpF {
+        result: MlirValue,
+        pred: CmpFPred,
+        lhs: MlirValue,
+        rhs: MlirValue,
+        ty: MlirType,
+    },
+
+    // --- Standard MLIR `func` Dialect ---
+    FuncCall {
+        result: Option<(MlirValue, MlirType)>,
+        callee: String,
+        args: Vec<(MlirValue, MlirType)>,
+    },
+
+    // --- Dedicated `avocet` Dialect: Perceus Memory Management (RFC-0003 §2) ---
+    /// `avocet.dup`: Perceus reference-count increment.
+    AvocetDup {
+        value: MlirValue,
+        ty: MlirType,
+        avocet_ty: String,
+    },
+    /// `avocet.drop`: Perceus exact-liveness reference-count decrement/free.
+    AvocetDrop {
+        value: MlirValue,
+        ty: MlirType,
+        avocet_ty: String,
+    },
+    /// `avocet.drop_reuse`: Perceus FBIP drop returning a `!avocet.token` for in-place reuse.
+    AvocetDropReuse {
+        result: MlirValue,
+        value: MlirValue,
+        value_ty: MlirType,
+        avocet_ty: String,
+    },
+    /// `avocet.alloc_at`: Perceus FBIP in-place reuse (`token: Some`) or CoW slow-path (`token: None`).
+    AvocetAllocAt {
+        result: MlirValue,
+        token: Option<MlirValue>,
+        type_name: String,
+        fields: Vec<(String, MlirValue, MlirType)>,
+        preserved_fields: Vec<String>,
+        result_ty: MlirType,
+    },
+    /// `avocet.promote_atomic`: Promotes object tree header `kind` bits `00 -> 01` across `s.spawn`.
+    AvocetPromoteAtomic {
+        value: MlirValue,
+        ty: MlirType,
+        promote_fn: String,
+    },
+
+    // --- Dedicated `avocet` Dialect: Contracts & Invariants (RFC-0003 §2) ---
+    /// `avocet.assume`: Lowers `requires` preconditions to static range hints for bounds-check elimination.
+    AvocetAssume {
+        cond: MlirValue,
+        contract_kind: String,
+        expr_text: String,
+    },
+    /// `avocet.assert`: Lowers `ensures`, `invariant`, and `assert` runtime checks.
+    AvocetAssert {
+        cond: MlirValue,
+        contract_kind: String,
+        expr_text: String,
+    },
+
+    // --- Dedicated `avocet` Dialect: Data Parallelism & Structured Concurrency ---
+    /// `avocet.par_map`: High-level data-parallel map (`std.par.map` / `std.par.zip_map`).
+    AvocetParMap {
+        result: MlirValue,
+        inputs: Vec<(MlirValue, MlirType)>,
+        result_ty: MlirType,
+        kernel_desc: String,
+    },
+    /// `avocet.par_reduce`: High-level data-parallel reduction (`std.par.reduce`).
+    AvocetParReduce {
+        result: MlirValue,
+        input: (MlirValue, MlirType),
+        init: (MlirValue, MlirType),
+        result_ty: MlirType,
+        op_desc: String,
+    },
+    /// `avocet.task.scope`: Structured concurrency scope boundary.
+    AvocetTaskScope {
+        result: Option<(MlirValue, MlirType)>,
+        args: Vec<(MlirValue, MlirType)>,
+    },
+    /// `avocet.task.spawn`: Scoped child task spawn inside `avocet.task.scope`.
+    AvocetTaskSpawn {
+        result: MlirValue,
+        args: Vec<(MlirValue, MlirType)>,
+    },
+
+    // --- Dedicated `avocet` Dialect: Aggregates, Constants & Deferred Cleanup ---
+    /// Generic `avocet.<op>` instruction for structs, lists, field/index access, strings, defers.
+    AvocetGeneric {
+        op_name: String,
+        result: Option<(MlirValue, MlirType)>,
+        operands: Vec<(MlirValue, MlirType)>,
+        attrs: Vec<(String, MlirAttr)>,
+    },
+}
+
+/// Control-flow terminator ending an [`MlirBlock`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MlirTerminator {
+    Br {
+        target: String,
+    },
+    CondBr {
+        cond: MlirValue,
+        then_target: String,
+        else_target: String,
+    },
+    Return {
+        value: Option<(MlirValue, MlirType)>,
+    },
+}
+
+/// Basic block inside an [`MlirFunc`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MlirBlock {
+    pub label: String,
+    pub ops: Vec<MlirOp>,
+    pub terminator: MlirTerminator,
+}
+
+/// Function parameter in `func.func`, carrying MVS ownership & `noalias` attributes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MlirParam {
+    pub value: MlirValue,
+    pub ty: MlirType,
+    pub attrs: Vec<(String, MlirAttr)>,
+}
+
+/// A lowered `func.func` operation inside an [`MlirModule`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MlirFunc {
+    pub name: String,
+    pub is_private: bool,
+    pub params: Vec<MlirParam>,
+    pub return_ty: Option<MlirType>,
+    pub attrs: Vec<(String, MlirAttr)>,
+    pub blocks: Vec<MlirBlock>,
+}
+
+/// Top-level MLIR module (`module @<name> { ... }`) emitted from an Avocet [`MirProgram`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MlirModule {
+    pub name: String,
+    pub functions: Vec<MlirFunc>,
+}
+
+/// Summary statistics of `avocet.*` dialect operations in an [`MlirModule`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DialectOpCounts {
+    pub dup: usize,
+    pub drop: usize,
+    pub drop_reuse: usize,
+    pub alloc_at: usize,
+    pub promote_atomic: usize,
+    pub assume: usize,
+    pub assert: usize,
+    pub par_map: usize,
+    pub par_reduce: usize,
+    pub task_scope: usize,
+    pub task_spawn: usize,
+}
+
+impl MlirModule {
+    /// Counts all core `avocet.*` dialect operations across every function in this module.
+    pub fn dialect_op_counts(&self) -> DialectOpCounts {
+        let mut counts = DialectOpCounts::default();
+        for func in &self.functions {
+            for bb in &func.blocks {
+                for op in &bb.ops {
+                    match op {
+                        MlirOp::AvocetDup { .. } => counts.dup += 1,
+                        MlirOp::AvocetDrop { .. } => counts.drop += 1,
+                        MlirOp::AvocetDropReuse { .. } => counts.drop_reuse += 1,
+                        MlirOp::AvocetAllocAt { .. } => counts.alloc_at += 1,
+                        MlirOp::AvocetPromoteAtomic { .. } => counts.promote_atomic += 1,
+                        MlirOp::AvocetAssume { .. } => counts.assume += 1,
+                        MlirOp::AvocetAssert { .. } => counts.assert += 1,
+                        MlirOp::AvocetParMap { .. } => counts.par_map += 1,
+                        MlirOp::AvocetParReduce { .. } => counts.par_reduce += 1,
+                        MlirOp::AvocetTaskScope { .. } => counts.task_scope += 1,
+                        MlirOp::AvocetTaskSpawn { .. } => counts.task_spawn += 1,
+                        _ => {}
+                    }
+                }
+            }
+        }
+        counts
+    }
+
+    /// Formats this module into valid MLIR textual IR in the requested [`MlirPrintMode`].
+    pub fn print(&self, mode: MlirPrintMode) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "module {} {{", format_mlir_sym(&self.name));
+        for (idx, func) in self.functions.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            print_func(&mut out, func, mode);
+        }
+        out.push_str("}\n");
+        out
+    }
+}
+
+fn print_func(out: &mut String, func: &MlirFunc, mode: MlirPrintMode) {
+    out.push_str("  func.func ");
+    if func.is_private {
+        out.push_str("private ");
+    }
+    let _ = write!(out, "{}(", format_mlir_sym(&func.name));
+    for (i, p) in func.params.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{}: {}", p.value, p.ty);
+        if !p.attrs.is_empty() {
+            out.push(' ');
+            print_attr_dict(out, &p.attrs);
+        }
+    }
+    out.push(')');
+    if let Some(ret) = &func.return_ty {
+        let _ = write!(out, " -> {ret}");
+    }
+    if !func.attrs.is_empty() {
+        out.push_str(" attributes ");
+        print_attr_dict(out, &func.attrs);
+    }
+
+    if func.blocks.is_empty() {
+        out.push('\n');
+        return;
+    }
+
+    out.push_str(" {\n");
+    for (bb_idx, bb) in func.blocks.iter().enumerate() {
+        if bb_idx > 0 {
+            let _ = writeln!(out, "  ^{}:", bb.label);
+        }
+        for op in &bb.ops {
+            print_op(out, op, mode);
+        }
+        print_terminator(out, &bb.terminator);
+    }
+    out.push_str("  }\n");
+}
+
+fn print_op(out: &mut String, op: &MlirOp, mode: MlirPrintMode) {
+    out.push_str("    ");
+    match op {
+        MlirOp::ConstInt { result, value, ty } => {
+            let _ = writeln!(out, "{result} = arith.constant {value} : {ty}");
+        }
+        MlirOp::ConstFloat { result, raw, ty } => {
+            let formatted = normalize_mlir_float_literal(raw);
+            let _ = writeln!(out, "{result} = arith.constant {formatted} : {ty}");
+        }
+        MlirOp::ConstBool { result, value } => {
+            let _ = writeln!(out, "{result} = arith.constant {value} : i1");
+        }
+        MlirOp::ArithIntBin {
+            result,
+            op,
+            lhs,
+            rhs,
+            ty,
+        } => {
+            let _ = writeln!(out, "{result} = {op} {lhs}, {rhs} : {ty}");
+        }
+        MlirOp::ArithFloatBin {
+            result,
+            op,
+            lhs,
+            rhs,
+            ty,
+        } => {
+            let _ = writeln!(out, "{result} = {op} {lhs}, {rhs} : {ty}");
+        }
+        MlirOp::CmpI {
+            result,
+            pred,
+            lhs,
+            rhs,
+            ty,
+        } => {
+            let _ = writeln!(out, "{result} = arith.cmpi {pred}, {lhs}, {rhs} : {ty}");
+        }
+        MlirOp::CmpF {
+            result,
+            pred,
+            lhs,
+            rhs,
+            ty,
+        } => {
+            let _ = writeln!(out, "{result} = arith.cmpf {pred}, {lhs}, {rhs} : {ty}");
+        }
+        MlirOp::FuncCall {
+            result,
+            callee,
+            args,
+        } => {
+            if let Some((res, _)) = result {
+                let _ = write!(out, "{res} = ");
+            }
+            let _ = write!(out, "func.call {}(", format_mlir_sym(callee));
+            for (i, (v, _)) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{v}");
+            }
+            out.push_str(") : (");
+            for (i, (_, ty)) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{ty}");
+            }
+            out.push_str(") -> ");
+            match result {
+                Some((_, rty)) => {
+                    let _ = writeln!(out, "{rty}");
+                }
+                None => out.push_str("()\n"),
+            }
+        }
+        MlirOp::AvocetDup {
+            value,
+            ty,
+            avocet_ty,
+        } => match mode {
+            MlirPrintMode::Generic => {
+                print_generic_op(
+                    out,
+                    "avocet.dup",
+                    None,
+                    &[(value.clone(), ty.clone())],
+                    &[("ty".to_string(), MlirAttr::Str(avocet_ty.clone()))],
+                );
+            }
+            MlirPrintMode::Pretty => {
+                let _ = writeln!(out, "avocet.dup {value} : {ty} // {avocet_ty}");
+            }
+        },
+        MlirOp::AvocetDrop {
+            value,
+            ty,
+            avocet_ty,
+        } => match mode {
+            MlirPrintMode::Generic => {
+                print_generic_op(
+                    out,
+                    "avocet.drop",
+                    None,
+                    &[(value.clone(), ty.clone())],
+                    &[("ty".to_string(), MlirAttr::Str(avocet_ty.clone()))],
+                );
+            }
+            MlirPrintMode::Pretty => {
+                let _ = writeln!(out, "avocet.drop {value} : {ty} // {avocet_ty}");
+            }
+        },
+        MlirOp::AvocetDropReuse {
+            result,
+            value,
+            value_ty,
+            avocet_ty,
+        } => match mode {
+            MlirPrintMode::Generic => {
+                print_generic_op(
+                    out,
+                    "avocet.drop_reuse",
+                    Some((result.clone(), MlirType::AvocetReuseToken)),
+                    &[(value.clone(), value_ty.clone())],
+                    &[("ty".to_string(), MlirAttr::Str(avocet_ty.clone()))],
+                );
+            }
+            MlirPrintMode::Pretty => {
+                let _ = writeln!(
+                    out,
+                    "{result} = avocet.drop_reuse {value} : {value_ty} -> !avocet.token // {avocet_ty}"
+                );
+            }
+        },
+        MlirOp::AvocetAllocAt {
+            result,
+            token,
+            type_name,
+            fields,
+            preserved_fields,
+            result_ty,
+        } => {
+            let mut operands = Vec::new();
+            let mut field_names = Vec::new();
+            if let Some(tok) = token {
+                operands.push((tok.clone(), MlirType::AvocetReuseToken));
+            }
+            for (fname, fval, fty) in fields {
+                field_names.push(fname.clone());
+                operands.push((fval.clone(), fty.clone()));
+            }
+            let mut attrs = vec![
+                ("ty".to_string(), MlirAttr::Str(type_name.clone())),
+                (
+                    "mode".to_string(),
+                    MlirAttr::Str(if token.is_some() {
+                        "reuse".to_string()
+                    } else {
+                        "cow".to_string()
+                    }),
+                ),
+            ];
+            if !field_names.is_empty() {
+                attrs.push(("fields".to_string(), MlirAttr::StrArray(field_names)));
+            }
+            if !preserved_fields.is_empty() {
+                attrs.push((
+                    "preserved".to_string(),
+                    MlirAttr::StrArray(preserved_fields.clone()),
+                ));
+            }
+            match mode {
+                MlirPrintMode::Generic => {
+                    print_generic_op(
+                        out,
+                        "avocet.alloc_at",
+                        Some((result.clone(), result_ty.clone())),
+                        &operands,
+                        &attrs,
+                    );
+                }
+                MlirPrintMode::Pretty => {
+                    let tok_s = token
+                        .as_ref()
+                        .map_or_else(|| "cow".to_string(), |t| format!("{t}"));
+                    let _ = writeln!(
+                        out,
+                        "{result} = avocet.alloc_at {tok_s}, \"{type_name}\" : {result_ty}"
+                    );
+                }
+            }
+        }
+        MlirOp::AvocetPromoteAtomic {
+            value,
+            ty,
+            promote_fn,
+        } => match mode {
+            MlirPrintMode::Generic => {
+                print_generic_op(
+                    out,
+                    "avocet.promote_atomic",
+                    None,
+                    &[(value.clone(), ty.clone())],
+                    &[("promote_fn".to_string(), MlirAttr::Str(promote_fn.clone()))],
+                );
+            }
+            MlirPrintMode::Pretty => {
+                let _ = writeln!(
+                    out,
+                    "avocet.promote_atomic {value}, \"{promote_fn}\" : {ty}"
+                );
+            }
+        },
+        MlirOp::AvocetAssume {
+            cond,
+            contract_kind,
+            expr_text,
+        } => match mode {
+            MlirPrintMode::Generic => {
+                print_generic_op(
+                    out,
+                    "avocet.assume",
+                    None,
+                    &[(cond.clone(), MlirType::I1)],
+                    &[
+                        ("contract".to_string(), MlirAttr::Str(contract_kind.clone())),
+                        ("expr".to_string(), MlirAttr::Str(expr_text.clone())),
+                    ],
+                );
+            }
+            MlirPrintMode::Pretty => {
+                let _ = writeln!(out, "avocet.assume {cond} // {contract_kind}: {expr_text}");
+            }
+        },
+        MlirOp::AvocetAssert {
+            cond,
+            contract_kind,
+            expr_text,
+        } => match mode {
+            MlirPrintMode::Generic => {
+                print_generic_op(
+                    out,
+                    "avocet.assert",
+                    None,
+                    &[(cond.clone(), MlirType::I1)],
+                    &[
+                        ("contract".to_string(), MlirAttr::Str(contract_kind.clone())),
+                        ("expr".to_string(), MlirAttr::Str(expr_text.clone())),
+                    ],
+                );
+            }
+            MlirPrintMode::Pretty => {
+                let _ = writeln!(out, "avocet.assert {cond} // {contract_kind}: {expr_text}");
+            }
+        },
+        MlirOp::AvocetParMap {
+            result,
+            inputs,
+            result_ty,
+            kernel_desc,
+        } => match mode {
+            MlirPrintMode::Generic => {
+                print_generic_op(
+                    out,
+                    "avocet.par_map",
+                    Some((result.clone(), result_ty.clone())),
+                    inputs,
+                    &[("kernel".to_string(), MlirAttr::Str(kernel_desc.clone()))],
+                );
+            }
+            MlirPrintMode::Pretty => {
+                let _ = writeln!(
+                    out,
+                    "{result} = avocet.par_map \"{kernel_desc}\" : {result_ty}"
+                );
+            }
+        },
+        MlirOp::AvocetParReduce {
+            result,
+            input,
+            init,
+            result_ty,
+            op_desc,
+        } => match mode {
+            MlirPrintMode::Generic => {
+                print_generic_op(
+                    out,
+                    "avocet.par_reduce",
+                    Some((result.clone(), result_ty.clone())),
+                    &[input.clone(), init.clone()],
+                    &[("op".to_string(), MlirAttr::Str(op_desc.clone()))],
+                );
+            }
+            MlirPrintMode::Pretty => {
+                let _ = writeln!(
+                    out,
+                    "{result} = avocet.par_reduce {}, {} \"{op_desc}\" : {result_ty}",
+                    input.0, init.0
+                );
+            }
+        },
+        MlirOp::AvocetTaskScope { result, args } => match mode {
+            MlirPrintMode::Generic => {
+                print_generic_op(out, "avocet.task.scope", result.clone(), args, &[]);
+            }
+            MlirPrintMode::Pretty => {
+                if let Some((res, rty)) = result {
+                    let _ = writeln!(out, "{res} = avocet.task.scope : {rty}");
+                } else {
+                    out.push_str("avocet.task.scope\n");
+                }
+            }
+        },
+        MlirOp::AvocetTaskSpawn { result, args } => match mode {
+            MlirPrintMode::Generic => {
+                print_generic_op(
+                    out,
+                    "avocet.task.spawn",
+                    Some((result.clone(), MlirType::AvocetTaskHandle)),
+                    args,
+                    &[],
+                );
+            }
+            MlirPrintMode::Pretty => {
+                let _ = writeln!(out, "{result} = avocet.task.spawn : !avocet.task_handle");
+            }
+        },
+        MlirOp::AvocetGeneric {
+            op_name,
+            result,
+            operands,
+            attrs,
+        } => {
+            print_generic_op(out, op_name, result.clone(), operands, attrs);
+        }
+    }
+}
+
+fn print_generic_op(
+    out: &mut String,
+    op_name: &str,
+    result: Option<(MlirValue, MlirType)>,
+    operands: &[(MlirValue, MlirType)],
+    attrs: &[(String, MlirAttr)],
+) {
+    if let Some((res, _)) = &result {
+        let _ = write!(out, "{res} = ");
+    }
+    let _ = write!(out, "\"{op_name}\"(");
+    for (i, (v, _)) in operands.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{v}");
+    }
+    out.push(')');
+    if !attrs.is_empty() {
+        out.push(' ');
+        print_attr_dict(out, attrs);
+    }
+    out.push_str(" : (");
+    for (i, (_, ty)) in operands.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{ty}");
+    }
+    out.push_str(") -> ");
+    match result {
+        Some((_, rty)) => {
+            let _ = writeln!(out, "{rty}");
+        }
+        None => out.push_str("()\n"),
+    }
+}
+
+fn print_terminator(out: &mut String, term: &MlirTerminator) {
+    out.push_str("    ");
+    match term {
+        MlirTerminator::Br { target } => {
+            let _ = writeln!(out, "cf.br ^{target}");
+        }
+        MlirTerminator::CondBr {
+            cond,
+            then_target,
+            else_target,
+        } => {
+            let _ = writeln!(out, "cf.cond_br {cond}, ^{then_target}, ^{else_target}");
+        }
+        MlirTerminator::Return {
+            value: Some((v, ty)),
+        } => {
+            let _ = writeln!(out, "func.return {v} : {ty}");
+        }
+        MlirTerminator::Return { value: None } => {
+            out.push_str("func.return\n");
+        }
+    }
+}
+
+fn print_attr_dict(out: &mut String, attrs: &[(String, MlirAttr)]) {
+    out.push('{');
+    for (i, (k, v)) in attrs.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{k} = {v}");
+    }
+    out.push('}');
+}
+
+/// Formats an MLIR `@symbol` identifier, quoting it when non-bare characters are present.
+pub fn format_mlir_sym(name: &str) -> String {
+    let valid_bare = !name.is_empty()
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'$'));
+    if valid_bare {
+        format!("@{name}")
+    } else {
+        format!("@\"{}\"", escape_mlir_string(name))
+    }
+}
+
+fn escape_mlir_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn normalize_mlir_float_literal(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|&c| c != '_').collect();
+    if cleaned.contains('.') || cleaned.contains('e') || cleaned.contains('E') {
+        cleaned
+    } else {
+        format!("{cleaned}.0")
+    }
+}

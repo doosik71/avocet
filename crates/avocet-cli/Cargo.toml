@@ -9,8 +9,13 @@ license.workspace = true
 name = "avocet"
 path = "src/main.rs"
 
+[features]
+default = []
+mlir = ["dep:avocet-codegen-mlir", "avocet-codegen-mlir/mlir"]
+
 [dependencies]
 avocet-codegen-cranelift.workspace = true
+avocet-codegen-mlir = { workspace = true, optional = true }
 avocet-diag.workspace = true
 avocet-hir.workspace = true
 avocet-mcp.workspace = true

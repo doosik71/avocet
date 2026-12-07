@@ -103,6 +103,7 @@ name = "avocet-cli"
 version = "0.1.0-alpha.3"
 dependencies = [
  "avocet-codegen-cranelift",
+ "avocet-codegen-mlir",
  "avocet-diag",
  "avocet-hir",
  "avocet-mcp",
@@ -131,6 +132,18 @@ dependencies = [
  "salsa",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "avocet-codegen-mlir"
+version = "0.1.0-alpha.3"
+dependencies = [
+ "avocet-diag",
+ "avocet-hir",
+ "avocet-mir",
+ "avocet-parser",
+ "insta",
+ "serde",
 ]
 
 [[package]]
