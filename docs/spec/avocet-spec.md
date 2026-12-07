@@ -1,11 +1,12 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.2.0
+spec_version: 0.2.1
 language: avocet
 file_extension: .avo
 cli: avocet
+phase1_freeze: v0.1.0-alpha.2
 target: Global AI Coding Agents (Vibe Coding / MCP)
-approx_tokens: ~2,900
+approx_tokens: ~2,950
 ---
 
 # Avocet Language Compact Specification
@@ -29,12 +30,13 @@ Avocet is a statically typed, natively compiled, heterogeneous language (CPU, WA
 | Immutable / Mutable | `let x = 10` / `let mut y = 0` | Immutable by default |
 | Constant | `const MAX: u32 = 100` | Explicit type required |
 | Primitives | `i8..i64`, `u8..u64`, `f32`, `f64`, `bool`, `str` | UTF-8 strings |
-| Collections | `[T]` (list), `{K: V}` (map), `(A, B)` (tuple) | `[1, 2]`, `{"a": 1}` |
-| Interpolation | `"val={x}, fmt={y:.2}"` | Native in string literals |
+| Collections | `[T]` (list), `{K: V}` (map), `(A, B)` (tuple) | `[1, 2]`, `{"a": 1}`, empty map `{:}` |
+| Interpolation | `"val={x}, fmt={y:.2}"` | Native in string literals (`{{`/`}}` escapes) |
 | Optional | `T?` (`Option<T>` sugar), value `none` | Never `null`/`nil`/`None` |
-| Result | `Result<T, E>` (`Ok(v)` / `Err(e)`) | Exhaustive error paths |
-| Lambda | `\|a, b\| a + b` or `\|x\| { ... }` | |
-| Imports | `use std.http` / `use std.json as j` | |
+| Result | `Result<T, E>` (`Ok(v)` / `Err(e)`) | Exhaustive error paths (`.map`, `.map_err`) |
+| Lambda | `\|a, b\| a + b`, `\|\| expr`, `\|x\| { ... }` | Bidirectional type inference |
+| Imports & Privacy | `use std.http` / `use std.json as j` | `pub` required for cross-module access (`E4011`) |
+| Canonical Format | `avocet fmt <paths> [--check]` | Idempotent One-Obvious-Way AST formatter |
 
 ### Data Definitions & Control Flow
 

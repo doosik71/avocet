@@ -1,0 +1,25 @@
+pub struct Pair<A, B> {
+    pub first: A
+    pub second: B
+}
+
+impl<A, B> Pair<A, B> {
+    pub fn left(self) -> A {
+        return self.first
+    }
+
+    pub fn right(self) -> B {
+        return self.second
+    }
+}
+
+pub fn make_pair<A, B>(a: A, b: B) -> Pair<A, B> {
+    return Pair { first: a, second: b }
+}
+
+pub fn use_pairs() -> i64 {
+    let p = make_pair<i64, str>(7, "seven")
+    let a: i64 = p.left()
+    let b: str = p.right()
+    return a + b.len
+}

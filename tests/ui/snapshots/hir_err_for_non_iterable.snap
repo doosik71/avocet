@@ -1,0 +1,33 @@
+---
+source: crates/avocet-hir/tests/ui_hir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Cannot iterate over non-iterable type 'i64' in 'for' loop.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_for_non_iterable.avo",
+          "line": 2,
+          "col_start": 14,
+          "col_end": 15,
+          "snippet": "for x in n {",
+          "label": "expected list, map, or string, found 'i64'"
+        }
+      ]
+    }
+  ]
+}

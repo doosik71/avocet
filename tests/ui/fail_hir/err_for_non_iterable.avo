@@ -1,0 +1,5 @@
+fn bad_for_loop(n: i64) {
+    for x in n {
+        let _y = x
+    }
+}

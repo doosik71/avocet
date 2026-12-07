@@ -1,6 +1,6 @@
 # RFC-0002: AI-JSON 에러 포맷 및 내장 MCP 서버 인터페이스 명세
 
-- **상태**: Proposed
+- **상태**: Frozen (Phase 1 — `v0.1.0-alpha.2`)
 - **관련 크레이트**: `avocet-diag`, `avocet-mcp`, `avocet-cli`
 
 ## 개요

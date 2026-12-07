@@ -1,11 +1,12 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.2.0-ko
+spec_version: 0.2.1-ko
 language: avocet
 file_extension: .avo
 cli: avocet
+phase1_freeze: v0.1.0-alpha.2
 target: AI Coding Agents (Vibe Coding / MCP)
-approx_tokens: ~2,900
+approx_tokens: ~2,950
 ---
 
 # Avocet 언어 압축 명세서 (Compact Specification)
@@ -31,12 +32,13 @@ Avocet은 정적 타입·네이티브 컴파일·이기종(CPU, WASM, GPU) 언�
 | 불변 / 가변 변수 | `let x = 10` / `let mut y = 0` | 기본 불변 |
 | 상수 | `const MAX: u32 = 100` | 타입 명시 필수 |
 | 기본 타입 | `i8..i64`, `u8..u64`, `f32`, `f64`, `bool`, `str` | UTF-8 문자열 |
-| 컬렉션 | `[T]` (리스트), `{K: V}` (맵), `(A, B)` (튜플) | 리터럴 `[1, 2]`, `{"a": 1}` |
-| 문자열 보간 | `"val={x}, fmt={y:.2}"` | 중괄호 보간 기본 지원 |
+| 컬렉션 | `[T]` (리스트), `{K: V}` (맵), `(A, B)` (튜플) | 리터럴 `[1, 2]`, `{"a": 1}`, 빈 맵 `{:}` |
+| 문자열 보간 | `"val={x}, fmt={y:.2}"` | 중괄호 보간 기본 지원 (`{{`/`}}` 이스케이프) |
 | Optional | `T?` (`Option<T>` 축약), 값은 `none` | `null`/`nil`/`None` 금지 |
-| Result | `Result<T, E>` (`Ok(v)` / `Err(e)`) | 모든 실패 경로 명시 |
-| 람다 | `\|a, b\| a + b` 또는 `\|x\| { ... }` | |
-| 모듈 임포트 | `use std.http` / `use std.json as j` | |
+| Result | `Result<T, E>` (`Ok(v)` / `Err(e)`) | 모든 실패 경로 명시 (`.map`, `.map_err`) |
+| 람다 | `\|a, b\| a + b`, `\|\| expr`, `\|x\| { ... }` | 양방향 타입 추론 지원 |
+| 모듈·가시성 | `use std.http` / `use std.json as j` | 외부 모듈 접근 시 `pub` 필수 (`E4011`) |
+| 정규 포매터 | `avocet fmt <paths> [--check]` | 멱등 AST 기반 One-Obvious-Way 포매터 |
 
 ### 제어 흐름 및 데이터 정의
 

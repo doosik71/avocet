@@ -3,6 +3,30 @@
 All notable changes to **Avocet (`.avo`)** are documented in this file.
 Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release Train defined in [`docs/milestone.md`](docs/milestone.md).
 
+## [0.1.0-alpha.2] - 2026-12-07
+
+Phase 1 completion release (Release 2, Weeks 7–12): full EBNF grammar frontend (`struct`, `invariant`, `enum`, `trait`, `impl`, generics, multi-file modules, collections, `Option`/`Result`, lambdas, `match` + guards, `for`, `defer`, `async`/`await`), hardened multi-error recovery, canonical idempotent `avocet fmt`, 100k-case `proptest` fuzzing, and Phase 1 freeze of RFC-0001~0005.
+
+### Added
+- **Data Types & Invariants (`avocet-parser`, `avocet-hir`, `avocet-mir`)**:
+  - `struct` declarations with field defaults and `invariant` boolean clauses, `enum` declarations with unit/tuple/struct variants, `StructLit` construction, and `.` field/variant resolution (`E4008` unknown member, `E4009` missing required field).
+- **Traits, Implementations, Generics & Multi-File Modules (`avocet-parser`, `avocet-hir`, `avocet-mir`)**:
+  - `trait` (`FnSignature`), `impl [GenericParams] [Path for] Type`, `self`/`mut self` receivers, `Self` type, and call-site generic arguments (`f<T>(args)`).
+  - Trait conformance verification (`E4010` missing trait method, `E4008` unknown trait method, `E4003`/`E4001` signature checks), generic substitution/inference (`Ty::substitute`, `Ty::infer_generic_bindings`), and MVS verification (`E2042`/`E2041`) inside `impl` bodies and `mut self` calls.
+  - Dependency-ordered multi-file module resolution (`ModuleRegistry`, `lower_project`) for `use Path [as IDENT]` and cross-module `pub` visibility checks (`E4011`).
+- **Collections, `Option`/`Result`, Lambdas & `match` (`avocet-parser`, `avocet-hir`, `avocet-mir`)**:
+  - Map literals (`{"k": v}`, `{:}`), tuple positional access (`.0`, `.1`), lambdas (`|| expr`, `|x| expr`, `|a: T| { ... }`), `match` expressions with pattern guards (`if`), and rich patterns (wildcard, literals, bindings, tuples, `Ok`/`Err`/`Some`, enum unit/tuple/struct variants).
+  - First-class `Ty::Result { ok, err }` & `Option<T>` (`T?`), built-in `Ok`/`Err`/`Some` constructors, `.map`/`.map_err` combinators, and strict `?` propagation / `??` coalescing checks.
+- **Control Flow, `defer`, Async Blocks & Hardened Error Recovery (`avocet-parser`, `avocet-hir`, `avocet-mir`)**:
+  - `for Pattern in Expr Block`, `defer (Block | Expr)`, and `async { ... }` block expressions.
+  - Complete top-level & statement synchronization tables (`is_top_level_sync`, `is_stmt_sync`) verified across 30 broken `.avo` syntax files with zero panics and multi-`E1xxx` AI-JSON snapshots.
+- **Canonical Formatter (`avocet fmt`) & 100k `proptest` Fuzzing (`avocet-parser`, `avocet-cli`, `.github/workflows/ci.yml`)**:
+  - AST-based canonical idempotent formatter (`format_source`, `format_program`) wired to `avocet fmt <PATHS...> [--check] [--stdout]`, verified `fmt(fmt(src)) == fmt(src)` across all valid UI files.
+  - 100,000-case `proptest` lexer/parser fuzzing suite (`fuzz_proptest.rs`) with 0 crashes integrated into CI.
+- **Phase 1 Specification Freeze (`docs/rfcs/`, `docs/spec/`)**:
+  - Froze RFC-0001~0005 (`v0.1.0-alpha.2`) and synchronized `docs/spec/avocet-spec.md` & `docs/spec/avocet-spec.ko.md` (`spec_version: 0.2.1`).
+  - Expanded UI test suite to **105 `.avo` files** and **56 AI-JSON v1.0 snapshots**.
+
 ## [0.1.0-alpha.1] - 2026-12-07
 
 First end-to-end vertical slice release (Phase 1A, Weeks 1–6): native Cranelift JIT execution of inline tests with contracts, static MVS aliasing/immutability verification, RFC-0002 AI-JSON v1.0 diagnostics, and built-in `salsa`-backed MCP server.

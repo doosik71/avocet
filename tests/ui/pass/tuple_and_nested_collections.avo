@@ -1,0 +1,14 @@
+pub fn nested_collections() -> f64 {
+    let grid: [[i64]] = [[1, 2], [3, 4]]
+    let row: [i64] = grid[0]
+    let first: i64 = row[0]
+
+    let series: {str: [f64]} = {"a": [1.5, 2.5], "b": [3.5]}
+    let empty_map: {str: [f64]} = {:}
+    let vals: [f64] = series["a"]
+
+    let meta: (str, i64, f64) = ("grid", first + empty_map.len, vals[1])
+    let _name: str = meta.0
+    let _idx: i64 = meta.1
+    return meta.2
+}

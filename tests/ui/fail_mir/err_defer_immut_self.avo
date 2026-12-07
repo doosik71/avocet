@@ -1,0 +1,14 @@
+pub struct Resource {
+    pub closed: bool = false
+}
+
+impl Resource {
+    pub fn close(mut self) {
+        self.closed = true
+    }
+}
+
+pub fn bad_defer_mut() {
+    let res = Resource {}
+    defer res.close()
+}

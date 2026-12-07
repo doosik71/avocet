@@ -70,6 +70,10 @@ fn hir_typechecks_self_contained_pass_files() {
         "for_and_defer_control_flow.avo",
         "async_await_and_defer_user.avo",
         "async_scope_dashboard.avo",
+        "ebnf_full_coverage.avo",
+        "tuple_and_nested_collections.avo",
+        "generic_pair_and_trait.avo",
+        "optional_try_propagation.avo",
     ];
 
     for file_name in self_contained {

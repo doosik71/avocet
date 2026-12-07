@@ -1,0 +1,15 @@
+fn lookup(key: str) -> str? {
+    if key == "ok" {
+        return Some("found")
+    }
+    return none
+}
+
+pub fn find_chain(key: str) -> str? {
+    let v = lookup(key)?
+    return Some("value={v}")
+}
+
+pub fn find_or_default(key: str) -> str {
+    return find_chain(key) ?? "missing"
+}

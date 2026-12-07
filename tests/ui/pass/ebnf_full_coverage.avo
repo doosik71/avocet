@@ -1,0 +1,79 @@
+use std.io as io
+
+pub const MAX_ITEMS: i64 = 100
+
+pub struct Metric<T> {
+    pub label: str
+    pub value: T
+    pub active: bool = true
+}
+
+pub struct Bounded {
+    pub n: i64 = 0
+    invariant n >= 0
+    invariant n <= 100
+}
+
+pub enum Outcome {
+    Empty
+    Count(i64)
+    Detail { code: i64, reason: str }
+}
+
+pub trait Summarizable {
+    fn summary(self) -> str
+}
+
+impl Summarizable for Bounded {
+    fn summary(self) -> str {
+        return "Bounded({self.n})"
+    }
+}
+
+impl Bounded {
+    pub fn add(mut self, delta: i64)
+        requires delta > 0
+        ensures self.n == old(self.n) + delta
+    {
+        self.n += delta
+    }
+}
+
+pub async fn run_ebnf_pipeline(xs: [i64], m: {str: i64}, opt: i64?) -> Result<str, str> {
+    let mut b = Bounded {}
+    defer {
+        print(b.summary())
+    }
+
+    for x in xs {
+        if x > 0 {
+            b.add(x)
+        }
+    }
+
+    for (k, v) in m {
+        let _combined = k.len + v
+    }
+
+    let fallback = opt ?? 1
+    let mut i = 0
+    while i < fallback {
+        i += 1
+    }
+
+    let f = |a: i64, c: i64| a + c
+    let total = f(b.n, i)
+    let out = Outcome.Detail { code: total, reason: "ok" }
+
+    let desc = match out {
+        Outcome.Empty => "empty"
+        Outcome.Count(n) if n > 10 => "many"
+        Outcome.Count(_) => "few"
+        Outcome.Detail { code, reason } => "{reason}:{code}"
+    }
+
+    let metric = Metric { label: desc, value: total }
+    return await async {
+        return Ok("{metric.label}={metric.value}")
+    }
+}

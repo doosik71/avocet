@@ -1,6 +1,6 @@
 # RFC-0003: MIR → MLIR → CPU/WASM/GPU 백엔드 아키텍처
 
-- **상태**: Proposed
+- **상태**: Frozen (Phase 1 — `v0.1.0-alpha.2`)
 - **관련 크레이트**: `avocet-mir`, `avocet-codegen-cranelift`, `avocet-codegen-mlir`, `runtime/avocet-hal`
 
 ## 개요

@@ -41,6 +41,10 @@ fn mir_passes_bank_ok_and_week8_trait_impls_with_zero_diagnostics() {
         "for_and_defer_control_flow.avo",
         "async_await_and_defer_user.avo",
         "async_scope_dashboard.avo",
+        "ebnf_full_coverage.avo",
+        "tuple_and_nested_collections.avo",
+        "generic_pair_and_trait.avo",
+        "optional_try_propagation.avo",
     ] {
         let path = pass_dir.join(file_name);
         let content = fs::read_to_string(&path).unwrap();

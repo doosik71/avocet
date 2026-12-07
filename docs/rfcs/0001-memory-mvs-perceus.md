@@ -1,6 +1,6 @@
 # RFC-0001: 값 의미론(MVS) + Perceus 기반 메모리 관리 아키텍처
 
-- **상태**: Proposed
+- **상태**: Frozen (Phase 1 — `v0.1.0-alpha.2`)
 - **관련 크레이트**: `avocet-mir`, `runtime/avocet-rt`
 
 ## 개요
