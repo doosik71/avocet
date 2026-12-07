@@ -1,0 +1,9 @@
+[profile.default]
+fail-fast = false
+status-level = "pass"
+slow-timeout = { period = "30s", terminate-after = 2 }
+
+[profile.ci]
+fail-fast = false
+retries = 0
+status-level = "all"

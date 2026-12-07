@@ -1,0 +1,8 @@
+fn types_demo(flag: bool, scores: [f64], config: {str: i32}, pair: (i64, str), opt: str?) -> str {
+    let name = "Avocet"
+    let mut count: i64 = 0
+    count += 1
+    let fallback: str? = none
+    let chosen = opt ?? fallback ?? name
+    return chosen
+}

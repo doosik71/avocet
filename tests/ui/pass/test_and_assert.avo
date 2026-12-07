@@ -1,0 +1,12 @@
+fn double(x: i64) -> i64 {
+    return x * 2
+}
+
+test "double positive" {
+    assert double(3) == 6
+    assert double(0) == 0, "zero stays zero"
+}
+
+test "double negative" {
+    assert double(-4) == -8
+}

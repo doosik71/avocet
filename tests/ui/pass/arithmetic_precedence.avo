@@ -1,0 +1,9 @@
+pub fn arithmetic() -> i64 {
+    let a = 10_000 + 2_500 * 3 - 400 / 2 % 7
+    let b = -a + (1 + 2) * (3 + 4)
+    let hex = 0xFF_00
+    let bin = 0b1010_0101
+    let oct = 0o755
+    let flt = 98.5 + 1.25e2 - 0.5e-1
+    return b + hex + bin + oct
+}

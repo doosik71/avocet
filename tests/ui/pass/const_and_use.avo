@@ -1,0 +1,9 @@
+use std.fs
+use std.json as j
+
+pub const MAX_RETRY: u32 = 3
+const TIMEOUT_MS: u32 = MAX_RETRY * 1000
+
+pub fn retry_budget() -> u32 {
+    return TIMEOUT_MS
+}

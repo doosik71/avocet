@@ -1,0 +1,22 @@
+pub fn clamp(x: i64, low: i64, high: i64) -> i64
+    requires low <= high
+    ensures  result >= low
+    ensures  result <= high
+{
+    if x < low {
+        return low
+    }
+    if x > high {
+        return high
+    }
+    return x
+}
+
+pub fn deposit(balance: mut i64, amount: i64) -> i64
+    requires amount > 0
+    ensures  balance == old(balance) + amount
+    ensures  result == balance
+{
+    balance += amount
+    return balance
+}

@@ -1,0 +1,260 @@
+use avocet_diag::ByteSpan;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Program {
+    pub items: Vec<Item>,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Item {
+    Use(UseDecl),
+    Const(ConstDecl),
+    Fn(FnDecl),
+    Test(TestDecl),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ident {
+    pub name: String,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Path {
+    pub segments: Vec<Ident>,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UseDecl {
+    pub path: Path,
+    pub alias: Option<Ident>,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConstDecl {
+    pub is_pub: bool,
+    pub name: Ident,
+    pub ty: TypeExpr,
+    pub value: Expr,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FnDecl {
+    pub is_pub: bool,
+    pub is_async: bool,
+    pub name: Ident,
+    pub generic_params: Vec<Ident>,
+    pub params: Vec<Param>,
+    pub return_type: Option<TypeExpr>,
+    pub contracts: Vec<ContractClause>,
+    pub body: Block,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Param {
+    pub name: Ident,
+    pub is_mut: bool,
+    pub ty: TypeExpr,
+    pub default: Option<Expr>,
+    pub span: ByteSpan,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContractKind {
+    Requires,
+    Ensures,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContractClause {
+    pub kind: ContractKind,
+    pub condition: Expr,
+    /// Original source text of the contract clause (preserved for AI-JSON `context_symbols` and MCP).
+    pub raw_text: String,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestDecl {
+    pub name: String,
+    pub name_span: ByteSpan,
+    pub body: Block,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TypeExpr {
+    pub kind: TypeKind,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TypeKind {
+    Named {
+        path: Path,
+        generic_args: Vec<TypeExpr>,
+    },
+    List(Box<TypeExpr>),
+    Map {
+        key: Box<TypeExpr>,
+        value: Box<TypeExpr>,
+    },
+    Tuple(Vec<TypeExpr>),
+    Optional(Box<TypeExpr>),
+    Fn {
+        params: Vec<TypeExpr>,
+        return_type: Option<Box<TypeExpr>>,
+    },
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Block {
+    pub stmts: Vec<Stmt>,
+    pub tail_expr: Option<Box<Expr>>,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Stmt {
+    Let(LetStmt),
+    Return(ReturnStmt),
+    Assert(AssertStmt),
+    While(WhileStmt),
+    Assign(AssignStmt),
+    Expr(Expr),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LetStmt {
+    pub is_mut: bool,
+    pub name: Ident,
+    pub ty: Option<TypeExpr>,
+    pub value: Expr,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReturnStmt {
+    pub value: Option<Expr>,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssertStmt {
+    pub condition: Expr,
+    pub message: Option<Expr>,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WhileStmt {
+    pub condition: Expr,
+    pub body: Block,
+    pub span: ByteSpan,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AssignOp {
+    Assign,
+    AddAssign,
+    SubAssign,
+    MulAssign,
+    DivAssign,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssignStmt {
+    pub target: Expr,
+    pub op: AssignOp,
+    pub value: Expr,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExprKind {
+    IntLit(String),
+    FloatLit(String),
+    StringLit(String),
+    BoolLit(bool),
+    NoneLit,
+    Ident(Ident),
+    ListLit(Vec<Expr>),
+    TupleLit(Vec<Expr>),
+    Unary {
+        op: UnaryOp,
+        operand: Box<Expr>,
+    },
+    Binary {
+        op: BinaryOp,
+        left: Box<Expr>,
+        right: Box<Expr>,
+    },
+    Call {
+        callee: Box<Expr>,
+        args: Vec<Expr>,
+    },
+    Field {
+        base: Box<Expr>,
+        field: Ident,
+    },
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
+    Try(Box<Expr>),
+    Old {
+        inner: Box<Expr>,
+        raw_text: String,
+    },
+    If {
+        condition: Box<Expr>,
+        then_branch: Block,
+        else_branch: Option<ElseBranch>,
+    },
+    Block(Block),
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ElseBranch {
+    Block(Block),
+    If(Box<Expr>),
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnaryOp {
+    Not,
+    Neg,
+    Await,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BinaryOp {
+    Coalesce,
+    Or,
+    And,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Mod,
+}

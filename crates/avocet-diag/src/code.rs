@@ -1,0 +1,137 @@
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::ai_json::Severity;
+
+/// Canonical Avocet diagnostic code registry.
+///
+/// - `E1xxx`: Lexical & syntax errors (including forbidden patterns)
+/// - `E2xxx`: Memory / MVS aliasing (`E2041`) & mutability (`E2042`)
+/// - `E3xxx`: Contract violations (`E3012`, `E3013`, `E3099`)
+/// - `E4xxx`: Type system errors
+/// - `E5xxx`: GPU / parallel kernel safety (`E5010`)
+/// - `E6xxx` / `W6xxx`: FFI safety rules
+/// - `W9xxx`: MCP guardrails (`W9001`)
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ErrorCode {
+    // E1xxx: Lexical & Syntax
+    E1001,
+    E1002,
+    E1003,
+    E1004,
+    E1010,
+    E1011,
+    E1012,
+    E1013,
+    E1020,
+    E1021,
+    E1022,
+    E1023,
+    E1024,
+    E1025,
+    E1026,
+    E1027,
+    E1028,
+    E1029,
+
+    // E2xxx: Memory & Mutability
+    E2041,
+    E2042,
+
+    // E3xxx: Contracts & Assertions
+    E3012,
+    E3013,
+    E3099,
+
+    // E4xxx: Type Checker
+    E4001,
+
+    // E5xxx: GPU / Parallel
+    E5010,
+
+    // E6xxx / W6xxx: FFI
+    E6010,
+    E6022,
+    W6030,
+
+    // W9xxx: MCP Guardrails
+    W9001,
+}
+
+impl ErrorCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::E1001 => "E1001",
+            Self::E1002 => "E1002",
+            Self::E1003 => "E1003",
+            Self::E1004 => "E1004",
+            Self::E1010 => "E1010",
+            Self::E1011 => "E1011",
+            Self::E1012 => "E1012",
+            Self::E1013 => "E1013",
+            Self::E1020 => "E1020",
+            Self::E1021 => "E1021",
+            Self::E1022 => "E1022",
+            Self::E1023 => "E1023",
+            Self::E1024 => "E1024",
+            Self::E1025 => "E1025",
+            Self::E1026 => "E1026",
+            Self::E1027 => "E1027",
+            Self::E1028 => "E1028",
+            Self::E1029 => "E1029",
+            Self::E2041 => "E2041",
+            Self::E2042 => "E2042",
+            Self::E3012 => "E3012",
+            Self::E3013 => "E3013",
+            Self::E3099 => "E3099",
+            Self::E4001 => "E4001",
+            Self::E5010 => "E5010",
+            Self::E6010 => "E6010",
+            Self::E6022 => "E6022",
+            Self::W6030 => "W6030",
+            Self::W9001 => "W9001",
+        }
+    }
+
+    pub const fn severity(self) -> Severity {
+        match self {
+            Self::W6030 | Self::W9001 => Severity::Warning,
+            _ => Severity::Error,
+        }
+    }
+
+    pub const fn category(self) -> &'static str {
+        match self {
+            Self::E1001 | Self::E1002 | Self::E1003 | Self::E1004 => "lexical_error",
+            Self::E1010 | Self::E1011 | Self::E1012 | Self::E1013 => "forbidden_syntax",
+            Self::E1020
+            | Self::E1021
+            | Self::E1022
+            | Self::E1023
+            | Self::E1024
+            | Self::E1025
+            | Self::E1026
+            | Self::E1027
+            | Self::E1028
+            | Self::E1029 => "syntax_error",
+            Self::E2041 => "aliasing_violation",
+            Self::E2042 => "immutability_violation",
+            Self::E3012 => "contract_unmet",
+            Self::E3013 => "postcondition_failed",
+            Self::E3099 => "assertion_failed",
+            Self::E4001 => "type_mismatch",
+            Self::E5010 => "dynamic_rc_in_kernel",
+            Self::E6010 => "ffi_view_escape",
+            Self::E6022 => "ffi_unchecked_null",
+            Self::W6030 => "ffi_missing_defer",
+            Self::W9001 => "contract_weakened",
+        }
+    }
+}
+
+impl fmt::Display for ErrorCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}

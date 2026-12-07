@@ -1,0 +1,5 @@
+fn bad_nulls() {
+    let a: str? = null
+    let b: str? = nil
+    let c: str? = None
+}

@@ -1,0 +1,17 @@
+fn first_broken(x) -> i64 {
+    let a = std::io.read();
+    if a && !false {
+        return null
+    }
+    return 1
+}
+
+test 123 {
+    assert true
+}
+
+pub fn still_parsed_cleanly(n: i64) -> i64
+    requires n > 0
+{
+    return n * 2
+}

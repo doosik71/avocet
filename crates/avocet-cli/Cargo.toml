@@ -1,0 +1,18 @@
+[package]
+name = "avocet-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "avocet"
+path = "src/main.rs"
+
+[dependencies]
+avocet-diag.workspace = true
+avocet-parser.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

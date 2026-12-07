@@ -1,2 +1,5 @@
 docs/*.pdf
 PROMPTS.md
+/target/
+*.snap.new
+

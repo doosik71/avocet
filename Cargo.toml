@@ -1,0 +1,52 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/avocet-cli",
+    "crates/avocet-diag",
+    "crates/avocet-lexer",
+    "crates/avocet-parser",
+    "crates/avocet-hir",
+    "crates/avocet-mir",
+    "crates/avocet-codegen-cranelift",
+    "crates/avocet-mcp",
+    "runtime/avocet-rt",
+]
+# Phase 3 전까지 무거운 MLIR/FFI/HAL/LSP 크레이트는 기본 빌드에서 제외
+exclude = [
+    "crates/avocet-codegen-mlir",
+    "crates/avocet-ffi",
+    "crates/avocet-lsp",
+    "runtime/avocet-hal",
+]
+
+[workspace.package]
+version = "0.1.0-alpha.1"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0 OR MIT"
+
+[workspace.dependencies]
+# Internal workspace crates
+avocet-diag = { path = "crates/avocet-diag" }
+avocet-lexer = { path = "crates/avocet-lexer" }
+avocet-parser = { path = "crates/avocet-parser" }
+avocet-hir = { path = "crates/avocet-hir" }
+avocet-mir = { path = "crates/avocet-mir" }
+avocet-codegen-cranelift = { path = "crates/avocet-codegen-cranelift" }
+avocet-mcp = { path = "crates/avocet-mcp" }
+avocet-rt = { path = "runtime/avocet-rt" }
+
+# External crates
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+insta = { version = "1.42", features = ["json"] }
+salsa = "0.18"
+cranelift-codegen = "0.116"
+cranelift-jit = "0.116"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

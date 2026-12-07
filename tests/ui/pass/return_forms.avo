@@ -1,0 +1,12 @@
+fn early_exit(x: i64) {
+    if x < 0 {
+        return
+    }
+    let y = x + 1
+    assert y > 0
+}
+
+fn implicit_tail(a: i64, b: i64) -> i64 {
+    let sum = a + b
+    sum * 2
+}

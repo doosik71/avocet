@@ -1,0 +1,5 @@
+fn missing_body(x: i64) -> i64
+
+fn next_ok(y: i64) -> i64 {
+    return y + 1
+}

@@ -1,0 +1,6 @@
+pub fn check_bounds(x: i64, active: bool, closed: bool) -> bool {
+    let in_range = x >= 0 and x <= 100
+    let ok = in_range and active and not closed
+    let special = x == 0 or x != 50
+    return ok or special
+}

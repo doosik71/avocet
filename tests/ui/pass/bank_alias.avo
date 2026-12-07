@@ -1,0 +1,17 @@
+// Syntactically valid file; will trigger E2041 (aliasing violation) in Week 2 MIR pass.
+pub fn transfer(from: mut i64, to: mut i64, amount: i64) -> i64
+    requires amount > 0
+    requires from >= amount
+    ensures  from == old(from) - amount
+    ensures  to == old(to) + amount
+{
+    from -= amount
+    to += amount
+    return to
+}
+
+test "aliasing call parses cleanly" {
+    let mut acc = 1000
+    let _res = transfer(acc, acc, 300)
+    assert acc >= 0
+}

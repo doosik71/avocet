@@ -1,0 +1,6 @@
+fn bad_contract(balance: mut i64) -> i64
+    requires
+    ensures balance == old balance
+{
+    return balance
+}

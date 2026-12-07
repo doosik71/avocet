@@ -1,0 +1,13 @@
+[package]
+name = "avocet-codegen-cranelift"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+avocet-diag.workspace = true
+avocet-mir.workspace = true
+
+[lints]
+workspace = true

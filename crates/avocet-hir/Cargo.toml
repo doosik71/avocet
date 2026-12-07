@@ -1,0 +1,13 @@
+[package]
+name = "avocet-hir"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+avocet-diag.workspace = true
+avocet-parser.workspace = true
+
+[lints]
+workspace = true

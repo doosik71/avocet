@@ -1,0 +1,4 @@
+fn bad_semicolon() -> i64 {
+    let x = 10;
+    return x;
+}

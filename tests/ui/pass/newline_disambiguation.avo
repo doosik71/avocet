@@ -1,0 +1,14 @@
+fn helper(x: i64) -> i64 {
+    return x + 1
+}
+
+fn newline_cases(flag: bool) -> i64 {
+    if flag {
+        return
+    }
+    let a = 10
+    (a + 20)
+    let list = [1, 2, 3]
+    let pair = (a, list[0])
+    return helper(a)
+}

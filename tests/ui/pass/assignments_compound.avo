@@ -1,0 +1,9 @@
+fn compound_ops(x: mut i64, y: mut i64) -> i64 {
+    x = 100
+    x += 20
+    x -= 10
+    x *= 2
+    x /= 5
+    y = x
+    return y
+}

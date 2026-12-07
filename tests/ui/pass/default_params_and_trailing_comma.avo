@@ -1,0 +1,17 @@
+pub fn connect(
+    host: str,
+    port: i32 = 8080,
+    retries: u32 = 3,
+) -> bool {
+    let ok = port > 0 and retries > 0
+    return ok
+}
+
+test "trailing comma call" {
+    let res = connect(
+        "localhost",
+        9000,
+        5,
+    )
+    assert res
+}

@@ -1,0 +1,7 @@
+pub fn apply<T, U>(value: T, transform: fn(T) -> U) -> U {
+    return transform(value)
+}
+
+pub fn unwrap_or<T>(opt: Option<T>, fallback: T) -> T {
+    return opt ?? fallback
+}

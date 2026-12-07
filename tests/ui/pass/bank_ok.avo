@@ -1,0 +1,16 @@
+// Core Week 1-3 vertical slice reference case: contracts, old(), mut param, inline test.
+pub fn withdraw(balance: mut i64, amount: i64) -> i64
+    requires amount > 0
+    requires balance >= amount
+    ensures  balance == old(balance) - amount
+    ensures  result == balance
+{
+    balance -= amount
+    return balance
+}
+
+test "withdraw updates balance" {
+    let mut b = 1000
+    assert withdraw(b, 400) == 600
+    assert b == 600
+}

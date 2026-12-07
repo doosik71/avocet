@@ -1,0 +1,89 @@
+---
+source: crates/avocet-parser/tests/ui_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 2,
+    "warnings": 0,
+    "auto_fixable": 2
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E1010",
+      "severity": "error",
+      "category": "forbidden_syntax",
+      "message": "Semicolons are forbidden in Avocet; statements are separated by newlines.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_semicolon.avo",
+          "line": 2,
+          "col_start": 15,
+          "col_end": 16,
+          "snippet": "let x = 10;",
+          "label": "remove forbidden ';'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Remove forbidden semicolon ';'",
+          "strategy": "remove_token",
+          "confidence": 0.99,
+          "safe_auto_apply": true,
+          "edits": [
+            {
+              "file": "tests/ui/fail_syntax/err_semicolon.avo",
+              "line_start": 2,
+              "col_start": 15,
+              "line_end": 2,
+              "col_end": 16,
+              "replacement": ""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E1010",
+      "severity": "error",
+      "category": "forbidden_syntax",
+      "message": "Semicolons are forbidden in Avocet; statements are separated by newlines.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_semicolon.avo",
+          "line": 3,
+          "col_start": 13,
+          "col_end": 14,
+          "snippet": "return x;",
+          "label": "remove forbidden ';'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Remove forbidden semicolon ';'",
+          "strategy": "remove_token",
+          "confidence": 0.99,
+          "safe_auto_apply": true,
+          "edits": [
+            {
+              "file": "tests/ui/fail_syntax/err_semicolon.avo",
+              "line_start": 3,
+              "col_start": 13,
+              "line_end": 3,
+              "col_end": 14,
+              "replacement": ""
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

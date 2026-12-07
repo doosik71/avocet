@@ -1,0 +1,3 @@
+fn bad_path() {
+    let text = std::fs::read_text("a.txt")
+}

@@ -1,0 +1,89 @@
+---
+source: crates/avocet-parser/tests/ui_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 2,
+    "warnings": 0,
+    "auto_fixable": 2
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E1011",
+      "severity": "error",
+      "category": "forbidden_syntax",
+      "message": "Path separator '::' is forbidden in Avocet; use '.' instead.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_double_colon.avo",
+          "line": 2,
+          "col_start": 19,
+          "col_end": 21,
+          "snippet": "let text = std::fs::read_text(\"a.txt\")",
+          "label": "replace '::' with '.'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Replace '::' with '.'",
+          "strategy": "replace_token",
+          "confidence": 0.99,
+          "safe_auto_apply": true,
+          "edits": [
+            {
+              "file": "tests/ui/fail_syntax/err_double_colon.avo",
+              "line_start": 2,
+              "col_start": 19,
+              "line_end": 2,
+              "col_end": 21,
+              "replacement": "."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E1011",
+      "severity": "error",
+      "category": "forbidden_syntax",
+      "message": "Path separator '::' is forbidden in Avocet; use '.' instead.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_double_colon.avo",
+          "line": 2,
+          "col_start": 23,
+          "col_end": 25,
+          "snippet": "let text = std::fs::read_text(\"a.txt\")",
+          "label": "replace '::' with '.'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Replace '::' with '.'",
+          "strategy": "replace_token",
+          "confidence": 0.99,
+          "safe_auto_apply": true,
+          "edits": [
+            {
+              "file": "tests/ui/fail_syntax/err_double_colon.avo",
+              "line_start": 2,
+              "col_start": 23,
+              "line_end": 2,
+              "col_end": 25,
+              "replacement": "."
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

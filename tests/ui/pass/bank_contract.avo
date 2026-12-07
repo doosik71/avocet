@@ -1,0 +1,15 @@
+// Syntactically valid file; will trigger E3012 (precondition failure) in Week 3 JIT pass.
+pub fn withdraw(balance: mut i64, amount: i64) -> i64
+    requires amount > 0
+    requires balance >= amount
+    ensures  balance == old(balance) - amount
+{
+    balance -= amount
+    return balance
+}
+
+test "negative amount contract test" {
+    let mut b = 500
+    let _r = withdraw(b, -100)
+    assert b == 500
+}

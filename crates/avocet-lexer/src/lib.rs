@@ -1,0 +1,719 @@
+//! Avocet lexical analyzer (tokenizer) with exact byte spans and forbidden-syntax recovery.
+
+pub mod token;
+
+use avocet_diag::{ByteSpan, Diagnostic, ErrorCode, Patch, SourceFile, SpanRole};
+pub use token::{Token, TokenKind};
+
+/// Output of lexing a source file.
+#[derive(Clone, Debug)]
+pub struct LexResult {
+    pub tokens: Vec<Token>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Tokenizes an Avocet source file without panicking on malformed input.
+pub fn lex(source: &SourceFile) -> LexResult {
+    let mut lexer = Lexer::new(source);
+    lexer.run();
+    LexResult {
+        tokens: lexer.tokens,
+        diagnostics: lexer.diagnostics,
+    }
+}
+
+struct Lexer<'a> {
+    source: &'a SourceFile,
+    text: &'a str,
+    pos: usize,
+    tokens: Vec<Token>,
+    diagnostics: Vec<Diagnostic>,
+    saw_newline: bool,
+}
+
+impl<'a> Lexer<'a> {
+    fn new(source: &'a SourceFile) -> Self {
+        Self {
+            source,
+            text: source.content(),
+            pos: 0,
+            tokens: Vec::new(),
+            diagnostics: Vec::new(),
+            saw_newline: false,
+        }
+    }
+
+    fn run(&mut self) {
+        while !self.is_eof() {
+            self.skip_whitespace_and_comments();
+            if self.is_eof() {
+                break;
+            }
+            self.next_token();
+        }
+        let eof_span = ByteSpan::point(self.text.len());
+        self.push_token(TokenKind::Eof, eof_span);
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.text.len()
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.text[self.pos..].chars().next()
+    }
+
+    fn peek_second(&self) -> Option<char> {
+        let mut chars = self.text[self.pos..].chars();
+        chars.next()?;
+        chars.next()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn push_token(&mut self, kind: TokenKind, span: ByteSpan) {
+        let leading_newline = self.saw_newline;
+        self.saw_newline = false;
+        self.tokens.push(Token {
+            kind,
+            span,
+            leading_newline,
+        });
+    }
+
+    fn skip_whitespace_and_comments(&mut self) {
+        loop {
+            while let Some(ch) = self.peek() {
+                if ch == '\n' {
+                    self.saw_newline = true;
+                    self.bump();
+                } else if ch.is_whitespace() {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+
+            // Line comment `// ...`
+            if self.text[self.pos..].starts_with("//") {
+                self.pos += 2;
+                while let Some(ch) = self.peek() {
+                    if ch == '\n' {
+                        break;
+                    }
+                    self.bump();
+                }
+                continue;
+            }
+
+            // Nested block comment `/* ... */`
+            if self.text[self.pos..].starts_with("/*") {
+                let start = self.pos;
+                self.pos += 2;
+                let mut depth = 1usize;
+                while !self.is_eof() && depth > 0 {
+                    if self.text[self.pos..].starts_with("/*") {
+                        depth += 1;
+                        self.pos += 2;
+                    } else if self.text[self.pos..].starts_with("*/") {
+                        depth -= 1;
+                        self.pos += 2;
+                    } else {
+                        if let Some('\n') = self.bump() {
+                            self.saw_newline = true;
+                        }
+                    }
+                }
+                if depth > 0 {
+                    let span = ByteSpan::new(start, self.pos);
+                    self.diagnostics.push(
+                        Diagnostic::builder(
+                            ErrorCode::E1003,
+                            "Unterminated block comment; expected closing '*/'.",
+                        )
+                        .with_span(self.source.diagnostic_span(
+                            span,
+                            SpanRole::Primary,
+                            Some("block comment starts here and is never closed".to_string()),
+                            true,
+                        ))
+                        .build(),
+                    );
+                }
+                continue;
+            }
+
+            break;
+        }
+    }
+
+    fn next_token(&mut self) {
+        let start = self.pos;
+        let Some(ch) = self.peek() else {
+            return;
+        };
+
+        // Identifiers & Keywords
+        if ch.is_alphabetic() || ch == '_' {
+            self.lex_ident_or_keyword();
+            return;
+        }
+
+        // Numbers
+        if ch.is_ascii_digit() {
+            self.lex_number();
+            return;
+        }
+
+        // String literals
+        if ch == '"' {
+            self.lex_string();
+            return;
+        }
+
+        // Punctuation, Operators, and Forbidden Patterns
+        self.bump();
+        match ch {
+            '(' => self.push_token(TokenKind::LParen, ByteSpan::new(start, self.pos)),
+            ')' => self.push_token(TokenKind::RParen, ByteSpan::new(start, self.pos)),
+            '{' => self.push_token(TokenKind::LBrace, ByteSpan::new(start, self.pos)),
+            '}' => self.push_token(TokenKind::RBrace, ByteSpan::new(start, self.pos)),
+            '[' => self.push_token(TokenKind::LBracket, ByteSpan::new(start, self.pos)),
+            ']' => self.push_token(TokenKind::RBracket, ByteSpan::new(start, self.pos)),
+            ',' => self.push_token(TokenKind::Comma, ByteSpan::new(start, self.pos)),
+            '.' => self.push_token(TokenKind::Dot, ByteSpan::new(start, self.pos)),
+            '%' => self.push_token(TokenKind::Percent, ByteSpan::new(start, self.pos)),
+
+            ':' => {
+                if self.peek() == Some(':') {
+                    self.bump();
+                    let span = ByteSpan::new(start, self.pos);
+                    self.diagnostics.push(
+                        Diagnostic::builder(
+                            ErrorCode::E1011,
+                            "Path separator '::' is forbidden in Avocet; use '.' instead.",
+                        )
+                        .with_span(self.source.diagnostic_span(
+                            span,
+                            SpanRole::Primary,
+                            Some("replace '::' with '.'".to_string()),
+                            true,
+                        ))
+                        .with_patch(Patch {
+                            patch_id: "p1".to_string(),
+                            title: "Replace '::' with '.'".to_string(),
+                            strategy: "replace_token".to_string(),
+                            confidence: 0.99,
+                            safe_auto_apply: true,
+                            hint: None,
+                            edits: vec![self.source.text_edit(span, ".")],
+                        })
+                        .build(),
+                    );
+                    // Recover by emitting `.`
+                    self.push_token(TokenKind::Dot, span);
+                } else {
+                    self.push_token(TokenKind::Colon, ByteSpan::new(start, self.pos));
+                }
+            }
+
+            ';' => {
+                let span = ByteSpan::new(start, self.pos);
+                self.diagnostics.push(
+                    Diagnostic::builder(
+                        ErrorCode::E1010,
+                        "Semicolons are forbidden in Avocet; statements are separated by newlines.",
+                    )
+                    .with_span(self.source.diagnostic_span(
+                        span,
+                        SpanRole::Primary,
+                        Some("remove forbidden ';'".to_string()),
+                        true,
+                    ))
+                    .with_patch(Patch {
+                        patch_id: "p1".to_string(),
+                        title: "Remove forbidden semicolon ';'".to_string(),
+                        strategy: "remove_token".to_string(),
+                        confidence: 0.99,
+                        safe_auto_apply: true,
+                        hint: None,
+                        edits: vec![self.source.text_edit(span, "")],
+                    })
+                    .build(),
+                );
+                // Do not push a token; treat semicolon as a soft separator for recovery.
+            }
+
+            '?' => {
+                if self.peek() == Some('?') {
+                    self.bump();
+                    self.push_token(TokenKind::QuestionQuestion, ByteSpan::new(start, self.pos));
+                } else {
+                    self.push_token(TokenKind::Question, ByteSpan::new(start, self.pos));
+                }
+            }
+
+            '|' => {
+                if self.peek() == Some('|') {
+                    self.bump();
+                    self.push_token(TokenKind::PipePipe, ByteSpan::new(start, self.pos));
+                } else {
+                    self.push_token(TokenKind::Pipe, ByteSpan::new(start, self.pos));
+                }
+            }
+
+            '&' => {
+                if self.peek() == Some('&') {
+                    self.bump();
+                    let span = ByteSpan::new(start, self.pos);
+                    self.diagnostics.push(
+                        Diagnostic::builder(
+                            ErrorCode::E1012,
+                            "Logical operator '&&' is forbidden in Avocet; use 'and' instead.",
+                        )
+                        .with_span(self.source.diagnostic_span(
+                            span,
+                            SpanRole::Primary,
+                            Some("replace '&&' with 'and'".to_string()),
+                            true,
+                        ))
+                        .with_patch(Patch {
+                            patch_id: "p1".to_string(),
+                            title: "Replace '&&' with 'and'".to_string(),
+                            strategy: "replace_token".to_string(),
+                            confidence: 0.99,
+                            safe_auto_apply: true,
+                            hint: None,
+                            edits: vec![self.source.text_edit(span, "and")],
+                        })
+                        .build(),
+                    );
+                    self.push_token(TokenKind::And, span);
+                } else {
+                    let span = ByteSpan::new(start, self.pos);
+                    self.diagnostics.push(
+                        Diagnostic::builder(
+                            ErrorCode::E1001,
+                            "Unexpected character '&'; references ('&T') do not exist in Avocet.",
+                        )
+                        .with_span(self.source.diagnostic_span(
+                            span,
+                            SpanRole::Primary,
+                            Some("unexpected '&'".to_string()),
+                            true,
+                        ))
+                        .build(),
+                    );
+                }
+            }
+
+            '!' => {
+                if self.peek() == Some('=') {
+                    self.bump();
+                    self.push_token(TokenKind::BangEq, ByteSpan::new(start, self.pos));
+                } else {
+                    let span = ByteSpan::new(start, self.pos);
+                    self.diagnostics.push(
+                        Diagnostic::builder(
+                            ErrorCode::E1012,
+                            "Logical negation '!' is forbidden in Avocet; use 'not' instead.",
+                        )
+                        .with_span(self.source.diagnostic_span(
+                            span,
+                            SpanRole::Primary,
+                            Some("replace '!' with 'not '".to_string()),
+                            true,
+                        ))
+                        .with_patch(Patch {
+                            patch_id: "p1".to_string(),
+                            title: "Replace '!' with 'not '".to_string(),
+                            strategy: "replace_token".to_string(),
+                            confidence: 0.99,
+                            safe_auto_apply: true,
+                            hint: None,
+                            edits: vec![self.source.text_edit(span, "not ")],
+                        })
+                        .build(),
+                    );
+                    self.push_token(TokenKind::Not, span);
+                }
+            }
+
+            '=' => {
+                if self.peek() == Some('=') {
+                    self.bump();
+                    self.push_token(TokenKind::EqEq, ByteSpan::new(start, self.pos));
+                } else if self.peek() == Some('>') {
+                    self.bump();
+                    self.push_token(TokenKind::FatArrow, ByteSpan::new(start, self.pos));
+                } else {
+                    self.push_token(TokenKind::Eq, ByteSpan::new(start, self.pos));
+                }
+            }
+
+            '+' => {
+                if self.peek() == Some('=') {
+                    self.bump();
+                    self.push_token(TokenKind::PlusEq, ByteSpan::new(start, self.pos));
+                } else {
+                    self.push_token(TokenKind::Plus, ByteSpan::new(start, self.pos));
+                }
+            }
+
+            '-' => {
+                if self.peek() == Some('>') {
+                    self.bump();
+                    self.push_token(TokenKind::Arrow, ByteSpan::new(start, self.pos));
+                } else if self.peek() == Some('=') {
+                    self.bump();
+                    self.push_token(TokenKind::MinusEq, ByteSpan::new(start, self.pos));
+                } else {
+                    self.push_token(TokenKind::Minus, ByteSpan::new(start, self.pos));
+                }
+            }
+
+            '*' => {
+                if self.peek() == Some('=') {
+                    self.bump();
+                    self.push_token(TokenKind::StarEq, ByteSpan::new(start, self.pos));
+                } else {
+                    self.push_token(TokenKind::Star, ByteSpan::new(start, self.pos));
+                }
+            }
+
+            '/' => {
+                if self.peek() == Some('=') {
+                    self.bump();
+                    self.push_token(TokenKind::SlashEq, ByteSpan::new(start, self.pos));
+                } else {
+                    self.push_token(TokenKind::Slash, ByteSpan::new(start, self.pos));
+                }
+            }
+
+            '<' => {
+                if self.peek() == Some('=') {
+                    self.bump();
+                    self.push_token(TokenKind::LtEq, ByteSpan::new(start, self.pos));
+                } else {
+                    self.push_token(TokenKind::Lt, ByteSpan::new(start, self.pos));
+                }
+            }
+
+            '>' => {
+                if self.peek() == Some('=') {
+                    self.bump();
+                    self.push_token(TokenKind::GtEq, ByteSpan::new(start, self.pos));
+                } else {
+                    self.push_token(TokenKind::Gt, ByteSpan::new(start, self.pos));
+                }
+            }
+
+            other => {
+                let span = ByteSpan::new(start, self.pos);
+                self.diagnostics.push(
+                    Diagnostic::builder(
+                        ErrorCode::E1001,
+                        format!("Unexpected character '{other}'."),
+                    )
+                    .with_span(self.source.diagnostic_span(
+                        span,
+                        SpanRole::Primary,
+                        Some(format!("unexpected character '{other}'")),
+                        true,
+                    ))
+                    .build(),
+                );
+            }
+        }
+    }
+
+    fn lex_ident_or_keyword(&mut self) {
+        let start = self.pos;
+        while let Some(ch) = self.peek() {
+            if ch.is_alphanumeric() || ch == '_' {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        let lexeme = &self.text[start..self.pos];
+        let span = ByteSpan::new(start, self.pos);
+        let kind = match lexeme {
+            "pub" => TokenKind::Pub,
+            "async" => TokenKind::Async,
+            "fn" => TokenKind::Fn,
+            "let" => TokenKind::Let,
+            "mut" => TokenKind::Mut,
+            "const" => TokenKind::Const,
+            "struct" => TokenKind::Struct,
+            "enum" => TokenKind::Enum,
+            "trait" => TokenKind::Trait,
+            "impl" => TokenKind::Impl,
+            "use" => TokenKind::Use,
+            "as" => TokenKind::As,
+            "return" => TokenKind::Return,
+            "if" => TokenKind::If,
+            "else" => TokenKind::Else,
+            "match" => TokenKind::Match,
+            "for" => TokenKind::For,
+            "in" => TokenKind::In,
+            "while" => TokenKind::While,
+            "defer" => TokenKind::Defer,
+            "requires" => TokenKind::Requires,
+            "ensures" => TokenKind::Ensures,
+            "invariant" => TokenKind::Invariant,
+            "old" => TokenKind::Old,
+            "test" => TokenKind::Test,
+            "assert" => TokenKind::Assert,
+            "and" => TokenKind::And,
+            "or" => TokenKind::Or,
+            "not" => TokenKind::Not,
+            "true" => TokenKind::True,
+            "false" => TokenKind::False,
+            "none" => TokenKind::None,
+            "ffi" => TokenKind::Ffi,
+            "await" => TokenKind::Await,
+            _ => TokenKind::Ident(lexeme.to_string()),
+        };
+        self.push_token(kind, span);
+    }
+
+    fn lex_number(&mut self) {
+        let start = self.pos;
+
+        // Hex, binary, or octal integer prefixes
+        if self.peek() == Some('0') {
+            match self.peek_second() {
+                Some('x' | 'X') => {
+                    self.pos += 2;
+                    let digits_start = self.pos;
+                    while let Some(c) = self.peek() {
+                        if c.is_ascii_hexdigit() || c == '_' {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    let span = ByteSpan::new(start, self.pos);
+                    if self.pos == digits_start {
+                        self.emit_invalid_number(span, "Expected hexadecimal digits after '0x'.");
+                    }
+                    self.push_token(
+                        TokenKind::IntLit(self.text[start..self.pos].to_string()),
+                        span,
+                    );
+                    return;
+                }
+                Some('b' | 'B') => {
+                    self.pos += 2;
+                    let digits_start = self.pos;
+                    while let Some(c) = self.peek() {
+                        if matches!(c, '0' | '1' | '_') {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    let span = ByteSpan::new(start, self.pos);
+                    if self.pos == digits_start {
+                        self.emit_invalid_number(span, "Expected binary digits after '0b'.");
+                    }
+                    self.push_token(
+                        TokenKind::IntLit(self.text[start..self.pos].to_string()),
+                        span,
+                    );
+                    return;
+                }
+                Some('o' | 'O') => {
+                    self.pos += 2;
+                    let digits_start = self.pos;
+                    while let Some(c) = self.peek() {
+                        if matches!(c, '0'..='7' | '_') {
+                            self.bump();
+                        } else {
+                            break;
+                        }
+                    }
+                    let span = ByteSpan::new(start, self.pos);
+                    if self.pos == digits_start {
+                        self.emit_invalid_number(span, "Expected octal digits after '0o'.");
+                    }
+                    self.push_token(
+                        TokenKind::IntLit(self.text[start..self.pos].to_string()),
+                        span,
+                    );
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() || c == '_' {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+
+        let mut is_float = false;
+
+        // Fractional part only if `.` is followed by a digit (avoids eating method calls like `1.abs()`).
+        if self.peek() == Some('.') && self.peek_second().is_some_and(|c| c.is_ascii_digit()) {
+            is_float = true;
+            self.bump();
+            while let Some(c) = self.peek() {
+                if c.is_ascii_digit() || c == '_' {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
+
+        // Optional exponent `e+10` / `E-3`
+        if matches!(self.peek(), Some('e' | 'E')) {
+            is_float = true;
+            self.bump();
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.bump();
+            }
+            let exp_start = self.pos;
+            while let Some(c) = self.peek() {
+                if c.is_ascii_digit() || c == '_' {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+            if self.pos == exp_start {
+                self.emit_invalid_number(
+                    ByteSpan::new(start, self.pos),
+                    "Expected exponent digits in floating-point literal.",
+                );
+            }
+        }
+
+        let span = ByteSpan::new(start, self.pos);
+        let raw = self.text[start..self.pos].to_string();
+        if is_float {
+            self.push_token(TokenKind::FloatLit(raw), span);
+        } else {
+            self.push_token(TokenKind::IntLit(raw), span);
+        }
+    }
+
+    fn emit_invalid_number(&mut self, span: ByteSpan, msg: &str) {
+        self.diagnostics.push(
+            Diagnostic::builder(ErrorCode::E1004, msg)
+                .with_span(self.source.diagnostic_span(
+                    span,
+                    SpanRole::Primary,
+                    Some("invalid numeric literal".to_string()),
+                    true,
+                ))
+                .build(),
+        );
+    }
+
+    fn lex_string(&mut self) {
+        let start = self.pos;
+        // Consume opening `"`
+        self.bump();
+        let mut value = String::new();
+        let mut closed = false;
+
+        while let Some(ch) = self.peek() {
+            match ch {
+                '"' => {
+                    self.bump();
+                    closed = true;
+                    break;
+                }
+                '\n' => {
+                    break;
+                }
+                '\\' => {
+                    self.bump();
+                    match self.bump() {
+                        Some('n') => value.push('\n'),
+                        Some('r') => value.push('\r'),
+                        Some('t') => value.push('\t'),
+                        Some('0') => value.push('\0'),
+                        Some('"') => value.push('"'),
+                        Some('\\') => value.push('\\'),
+                        Some(other) => {
+                            value.push('\\');
+                            value.push(other);
+                        }
+                        None => break,
+                    }
+                }
+                other => {
+                    self.bump();
+                    value.push(other);
+                }
+            }
+        }
+
+        let span = ByteSpan::new(start, self.pos);
+        if !closed {
+            self.diagnostics.push(
+                Diagnostic::builder(
+                    ErrorCode::E1002,
+                    "Unterminated string literal; expected closing '\"'.",
+                )
+                .with_span(self.source.diagnostic_span(
+                    span,
+                    SpanRole::Primary,
+                    Some("string literal is not terminated".to_string()),
+                    true,
+                ))
+                .with_patch(Patch {
+                    patch_id: "p1".to_string(),
+                    title: "Insert missing closing quote '\"'".to_string(),
+                    strategy: "insert_token".to_string(),
+                    confidence: 0.90,
+                    safe_auto_apply: false,
+                    hint: None,
+                    edits: vec![self.source.text_edit(ByteSpan::point(self.pos), "\"")],
+                })
+                .build(),
+            );
+        }
+
+        self.push_token(TokenKind::StringLit(value), span);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lexes_core_week1_tokens() {
+        let src = SourceFile::new(
+            "ok.avo",
+            "pub fn withdraw(balance: mut i64, amount: i64) -> i64\n  requires amount > 0\n  ensures balance == old(balance) - amount\n{\n  balance -= amount\n  return balance\n}\n",
+        );
+        let res = lex(&src);
+        assert!(res.diagnostics.is_empty(), "{:?}", res.diagnostics);
+        assert_eq!(res.tokens[0].kind, TokenKind::Pub);
+        assert_eq!(res.tokens[1].kind, TokenKind::Fn);
+        assert_eq!(res.tokens[2].kind, TokenKind::Ident("withdraw".to_string()));
+        assert_eq!(res.tokens.last().unwrap().kind, TokenKind::Eof);
+    }
+
+    #[test]
+    fn diagnoses_forbidden_patterns_and_recovers() {
+        let src = SourceFile::new("bad.avo", "let x = std::fs.read(a && !b);");
+        let res = lex(&src);
+        let codes: Vec<&str> = res.diagnostics.iter().map(|d| d.code.as_str()).collect();
+        assert_eq!(codes, vec!["E1011", "E1012", "E1012", "E1010"]);
+        assert!(res.diagnostics.iter().all(|d| d.is_auto_fixable()));
+    }
+}

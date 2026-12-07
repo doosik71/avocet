@@ -1,0 +1,15 @@
+pub fn swap_add(a: mut i64, b: mut i64, delta: i64) -> i64 {
+    let tmp = a
+    a = b + delta
+    b = tmp - delta
+    return a + b
+}
+
+test "mut params update in place" {
+    let mut x = 10
+    let mut y = 20
+    let sum = swap_add(x, y, 5)
+    assert sum == 30
+    assert x == 25
+    assert y == 5
+}

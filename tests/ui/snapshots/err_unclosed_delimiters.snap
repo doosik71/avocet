@@ -1,0 +1,67 @@
+---
+source: crates/avocet-parser/tests/ui_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 2,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E1025",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Unclosed delimiter '('; expected ')', found 'return'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_unclosed_delimiters.avo",
+          "line": 3,
+          "col_start": 5,
+          "col_end": 11,
+          "snippet": "return x",
+          "label": "expected ')' here"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_syntax/err_unclosed_delimiters.avo",
+          "line": 2,
+          "col_start": 13,
+          "col_end": 14,
+          "label": "opening '(' is here"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E1025",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Unclosed delimiter '{'; expected '}', found end of file.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_unclosed_delimiters.avo",
+          "line": 4,
+          "col_start": 1,
+          "col_end": 1,
+          "snippet": "",
+          "label": "expected '}' here"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_syntax/err_unclosed_delimiters.avo",
+          "line": 1,
+          "col_start": 28,
+          "col_end": 29,
+          "label": "opening '{' is here"
+        }
+      ]
+    }
+  ]
+}
