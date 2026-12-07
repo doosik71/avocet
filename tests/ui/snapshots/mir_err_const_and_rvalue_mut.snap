@@ -1,0 +1,97 @@
+---
+source: crates/avocet-mir/tests/ui_mir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 3,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E2042",
+      "severity": "error",
+      "category": "immutability_violation",
+      "message": "Cannot mutate immutable binding or value 'LIMIT'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_mir/err_const_and_rvalue_mut.avo",
+          "line": 8,
+          "col_start": 5,
+          "col_end": 16,
+          "snippet": "LIMIT = 200",
+          "label": "cannot assign to compile-time constant 'LIMIT'"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_mir/err_const_and_rvalue_mut.avo",
+          "line": 1,
+          "col_start": 7,
+          "col_end": 12,
+          "label": "'LIMIT' is declared immutable here"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E2042",
+      "severity": "error",
+      "category": "immutability_violation",
+      "message": "Cannot mutate immutable binding or value 'LIMIT'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_mir/err_const_and_rvalue_mut.avo",
+          "line": 9,
+          "col_start": 9,
+          "col_end": 14,
+          "snippet": "inc(LIMIT)",
+          "label": "cannot pass compile-time constant 'LIMIT' to 'mut' parameter"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_mir/err_const_and_rvalue_mut.avo",
+          "line": 1,
+          "col_start": 7,
+          "col_end": 12,
+          "label": "'LIMIT' is declared immutable here"
+        }
+      ],
+      "context_symbols": [
+        {
+          "name": "inc",
+          "signature": "fn inc(v: mut i64)"
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E2042",
+      "severity": "error",
+      "category": "immutability_violation",
+      "message": "Cannot mutate immutable binding or value '42'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_mir/err_const_and_rvalue_mut.avo",
+          "line": 10,
+          "col_start": 9,
+          "col_end": 11,
+          "snippet": "inc(42)",
+          "label": "cannot pass temporary expression to 'mut' parameter; expected a mutable variable"
+        }
+      ],
+      "context_symbols": [
+        {
+          "name": "inc",
+          "signature": "fn inc(v: mut i64)"
+        }
+      ]
+    }
+  ]
+}

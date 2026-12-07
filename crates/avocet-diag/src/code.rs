@@ -44,8 +44,13 @@ pub enum ErrorCode {
     E3013,
     E3099,
 
-    // E4xxx: Type Checker
+    // E4xxx: Type Checker & Name Resolution
     E4001,
+    E4002,
+    E4003,
+    E4004,
+    E4005,
+    E4006,
 
     // E5xxx: GPU / Parallel
     E5010,
@@ -86,6 +91,11 @@ impl ErrorCode {
             Self::E3013 => "E3013",
             Self::E3099 => "E3099",
             Self::E4001 => "E4001",
+            Self::E4002 => "E4002",
+            Self::E4003 => "E4003",
+            Self::E4004 => "E4004",
+            Self::E4005 => "E4005",
+            Self::E4006 => "E4006",
             Self::E5010 => "E5010",
             Self::E6010 => "E6010",
             Self::E6022 => "E6022",
@@ -121,6 +131,11 @@ impl ErrorCode {
             Self::E3013 => "postcondition_failed",
             Self::E3099 => "assertion_failed",
             Self::E4001 => "type_mismatch",
+            Self::E4002 => "undefined_symbol",
+            Self::E4003 => "arity_mismatch",
+            Self::E4004 => "duplicate_definition",
+            Self::E4005 => "not_callable",
+            Self::E4006 => "missing_return",
             Self::E5010 => "dynamic_rc_in_kernel",
             Self::E6010 => "ffi_view_escape",
             Self::E6022 => "ffi_unchecked_null",

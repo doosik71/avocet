@@ -1,0 +1,80 @@
+---
+source: crates/avocet-mir/tests/ui_mir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "auto_fixable": 1
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E2041",
+      "severity": "error",
+      "category": "aliasing_violation",
+      "message": "Variable 'acc' is passed as 'mut' more than once in the same call.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/pass/bank_alias.avo",
+          "line": 15,
+          "col_start": 30,
+          "col_end": 33,
+          "snippet": "let _res = transfer(acc, acc, 300)",
+          "label": "second mutable access to 'acc'"
+        },
+        {
+          "role": "conflict",
+          "file": "tests/ui/pass/bank_alias.avo",
+          "line": 15,
+          "col_start": 25,
+          "col_end": 28,
+          "label": "first mutable access to 'acc' occurs here"
+        }
+      ],
+      "context_symbols": [
+        {
+          "name": "transfer",
+          "signature": "pub fn transfer(from: mut i64, to: mut i64, amount: i64) -> i64",
+          "contracts": [
+            "requires amount > 0",
+            "requires from >= amount",
+            "ensures  from == old(from) - amount",
+            "ensures  to == old(to) + amount"
+          ]
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Use a distinct target variable or add a self-aliasing guard",
+          "strategy": "semantic_review",
+          "confidence": 0.45,
+          "safe_auto_apply": false,
+          "hint": "Passing 'acc' to multiple 'mut' parameters in the same call is likely a logic bug. Check whether the second argument should be a different variable."
+        },
+        {
+          "patch_id": "p2",
+          "title": "Split the second argument into an independent copy with '.clone()'",
+          "strategy": "clone_value",
+          "confidence": 0.85,
+          "safe_auto_apply": false,
+          "edits": [
+            {
+              "file": "tests/ui/pass/bank_alias.avo",
+              "line_start": 15,
+              "col_start": 30,
+              "line_end": 15,
+              "col_end": 33,
+              "replacement": "acc.clone()"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

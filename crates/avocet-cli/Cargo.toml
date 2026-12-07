@@ -11,6 +11,8 @@ path = "src/main.rs"
 
 [dependencies]
 avocet-diag.workspace = true
+avocet-hir.workspace = true
+avocet-mir.workspace = true
 avocet-parser.workspace = true
 clap.workspace = true
 

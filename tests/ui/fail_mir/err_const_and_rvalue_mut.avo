@@ -1,0 +1,11 @@
+const LIMIT: i64 = 100
+
+fn inc(v: mut i64) {
+    v += 1
+}
+
+fn bad_const_and_rvalue() {
+    LIMIT = 200
+    inc(LIMIT)
+    inc(42)
+}

@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use avocet_diag::SourceFile;
+use avocet_diag::{AiJsonReport, ReportStatus, SourceFile};
 use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser, Debug)]
@@ -25,7 +25,7 @@ enum ErrorFormat {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Lex and parse an Avocet source file, emitting diagnostics.
+    /// Lex, parse, type-check (HIR), and verify MVS safety (MIR) for an Avocet source file.
     Check {
         /// Path to the `.avo` file to check.
         file: PathBuf,
@@ -54,8 +54,19 @@ fn run_check(path: &PathBuf, error_format: ErrorFormat) -> ExitCode {
 
     let display_name = path.to_string_lossy().replace('\\', "/");
     let source = SourceFile::new(display_name, content);
+
     let parsed = avocet_parser::parse(&source);
-    let report = parsed.to_ai_json_report();
+    let mut diagnostics = parsed.diagnostics;
+
+    if diagnostics.is_empty() {
+        let hir = avocet_hir::lower_and_check(&source, &parsed.program);
+        diagnostics.extend(hir.diagnostics);
+
+        let mir = avocet_mir::lower_and_check(&source, &hir.program);
+        diagnostics.extend(mir.diagnostics);
+    }
+
+    let report = AiJsonReport::from_diagnostics(diagnostics);
 
     match error_format {
         ErrorFormat::AiJson => match report.to_json_pretty() {
@@ -70,7 +81,7 @@ fn run_check(path: &PathBuf, error_format: ErrorFormat) -> ExitCode {
         }
     }
 
-    if parsed.has_errors() {
+    if report.status == ReportStatus::Error {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS

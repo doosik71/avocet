@@ -1,0 +1,12 @@
+pub fn withdraw(balance: mut i64, amount: i64) -> i64
+    requires amount > 0
+    requires balance >= amount
+{
+    balance -= amount
+    return balance
+}
+
+test "immutable balance passed as mut" {
+    let balance = 1000
+    assert withdraw(balance, 400) == 600
+}

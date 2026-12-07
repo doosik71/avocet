@@ -1,0 +1,7 @@
+fn bad_types(a: i64, b: f64) -> f64 {
+    let flag: i64 = true
+    if a {
+        return a + b
+    }
+    return a
+}

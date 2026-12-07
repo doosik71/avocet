@@ -1,0 +1,257 @@
+use avocet_diag::{ByteSpan, ContextSymbol};
+use avocet_parser::{AssignOp, BinaryOp, ContractKind, UnaryOp};
+use serde::{Deserialize, Serialize};
+
+use crate::ty::Ty;
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FnId(pub usize);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LocalId(pub usize);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BindingOrigin {
+    /// Local `let` binding; stores exact byte offset where `"mut "` can be inserted.
+    Let { insert_mut_at: usize },
+    /// Function parameter; stores exact byte offset right before its type annotation.
+    Param { insert_mut_at: usize },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalInfo {
+    pub id: LocalId,
+    pub name: String,
+    pub is_mut: bool,
+    pub ty: Ty,
+    pub decl_span: ByteSpan,
+    pub origin: BindingOrigin,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirParam {
+    pub local_id: LocalId,
+    pub name: String,
+    pub is_mut: bool,
+    pub ty: Ty,
+    pub has_default: bool,
+    pub span: ByteSpan,
+    pub insert_mut_at: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirContract {
+    pub kind: ContractKind,
+    pub condition: HirExpr,
+    pub raw_text: String,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FnSig {
+    pub id: FnId,
+    pub is_pub: bool,
+    pub is_async: bool,
+    pub name: String,
+    pub generic_params: Vec<String>,
+    pub params: Vec<HirParam>,
+    pub return_type: Ty,
+    pub contract_texts: Vec<String>,
+    pub span: ByteSpan,
+}
+
+impl FnSig {
+    pub fn format_signature(&self) -> String {
+        let mut out = String::new();
+        if self.is_pub {
+            out.push_str("pub ");
+        }
+        if self.is_async {
+            out.push_str("async ");
+        }
+        out.push_str("fn ");
+        out.push_str(&self.name);
+        if !self.generic_params.is_empty() {
+            out.push('<');
+            out.push_str(&self.generic_params.join(", "));
+            out.push('>');
+        }
+        out.push('(');
+        for (i, p) in self.params.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(&p.name);
+            out.push_str(": ");
+            if p.is_mut {
+                out.push_str("mut ");
+            }
+            out.push_str(&p.ty.to_string());
+        }
+        out.push(')');
+        if self.return_type != Ty::Unit {
+            out.push_str(" -> ");
+            out.push_str(&self.return_type.to_string());
+        }
+        out
+    }
+
+    pub fn to_context_symbol(&self) -> ContextSymbol {
+        ContextSymbol {
+            name: self.name.clone(),
+            signature: self.format_signature(),
+            contracts: self.contract_texts.clone(),
+        }
+    }
+
+    pub fn min_arity(&self) -> usize {
+        self.params.iter().filter(|p| !p.has_default).count()
+    }
+
+    pub fn max_arity(&self) -> usize {
+        self.params.len()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirConst {
+    pub is_pub: bool,
+    pub name: String,
+    pub ty: Ty,
+    pub value: HirExpr,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirFn {
+    pub sig: FnSig,
+    pub locals: Vec<LocalInfo>,
+    pub contracts: Vec<HirContract>,
+    pub body: HirBlock,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirTest {
+    pub name: String,
+    pub locals: Vec<LocalInfo>,
+    pub body: HirBlock,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirProgram {
+    pub consts: Vec<HirConst>,
+    pub functions: Vec<HirFn>,
+    pub tests: Vec<HirTest>,
+}
+
+impl HirProgram {
+    pub fn fn_sig(&self, id: FnId) -> Option<&FnSig> {
+        self.functions.get(id.0).map(|f| &f.sig)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirBlock {
+    pub stmts: Vec<HirStmt>,
+    pub tail_expr: Option<Box<HirExpr>>,
+    pub ty: Ty,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HirStmt {
+    Let {
+        local_id: LocalId,
+        value: HirExpr,
+        span: ByteSpan,
+    },
+    Return {
+        value: Option<HirExpr>,
+        span: ByteSpan,
+    },
+    Assert {
+        condition: HirExpr,
+        message: Option<HirExpr>,
+        span: ByteSpan,
+    },
+    While {
+        condition: HirExpr,
+        body: HirBlock,
+        span: ByteSpan,
+    },
+    Assign {
+        target: HirExpr,
+        op: AssignOp,
+        value: HirExpr,
+        span: ByteSpan,
+    },
+    Expr(HirExpr),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirExpr {
+    pub kind: HirExprKind,
+    pub ty: Ty,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HirCallee {
+    Function(FnId),
+    BuiltinCast(Ty),
+    BuiltinPrint,
+    Dynamic(Box<HirExpr>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HirExprKind {
+    IntLit(String),
+    FloatLit(String),
+    StringLit(String),
+    BoolLit(bool),
+    NoneLit,
+    Local(LocalId),
+    ConstRef {
+        name: String,
+        decl_span: ByteSpan,
+    },
+    FnRef(FnId),
+    ResultRef,
+    ListLit(Vec<HirExpr>),
+    TupleLit(Vec<HirExpr>),
+    Unary {
+        op: UnaryOp,
+        operand: Box<HirExpr>,
+    },
+    Binary {
+        op: BinaryOp,
+        left: Box<HirExpr>,
+        right: Box<HirExpr>,
+    },
+    Call {
+        callee: HirCallee,
+        args: Vec<HirExpr>,
+    },
+    Field {
+        base: Box<HirExpr>,
+        field: String,
+        field_span: ByteSpan,
+    },
+    Index {
+        base: Box<HirExpr>,
+        index: Box<HirExpr>,
+    },
+    Try(Box<HirExpr>),
+    Old {
+        inner: Box<HirExpr>,
+        raw_text: String,
+    },
+    If {
+        condition: Box<HirExpr>,
+        then_branch: HirBlock,
+        else_branch: Option<Box<HirExpr>>,
+    },
+    Block(HirBlock),
+    Error,
+}

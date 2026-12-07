@@ -1,0 +1,9 @@
+fn dup(a: i64) -> i64 {
+    return a
+}
+
+fn dup(b: i64) -> i64 {
+    if b > 0 {
+        return b
+    }
+}

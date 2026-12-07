@@ -2,6 +2,7 @@
 
 pub mod ai_json;
 pub mod code;
+pub mod patches;
 pub mod span;
 
 pub use ai_json::{
@@ -9,6 +10,9 @@ pub use ai_json::{
     DiagnosticSpan, Patch, ReportStatus, Severity, SpanRole, Summary, TextEdit, validate_v1_schema,
 };
 pub use code::ErrorCode;
+pub use patches::{
+    ImmutableBindingPatchSite, build_aliasing_violation, build_immutability_violation,
+};
 pub use span::{ByteSpan, LineCol, SourceFile};
 
 #[cfg(test)]

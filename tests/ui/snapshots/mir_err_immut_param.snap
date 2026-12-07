@@ -1,0 +1,61 @@
+---
+source: crates/avocet-mir/tests/ui_mir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "auto_fixable": 1
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E2042",
+      "severity": "error",
+      "category": "immutability_violation",
+      "message": "Cannot mutate immutable variable 'x'; declare it with 'mut' to allow modification.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_mir/err_immut_param.avo",
+          "line": 2,
+          "col_start": 5,
+          "col_end": 11,
+          "snippet": "x += 1",
+          "label": "cannot assign to immutable variable 'x'"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_mir/err_immut_param.avo",
+          "line": 1,
+          "col_start": 9,
+          "col_end": 15,
+          "label": "'x' is declared immutable here"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Mark parameter 'x' as mutable ('x: mut ...')",
+          "strategy": "add_mut_param",
+          "confidence": 0.88,
+          "safe_auto_apply": false,
+          "hint": "Changing parameter 'x' to 'mut' mutates the caller's variable in place.",
+          "edits": [
+            {
+              "file": "tests/ui/fail_mir/err_immut_param.avo",
+              "line_start": 1,
+              "col_start": 12,
+              "line_end": 1,
+              "col_end": 12,
+              "replacement": "mut "
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

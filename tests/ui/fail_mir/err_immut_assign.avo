@@ -1,0 +1,6 @@
+fn bad_assign() -> i64 {
+    let count = 10
+    count = 20
+    count += 1
+    return count
+}

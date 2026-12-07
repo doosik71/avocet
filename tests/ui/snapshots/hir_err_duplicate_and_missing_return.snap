@@ -1,0 +1,59 @@
+---
+source: crates/avocet-hir/tests/ui_hir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 2,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E4004",
+      "severity": "error",
+      "category": "duplicate_definition",
+      "message": "Duplicate definition of symbol 'dup'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_duplicate_and_missing_return.avo",
+          "line": 5,
+          "col_start": 4,
+          "col_end": 7,
+          "snippet": "fn dup(b: i64) -> i64 {",
+          "label": "'dup' is redefined here"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_hir/err_duplicate_and_missing_return.avo",
+          "line": 1,
+          "col_start": 4,
+          "col_end": 7,
+          "label": "previous definition of 'dup' is here"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Type mismatch in return value: expected 'i64', found '()'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_duplicate_and_missing_return.avo",
+          "line": 6,
+          "col_start": 5,
+          "col_end": 15,
+          "snippet": "if b > 0 {",
+          "label": "expected 'i64', found '()'"
+        }
+      ]
+    }
+  ]
+}

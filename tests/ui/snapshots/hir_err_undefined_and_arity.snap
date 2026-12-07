@@ -1,0 +1,57 @@
+---
+source: crates/avocet-hir/tests/ui_hir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 2,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E4002",
+      "severity": "error",
+      "category": "undefined_symbol",
+      "message": "Undefined symbol 'unknown_var'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_undefined_and_arity.avo",
+          "line": 6,
+          "col_start": 13,
+          "col_end": 24,
+          "snippet": "let x = unknown_var + 1",
+          "label": "'unknown_var' is not defined in this scope"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E4003",
+      "severity": "error",
+      "category": "arity_mismatch",
+      "message": "Function 'add' expects 2 argument(s), found 1.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_undefined_and_arity.avo",
+          "line": 7,
+          "col_start": 12,
+          "col_end": 18,
+          "snippet": "return add(x)",
+          "label": "expected 2 argument(s)"
+        }
+      ],
+      "context_symbols": [
+        {
+          "name": "add",
+          "signature": "fn add(a: i64, b: i64) -> i64"
+        }
+      ]
+    }
+  ]
+}

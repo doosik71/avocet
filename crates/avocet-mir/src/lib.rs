@@ -1,3 +1,85 @@
-//! Avocet Mid-Level Intermediate Representation (MIR), MVS aliasing analysis, and Perceus RC.
-//!
-//! Planned for Week 2: exclusive mutable access (`E2041`) and immutability (`E2042`) checks.
+//! Avocet Mid-Level Intermediate Representation (MIR) and MVS static safety checks
+//! (`E2041` exclusive mutable access and `E2042` immutability violation).
+
+pub mod mir;
+mod mvs;
+
+use avocet_diag::{AiJsonReport, Diagnostic, Severity, SourceFile};
+use avocet_hir::HirProgram;
+
+pub use mir::*;
+
+/// Output of lowering typed HIR into MIR and verifying MVS memory safety rules.
+#[derive(Clone, Debug)]
+pub struct MirResult {
+    pub program: MirProgram,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl MirResult {
+    pub fn has_errors(&self) -> bool {
+        self.diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error)
+    }
+
+    pub fn to_ai_json_report(&self) -> AiJsonReport {
+        AiJsonReport::from_diagnostics(self.diagnostics.clone())
+    }
+}
+
+/// Lowers typed HIR to MIR and runs MVS exclusive mutable access (`E2041`)
+/// and immutability (`E2042`) checks.
+pub fn lower_and_check(source: &SourceFile, hir: &HirProgram) -> MirResult {
+    let mut builder = mvs::MirBuilder::new(source, hir);
+    let program = builder.lower_and_verify(hir);
+    MirResult {
+        program,
+        diagnostics: builder.diagnostics,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use avocet_diag::SpanRole;
+
+    #[test]
+    fn detects_e2041_aliasing_with_primary_conflict_and_clone_patch() {
+        let src = SourceFile::new(
+            "bank_alias.avo",
+            r#"pub fn transfer(from: mut i64, to: mut i64, amount: i64) -> i64
+    requires amount > 0
+    requires from >= amount
+{
+    from -= amount
+    to += amount
+    return to
+}
+
+test "aliasing" {
+    let mut acc = 1000
+    let _r = transfer(acc, acc, 300)
+}
+"#,
+        );
+        let parsed = avocet_parser::parse(&src);
+        assert!(parsed.diagnostics.is_empty());
+        let hir = avocet_hir::lower_and_check(&src, &parsed.program);
+        assert!(hir.diagnostics.is_empty());
+
+        let mir = lower_and_check(&src, &hir.program);
+        assert_eq!(mir.diagnostics.len(), 1);
+        let diag = &mir.diagnostics[0];
+        assert_eq!(diag.code, "E2041");
+        assert_eq!(diag.category, "aliasing_violation");
+        assert_eq!(diag.spans.len(), 2);
+        assert_eq!(diag.spans[0].role, SpanRole::Primary);
+        assert_eq!(diag.spans[1].role, SpanRole::Conflict);
+        assert_eq!(diag.context_symbols.len(), 1);
+        assert_eq!(diag.context_symbols[0].name, "transfer");
+        assert_eq!(diag.patches.len(), 2);
+        assert_eq!(diag.patches[1].strategy, "clone_value");
+        assert_eq!(diag.patches[1].edits[0].replacement, "acc.clone()");
+    }
+}

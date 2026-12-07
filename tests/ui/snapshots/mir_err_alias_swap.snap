@@ -1,0 +1,74 @@
+---
+source: crates/avocet-mir/tests/ui_mir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "auto_fixable": 1
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E2041",
+      "severity": "error",
+      "category": "aliasing_violation",
+      "message": "Variable 'x' is passed as 'mut' more than once in the same call.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_mir/err_alias_swap.avo",
+          "line": 9,
+          "col_start": 17,
+          "col_end": 18,
+          "snippet": "swap_add(x, x)",
+          "label": "second mutable access to 'x'"
+        },
+        {
+          "role": "conflict",
+          "file": "tests/ui/fail_mir/err_alias_swap.avo",
+          "line": 9,
+          "col_start": 14,
+          "col_end": 15,
+          "label": "first mutable access to 'x' occurs here"
+        }
+      ],
+      "context_symbols": [
+        {
+          "name": "swap_add",
+          "signature": "fn swap_add(a: mut i64, b: mut i64)"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Use a distinct target variable or add a self-aliasing guard",
+          "strategy": "semantic_review",
+          "confidence": 0.45,
+          "safe_auto_apply": false,
+          "hint": "Passing 'x' to multiple 'mut' parameters in the same call is likely a logic bug. Check whether the second argument should be a different variable."
+        },
+        {
+          "patch_id": "p2",
+          "title": "Split the second argument into an independent copy with '.clone()'",
+          "strategy": "clone_value",
+          "confidence": 0.85,
+          "safe_auto_apply": false,
+          "edits": [
+            {
+              "file": "tests/ui/fail_mir/err_alias_swap.avo",
+              "line_start": 9,
+              "col_start": 17,
+              "line_end": 9,
+              "col_end": 18,
+              "replacement": "x.clone()"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

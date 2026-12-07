@@ -1,0 +1,105 @@
+---
+source: crates/avocet-hir/tests/ui_hir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 5,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Type mismatch in variable initializer: expected 'i64', found 'bool'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_type_mismatch.avo",
+          "line": 2,
+          "col_start": 21,
+          "col_end": 25,
+          "snippet": "let flag: i64 = true",
+          "label": "expected 'i64', found 'bool'"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Type mismatch in 'if' condition: expected 'bool', found 'i64'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_type_mismatch.avo",
+          "line": 3,
+          "col_start": 8,
+          "col_end": 9,
+          "snippet": "if a {",
+          "label": "expected 'bool', found 'i64'"
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Type mismatch in return statement: expected 'f64', found 'i64'. Avocet forbids implicit numeric casts; convert explicitly with 'f64(...)'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_type_mismatch.avo",
+          "line": 4,
+          "col_start": 16,
+          "col_end": 21,
+          "snippet": "return a + b",
+          "label": "expected 'f64', found 'i64'"
+        }
+      ]
+    },
+    {
+      "id": "diag_04",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Type mismatch in arithmetic operation: expected 'i64', found 'f64'. Avocet forbids implicit numeric casts; convert explicitly with 'i64(...)'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_type_mismatch.avo",
+          "line": 4,
+          "col_start": 20,
+          "col_end": 21,
+          "snippet": "return a + b",
+          "label": "expected 'i64', found 'f64'"
+        }
+      ]
+    },
+    {
+      "id": "diag_05",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Type mismatch in return statement: expected 'f64', found 'i64'. Avocet forbids implicit numeric casts; convert explicitly with 'f64(...)'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_type_mismatch.avo",
+          "line": 6,
+          "col_start": 12,
+          "col_end": 13,
+          "snippet": "return a",
+          "label": "expected 'f64', found 'i64'"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,132 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use avocet_diag::{ReportStatus, SourceFile, SpanRole, validate_v1_schema};
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("crate lives under <root>/crates/avocet-mir")
+        .to_path_buf()
+}
+
+fn collect_avo_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("failed to read {}: {e}", dir.display()))
+        .filter_map(|entry| {
+            let path = entry.ok()?.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("avo") {
+                Some(path)
+            } else {
+                None
+            }
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn mir_passes_bank_ok_with_zero_diagnostics() {
+    let path = workspace_root()
+        .join("tests")
+        .join("ui")
+        .join("pass")
+        .join("bank_ok.avo");
+    let content = fs::read_to_string(&path).unwrap();
+    let source = SourceFile::new("tests/ui/pass/bank_ok.avo", content);
+
+    let parsed = avocet_parser::parse(&source);
+    assert!(parsed.diagnostics.is_empty());
+    let hir = avocet_hir::lower_and_check(&source, &parsed.program);
+    assert!(hir.diagnostics.is_empty());
+    let mir = avocet_mir::lower_and_check(&source, &hir.program);
+    assert!(
+        mir.diagnostics.is_empty(),
+        "expected zero MIR diagnostics for bank_ok.avo, got:\n{}",
+        mir.to_ai_json_report().to_json_pretty().unwrap()
+    );
+}
+
+#[test]
+fn mir_bank_alias_emits_primary_conflict_and_clone_patch_snapshot() {
+    let path = workspace_root()
+        .join("tests")
+        .join("ui")
+        .join("pass")
+        .join("bank_alias.avo");
+    let content = fs::read_to_string(&path).unwrap();
+    let source = SourceFile::new("tests/ui/pass/bank_alias.avo", content);
+
+    let parsed = avocet_parser::parse(&source);
+    assert!(parsed.diagnostics.is_empty());
+    let hir = avocet_hir::lower_and_check(&source, &parsed.program);
+    assert!(hir.diagnostics.is_empty());
+    let mir = avocet_mir::lower_and_check(&source, &hir.program);
+    let report = mir.to_ai_json_report();
+
+    assert_eq!(report.status, ReportStatus::Error);
+    assert_eq!(report.diagnostics.len(), 1);
+    let diag = &report.diagnostics[0];
+    assert_eq!(diag.code, "E2041");
+    assert_eq!(diag.spans[0].role, SpanRole::Primary);
+    assert_eq!(diag.spans[1].role, SpanRole::Conflict);
+    assert_eq!(diag.patches[1].edits[0].replacement, "acc.clone()");
+
+    let json = report.to_json_value().unwrap();
+    assert_eq!(validate_v1_schema(&json), Ok(()));
+
+    let mut settings = insta::Settings::clone_current();
+    settings.set_snapshot_path(workspace_root().join("tests").join("ui").join("snapshots"));
+    settings.set_prepend_module_to_snapshot(false);
+    settings.bind(|| {
+        insta::assert_json_snapshot!("mir_bank_alias", report);
+    });
+}
+
+#[test]
+fn ui_fail_mir_suite_emits_e2xxx_ai_json_snapshots() {
+    let fail_dir = workspace_root().join("tests").join("ui").join("fail_mir");
+    let files = collect_avo_files(&fail_dir);
+    assert!(files.len() >= 5);
+
+    let mut settings = insta::Settings::clone_current();
+    settings.set_snapshot_path(workspace_root().join("tests").join("ui").join("snapshots"));
+    settings.set_prepend_module_to_snapshot(false);
+
+    settings.bind(|| {
+        for path in &files {
+            let stem = path.file_stem().unwrap().to_string_lossy().to_string();
+            let file_name = path.file_name().unwrap().to_string_lossy().to_string();
+            let content = fs::read_to_string(path).unwrap();
+            let rel = format!("tests/ui/fail_mir/{file_name}");
+            let source = SourceFile::new(&rel, content);
+
+            let parsed = avocet_parser::parse(&source);
+            assert!(parsed.diagnostics.is_empty(), "parse failed for {rel}");
+            let hir = avocet_hir::lower_and_check(&source, &parsed.program);
+            assert!(
+                hir.diagnostics.is_empty(),
+                "unexpected HIR errors in {rel}: {:?}",
+                hir.diagnostics
+            );
+
+            let mir = avocet_mir::lower_and_check(&source, &hir.program);
+            let report = mir.to_ai_json_report();
+            assert_eq!(report.status, ReportStatus::Error);
+            for diag in &report.diagnostics {
+                assert!(
+                    diag.code == "E2041" || diag.code == "E2042",
+                    "expected E2041/E2042 in {rel}, got {}",
+                    diag.code
+                );
+            }
+
+            let json = report.to_json_value().unwrap();
+            assert_eq!(validate_v1_schema(&json), Ok(()));
+
+            insta::assert_json_snapshot!(format!("mir_{stem}"), report);
+        }
+    });
+}

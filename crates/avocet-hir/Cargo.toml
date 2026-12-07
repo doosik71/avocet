@@ -8,6 +8,11 @@ license.workspace = true
 [dependencies]
 avocet-diag.workspace = true
 avocet-parser.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

@@ -1,0 +1,10 @@
+fn swap_add(a: mut i64, b: mut i64) {
+    a += b
+}
+
+fn demo() {
+    let mut x = 10
+    let mut y = 20
+    swap_add(x, y)
+    swap_add(x, x)
+}

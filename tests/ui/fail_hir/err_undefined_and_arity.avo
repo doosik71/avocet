@@ -1,0 +1,8 @@
+fn add(a: i64, b: i64) -> i64 {
+    return a + b
+}
+
+fn caller() -> i64 {
+    let x = unknown_var + 1
+    return add(x)
+}

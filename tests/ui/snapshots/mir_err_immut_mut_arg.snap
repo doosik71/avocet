@@ -1,0 +1,70 @@
+---
+source: crates/avocet-mir/tests/ui_mir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "auto_fixable": 1
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E2042",
+      "severity": "error",
+      "category": "immutability_violation",
+      "message": "Cannot mutate immutable variable 'balance'; declare it with 'mut' to allow modification.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_mir/err_immut_mut_arg.avo",
+          "line": 11,
+          "col_start": 21,
+          "col_end": 28,
+          "snippet": "assert withdraw(balance, 400) == 600",
+          "label": "cannot pass immutable variable 'balance' to 'mut' parameter"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_mir/err_immut_mut_arg.avo",
+          "line": 10,
+          "col_start": 5,
+          "col_end": 23,
+          "label": "'balance' is declared immutable here"
+        }
+      ],
+      "context_symbols": [
+        {
+          "name": "withdraw",
+          "signature": "pub fn withdraw(balance: mut i64, amount: i64) -> i64",
+          "contracts": [
+            "requires amount > 0",
+            "requires balance >= amount"
+          ]
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Make local binding 'balance' mutable ('let mut balance')",
+          "strategy": "add_mut_modifier",
+          "confidence": 0.94,
+          "safe_auto_apply": true,
+          "edits": [
+            {
+              "file": "tests/ui/fail_mir/err_immut_mut_arg.avo",
+              "line_start": 10,
+              "col_start": 9,
+              "line_end": 10,
+              "col_end": 9,
+              "replacement": "mut "
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
