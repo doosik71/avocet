@@ -11,6 +11,7 @@
 #![allow(unsafe_code)]
 
 pub mod alloc;
+pub mod deferred;
 pub mod header;
 
 pub use alloc::{
@@ -19,6 +20,11 @@ pub use alloc::{
     avocet_free, avocet_header_raw, avocet_is_pinned, avocet_is_unique, avocet_pin,
     avocet_promote_atomic, avocet_unpin, drop_reuse_typed, drop_typed, dup_typed, header_ptr_const,
     header_ptr_mut, object_layout, reset_alloc_stats,
+};
+pub use deferred::{
+    ChildScanFn, DeferredDropStats, avocet_deferred_pending, avocet_drain_deferred,
+    avocet_drain_deferred_all, avocet_drop_deferred, avocet_drop_deferred_budget,
+    avocet_enqueue_deferred_child, deferred_drop_stats, reset_deferred_drop_stats,
 };
 pub use header::{
     DropAction, FLAG_DEBUG_INVARIANT, FLAG_PINNED, FLAGS_MASK, FLAGS_SHIFT, HeaderKind, KIND_MASK,

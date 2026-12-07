@@ -40,6 +40,8 @@ impl fmt::Display for TempId {
 pub struct MirTempInfo {
     pub id: TempId,
     pub ty: Ty,
+    #[serde(default)]
+    pub stack_promoted: bool,
 }
 
 /// Storage location in CFG MIR.
@@ -143,7 +145,15 @@ pub enum MirRvalue {
         type_name: String,
         fields: Vec<(String, MirOperand)>,
     },
+    /// Non-escaping struct promoted to the stack frame by Escape Analysis (0 heap alloc, 0 RC).
+    StackStructInit {
+        struct_id: Option<StructId>,
+        type_name: String,
+        fields: Vec<(String, MirOperand)>,
+    },
     ListInit(Vec<MirOperand>),
+    /// Non-escaping small list promoted to the stack frame by Escape Analysis (0 heap alloc, 0 RC).
+    StackListInit(Vec<MirOperand>),
     TupleInit(Vec<MirOperand>),
     MapInit(Vec<(MirOperand, MirOperand)>),
     StringInterp(Vec<MirOperand>),
@@ -202,8 +212,30 @@ impl fmt::Display for MirRvalue {
                 }
                 write!(f, " }}")
             }
+            MirRvalue::StackStructInit {
+                type_name, fields, ..
+            } => {
+                write!(f, "stack {type_name} {{ ")?;
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{k}: {v}")?;
+                }
+                write!(f, " }}")
+            }
             MirRvalue::ListInit(elems) => {
                 write!(f, "[")?;
+                for (i, e) in elems.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{e}")?;
+                }
+                write!(f, "]")
+            }
+            MirRvalue::StackListInit(elems) => {
+                write!(f, "stack [")?;
                 for (i, e) in elems.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
@@ -552,6 +584,7 @@ pub struct RcStats {
     pub drop_count: usize,
     pub reuse_sites: usize,
     pub elided_rc_pairs: usize,
+    pub stack_promotions: usize,
     pub borrowed_params: usize,
     pub owned_params: usize,
     pub mut_params: usize,
@@ -571,6 +604,8 @@ pub struct MirCfgLocal {
     pub ty: Ty,
     pub is_mut: bool,
     pub is_param: bool,
+    #[serde(default)]
+    pub stack_promoted: bool,
 }
 
 /// Parameter metadata for a [`MirCfgBody`].
@@ -647,6 +682,10 @@ impl MirCfgBody {
                         rvalue: MirRvalue::DropReuse { .. },
                         ..
                     } => stats.reuse_sites += 1,
+                    MirInst::Assign {
+                        rvalue: MirRvalue::StackStructInit { .. } | MirRvalue::StackListInit(_),
+                        ..
+                    } => stats.stack_promotions += 1,
                     _ => {}
                 }
             }

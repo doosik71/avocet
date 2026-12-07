@@ -221,6 +221,7 @@ fn apply_fbip_rewrite(body: &mut MirCfgBody, bb_idx: usize, cand: ReuseCandidate
     body.temps.push(MirTempInfo {
         id: tok_temp,
         ty: Ty::U64,
+        stack_promoted: false,
     });
     let tok_place = MirPlace::Temp(tok_temp);
     let tok_op = MirOperand::Place(tok_place.clone());
@@ -497,10 +498,10 @@ fn rvalue_is_safe_for_rc_elision(
         MirRvalue::Use(op) | MirRvalue::UnwrapTry(op) | MirRvalue::PropagateTry(op) => {
             !op_touches(op)
         }
-        MirRvalue::StructInit { fields, .. } | MirRvalue::AllocAt { fields, .. } => {
-            fields.iter().all(|(_, op)| !op_touches(op))
-        }
-        MirRvalue::ListInit(ops) | MirRvalue::TupleInit(ops) => {
+        MirRvalue::StructInit { fields, .. }
+        | MirRvalue::StackStructInit { fields, .. }
+        | MirRvalue::AllocAt { fields, .. } => fields.iter().all(|(_, op)| !op_touches(op)),
+        MirRvalue::ListInit(ops) | MirRvalue::StackListInit(ops) | MirRvalue::TupleInit(ops) => {
             ops.iter().all(|op| !op_touches(op))
         }
         MirRvalue::MapInit(entries) => entries
@@ -555,14 +556,17 @@ fn inst_reads_place(inst: &MirInst, target: &MirPlace) -> bool {
         | MirRvalue::IterNext(op) => op_reads(op),
         MirRvalue::Binary { left, right, .. } => op_reads(left) || op_reads(right),
         MirRvalue::Call { args, .. } => args.iter().any(|a| op_reads(&a.operand)),
-        MirRvalue::StructInit { fields, .. } => fields.iter().any(|(_, op)| op_reads(op)),
+        MirRvalue::StructInit { fields, .. } | MirRvalue::StackStructInit { fields, .. } => {
+            fields.iter().any(|(_, op)| op_reads(op))
+        }
         MirRvalue::AllocAt { token, fields, .. } => {
             token.as_ref().is_some_and(op_reads) || fields.iter().any(|(_, op)| op_reads(op))
         }
         MirRvalue::DropReuse { place, .. } => places_overlap(place, target),
-        MirRvalue::ListInit(ops) | MirRvalue::TupleInit(ops) | MirRvalue::StringInterp(ops) => {
-            ops.iter().any(op_reads)
-        }
+        MirRvalue::ListInit(ops)
+        | MirRvalue::StackListInit(ops)
+        | MirRvalue::TupleInit(ops)
+        | MirRvalue::StringInterp(ops) => ops.iter().any(op_reads),
         MirRvalue::MapInit(entries) => entries.iter().any(|(k, v)| op_reads(k) || op_reads(v)),
         MirRvalue::Lambda { .. } | MirRvalue::OldSnapshot(_) | MirRvalue::AsyncSpawn(_) => false,
     };

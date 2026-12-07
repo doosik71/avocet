@@ -80,6 +80,7 @@ fn hir_typechecks_self_contained_pass_files() {
         "mvs_disjoint_field_and_index.avo",
         "perceus_liveness_and_borrowing.avo",
         "perceus_fbip_and_elision.avo",
+        "escape_analysis_stack_promotion.avo",
     ];
 
     for file_name in self_contained {

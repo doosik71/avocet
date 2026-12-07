@@ -1,0 +1,91 @@
+---
+source: crates/avocet-mir/tests/escape_analysis_tests.rs
+expression: dump
+---
+fn manhattan(p: Point) -> i64 {
+  bb0 (entry):
+    _t0 = p.x + p.y
+    _ret = _t0
+    return _ret
+}
+
+fn rect_width(r: Rect) -> i64 {
+  bb0 (entry):
+    _t0 = r.bottom_right.x - r.top_left.x
+    _ret = _t0
+    return _ret
+}
+
+fn stack_local_struct() -> i64 {
+  bb0 (entry):
+    _t0 = stack Point { x: 10, y: 20 }
+    StorageLive(p)
+    p = _t0
+    _t1 = manhattan(p)
+    _ret = _t1
+    StorageDead(p)
+    return _ret
+}
+
+fn stack_nested_structs() -> i64 {
+  bb0 (entry):
+    _t0 = stack Point { x: 1, y: 2 }
+    StorageLive(tl)
+    tl = _t0
+    _t1 = stack Point { x: 11, y: 22 }
+    StorageLive(br)
+    br = _t1
+    _t2 = stack Rect { top_left: tl, bottom_right: br }
+    StorageLive(r)
+    r = _t2
+    _t3 = rect_width(r)
+    _ret = _t3
+    StorageDead(r)
+    StorageDead(br)
+    StorageDead(tl)
+    return _ret
+}
+
+fn stack_small_array() -> i64 {
+  bb0 (entry):
+    _t0 = stack [10, 20, 30, 40]
+    StorageLive(xs)
+    xs = _t0
+    _t1 = xs[0] + xs[3]
+    _ret = _t1
+    StorageDead(xs)
+    return _ret
+}
+
+fn heap_escaping_struct() -> Point {
+  bb0 (entry):
+    _t0 = Point { x: 5, y: 6 }
+    StorageLive(p)
+    p = _t0
+    _ret = p
+    StorageDead(p)
+    return _ret
+}
+
+fn heap_large_array() -> i64 {
+  bb0 (entry):
+    _t0 = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    StorageLive(big)
+    big = _t0
+    _t1 = big[0] + big[19]
+    drop(big)
+    _ret = _t1
+    StorageDead(big)
+    return _ret
+}
+
+fn heap_escaping_in_result() -> Result<Point, str> {
+  bb0 (entry):
+    _t0 = Point { x: 3, y: 4 }
+    StorageLive(p)
+    p = _t0
+    _t1 = Ok(p)
+    _ret = _t1
+    StorageDead(p)
+    return _ret
+}

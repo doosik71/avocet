@@ -17,12 +17,19 @@ fn sum_nodes(a: Node, b: Node) -> i64 {
     return _ret
 }
 
+fn make_node(v: i64) -> Node {
+  bb0 (entry):
+    _t0 = Node { val: v, next: none }
+    _ret = _t0
+    return _ret
+}
+
 fn exact_liveness_local() -> i64 {
   bb0 (entry):
-    _t0 = Node { val: 10, next: none }
+    _t0 = make_node(10)
     StorageLive(a)
     a = _t0
-    _t1 = Node { val: 20, next: none }
+    _t1 = make_node(20)
     StorageLive(b)
     b = _t1
     _t2 = sum_nodes(a, b)
@@ -59,7 +66,7 @@ fn escape_borrowed_on_branch(n: Node, flag: bool) -> Node {
 
 fn branch_dead_drop(cond: bool) -> i64 {
   bb0 (entry):
-    _t0 = Node { val: 7, next: none }
+    _t0 = make_node(7)
     StorageLive(a)
     a = _t0
     switch_bool(cond) -> [true: bb1, false: bb2]

@@ -670,7 +670,7 @@ fn collect_rvalue_uses(
                 collect_operand_uses(&a.operand, vars, out);
             }
         }
-        MirRvalue::StructInit { fields, .. } => {
+        MirRvalue::StructInit { fields, .. } | MirRvalue::StackStructInit { fields, .. } => {
             for (_, op) in fields {
                 collect_operand_uses(op, vars, out);
             }
@@ -684,7 +684,10 @@ fn collect_rvalue_uses(
                 collect_operand_uses(op, vars, out);
             }
         }
-        MirRvalue::ListInit(ops) | MirRvalue::TupleInit(ops) | MirRvalue::StringInterp(ops) => {
+        MirRvalue::ListInit(ops)
+        | MirRvalue::StackListInit(ops)
+        | MirRvalue::TupleInit(ops)
+        | MirRvalue::StringInterp(ops) => {
             for op in ops {
                 collect_operand_uses(op, vars, out);
             }

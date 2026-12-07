@@ -11,9 +11,13 @@ pub fn sum_nodes(a: Node, b: Node) -> i64 {
     return node_val(a) + node_val(b)
 }
 
+pub fn make_node(v: i64) -> Node {
+    return Node { val: v, next: none }
+}
+
 pub fn exact_liveness_local() -> i64 {
-    let a = Node { val: 10, next: none }
-    let b = Node { val: 20, next: none }
+    let a = make_node(10)
+    let b = make_node(20)
     let total = sum_nodes(a, b)
     let scaled = total * 2 + 5
     return scaled
@@ -28,7 +32,7 @@ pub fn escape_borrowed_on_branch(n: Node, flag: bool) -> Node {
 }
 
 pub fn branch_dead_drop(cond: bool) -> i64 {
-    let a = Node { val: 7, next: none }
+    let a = make_node(7)
     if cond {
         return node_val(a)
     } else {

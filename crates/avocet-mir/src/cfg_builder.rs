@@ -204,6 +204,7 @@ impl<'a> CfgFnBuilder<'a> {
                 ty: l.ty.clone(),
                 is_mut: l.is_mut,
                 is_param: param_ids.contains(&l.id),
+                stack_promoted: false,
             })
             .collect();
         MirCfgBody {
@@ -235,7 +236,11 @@ impl<'a> CfgFnBuilder<'a> {
 
     fn new_temp(&mut self, ty: Ty) -> TempId {
         let id = TempId(self.temps.len());
-        self.temps.push(MirTempInfo { id, ty });
+        self.temps.push(MirTempInfo {
+            id,
+            ty,
+            stack_promoted: false,
+        });
         id
     }
 

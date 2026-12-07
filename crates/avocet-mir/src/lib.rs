@@ -4,6 +4,7 @@
 pub mod aliasing;
 pub mod cfg;
 mod cfg_builder;
+pub mod escape;
 pub mod fbip;
 pub mod mir;
 mod mvs;
@@ -14,6 +15,7 @@ use avocet_hir::HirProgram;
 
 pub use aliasing::*;
 pub use cfg::*;
+pub use escape::{MAX_STACK_LIST_ELEMS, run_escape_analysis_pass};
 pub use fbip::run_fbip_and_elision_pass;
 pub use mir::*;
 pub use perceus::{needs_rc, run_perceus_pass};
@@ -44,6 +46,7 @@ pub fn lower_and_check(source: &SourceFile, hir: &HirProgram) -> MirResult {
     let mut program = builder.lower_and_verify(hir);
     perceus::run_perceus_pass(&mut program);
     fbip::run_fbip_and_elision_pass(&mut program);
+    escape::run_escape_analysis_pass(&mut program);
     MirResult {
         program,
         diagnostics: builder.diagnostics,
