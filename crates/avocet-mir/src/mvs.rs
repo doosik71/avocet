@@ -2,13 +2,17 @@ use std::collections::HashMap;
 
 use avocet_diag::{
     ByteSpan, Diagnostic, ImmutableBindingPatchSite, SourceFile, build_aliasing_violation,
-    build_immutability_violation,
+    build_immutability_violation, build_path_aliasing_violation, build_reference_escape_violation,
 };
 use avocet_hir::{
-    BindingOrigin, FnSig, HirBlock, HirCallee, HirExpr, HirExprKind, HirProgram, HirStmt,
-    HirStringPart, LocalId, LocalInfo,
+    BindingOrigin, FnSig, HirBlock, HirCallee, HirEnumVariantKind, HirExpr, HirExprKind,
+    HirProgram, HirStmt, HirStringPart, HirStruct, LocalInfo,
 };
 
+use crate::aliasing::{
+    AccessPath, AliasRelation, collect_const_index_values, find_escaping_mut_captures,
+    find_second_class_ref_type,
+};
 use crate::cfg_builder::CfgLoweringContext;
 use crate::mir::{
     MirBlock, MirCallArg, MirCallee, MirExpr, MirExprKind, MirFn, MirImpl, MirMapEntry,
@@ -18,25 +22,38 @@ use crate::mir::{
 pub(crate) struct MirBuilder<'a> {
     source: &'a SourceFile,
     fn_sigs: Vec<FnSig>,
+    structs: &'a [HirStruct],
+    const_indices: HashMap<String, String>,
+    current_fn_ret_has_ref: bool,
     pub(crate) diagnostics: Vec<Diagnostic>,
 }
 
 impl<'a> MirBuilder<'a> {
-    pub(crate) fn new(source: &'a SourceFile, hir: &HirProgram) -> Self {
+    pub(crate) fn new(source: &'a SourceFile, hir: &'a HirProgram) -> Self {
         let fn_sigs = hir.functions.iter().map(|f| f.sig.clone()).collect();
+        let const_indices = collect_const_index_values(&hir.consts);
         Self {
             source,
             fn_sigs,
+            structs: &hir.structs,
+            const_indices,
+            current_fn_ret_has_ref: false,
             diagnostics: Vec::new(),
         }
     }
 
     pub(crate) fn lower_and_verify(&mut self, hir: &HirProgram) -> MirProgram {
+        // Week 16: Enforce MVS second-class reference storage ban on structs and enums.
+        self.verify_second_class_ref_declarations(hir);
+
         let cfg_ctx = CfgLoweringContext::new(self.source, &self.fn_sigs, &hir.structs, &hir.enums);
 
         let mut functions = Vec::with_capacity(hir.functions.len());
         for f in &hir.functions {
+            self.current_fn_ret_has_ref = self.check_fn_return_type_escape(&f.sig);
             let body = self.lower_block(&f.body, &f.locals);
+            self.check_escaping_tail_expr(&body, &f.locals);
+            self.current_fn_ret_has_ref = false;
             let cfg =
                 cfg_ctx.build_fn_cfg(f.sig.name.clone(), &f.sig, &f.locals, &f.contracts, &body);
             functions.push(MirFn {
@@ -52,7 +69,10 @@ impl<'a> MirBuilder<'a> {
         for imp in &hir.impls {
             let mut methods = Vec::with_capacity(imp.methods.len());
             for m in &imp.methods {
+                self.current_fn_ret_has_ref = self.check_fn_return_type_escape(&m.sig);
                 let body = self.lower_block(&m.body, &m.locals);
+                self.check_escaping_tail_expr(&body, &m.locals);
+                self.current_fn_ret_has_ref = false;
                 let qualified_name = match &imp.trait_name {
                     Some(tr) => format!("<{} as {}>.{}", imp.target_type, tr, m.sig.name),
                     None => format!("{}.{}", imp.target_type, m.sig.name),
@@ -131,7 +151,15 @@ impl<'a> MirBuilder<'a> {
                 value: self.lower_expr(value, locals),
                 span: *span,
             },
-            HirStmt::Const(c) => MirStmt::Const(c.clone()),
+            HirStmt::Const(c) => {
+                if let HirExprKind::IntLit(v) = &c.value.kind {
+                    let cleaned: String = v.chars().filter(|&ch| ch != '_').collect();
+                    self.const_indices.insert(c.name.clone(), cleaned);
+                } else if let HirExprKind::StringLit(s) = &c.value.kind {
+                    self.const_indices.insert(c.name.clone(), format!("{s:?}"));
+                }
+                MirStmt::Const(c.clone())
+            }
             HirStmt::Assign {
                 target,
                 op,
@@ -148,10 +176,16 @@ impl<'a> MirBuilder<'a> {
                     span: *span,
                 }
             }
-            HirStmt::Return { value, span } => MirStmt::Return {
-                value: value.as_ref().map(|v| self.lower_expr(v, locals)),
-                span: *span,
-            },
+            HirStmt::Return { value, span } => {
+                let mir_val = value.as_ref().map(|v| self.lower_expr(v, locals));
+                if let Some(ref val) = mir_val {
+                    self.check_escaping_return_value(val, locals);
+                }
+                MirStmt::Return {
+                    value: mir_val,
+                    span: *span,
+                }
+            }
             HirStmt::Assert {
                 condition,
                 message,
@@ -240,18 +274,22 @@ impl<'a> MirBuilder<'a> {
                 struct_id,
                 enum_variant,
                 fields,
-            } => MirExprKind::StructLit {
-                struct_id: *struct_id,
-                enum_variant: enum_variant.clone(),
-                fields: fields
+            } => {
+                let mir_fields: Vec<MirStructLitField> = fields
                     .iter()
                     .map(|f| MirStructLitField {
                         name: f.name.clone(),
                         value: self.lower_expr(&f.value, locals),
                         span: f.span,
                     })
-                    .collect(),
-            },
+                    .collect();
+                self.check_struct_lit_reference_escape(*struct_id, &mir_fields, locals);
+                MirExprKind::StructLit {
+                    struct_id: *struct_id,
+                    enum_variant: enum_variant.clone(),
+                    fields: mir_fields,
+                }
+            }
             HirExprKind::EnumVariant { enum_id, variant } => MirExprKind::EnumVariant {
                 enum_id: *enum_id,
                 variant: variant.clone(),
@@ -328,7 +366,7 @@ impl<'a> MirBuilder<'a> {
         span: ByteSpan,
         locals: &[LocalInfo],
     ) -> MirExpr {
-        let mut seen_mut_locals: HashMap<LocalId, ByteSpan> = HashMap::new();
+        let mut seen_mut_paths: Vec<(AccessPath, ByteSpan)> = Vec::new();
 
         let (mir_callee, param_muts_override): (MirCallee, Option<&[bool]>) = match callee {
             HirCallee::Function(fn_id) => (MirCallee::Function(*fn_id), None),
@@ -369,7 +407,11 @@ impl<'a> MirBuilder<'a> {
                                     None,
                                 ));
                             }
-                            seen_mut_locals.insert(local_id, mir_recv.span);
+                            if let Some(path) =
+                                AccessPath::extract(&mir_recv, locals, &self.const_indices)
+                            {
+                                seen_mut_paths.push((path, mir_recv.span));
+                            }
                         }
                         RootPlace::Const { name, decl_span } => {
                             self.diagnostics.push(build_immutability_violation(
@@ -461,16 +503,38 @@ impl<'a> MirBuilder<'a> {
                             ));
                         }
 
-                        if let Some(&first_span) = seen_mut_locals.get(&local_id) {
-                            self.diagnostics.push(build_aliasing_violation(
-                                self.source,
-                                &local.name,
-                                first_span,
-                                mir_expr.span,
-                                ctx_sym,
-                            ));
-                        } else {
-                            seen_mut_locals.insert(local_id, mir_expr.span);
+                        if let Some(cur_path) =
+                            AccessPath::extract(&mir_expr, locals, &self.const_indices)
+                        {
+                            for (prev_path, prev_span) in &seen_mut_paths {
+                                match prev_path.relation(&cur_path) {
+                                    AliasRelation::Disjoint => {}
+                                    relation @ (AliasRelation::MustAlias
+                                    | AliasRelation::MayAliasDynamic) => {
+                                        if prev_path.is_bare_local() && cur_path.is_bare_local() {
+                                            self.diagnostics.push(build_aliasing_violation(
+                                                self.source,
+                                                &local.name,
+                                                *prev_span,
+                                                mir_expr.span,
+                                                ctx_sym.clone(),
+                                            ));
+                                        } else {
+                                            self.diagnostics.push(build_path_aliasing_violation(
+                                                self.source,
+                                                &prev_path.display(),
+                                                &cur_path.display(),
+                                                relation == AliasRelation::MayAliasDynamic,
+                                                *prev_span,
+                                                mir_expr.span,
+                                                ctx_sym.clone(),
+                                            ));
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                            seen_mut_paths.push((cur_path, mir_expr.span));
                         }
                     }
                     RootPlace::Const { name, decl_span } => {
@@ -554,6 +618,182 @@ impl<'a> MirBuilder<'a> {
                 ));
             }
             RootPlace::NonPlace => {}
+        }
+    }
+
+    fn verify_second_class_ref_declarations(&mut self, hir: &HirProgram) {
+        for s in &hir.structs {
+            for field in &s.fields {
+                if let Some(ref_ty) = find_second_class_ref_type(&field.ty) {
+                    self.diagnostics.push(build_reference_escape_violation(
+                        self.source,
+                        format!(
+                            "Struct '{}' field '{}' cannot store second-class reference type '{ref_ty}'.",
+                            s.name, field.name
+                        ),
+                        field.span,
+                        format!("second-class reference '{ref_ty}' cannot be stored in a struct field"),
+                        Some((s.span, format!("in struct '{}'", s.name))),
+                        false,
+                    ));
+                }
+            }
+        }
+
+        for e in &hir.enums {
+            for variant in &e.variants {
+                match &variant.kind {
+                    HirEnumVariantKind::Unit => {}
+                    HirEnumVariantKind::Tuple(tys) => {
+                        for ty in tys {
+                            if let Some(ref_ty) = find_second_class_ref_type(ty) {
+                                self.diagnostics.push(build_reference_escape_violation(
+                                    self.source,
+                                    format!(
+                                        "Enum '{}' variant '{}' cannot store second-class reference type '{ref_ty}'.",
+                                        e.name, variant.name
+                                    ),
+                                    variant.span,
+                                    format!(
+                                        "second-class reference '{ref_ty}' cannot be stored in an enum variant"
+                                    ),
+                                    Some((e.span, format!("in enum '{}'", e.name))),
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                    HirEnumVariantKind::Struct(fields) => {
+                        for field in fields {
+                            if let Some(ref_ty) = find_second_class_ref_type(&field.ty) {
+                                self.diagnostics.push(build_reference_escape_violation(
+                                    self.source,
+                                    format!(
+                                        "Enum '{}' variant '{}' field '{}' cannot store second-class reference type '{ref_ty}'.",
+                                        e.name, variant.name, field.name
+                                    ),
+                                    field.span,
+                                    format!(
+                                        "second-class reference '{ref_ty}' cannot be stored in an enum field"
+                                    ),
+                                    Some((e.span, format!("in enum '{}'", e.name))),
+                                    false,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_fn_return_type_escape(&mut self, sig: &FnSig) -> bool {
+        if let Some(ref_ty) = find_second_class_ref_type(&sig.return_type) {
+            self.diagnostics.push(build_reference_escape_violation(
+                self.source,
+                format!(
+                    "Function '{}' cannot return second-class reference type '{ref_ty}'.",
+                    sig.name
+                ),
+                sig.span,
+                format!("second-class reference '{ref_ty}' cannot escape via function return"),
+                None,
+                false,
+            ));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn check_escaping_tail_expr(&mut self, body: &MirBlock, locals: &[LocalInfo]) {
+        if let Some(tail) = &body.tail_expr {
+            self.check_escaping_return_value(tail, locals);
+        }
+    }
+
+    fn check_escaping_return_value(&mut self, val: &MirExpr, locals: &[LocalInfo]) {
+        // 1. Disallow escaping lambda that captures a `mut` parameter (2nd-class reference).
+        for cap in find_escaping_mut_captures(val, locals) {
+            self.diagnostics.push(build_reference_escape_violation(
+                self.source,
+                format!(
+                    "Escaping closure cannot capture 'mut' parameter '{}' across a function return.",
+                    cap.param_name
+                ),
+                cap.capture_span,
+                format!("'mut' parameter '{}' is a second-class reference and cannot escape", cap.param_name),
+                Some((
+                    cap.decl_span,
+                    format!("'mut' parameter '{}' declared here", cap.param_name),
+                )),
+                false,
+            ));
+        }
+
+        // 2. Disallow returning a value of a second-class reference/view type (e.g. via generic/inferred return).
+        if !self.current_fn_ret_has_ref
+            && let Some(ref_ty) = find_second_class_ref_type(&val.ty)
+        {
+            self.diagnostics.push(build_reference_escape_violation(
+                self.source,
+                format!("Cannot return second-class reference value of type '{ref_ty}'."),
+                val.span,
+                format!("second-class reference '{ref_ty}' cannot escape function scope"),
+                None,
+                true,
+            ));
+        }
+    }
+
+    fn check_struct_lit_reference_escape(
+        &mut self,
+        struct_id: Option<avocet_hir::StructId>,
+        fields: &[MirStructLitField],
+        locals: &[LocalInfo],
+    ) {
+        let struct_decl = struct_id.and_then(|sid| self.structs.get(sid.0));
+        for field in fields {
+            // 1. Escaping closure stored in a struct field capturing a `mut` parameter.
+            for cap in find_escaping_mut_captures(&field.value, locals) {
+                self.diagnostics.push(build_reference_escape_violation(
+                    self.source,
+                    format!(
+                        "Struct field '{}' cannot store closure capturing 'mut' parameter '{}'.",
+                        field.name, cap.param_name
+                    ),
+                    cap.capture_span,
+                    format!(
+                        "'mut' parameter '{}' cannot escape into struct field '{}'",
+                        cap.param_name, field.name
+                    ),
+                    Some((
+                        cap.decl_span,
+                        format!("'mut' parameter '{}' declared here", cap.param_name),
+                    )),
+                    false,
+                ));
+            }
+
+            // 2. Storing a second-class reference/view into a generic struct field (`Box<T> { value: view }`).
+            let decl_already_flagged = struct_decl
+                .and_then(|s| s.fields.iter().find(|f| f.name == field.name))
+                .is_some_and(|f| find_second_class_ref_type(&f.ty).is_some());
+            if !decl_already_flagged
+                && let Some(ref_ty) = find_second_class_ref_type(&field.value.ty)
+            {
+                self.diagnostics.push(build_reference_escape_violation(
+                    self.source,
+                    format!(
+                        "Cannot store second-class reference value of type '{ref_ty}' in struct field '{}'.",
+                        field.name
+                    ),
+                    field.value.span,
+                    format!("second-class reference '{ref_ty}' cannot be stored in a struct"),
+                    None,
+                    true,
+                ));
+            }
         }
     }
 }

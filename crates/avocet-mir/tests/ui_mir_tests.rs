@@ -48,6 +48,7 @@ fn mir_passes_bank_ok_and_week8_trait_impls_with_zero_diagnostics() {
         "bidirectional_inference_and_unification.avo",
         "generic_trait_bounds.avo",
         "defer_and_invariant_cfg.avo",
+        "mvs_disjoint_field_and_index.avo",
     ] {
         let path = pass_dir.join(file_name);
         let content = fs::read_to_string(&path).unwrap();
@@ -140,8 +141,8 @@ fn ui_fail_mir_suite_emits_e2xxx_ai_json_snapshots() {
             assert_eq!(report.status, ReportStatus::Error);
             for diag in &report.diagnostics {
                 assert!(
-                    diag.code == "E2041" || diag.code == "E2042",
-                    "expected E2041/E2042 in {rel}, got {}",
+                    diag.code == "E2041" || diag.code == "E2042" || diag.code == "E2043",
+                    "expected E2041/E2042/E2043 in {rel}, got {}",
                     diag.code
                 );
             }

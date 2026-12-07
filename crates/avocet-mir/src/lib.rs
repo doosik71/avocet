@@ -1,6 +1,7 @@
 //! Avocet Mid-Level Intermediate Representation (MIR) and MVS static safety checks
 //! (`E2041` exclusive mutable access and `E2042` immutability violation).
 
+pub mod aliasing;
 pub mod cfg;
 mod cfg_builder;
 pub mod mir;
@@ -9,6 +10,7 @@ mod mvs;
 use avocet_diag::{AiJsonReport, Diagnostic, Severity, SourceFile};
 use avocet_hir::HirProgram;
 
+pub use aliasing::*;
 pub use cfg::*;
 pub use mir::*;
 

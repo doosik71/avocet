@@ -1,0 +1,245 @@
+---
+source: crates/avocet-mir/tests/ui_mir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 4,
+    "warnings": 0,
+    "auto_fixable": 4
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E2041",
+      "severity": "error",
+      "category": "aliasing_violation",
+      "message": "Overlapping mutable access to 'rect' and 'rect.top_left.x' in the same call.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_mir/err_complex_struct_aliasing.avo",
+          "line": 34,
+          "col_start": 32,
+          "col_end": 47,
+          "snippet": "touch_rect_and_coord(rect, rect.top_left.x)",
+          "label": "conflicting mutable access to 'rect.top_left.x'"
+        },
+        {
+          "role": "conflict",
+          "file": "tests/ui/fail_mir/err_complex_struct_aliasing.avo",
+          "line": 34,
+          "col_start": 26,
+          "col_end": 30,
+          "label": "first mutable access to 'rect' occurs here"
+        }
+      ],
+      "context_symbols": [
+        {
+          "name": "touch_rect_and_coord",
+          "signature": "fn touch_rect_and_coord(r: mut Rect, c: mut i64)"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Use disjoint fields/indices or guard against self-aliasing",
+          "strategy": "semantic_review",
+          "confidence": 0.45,
+          "safe_auto_apply": false,
+          "hint": "'rect' and 'rect.top_left.x' refer to overlapping memory locations. Pass disjoint fields/variables or copy one value explicitly."
+        },
+        {
+          "patch_id": "p2",
+          "title": "Split the conflicting argument into an independent copy with '.clone()'",
+          "strategy": "clone_value",
+          "confidence": 0.82,
+          "safe_auto_apply": false,
+          "edits": [
+            {
+              "file": "tests/ui/fail_mir/err_complex_struct_aliasing.avo",
+              "line_start": 34,
+              "col_start": 32,
+              "line_end": 34,
+              "col_end": 47,
+              "replacement": "rect.top_left.x.clone()"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E2041",
+      "severity": "error",
+      "category": "aliasing_violation",
+      "message": "Place 'rect.top_left.x' is passed as 'mut' more than once in the same call.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_mir/err_complex_struct_aliasing.avo",
+          "line": 35,
+          "col_start": 31,
+          "col_end": 46,
+          "snippet": "swap_i64(rect.top_left.x, rect.top_left.x)",
+          "label": "conflicting mutable access to 'rect.top_left.x'"
+        },
+        {
+          "role": "conflict",
+          "file": "tests/ui/fail_mir/err_complex_struct_aliasing.avo",
+          "line": 35,
+          "col_start": 14,
+          "col_end": 29,
+          "label": "first mutable access to 'rect.top_left.x' occurs here"
+        }
+      ],
+      "context_symbols": [
+        {
+          "name": "swap_i64",
+          "signature": "fn swap_i64(a: mut i64, b: mut i64)"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Use disjoint fields/indices or guard against self-aliasing",
+          "strategy": "semantic_review",
+          "confidence": 0.45,
+          "safe_auto_apply": false,
+          "hint": "'rect.top_left.x' and 'rect.top_left.x' refer to overlapping memory locations. Pass disjoint fields/variables or copy one value explicitly."
+        },
+        {
+          "patch_id": "p2",
+          "title": "Split the conflicting argument into an independent copy with '.clone()'",
+          "strategy": "clone_value",
+          "confidence": 0.82,
+          "safe_auto_apply": false,
+          "edits": [
+            {
+              "file": "tests/ui/fail_mir/err_complex_struct_aliasing.avo",
+              "line_start": 35,
+              "col_start": 31,
+              "line_end": 35,
+              "col_end": 46,
+              "replacement": "rect.top_left.x.clone()"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E2041",
+      "severity": "error",
+      "category": "aliasing_violation",
+      "message": "Overlapping mutable access to 'pt' and 'pt.x' in the same call.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_mir/err_complex_struct_aliasing.avo",
+          "line": 38,
+          "col_start": 15,
+          "col_end": 19,
+          "snippet": "pt.absorb(pt.x)",
+          "label": "conflicting mutable access to 'pt.x'"
+        },
+        {
+          "role": "conflict",
+          "file": "tests/ui/fail_mir/err_complex_struct_aliasing.avo",
+          "line": 38,
+          "col_start": 5,
+          "col_end": 7,
+          "label": "first mutable access to 'pt' occurs here"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Use disjoint fields/indices or guard against self-aliasing",
+          "strategy": "semantic_review",
+          "confidence": 0.45,
+          "safe_auto_apply": false,
+          "hint": "'pt' and 'pt.x' refer to overlapping memory locations. Pass disjoint fields/variables or copy one value explicitly."
+        },
+        {
+          "patch_id": "p2",
+          "title": "Split the conflicting argument into an independent copy with '.clone()'",
+          "strategy": "clone_value",
+          "confidence": 0.82,
+          "safe_auto_apply": false,
+          "edits": [
+            {
+              "file": "tests/ui/fail_mir/err_complex_struct_aliasing.avo",
+              "line_start": 38,
+              "col_start": 15,
+              "line_end": 38,
+              "col_end": 19,
+              "replacement": "pt.x.clone()"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_04",
+      "code": "E2041",
+      "severity": "error",
+      "category": "aliasing_violation",
+      "message": "Potentially overlapping mutable access to 'nums[*]' and 'nums[*]' via dynamic index in the same call.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_mir/err_complex_struct_aliasing.avo",
+          "line": 41,
+          "col_start": 23,
+          "col_end": 30,
+          "snippet": "swap_i64(nums[i], nums[j])",
+          "label": "conflicting mutable access to 'nums[*]'"
+        },
+        {
+          "role": "conflict",
+          "file": "tests/ui/fail_mir/err_complex_struct_aliasing.avo",
+          "line": 41,
+          "col_start": 14,
+          "col_end": 21,
+          "label": "first mutable access to 'nums[*]' occurs here"
+        }
+      ],
+      "context_symbols": [
+        {
+          "name": "swap_i64",
+          "signature": "fn swap_i64(a: mut i64, b: mut i64)"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Use disjoint fields/indices or guard against self-aliasing",
+          "strategy": "semantic_review",
+          "confidence": 0.45,
+          "safe_auto_apply": false,
+          "hint": "Dynamic indices in 'nums[*]' and 'nums[*]' may refer to the same element at runtime. Use distinct compile-time indices, split the slice, or clone one element."
+        },
+        {
+          "patch_id": "p2",
+          "title": "Split the conflicting argument into an independent copy with '.clone()'",
+          "strategy": "clone_value",
+          "confidence": 0.82,
+          "safe_auto_apply": false,
+          "edits": [
+            {
+              "file": "tests/ui/fail_mir/err_complex_struct_aliasing.avo",
+              "line_start": 41,
+              "col_start": 23,
+              "line_end": 41,
+              "col_end": 30,
+              "replacement": "nums[j].clone()"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,31 @@
+pub struct BadHolder {
+    pub borrowed: View<str>
+}
+
+pub enum BadEnum {
+    Stored(MutRef<i64>)
+}
+
+pub struct Boxed<T> {
+    pub value: T
+}
+
+pub struct CallbackBox {
+    pub cb: fn() -> i64
+}
+
+fn bad_return_view(v: View<str>) -> View<str> {
+    return v
+}
+
+fn bad_store_view_in_generic(v: View<str>) {
+    let _b = Boxed { value: v }
+}
+
+fn bad_escape_mut_closure(x: mut i64) -> fn() -> i64 {
+    return || x + 1
+}
+
+fn bad_store_mut_closure(x: mut i64) {
+    let _holder = CallbackBox { cb: || x + 1 }
+}

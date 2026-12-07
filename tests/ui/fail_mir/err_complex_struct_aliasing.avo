@@ -1,0 +1,42 @@
+pub struct Point {
+    pub x: i64
+    pub y: i64
+}
+
+pub struct Rect {
+    pub top_left: Point
+    pub bottom_right: Point
+}
+
+impl Point {
+    pub fn absorb(mut self, v: mut i64) {
+        self.x += v
+        v = 0
+    }
+}
+
+fn swap_i64(a: mut i64, b: mut i64) {
+    let tmp = a
+    a = b
+    b = tmp
+}
+
+fn touch_rect_and_coord(r: mut Rect, c: mut i64) {
+    r.top_left.x += c
+    c += 1
+}
+
+fn bad_complex_aliasing(i: i64, j: i64) {
+    let mut rect = Rect {
+        top_left: Point { x: 1, y: 2 },
+        bottom_right: Point { x: 3, y: 4 },
+    }
+    touch_rect_and_coord(rect, rect.top_left.x)
+    swap_i64(rect.top_left.x, rect.top_left.x)
+
+    let mut pt = Point { x: 5, y: 6 }
+    pt.absorb(pt.x)
+
+    let mut nums = [10, 20, 30]
+    swap_i64(nums[i], nums[j])
+}

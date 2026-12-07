@@ -1,0 +1,55 @@
+pub struct Point {
+    pub x: i64
+    pub y: i64
+}
+
+pub struct Rect {
+    pub top_left: Point
+    pub bottom_right: Point
+}
+
+impl Point {
+    pub fn add_other(mut self, other: mut i64) {
+        self.x += other
+        other += 1
+    }
+}
+
+fn swap_i64(a: mut i64, b: mut i64) {
+    let tmp = a
+    a = b
+    b = tmp
+}
+
+fn swap_pts(a: mut Point, b: mut Point) {
+    let tmp = a
+    a = b
+    b = tmp
+}
+
+const FIRST_IDX: i64 = 0
+const SECOND_IDX: i64 = 1
+
+pub fn disjoint_access_ok(i: i64, j: i64) {
+    let mut pt = Point { x: 1, y: 2 }
+    swap_i64(pt.x, pt.y)
+
+    let mut rect = Rect {
+        top_left: Point { x: 0, y: 0 },
+        bottom_right: Point { x: 10, y: 20 },
+    }
+    swap_pts(rect.top_left, rect.bottom_right)
+    swap_i64(rect.top_left.x, rect.bottom_right.x)
+    rect.top_left.add_other(rect.bottom_right.y)
+
+    let mut nums = [10, 20, 30]
+    swap_i64(nums[0], nums[1])
+    swap_i64(nums[FIRST_IDX], nums[SECOND_IDX])
+
+    let mut pts = [Point { x: 1, y: 2 }, Point { x: 3, y: 4 }]
+    swap_i64(pts[0].x, pts[0].y)
+    swap_i64(pts[i].x, pts[j].y)
+
+    let mut pair = (100, 200)
+    swap_i64(pair.0, pair.1)
+}

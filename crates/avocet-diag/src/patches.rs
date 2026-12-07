@@ -65,6 +65,153 @@ pub fn build_aliasing_violation(
         .build()
 }
 
+/// Builds an RFC-0002 `E2041` (`aliasing_violation`) diagnostic for overlapping struct field
+/// or array index paths (`p` vs `p.x`, `arr[i]` vs `arr[j]`, `self` vs `self.field`).
+pub fn build_path_aliasing_violation(
+    source: &SourceFile,
+    first_path: &str,
+    second_path: &str,
+    is_dynamic_index: bool,
+    first_arg_span: ByteSpan,
+    second_arg_span: ByteSpan,
+    callee_symbol: Option<ContextSymbol>,
+) -> Diagnostic {
+    let second_text = source.slice(second_arg_span).trim();
+    let clone_replacement = if second_text.is_empty() {
+        format!("{second_path}.clone()")
+    } else {
+        format!("{second_text}.clone()")
+    };
+
+    let message = if is_dynamic_index {
+        format!(
+            "Potentially overlapping mutable access to '{first_path}' and '{second_path}' via dynamic index in the same call."
+        )
+    } else if first_path == second_path {
+        format!("Place '{first_path}' is passed as 'mut' more than once in the same call.")
+    } else {
+        format!(
+            "Overlapping mutable access to '{first_path}' and '{second_path}' in the same call."
+        )
+    };
+
+    let mut builder = Diagnostic::builder(ErrorCode::E2041, message)
+        .with_span(source.diagnostic_span(
+            second_arg_span,
+            SpanRole::Primary,
+            Some(format!("conflicting mutable access to '{second_path}'")),
+            true,
+        ))
+        .with_span(source.diagnostic_span(
+            first_arg_span,
+            SpanRole::Conflict,
+            Some(format!(
+                "first mutable access to '{first_path}' occurs here"
+            )),
+            false,
+        ));
+
+    if let Some(sym) = callee_symbol {
+        builder = builder.with_context_symbol(sym);
+    }
+
+    let hint = if is_dynamic_index {
+        format!(
+            "Dynamic indices in '{first_path}' and '{second_path}' may refer to the same element at runtime. Use distinct compile-time indices, split the slice, or clone one element."
+        )
+    } else {
+        format!(
+            "'{first_path}' and '{second_path}' refer to overlapping memory locations. Pass disjoint fields/variables or copy one value explicitly."
+        )
+    };
+
+    builder
+        .with_patch(Patch {
+            patch_id: "p1".to_string(),
+            title: "Use disjoint fields/indices or guard against self-aliasing".to_string(),
+            strategy: "semantic_review".to_string(),
+            confidence: 0.45,
+            safe_auto_apply: false,
+            hint: Some(hint),
+            edits: Vec::new(),
+        })
+        .with_patch(Patch {
+            patch_id: "p2".to_string(),
+            title: "Split the conflicting argument into an independent copy with '.clone()'"
+                .to_string(),
+            strategy: "clone_value".to_string(),
+            confidence: 0.82,
+            safe_auto_apply: false,
+            hint: None,
+            edits: vec![source.text_edit(second_arg_span, clone_replacement)],
+        })
+        .build()
+}
+
+/// Builds an RFC-0001 / RFC-0002 `E2043` (`second_class_reference_escape`) diagnostic when
+/// a reference, non-owning view, or `mut`-capturing closure attempts to escape into a struct
+/// field, enum payload, or function return value.
+pub fn build_reference_escape_violation(
+    source: &SourceFile,
+    message: impl Into<String>,
+    primary_span: ByteSpan,
+    primary_label: impl Into<String>,
+    secondary: Option<(ByteSpan, String)>,
+    suggest_to_owned: bool,
+) -> Diagnostic {
+    let mut builder =
+        Diagnostic::builder(ErrorCode::E2043, message).with_span(source.diagnostic_span(
+            primary_span,
+            SpanRole::Primary,
+            Some(primary_label.into()),
+            true,
+        ));
+
+    if let Some((sec_span, sec_label)) = secondary {
+        builder = builder.with_span(source.diagnostic_span(
+            sec_span,
+            SpanRole::Secondary,
+            Some(sec_label),
+            false,
+        ));
+    }
+
+    if suggest_to_owned {
+        let raw = source.slice(primary_span).trim();
+        let edits = if raw.is_empty() {
+            Vec::new()
+        } else {
+            vec![source.text_edit(primary_span, format!("{raw}.to_owned()"))]
+        };
+        builder = builder.with_patch(Patch {
+            patch_id: "p1".to_string(),
+            title: "Convert non-owning reference/view to an owned value with '.to_owned()'"
+                .to_string(),
+            strategy: "convert_to_owned".to_string(),
+            confidence: 0.90,
+            safe_auto_apply: false,
+            hint: Some(
+                "Avocet enforces second-class references (MVS): store or return an owned value instead of a borrowed reference or view.".to_string(),
+            ),
+            edits,
+        });
+    } else {
+        builder = builder.with_patch(Patch {
+            patch_id: "p1".to_string(),
+            title: "Use an owned value type instead of a second-class reference".to_string(),
+            strategy: "use_owned_value".to_string(),
+            confidence: 0.85,
+            safe_auto_apply: false,
+            hint: Some(
+                "References in Avocet are second-class citizens valid only at call boundaries; replace reference/view types or escaping 'mut' captures with owned values.".to_string(),
+            ),
+            edits: Vec::new(),
+        });
+    }
+
+    builder.build()
+}
+
 /// Describes how an immutable binding was declared so `E2042` can emit an exact AST patch.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ImmutableBindingPatchSite {

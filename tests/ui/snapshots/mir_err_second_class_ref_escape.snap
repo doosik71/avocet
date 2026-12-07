@@ -1,0 +1,225 @@
+---
+source: crates/avocet-mir/tests/ui_mir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 6,
+    "warnings": 0,
+    "auto_fixable": 1
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E2043",
+      "severity": "error",
+      "category": "second_class_reference_escape",
+      "message": "Struct 'BadHolder' field 'borrowed' cannot store second-class reference type 'View<str>'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_mir/err_second_class_ref_escape.avo",
+          "line": 2,
+          "col_start": 5,
+          "col_end": 28,
+          "snippet": "pub borrowed: View<str>",
+          "label": "second-class reference 'View<str>' cannot be stored in a struct field"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_mir/err_second_class_ref_escape.avo",
+          "line": 1,
+          "col_start": 1,
+          "col_end": 23,
+          "label": "in struct 'BadHolder'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Use an owned value type instead of a second-class reference",
+          "strategy": "use_owned_value",
+          "confidence": 0.85,
+          "safe_auto_apply": false,
+          "hint": "References in Avocet are second-class citizens valid only at call boundaries; replace reference/view types or escaping 'mut' captures with owned values."
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E2043",
+      "severity": "error",
+      "category": "second_class_reference_escape",
+      "message": "Enum 'BadEnum' variant 'Stored' cannot store second-class reference type 'MutRef<i64>'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_mir/err_second_class_ref_escape.avo",
+          "line": 6,
+          "col_start": 5,
+          "col_end": 24,
+          "snippet": "Stored(MutRef<i64>)",
+          "label": "second-class reference 'MutRef<i64>' cannot be stored in an enum variant"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_mir/err_second_class_ref_escape.avo",
+          "line": 5,
+          "col_start": 1,
+          "col_end": 19,
+          "label": "in enum 'BadEnum'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Use an owned value type instead of a second-class reference",
+          "strategy": "use_owned_value",
+          "confidence": 0.85,
+          "safe_auto_apply": false,
+          "hint": "References in Avocet are second-class citizens valid only at call boundaries; replace reference/view types or escaping 'mut' captures with owned values."
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E2043",
+      "severity": "error",
+      "category": "second_class_reference_escape",
+      "message": "Function 'bad_return_view' cannot return second-class reference type 'View<str>'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_mir/err_second_class_ref_escape.avo",
+          "line": 17,
+          "col_start": 4,
+          "col_end": 19,
+          "snippet": "fn bad_return_view(v: View<str>) -> View<str> {",
+          "label": "second-class reference 'View<str>' cannot escape via function return"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Use an owned value type instead of a second-class reference",
+          "strategy": "use_owned_value",
+          "confidence": 0.85,
+          "safe_auto_apply": false,
+          "hint": "References in Avocet are second-class citizens valid only at call boundaries; replace reference/view types or escaping 'mut' captures with owned values."
+        }
+      ]
+    },
+    {
+      "id": "diag_04",
+      "code": "E2043",
+      "severity": "error",
+      "category": "second_class_reference_escape",
+      "message": "Cannot store second-class reference value of type 'View<str>' in struct field 'value'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_mir/err_second_class_ref_escape.avo",
+          "line": 22,
+          "col_start": 29,
+          "col_end": 30,
+          "snippet": "let _b = Boxed { value: v }",
+          "label": "second-class reference 'View<str>' cannot be stored in a struct"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Convert non-owning reference/view to an owned value with '.to_owned()'",
+          "strategy": "convert_to_owned",
+          "confidence": 0.9,
+          "safe_auto_apply": false,
+          "hint": "Avocet enforces second-class references (MVS): store or return an owned value instead of a borrowed reference or view.",
+          "edits": [
+            {
+              "file": "tests/ui/fail_mir/err_second_class_ref_escape.avo",
+              "line_start": 22,
+              "col_start": 29,
+              "line_end": 22,
+              "col_end": 30,
+              "replacement": "v.to_owned()"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_05",
+      "code": "E2043",
+      "severity": "error",
+      "category": "second_class_reference_escape",
+      "message": "Escaping closure cannot capture 'mut' parameter 'x' across a function return.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_mir/err_second_class_ref_escape.avo",
+          "line": 26,
+          "col_start": 15,
+          "col_end": 16,
+          "snippet": "return || x + 1",
+          "label": "'mut' parameter 'x' is a second-class reference and cannot escape"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_mir/err_second_class_ref_escape.avo",
+          "line": 25,
+          "col_start": 27,
+          "col_end": 37,
+          "label": "'mut' parameter 'x' declared here"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Use an owned value type instead of a second-class reference",
+          "strategy": "use_owned_value",
+          "confidence": 0.85,
+          "safe_auto_apply": false,
+          "hint": "References in Avocet are second-class citizens valid only at call boundaries; replace reference/view types or escaping 'mut' captures with owned values."
+        }
+      ]
+    },
+    {
+      "id": "diag_06",
+      "code": "E2043",
+      "severity": "error",
+      "category": "second_class_reference_escape",
+      "message": "Struct field 'cb' cannot store closure capturing 'mut' parameter 'x'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_mir/err_second_class_ref_escape.avo",
+          "line": 30,
+          "col_start": 40,
+          "col_end": 41,
+          "snippet": "let _holder = CallbackBox { cb: || x + 1 }",
+          "label": "'mut' parameter 'x' cannot escape into struct field 'cb'"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_mir/err_second_class_ref_escape.avo",
+          "line": 29,
+          "col_start": 26,
+          "col_end": 36,
+          "label": "'mut' parameter 'x' declared here"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Use an owned value type instead of a second-class reference",
+          "strategy": "use_owned_value",
+          "confidence": 0.85,
+          "safe_auto_apply": false,
+          "hint": "References in Avocet are second-class citizens valid only at call boundaries; replace reference/view types or escaping 'mut' captures with owned values."
+        }
+      ]
+    }
+  ]
+}
