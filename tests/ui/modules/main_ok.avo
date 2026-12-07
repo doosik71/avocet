@@ -1,0 +1,17 @@
+use geometry.temp as t
+
+impl t.Printable for t.Temperature {
+    fn format(self) -> str {
+        return "{self.celsius:.1} °C"
+    }
+}
+
+pub fn render_report() -> str {
+    let f: t.Temperature = t.freezing()
+    let hot = t.Temperature { celsius: 100.0 }
+    let _unit: t.Unit = t.Unit.Kelvin
+    let _zero: f64 = t.ABSOLUTE_ZERO
+    let k: f64 = hot.to_kelvin()
+    let formatted: str = f.format()
+    return "{formatted} / {k:.2} K"
+}

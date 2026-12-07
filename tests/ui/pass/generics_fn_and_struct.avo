@@ -1,0 +1,22 @@
+pub struct Box<T> {
+    pub value: T
+}
+
+impl<T> Box<T> {
+    pub fn get(self) -> T {
+        return self.value
+    }
+}
+
+pub fn identity<T>(x: T) -> T {
+    return x
+}
+
+pub fn use_generics() -> i64 {
+    let a: i64 = identity<i64>(42)
+    let b: str = identity("hello")
+    let boxed = Box { value: a }
+    let v: i64 = boxed.get()
+    let _len: i64 = b.len
+    return v
+}

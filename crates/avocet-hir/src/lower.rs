@@ -5,10 +5,11 @@ use avocet_parser as ast;
 
 use crate::hir::{
     BindingOrigin, EnumId, FnId, FnSig, HirBlock, HirCallee, HirConst, HirContract, HirEnum,
-    HirEnumVariant, HirEnumVariantKind, HirExpr, HirExprKind, HirFn, HirInvariant, HirParam,
-    HirProgram, HirStmt, HirStringPart, HirStruct, HirStructField, HirStructLitField, HirTest,
-    LocalId, LocalInfo, StructId,
+    HirEnumVariant, HirEnumVariantKind, HirExpr, HirExprKind, HirFn, HirImpl, HirInvariant,
+    HirParam, HirProgram, HirStmt, HirStringPart, HirStruct, HirStructField, HirStructLitField,
+    HirTest, HirTrait, HirUse, LocalId, LocalInfo, StructId, TraitId,
 };
+use crate::modules::ModuleRegistry;
 use crate::ty::Ty;
 
 #[derive(Clone, Debug)]
@@ -28,6 +29,7 @@ struct StructFieldMeta {
 struct StructMeta {
     id: StructId,
     name: String,
+    generic_params: Vec<String>,
     fields: Vec<StructFieldMeta>,
     span: ByteSpan,
 }
@@ -53,8 +55,30 @@ struct EnumMeta {
     span: ByteSpan,
 }
 
+#[derive(Clone, Debug)]
+struct TraitMeta {
+    id: TraitId,
+    is_pub: bool,
+    name: String,
+    generic_params: Vec<String>,
+    methods: Vec<FnSig>,
+    span: ByteSpan,
+}
+
+#[derive(Clone, Debug)]
+struct MethodMeta {
+    is_pub: bool,
+    from_imported_module: bool,
+    impl_generic_params: Vec<String>,
+    target_type: Ty,
+    sig: FnSig,
+}
+
 pub(crate) struct Lowerer<'a> {
     source: &'a SourceFile,
+    registry: Option<&'a ModuleRegistry>,
+    imports: Vec<HirUse>,
+    import_aliases: HashMap<String, (String, ByteSpan)>,
     fn_sigs: Vec<FnSig>,
     fn_map: HashMap<String, FnId>,
     const_map: HashMap<String, ConstSymbol>,
@@ -62,13 +86,20 @@ pub(crate) struct Lowerer<'a> {
     struct_map: HashMap<String, StructId>,
     enums: Vec<EnumMeta>,
     enum_map: HashMap<String, EnumId>,
+    traits: Vec<TraitMeta>,
+    trait_map: HashMap<String, TraitId>,
+    type_methods: HashMap<String, Vec<MethodMeta>>,
+    current_self_ty: Option<Ty>,
     pub(crate) diagnostics: Vec<Diagnostic>,
 }
 
 impl<'a> Lowerer<'a> {
-    pub(crate) fn new(source: &'a SourceFile) -> Self {
+    pub(crate) fn new(source: &'a SourceFile, registry: Option<&'a ModuleRegistry>) -> Self {
         Self {
             source,
+            registry,
+            imports: Vec::new(),
+            import_aliases: HashMap::new(),
             fn_sigs: Vec::new(),
             fn_map: HashMap::new(),
             const_map: HashMap::new(),
@@ -76,12 +107,67 @@ impl<'a> Lowerer<'a> {
             struct_map: HashMap::new(),
             enums: Vec::new(),
             enum_map: HashMap::new(),
+            traits: Vec::new(),
+            trait_map: HashMap::new(),
+            type_methods: HashMap::new(),
+            current_self_ty: None,
             diagnostics: Vec::new(),
         }
     }
 
     pub(crate) fn lower_program(&mut self, program: &ast::Program) -> HirProgram {
-        // Pass 1: collect all top-level const and function signatures into the symbol table.
+        // Pass 0: process `use` imports first so qualified types resolve in Pass 1.
+        for item in &program.items {
+            if let ast::Item::Use(u) = item {
+                let segments: Vec<String> =
+                    u.path.segments.iter().map(|s| s.name.clone()).collect();
+                let full_path = segments.join(".");
+                let alias_ident = u
+                    .alias
+                    .as_ref()
+                    .unwrap_or_else(|| u.path.segments.last().expect("path has >=1 segment"));
+                let alias = alias_ident.name.clone();
+
+                if let Some((_, prev_span)) = self.import_aliases.get(&alias) {
+                    self.emit_duplicate(&alias, alias_ident.span, *prev_span);
+                } else {
+                    self.import_aliases
+                        .insert(alias.clone(), (full_path.clone(), alias_ident.span));
+                }
+
+                if let Some(reg) = self.registry {
+                    if let Some(export) = reg.get(&full_path) {
+                        for (ty_name, methods) in &export.methods_by_type {
+                            let entry = self.type_methods.entry(ty_name.clone()).or_default();
+                            for m in methods {
+                                entry.push(MethodMeta {
+                                    is_pub: m.is_pub,
+                                    from_imported_module: true,
+                                    impl_generic_params: m.impl_generic_params.clone(),
+                                    target_type: m.target_type.clone(),
+                                    sig: m.sig.clone(),
+                                });
+                            }
+                        }
+                    } else if !full_path.starts_with("std.") && full_path != "std" {
+                        self.emit_error(
+                            ErrorCode::E4002,
+                            format!("Undefined module '{full_path}'."),
+                            u.path.span,
+                            format!("module '{full_path}' was not found"),
+                        );
+                    }
+                }
+
+                self.imports.push(HirUse {
+                    path: segments,
+                    alias,
+                    span: u.span,
+                });
+            }
+        }
+
+        // Pass 1: collect all top-level const, struct, enum, trait, and function signatures.
         for item in &program.items {
             match item {
                 ast::Item::Const(c) => {
@@ -100,41 +186,7 @@ impl<'a> Lowerer<'a> {
                 }
                 ast::Item::Fn(f) => {
                     let id = FnId(self.fn_sigs.len());
-                    let mut params = Vec::with_capacity(f.params.len());
-                    let mut seen_params: HashMap<String, ByteSpan> = HashMap::new();
-                    for (idx, p) in f.params.iter().enumerate() {
-                        if let Some(&prev_span) = seen_params.get(&p.name.name) {
-                            self.emit_duplicate(&p.name.name, p.name.span, prev_span);
-                        } else {
-                            seen_params.insert(p.name.name.clone(), p.name.span);
-                        }
-                        let ty = self.resolve_type(&p.ty);
-                        params.push(HirParam {
-                            local_id: LocalId(idx),
-                            name: p.name.name.clone(),
-                            is_mut: p.is_mut,
-                            ty,
-                            has_default: p.default.is_some(),
-                            span: p.span,
-                            insert_mut_at: p.ty.span.start,
-                        });
-                    }
-                    let return_type = f
-                        .return_type
-                        .as_ref()
-                        .map_or(Ty::Unit, |t| self.resolve_type(t));
-                    let contract_texts = f.contracts.iter().map(|c| c.raw_text.clone()).collect();
-                    let sig = FnSig {
-                        id,
-                        is_pub: f.is_pub,
-                        is_async: f.is_async,
-                        name: f.name.name.clone(),
-                        generic_params: f.generic_params.iter().map(|g| g.name.clone()).collect(),
-                        params,
-                        return_type,
-                        contract_texts,
-                        span: f.name.span,
-                    };
+                    let sig = self.build_fn_sig(id, f);
                     if let Some(&prev_id) = self.fn_map.get(&sig.name) {
                         let prev_span = self.fn_sigs[prev_id.0].span;
                         self.emit_duplicate(&sig.name, sig.span, prev_span);
@@ -168,6 +220,7 @@ impl<'a> Lowerer<'a> {
                     self.structs.push(StructMeta {
                         id,
                         name: s.name.name.clone(),
+                        generic_params: s.generic_params.iter().map(|g| g.name.clone()).collect(),
                         fields,
                         span: s.name.span,
                     });
@@ -223,19 +276,81 @@ impl<'a> Lowerer<'a> {
                         span: e.name.span,
                     });
                 }
-                ast::Item::Use(_) | ast::Item::Test(_) => {}
+                ast::Item::Trait(t) => {
+                    let id = TraitId(self.traits.len());
+                    self.current_self_ty = Some(Ty::Named {
+                        name: "Self".to_string(),
+                        args: Vec::new(),
+                    });
+                    let mut methods = Vec::with_capacity(t.methods.len());
+                    let mut seen_methods: HashMap<String, ByteSpan> = HashMap::new();
+                    for (m_idx, m) in t.methods.iter().enumerate() {
+                        if let Some(&prev_span) = seen_methods.get(&m.name.name) {
+                            self.emit_duplicate(&m.name.name, m.name.span, prev_span);
+                        } else {
+                            seen_methods.insert(m.name.name.clone(), m.name.span);
+                        }
+                        methods.push(self.build_trait_method_sig(FnId(m_idx), m));
+                    }
+                    self.current_self_ty = None;
+                    if let Some(&prev_id) = self.trait_map.get(&t.name.name) {
+                        let prev_span = self.traits[prev_id.0].span;
+                        self.emit_duplicate(&t.name.name, t.name.span, prev_span);
+                    } else {
+                        self.trait_map.insert(t.name.name.clone(), id);
+                    }
+                    self.traits.push(TraitMeta {
+                        id,
+                        is_pub: t.is_pub,
+                        name: t.name.name.clone(),
+                        generic_params: t.generic_params.iter().map(|g| g.name.clone()).collect(),
+                        methods,
+                        span: t.name.span,
+                    });
+                }
+                ast::Item::Impl(_) | ast::Item::Use(_) | ast::Item::Test(_) => {}
             }
         }
 
-        // Pass 2: type-check consts, structs/invariants, enums, function contracts/bodies, and tests.
+        // Pass 1b: collect impl method signatures onto target types so forward method calls resolve.
+        for item in &program.items {
+            if let ast::Item::Impl(imp) = item {
+                let target_type = self.resolve_type(&imp.target_type);
+                self.current_self_ty = Some(target_type.clone());
+                let impl_generics: Vec<String> =
+                    imp.generic_params.iter().map(|g| g.name.clone()).collect();
+                if let Some(type_name) = target_type.named_type_name().map(str::to_string) {
+                    for (idx, m) in imp.methods.iter().enumerate() {
+                        let sig = self.build_fn_sig(FnId(idx), m);
+                        let is_pub = imp.trait_path.is_some() || sig.is_pub;
+                        self.type_methods
+                            .entry(type_name.clone())
+                            .or_default()
+                            .push(MethodMeta {
+                                is_pub,
+                                from_imported_module: false,
+                                impl_generic_params: impl_generics.clone(),
+                                target_type: target_type.clone(),
+                                sig,
+                            });
+                    }
+                }
+                self.current_self_ty = None;
+            }
+        }
+
+        // Pass 2: type-check consts, structs/invariants, enums, traits, impls, functions, and tests.
         let mut consts = Vec::new();
         let mut structs = Vec::new();
         let mut enums = Vec::new();
+        let mut traits = Vec::new();
+        let mut impls = Vec::new();
         let mut functions = Vec::new();
         let mut tests = Vec::new();
         let mut fn_idx = 0usize;
         let mut struct_idx = 0usize;
         let mut enum_idx = 0usize;
+        let mut trait_idx = 0usize;
 
         for item in &program.items {
             match item {
@@ -263,6 +378,21 @@ impl<'a> Lowerer<'a> {
                     enum_idx += 1;
                     enums.push(self.lower_enum(e, id));
                 }
+                ast::Item::Trait(t) => {
+                    let tmeta = self.traits[trait_idx].clone();
+                    trait_idx += 1;
+                    traits.push(HirTrait {
+                        id: tmeta.id,
+                        is_pub: tmeta.is_pub,
+                        name: tmeta.name,
+                        generic_params: tmeta.generic_params,
+                        methods: tmeta.methods,
+                        span: t.span,
+                    });
+                }
+                ast::Item::Impl(imp) => {
+                    impls.push(self.lower_impl(imp));
+                }
                 ast::Item::Fn(f) => {
                     let sig = self.fn_sigs[fn_idx].clone();
                     fn_idx += 1;
@@ -278,11 +408,303 @@ impl<'a> Lowerer<'a> {
         }
 
         HirProgram {
+            imports: self.imports.clone(),
             consts,
             structs,
             enums,
+            traits,
+            impls,
             functions,
             tests,
+        }
+    }
+
+    fn build_fn_sig(&mut self, id: FnId, f: &ast::FnDecl) -> FnSig {
+        let mut params = Vec::with_capacity(f.params.len());
+        let mut seen_params: HashMap<String, ByteSpan> = HashMap::new();
+        for (idx, p) in f.params.iter().enumerate() {
+            if let Some(&prev_span) = seen_params.get(&p.name.name) {
+                self.emit_duplicate(&p.name.name, p.name.span, prev_span);
+            } else {
+                seen_params.insert(p.name.name.clone(), p.name.span);
+            }
+            let ty = self.resolve_type(&p.ty);
+            let insert_mut_at = if p.is_self {
+                p.name.span.start
+            } else {
+                p.ty.span.start
+            };
+            params.push(HirParam {
+                local_id: LocalId(idx),
+                name: p.name.name.clone(),
+                is_mut: p.is_mut,
+                is_self: p.is_self,
+                ty,
+                has_default: p.default.is_some(),
+                span: p.span,
+                insert_mut_at,
+            });
+        }
+        let return_type = f
+            .return_type
+            .as_ref()
+            .map_or(Ty::Unit, |t| self.resolve_type(t));
+        let contract_texts = f.contracts.iter().map(|c| c.raw_text.clone()).collect();
+        FnSig {
+            id,
+            is_pub: f.is_pub,
+            is_async: f.is_async,
+            name: f.name.name.clone(),
+            generic_params: f.generic_params.iter().map(|g| g.name.clone()).collect(),
+            params,
+            return_type,
+            contract_texts,
+            span: f.name.span,
+        }
+    }
+
+    fn build_trait_method_sig(&mut self, id: FnId, m: &ast::FnSignature) -> FnSig {
+        let mut params = Vec::with_capacity(m.params.len());
+        let mut seen_params: HashMap<String, ByteSpan> = HashMap::new();
+        for (idx, p) in m.params.iter().enumerate() {
+            if let Some(&prev_span) = seen_params.get(&p.name.name) {
+                self.emit_duplicate(&p.name.name, p.name.span, prev_span);
+            } else {
+                seen_params.insert(p.name.name.clone(), p.name.span);
+            }
+            let ty = self.resolve_type(&p.ty);
+            let insert_mut_at = if p.is_self {
+                p.name.span.start
+            } else {
+                p.ty.span.start
+            };
+            params.push(HirParam {
+                local_id: LocalId(idx),
+                name: p.name.name.clone(),
+                is_mut: p.is_mut,
+                is_self: p.is_self,
+                ty,
+                has_default: p.default.is_some(),
+                span: p.span,
+                insert_mut_at,
+            });
+        }
+        let return_type = m
+            .return_type
+            .as_ref()
+            .map_or(Ty::Unit, |t| self.resolve_type(t));
+        let contract_texts = m.contracts.iter().map(|c| c.raw_text.clone()).collect();
+        FnSig {
+            id,
+            is_pub: true,
+            is_async: m.is_async,
+            name: m.name.name.clone(),
+            generic_params: m.generic_params.iter().map(|g| g.name.clone()).collect(),
+            params,
+            return_type,
+            contract_texts,
+            span: m.name.span,
+        }
+    }
+
+    fn resolve_trait_path(
+        &mut self,
+        path: &ast::Path,
+    ) -> Option<(Option<TraitId>, String, Vec<FnSig>)> {
+        match path.segments.as_slice() {
+            [single] => {
+                if let Some(&tid) = self.trait_map.get(&single.name) {
+                    let tmeta = &self.traits[tid.0];
+                    Some((Some(tid), tmeta.name.clone(), tmeta.methods.clone()))
+                } else {
+                    self.emit_error(
+                        ErrorCode::E4002,
+                        format!("Undefined trait '{}'.", single.name),
+                        single.span,
+                        format!("trait '{}' is not defined in this scope", single.name),
+                    );
+                    None
+                }
+            }
+            [mod_seg, trait_seg] => {
+                let Some((mod_path, _)) = self.import_aliases.get(&mod_seg.name).cloned() else {
+                    self.emit_error(
+                        ErrorCode::E4002,
+                        format!("Undefined module alias '{}'.", mod_seg.name),
+                        mod_seg.span,
+                        format!("module '{}' is not imported", mod_seg.name),
+                    );
+                    return None;
+                };
+                let Some(export) = self.registry.and_then(|r| r.get(&mod_path)) else {
+                    self.emit_error(
+                        ErrorCode::E4002,
+                        format!("Undefined trait '{}.{}'.", mod_seg.name, trait_seg.name),
+                        path.span,
+                        "trait could not be resolved",
+                    );
+                    return None;
+                };
+                match export.traits.get(&trait_seg.name) {
+                    Some((is_pub, t)) => {
+                        if !*is_pub {
+                            self.emit_error(
+                                ErrorCode::E4011,
+                                format!(
+                                    "Trait '{}' from module '{}' is private; mark it 'pub trait' to implement it here.",
+                                    trait_seg.name, mod_path
+                                ),
+                                trait_seg.span,
+                                "private trait cannot be accessed outside its module",
+                            );
+                        }
+                        Some((None, format!("{mod_path}.{}", t.name), t.methods.clone()))
+                    }
+                    None => {
+                        self.emit_error(
+                            ErrorCode::E4002,
+                            format!(
+                                "Undefined trait '{}' in module '{}'.",
+                                trait_seg.name, mod_path
+                            ),
+                            trait_seg.span,
+                            format!("module '{mod_path}' has no trait '{}'", trait_seg.name),
+                        );
+                        None
+                    }
+                }
+            }
+            _ => {
+                self.emit_error(
+                    ErrorCode::E4002,
+                    "Unsupported multi-segment trait path.",
+                    path.span,
+                    "expected 'Trait' or 'module.Trait'",
+                );
+                None
+            }
+        }
+    }
+
+    fn lower_impl(&mut self, imp: &ast::ImplDecl) -> HirImpl {
+        let target_type = self.resolve_type(&imp.target_type);
+        self.current_self_ty = Some(target_type.clone());
+
+        let mut trait_id = None;
+        let mut trait_name = None;
+        let mut trait_methods: Option<Vec<FnSig>> = None;
+
+        if let Some(tpath) = &imp.trait_path
+            && let Some((tid, tname, tmethods)) = self.resolve_trait_path(tpath)
+        {
+            trait_id = tid;
+            trait_name = Some(tname);
+            trait_methods = Some(tmethods);
+        }
+
+        let mut methods = Vec::with_capacity(imp.methods.len());
+        let mut seen_methods: HashMap<String, ByteSpan> = HashMap::new();
+        for (idx, m) in imp.methods.iter().enumerate() {
+            if let Some(&prev_span) = seen_methods.get(&m.name.name) {
+                self.emit_duplicate(&m.name.name, m.name.span, prev_span);
+            } else {
+                seen_methods.insert(m.name.name.clone(), m.name.span);
+            }
+            let sig = self.build_fn_sig(FnId(idx), m);
+            methods.push(self.lower_fn(m, sig));
+        }
+
+        // Validate trait conformance: missing required methods (E4010), unknown methods (E4008),
+        // and signature compatibility (E4003 / E4001).
+        if let (Some(tname), Some(req_methods)) = (&trait_name, &trait_methods) {
+            let mut self_subst = HashMap::new();
+            self_subst.insert("Self".to_string(), target_type.clone());
+
+            for m in &methods {
+                let Some(req) = req_methods.iter().find(|rm| rm.name == m.sig.name) else {
+                    self.emit_error(
+                        ErrorCode::E4008,
+                        format!(
+                            "Method '{}' is not a member of trait '{tname}'.",
+                            m.sig.name
+                        ),
+                        m.sig.span,
+                        format!("trait '{tname}' does not declare method '{}'", m.sig.name),
+                    );
+                    continue;
+                };
+
+                if m.sig.params.len() != req.params.len() {
+                    self.emit_error(
+                        ErrorCode::E4003,
+                        format!(
+                            "Method '{}' in 'impl {tname} for {target_type}' has {} parameter(s), but trait '{tname}' expects {}.",
+                            m.sig.name,
+                            m.sig.params.len(),
+                            req.params.len()
+                        ),
+                        m.sig.span,
+                        format!("expected {} parameter(s)", req.params.len()),
+                    );
+                } else {
+                    for (impl_p, req_p) in m.sig.params.iter().zip(req.params.iter()) {
+                        let expected_p_ty = req_p.ty.substitute(&self_subst);
+                        if !expected_p_ty.is_assignable_from(&impl_p.ty)
+                            || !impl_p.ty.is_assignable_from(&expected_p_ty)
+                        {
+                            self.emit_error(
+                                ErrorCode::E4001,
+                                format!(
+                                    "Parameter '{}' of method '{}' in 'impl {tname} for {target_type}' has type '{}', expected '{}'.",
+                                    impl_p.name, m.sig.name, impl_p.ty, expected_p_ty
+                                ),
+                                impl_p.span,
+                                format!("expected '{expected_p_ty}', found '{}'", impl_p.ty),
+                            );
+                        }
+                    }
+                }
+
+                let expected_ret = req.return_type.substitute(&self_subst);
+                if !expected_ret.is_assignable_from(&m.sig.return_type)
+                    || !m.sig.return_type.is_assignable_from(&expected_ret)
+                {
+                    self.emit_error(
+                        ErrorCode::E4001,
+                        format!(
+                            "Return type of method '{}' in 'impl {tname} for {target_type}' is '{}', expected '{}'.",
+                            m.sig.name, m.sig.return_type, expected_ret
+                        ),
+                        m.sig.span,
+                        format!("expected return type '{expected_ret}'"),
+                    );
+                }
+            }
+
+            for req in req_methods {
+                if !seen_methods.contains_key(&req.name) {
+                    self.emit_error(
+                        ErrorCode::E4010,
+                        format!(
+                            "Missing method '{}' in implementation of trait '{tname}' for '{target_type}'.",
+                            req.name
+                        ),
+                        imp.span,
+                        format!("missing required trait method '{}'", req.format_signature()),
+                    );
+                }
+            }
+        }
+
+        self.current_self_ty = None;
+
+        HirImpl {
+            generic_params: imp.generic_params.iter().map(|g| g.name.clone()).collect(),
+            trait_id,
+            trait_name,
+            target_type,
+            methods,
+            span: imp.span,
         }
     }
 
@@ -478,21 +900,77 @@ impl<'a> Lowerer<'a> {
         }
     }
 
-    fn resolve_type(&self, ty: &ast::TypeExpr) -> Ty {
+    fn resolve_type(&mut self, ty: &ast::TypeExpr) -> Ty {
         match &ty.kind {
+            ast::TypeKind::SelfType => self.current_self_ty.clone().unwrap_or_else(|| Ty::Named {
+                name: "Self".to_string(),
+                args: Vec::new(),
+            }),
             ast::TypeKind::Named { path, generic_args } => {
+                let args: Vec<Ty> = generic_args.iter().map(|a| self.resolve_type(a)).collect();
+                if path.segments.len() == 2
+                    && let Some((mod_path, _)) =
+                        self.import_aliases.get(&path.segments[0].name).cloned()
+                {
+                    let sym_name = &path.segments[1].name;
+                    if let Some(export) = self.registry.and_then(|r| r.get(&mod_path)) {
+                        if let Some((is_pub, _)) = export.structs.get(sym_name) {
+                            if !*is_pub {
+                                self.emit_error(
+                                    ErrorCode::E4011,
+                                    format!(
+                                        "Struct '{sym_name}' from module '{mod_path}' is private; mark it 'pub struct' to access it here."
+                                    ),
+                                    path.segments[1].span,
+                                    "private struct cannot be accessed outside its module",
+                                );
+                            }
+                            return Ty::Named {
+                                name: format!("{mod_path}.{sym_name}"),
+                                args,
+                            };
+                        }
+                        if let Some((is_pub, _)) = export.enums.get(sym_name) {
+                            if !*is_pub {
+                                self.emit_error(
+                                    ErrorCode::E4011,
+                                    format!(
+                                        "Enum '{sym_name}' from module '{mod_path}' is private; mark it 'pub enum' to access it here."
+                                    ),
+                                    path.segments[1].span,
+                                    "private enum cannot be accessed outside its module",
+                                );
+                            }
+                            return Ty::Named {
+                                name: format!("{mod_path}.{sym_name}"),
+                                args,
+                            };
+                        }
+                        self.emit_error(
+                            ErrorCode::E4002,
+                            format!("Undefined type '{sym_name}' in module '{mod_path}'."),
+                            path.segments[1].span,
+                            format!("module '{mod_path}' has no type '{sym_name}'"),
+                        );
+                        return Ty::Error;
+                    }
+                    return Ty::Named {
+                        name: format!("{mod_path}.{sym_name}"),
+                        args,
+                    };
+                }
+
                 let full_name = path
                     .segments
                     .iter()
                     .map(|s| s.name.as_str())
                     .collect::<Vec<_>>()
                     .join(".");
-                if generic_args.is_empty()
+                if args.is_empty()
                     && let Some(prim) = Ty::from_primitive_name(&full_name)
                 {
                     return prim;
                 }
-                let args = generic_args.iter().map(|a| self.resolve_type(a)).collect();
                 Ty::Named {
                     name: full_name,
                     args,
@@ -524,6 +1002,33 @@ impl<'a> Lowerer<'a> {
             },
             ast::TypeKind::Error => Ty::Error,
         }
+    }
+
+    fn lookup_struct_info(
+        &self,
+        canonical_type_name: &str,
+    ) -> Option<(Vec<String>, Vec<StructFieldMeta>)> {
+        if let Some(&sid) = self.struct_map.get(canonical_type_name) {
+            let smeta = &self.structs[sid.0];
+            return Some((smeta.generic_params.clone(), smeta.fields.clone()));
+        }
+        if let Some(reg) = self.registry
+            && let Some((mod_path, sym_name)) = canonical_type_name.rsplit_once('.')
+            && let Some(export) = reg.get(mod_path)
+            && let Some((_, hs)) = export.structs.get(sym_name)
+        {
+            let fields = hs
+                .fields
+                .iter()
+                .map(|f| StructFieldMeta {
+                    name: f.name.clone(),
+                    ty: f.ty.clone(),
+                    has_default: f.default.is_some(),
+                })
+                .collect();
+            return Some((hs.generic_params.clone(), fields));
+        }
+        None
     }
 
     fn emit_duplicate(&mut self, name: &str, span: ByteSpan, prev_span: ByteSpan) {
@@ -1065,7 +1570,11 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             ast::ExprKind::Binary { op, left, right } => {
                 self.check_binary(*op, left, right, expect_ty, expr.span)
             }
-            ast::ExprKind::Call { callee, args } => self.check_call(callee, args, expr.span),
+            ast::ExprKind::Call {
+                callee,
+                generic_args,
+                args,
+            } => self.check_call(callee, generic_args, args, expr.span),
             ast::ExprKind::Field { base, field } => self.check_field_access(base, field, expr.span),
             ast::ExprKind::Index { base, index } => {
                 let checked_base = self.check_expr(base, None);
@@ -1236,7 +1745,151 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         field: &ast::Ident,
         span: ByteSpan,
     ) -> HirExpr {
-        // Check enum variant access (`Unit.Kelvin`, `ConfigError.NotFound(path)`)
+        // Case A: Imported module enum variant access (`alias.Enum.Variant`)
+        if let ast::ExprKind::Field {
+            base: mod_expr,
+            field: enum_ident,
+        } = &base.kind
+            && let ast::ExprKind::Ident(mod_alias) = &mod_expr.kind
+            && self.lookup_local(&mod_alias.name).is_none()
+            && let Some((mod_path, _)) = self.lowerer.import_aliases.get(&mod_alias.name).cloned()
+            && let Some(export) = self.lowerer.registry.and_then(|r| r.get(&mod_path))
+        {
+            if let Some((is_pub, he)) = export.enums.get(&enum_ident.name).cloned() {
+                if !is_pub {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4011,
+                        format!(
+                            "Enum '{}' from module '{}' is private; mark it 'pub enum' to access it here.",
+                            enum_ident.name, mod_path
+                        ),
+                        enum_ident.span,
+                        "private enum cannot be accessed outside its module",
+                    );
+                }
+                let Some(variant) = he.variants.iter().find(|v| v.name == field.name) else {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4008,
+                        format!(
+                            "Unknown variant '{}' on enum '{}.{}'.",
+                            field.name, mod_path, he.name
+                        ),
+                        field.span,
+                        format!("no variant '{}' on enum '{}'", field.name, he.name),
+                    );
+                    return HirExpr {
+                        kind: HirExprKind::Error,
+                        ty: Ty::Error,
+                        span,
+                    };
+                };
+                let enum_ty = Ty::Named {
+                    name: format!("{mod_path}.{}", he.name),
+                    args: Vec::new(),
+                };
+                let ty = match &variant.kind {
+                    HirEnumVariantKind::Unit => enum_ty,
+                    HirEnumVariantKind::Tuple(params) => Ty::Fn {
+                        params: params.clone(),
+                        ret: Box::new(enum_ty),
+                    },
+                    HirEnumVariantKind::Struct(_) => {
+                        self.lowerer.emit_error(
+                            ErrorCode::E4001,
+                            format!(
+                                "Struct variant '{}.{}.{}' must be constructed with '{{ ... }}'.",
+                                mod_path, he.name, variant.name
+                            ),
+                            span,
+                            "expected struct literal fields '{ ... }'",
+                        );
+                        enum_ty
+                    }
+                };
+                return HirExpr {
+                    kind: HirExprKind::EnumVariant {
+                        enum_id: he.id,
+                        variant: variant.name.clone(),
+                    },
+                    ty,
+                    span,
+                };
+            }
+        }
+
+        // Case B: Imported module member access (`alias.const_name` / `alias.fn_name`)
+        if let ast::ExprKind::Ident(base_id) = &base.kind
+            && self.lookup_local(&base_id.name).is_none()
+            && let Some((mod_path, _)) = self.lowerer.import_aliases.get(&base_id.name).cloned()
+        {
+            if let Some(export) = self.lowerer.registry.and_then(|r| r.get(&mod_path)) {
+                if let Some((is_pub, ty, decl_span)) = export.consts.get(&field.name).cloned() {
+                    if !is_pub {
+                        self.lowerer.emit_error(
+                            ErrorCode::E4011,
+                            format!(
+                                "Constant '{}' from module '{}' is private; mark it 'pub const' to access it here.",
+                                field.name, mod_path
+                            ),
+                            field.span,
+                            "private constant cannot be accessed outside its module",
+                        );
+                    }
+                    return HirExpr {
+                        kind: HirExprKind::ConstRef {
+                            name: format!("{mod_path}.{}", field.name),
+                            decl_span,
+                        },
+                        ty,
+                        span,
+                    };
+                }
+                if let Some((is_pub, sig)) = export.functions.get(&field.name).cloned() {
+                    if !is_pub {
+                        self.lowerer.emit_error(
+                            ErrorCode::E4011,
+                            format!(
+                                "Function '{}' from module '{}' is private; mark it 'pub fn' to access it here.",
+                                field.name, mod_path
+                            ),
+                            field.span,
+                            "private function cannot be accessed outside its module",
+                        );
+                    }
+                    let fn_ty = Ty::Fn {
+                        params: sig.params.iter().map(|p| p.ty.clone()).collect(),
+                        ret: Box::new(sig.return_type),
+                    };
+                    return HirExpr {
+                        kind: HirExprKind::ConstRef {
+                            name: format!("{mod_path}.{}", field.name),
+                            decl_span: sig.span,
+                        },
+                        ty: fn_ty,
+                        span,
+                    };
+                }
+                self.lowerer.emit_error(
+                    ErrorCode::E4002,
+                    format!("Undefined symbol '{}' in module '{mod_path}'.", field.name),
+                    field.span,
+                    format!("module '{mod_path}' has no symbol '{}'", field.name),
+                );
+                return HirExpr {
+                    kind: HirExprKind::Error,
+                    ty: Ty::Error,
+                    span,
+                };
+            }
+            // Single-file external module reference (e.g. `std.fs`)
+            return HirExpr {
+                kind: HirExprKind::Error,
+                ty: Ty::Error,
+                span,
+            };
+        }
+
+        // Case C: Local enum variant access (`Unit.Kelvin`, `ConfigError.NotFound(path)`)
         if let ast::ExprKind::Ident(base_id) = &base.kind
             && self.lookup_local(&base_id.name).is_none()
             && let Some(&enum_id) = self.lowerer.enum_map.get(&base_id.name)
@@ -1290,17 +1943,20 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
 
         let checked_base = self.check_expr(base, None);
         let field_ty = match &checked_base.ty {
-            Ty::Named { name, .. } => {
-                if let Some(&struct_id) = self.lowerer.struct_map.get(name) {
-                    let smeta = self.lowerer.structs[struct_id.0].clone();
-                    if let Some(fmeta) = smeta.fields.iter().find(|f| f.name == field.name) {
-                        fmeta.ty.clone()
+            Ty::Named { name, args } => {
+                if let Some((generic_params, sfields)) = self.lowerer.lookup_struct_info(name) {
+                    if let Some(fmeta) = sfields.iter().find(|f| f.name == field.name) {
+                        let subst: HashMap<String, Ty> = generic_params
+                            .into_iter()
+                            .zip(args.iter().cloned())
+                            .collect();
+                        fmeta.ty.substitute(&subst)
                     } else {
                         self.lowerer.emit_error(
                             ErrorCode::E4008,
-                            format!("Unknown field '{}' on struct '{}'.", field.name, smeta.name),
+                            format!("Unknown field '{}' on struct '{name}'.", field.name),
                             field.span,
-                            format!("no field '{}' on struct '{}'", field.name, smeta.name),
+                            format!("no field '{}' on struct '{name}'", field.name),
                         );
                         Ty::Error
                     }
@@ -1329,12 +1985,21 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         fields: &[ast::StructLitField],
         span: ByteSpan,
     ) -> HirExpr {
-        // Resolve either `StructName { ... }` or `EnumName.VariantName { ... }`
-        let (struct_id, enum_variant, type_name, expected_fields) = match path.segments.as_slice() {
+        // Resolve `StructName`, `alias.StructName`, `EnumName.VariantName`, or `alias.EnumName.VariantName`
+        let (struct_id, enum_variant, type_name, generic_params, expected_fields) = match path
+            .segments
+            .as_slice()
+        {
             [single] => {
                 if let Some(&sid) = self.lowerer.struct_map.get(&single.name) {
                     let smeta = self.lowerer.structs[sid.0].clone();
-                    (Some(sid), None, smeta.name, smeta.fields)
+                    (
+                        Some(sid),
+                        None,
+                        smeta.name,
+                        smeta.generic_params,
+                        smeta.fields,
+                    )
                 } else {
                     self.lowerer.emit_error(
                         ErrorCode::E4002,
@@ -1352,18 +2017,81 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     };
                 }
             }
-            [enum_seg, var_seg] => {
-                if let Some(&eid) = self.lowerer.enum_map.get(&enum_seg.name) {
+            [first_seg, second_seg] => {
+                // Check imported `alias.StructName { ... }` first
+                if let Some((mod_path, _)) =
+                    self.lowerer.import_aliases.get(&first_seg.name).cloned()
+                {
+                    if let Some(export) = self.lowerer.registry.and_then(|r| r.get(&mod_path)) {
+                        if let Some((is_pub, hs)) = export.structs.get(&second_seg.name).cloned() {
+                            if !is_pub {
+                                self.lowerer.emit_error(
+                                        ErrorCode::E4011,
+                                        format!(
+                                            "Struct '{}' from module '{}' is private; mark it 'pub struct' to construct it here.",
+                                            second_seg.name, mod_path
+                                        ),
+                                        second_seg.span,
+                                        "private struct cannot be accessed outside its module",
+                                    );
+                            }
+                            let fmetas: Vec<StructFieldMeta> = hs
+                                .fields
+                                .iter()
+                                .map(|f| StructFieldMeta {
+                                    name: f.name.clone(),
+                                    ty: f.ty.clone(),
+                                    has_default: f.default.is_some(),
+                                })
+                                .collect();
+                            (
+                                None,
+                                None,
+                                format!("{mod_path}.{}", hs.name),
+                                hs.generic_params,
+                                fmetas,
+                            )
+                        } else {
+                            self.lowerer.emit_error(
+                                ErrorCode::E4002,
+                                format!(
+                                    "Undefined struct '{}' in module '{mod_path}'.",
+                                    second_seg.name
+                                ),
+                                second_seg.span,
+                                format!("module '{mod_path}' has no struct '{}'", second_seg.name),
+                            );
+                            return HirExpr {
+                                kind: HirExprKind::Error,
+                                ty: Ty::Error,
+                                span,
+                            };
+                        }
+                    } else {
+                        self.lowerer.emit_error(
+                            ErrorCode::E4002,
+                            format!("Undefined module '{mod_path}'."),
+                            first_seg.span,
+                            "module not found",
+                        );
+                        return HirExpr {
+                            kind: HirExprKind::Error,
+                            ty: Ty::Error,
+                            span,
+                        };
+                    }
+                } else if let Some(&eid) = self.lowerer.enum_map.get(&first_seg.name) {
                     let emeta = self.lowerer.enums[eid.0].clone();
-                    let Some(vmeta) = emeta.variants.iter().find(|v| v.name == var_seg.name) else {
+                    let Some(vmeta) = emeta.variants.iter().find(|v| v.name == second_seg.name)
+                    else {
                         self.lowerer.emit_error(
                             ErrorCode::E4008,
                             format!(
                                 "Unknown variant '{}' on enum '{}'.",
-                                var_seg.name, emeta.name
+                                second_seg.name, emeta.name
                             ),
-                            var_seg.span,
-                            format!("no variant '{}' on enum '{}'", var_seg.name, emeta.name),
+                            second_seg.span,
+                            format!("no variant '{}' on enum '{}'", second_seg.name, emeta.name),
                         );
                         return HirExpr {
                             kind: HirExprKind::Error,
@@ -1376,6 +2104,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                             None,
                             Some((eid, vmeta.name.clone())),
                             emeta.name,
+                            Vec::new(),
                             sfields.clone(),
                         ),
                         _ => {
@@ -1398,9 +2127,9 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 } else {
                     self.lowerer.emit_error(
                         ErrorCode::E4002,
-                        format!("Undefined enum '{}'.", enum_seg.name),
-                        enum_seg.span,
-                        format!("enum '{}' is not defined", enum_seg.name),
+                        format!("Undefined enum or module '{}'.", first_seg.name),
+                        first_seg.span,
+                        format!("'{}' is not defined", first_seg.name),
                     );
                     return HirExpr {
                         kind: HirExprKind::Error,
@@ -1409,12 +2138,116 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     };
                 }
             }
+            [mod_seg, enum_seg, var_seg] => {
+                let Some((mod_path, _)) = self.lowerer.import_aliases.get(&mod_seg.name).cloned()
+                else {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4002,
+                        format!("Undefined module alias '{}'.", mod_seg.name),
+                        mod_seg.span,
+                        "module is not imported",
+                    );
+                    return HirExpr {
+                        kind: HirExprKind::Error,
+                        ty: Ty::Error,
+                        span,
+                    };
+                };
+                let Some(export) = self.lowerer.registry.and_then(|r| r.get(&mod_path)) else {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4002,
+                        format!("Undefined module '{mod_path}'."),
+                        mod_seg.span,
+                        "module not found",
+                    );
+                    return HirExpr {
+                        kind: HirExprKind::Error,
+                        ty: Ty::Error,
+                        span,
+                    };
+                };
+                let Some((is_pub, he)) = export.enums.get(&enum_seg.name).cloned() else {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4002,
+                        format!("Undefined enum '{}' in module '{mod_path}'.", enum_seg.name),
+                        enum_seg.span,
+                        format!("module '{mod_path}' has no enum '{}'", enum_seg.name),
+                    );
+                    return HirExpr {
+                        kind: HirExprKind::Error,
+                        ty: Ty::Error,
+                        span,
+                    };
+                };
+                if !is_pub {
+                    self.lowerer.emit_error(
+                            ErrorCode::E4011,
+                            format!(
+                                "Enum '{}' from module '{}' is private; mark it 'pub enum' to construct it here.",
+                                enum_seg.name, mod_path
+                            ),
+                            enum_seg.span,
+                            "private enum cannot be accessed outside its module",
+                        );
+                }
+                let Some(vmeta) = he.variants.iter().find(|v| v.name == var_seg.name) else {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4008,
+                        format!(
+                            "Unknown variant '{}' on enum '{}.{}'.",
+                            var_seg.name, mod_path, he.name
+                        ),
+                        var_seg.span,
+                        format!("no variant '{}' on enum '{}'", var_seg.name, he.name),
+                    );
+                    return HirExpr {
+                        kind: HirExprKind::Error,
+                        ty: Ty::Error,
+                        span,
+                    };
+                };
+                match &vmeta.kind {
+                    HirEnumVariantKind::Struct(sfields) => {
+                        let fmetas = sfields
+                            .iter()
+                            .map(|f| StructFieldMeta {
+                                name: f.name.clone(),
+                                ty: f.ty.clone(),
+                                has_default: f.default.is_some(),
+                            })
+                            .collect();
+                        (
+                            None,
+                            Some((he.id, vmeta.name.clone())),
+                            format!("{mod_path}.{}", he.name),
+                            Vec::new(),
+                            fmetas,
+                        )
+                    }
+                    _ => {
+                        self.lowerer.emit_error(
+                            ErrorCode::E4001,
+                            format!(
+                                "Enum variant '{}.{}.{}' is not a struct variant.",
+                                mod_path, he.name, vmeta.name
+                            ),
+                            span,
+                            "variant does not take named '{ ... }' fields",
+                        );
+                        return HirExpr {
+                            kind: HirExprKind::Error,
+                            ty: Ty::Error,
+                            span,
+                        };
+                    }
+                }
+            }
             _ => {
                 self.lowerer.emit_error(
                     ErrorCode::E4002,
                     "Unsupported multi-segment struct literal path.",
                     path.span,
-                    "expected 'StructName' or 'EnumName.Variant'",
+                    "expected 'StructName', 'module.StructName', or 'EnumName.Variant'",
                 );
                 return HirExpr {
                     kind: HirExprKind::Error,
@@ -1426,6 +2259,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
 
         let mut seen: HashMap<String, ByteSpan> = HashMap::new();
         let mut lowered_fields = Vec::with_capacity(fields.len());
+        let mut inferred_generics: HashMap<String, Ty> = HashMap::new();
 
         for f in fields {
             if let Some(&prev) = seen.get(&f.name.name) {
@@ -1435,9 +2269,31 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             }
 
             if let Some(meta) = expected_fields.iter().find(|ef| ef.name == f.name.name) {
-                let checked = self.check_expr(&f.value, Some(&meta.ty));
+                let expected_field_ty = if generic_params.is_empty() {
+                    Some(meta.ty.clone())
+                } else {
+                    let sub = meta.ty.substitute(&inferred_generics);
+                    if sub
+                        .named_type_name()
+                        .is_some_and(|n| generic_params.iter().any(|g| g == n))
+                    {
+                        None
+                    } else {
+                        Some(sub)
+                    }
+                };
+                let checked = self.check_expr(&f.value, expected_field_ty.as_ref());
+                if !generic_params.is_empty() {
+                    Ty::infer_generic_bindings(
+                        &meta.ty,
+                        &checked.ty,
+                        &generic_params,
+                        &mut inferred_generics,
+                    );
+                }
+                let final_expected = meta.ty.substitute(&inferred_generics);
                 self.expect_assignable(
-                    &meta.ty,
+                    &final_expected,
                     &checked.ty,
                     checked.span,
                     &format!("field '{}' of '{}'", f.name.name, type_name),
@@ -1466,17 +2322,23 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         // Verify all required fields (those without defaults) are initialized
         for meta in &expected_fields {
             if !meta.has_default && !seen.contains_key(&meta.name) {
+                let ty_disp = meta.ty.substitute(&inferred_generics);
                 self.lowerer.emit_error(
                     ErrorCode::E4009,
                     format!(
                         "Missing required field '{}' (type '{}') in '{}' literal.",
-                        meta.name, meta.ty, type_name
+                        meta.name, ty_disp, type_name
                     ),
                     span,
-                    format!("missing required field '{}: {}'", meta.name, meta.ty),
+                    format!("missing required field '{}: {}'", meta.name, ty_disp),
                 );
             }
         }
+
+        let resolved_args: Vec<Ty> = generic_params
+            .iter()
+            .map(|g| inferred_generics.get(g).cloned().unwrap_or(Ty::Error))
+            .collect();
 
         HirExpr {
             kind: HirExprKind::StructLit {
@@ -1486,7 +2348,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             },
             ty: Ty::Named {
                 name: type_name,
-                args: Vec::new(),
+                args: resolved_args,
             },
             span,
         }
@@ -1622,8 +2484,193 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         }
     }
 
-    fn check_call(&mut self, callee: &ast::Expr, args: &[ast::Expr], span: ByteSpan) -> HirExpr {
-        // Direct named call (user function, built-in numeric cast, or print)
+    fn check_call(
+        &mut self,
+        callee: &ast::Expr,
+        generic_args: &[ast::TypeExpr],
+        args: &[ast::Expr],
+        span: ByteSpan,
+    ) -> HirExpr {
+        let resolved_generic_args: Vec<Ty> = generic_args
+            .iter()
+            .map(|t| self.lowerer.resolve_type(t))
+            .collect();
+
+        // Case 1: Qualified module call (`alias.func<T>(args)`) or method call (`recv.method<T>(args)`)
+        if let ast::ExprKind::Field { base, field } = &callee.kind {
+            // 1a. Imported module function call (`alias.func(args)`)
+            if let ast::ExprKind::Ident(mod_alias) = &base.kind
+                && self.lookup_local(&mod_alias.name).is_none()
+                && let Some((mod_path, _)) =
+                    self.lowerer.import_aliases.get(&mod_alias.name).cloned()
+            {
+                if let Some(export) = self.lowerer.registry.and_then(|r| r.get(&mod_path)) {
+                    if let Some((is_pub, sig)) = export.functions.get(&field.name).cloned() {
+                        if !is_pub {
+                            self.lowerer.emit_error(
+                                ErrorCode::E4011,
+                                format!(
+                                    "Function '{}' from module '{}' is private; mark it 'pub fn' to call it here.",
+                                    field.name, mod_path
+                                ),
+                                field.span,
+                                "private function cannot be called outside its module",
+                            );
+                        }
+                        let (lowered_args, ret_ty, param_muts) = self.check_sig_call_args(
+                            &sig,
+                            &resolved_generic_args,
+                            args,
+                            span,
+                            HashMap::new(),
+                        );
+                        return HirExpr {
+                            kind: HirExprKind::Call {
+                                callee: HirCallee::ImportedFunction {
+                                    module: mod_path,
+                                    name: field.name.clone(),
+                                    param_muts,
+                                },
+                                args: lowered_args,
+                            },
+                            ty: ret_ty,
+                            span,
+                        };
+                    }
+                    self.lowerer.emit_error(
+                        ErrorCode::E4002,
+                        format!(
+                            "Undefined function '{}' in module '{mod_path}'.",
+                            field.name
+                        ),
+                        field.span,
+                        format!("module '{mod_path}' has no function '{}'", field.name),
+                    );
+                    let lowered_args = args.iter().map(|a| self.check_expr(a, None)).collect();
+                    return HirExpr {
+                        kind: HirExprKind::Call {
+                            callee: HirCallee::Dynamic(Box::new(HirExpr {
+                                kind: HirExprKind::Error,
+                                ty: Ty::Error,
+                                span: callee.span,
+                            })),
+                            args: lowered_args,
+                        },
+                        ty: Ty::Error,
+                        span,
+                    };
+                }
+            }
+
+            // 1b. Skip enum tuple variant constructors (`Enum.Variant(x)` or `alias.Enum.Variant(x)`)
+            let is_local_enum = matches!(&base.kind, ast::ExprKind::Ident(id)
+                if self.lookup_local(&id.name).is_none() && self.lowerer.enum_map.contains_key(&id.name));
+            let is_imported_enum = if let ast::ExprKind::Field {
+                base: m_expr,
+                field: e_ident,
+            } = &base.kind
+                && let ast::ExprKind::Ident(m_alias) = &m_expr.kind
+                && self.lookup_local(&m_alias.name).is_none()
+                && let Some((mod_path, _)) = self.lowerer.import_aliases.get(&m_alias.name)
+                && let Some(export) = self.lowerer.registry.and_then(|r| r.get(mod_path))
+            {
+                export.enums.contains_key(&e_ident.name)
+            } else {
+                false
+            };
+
+            if !is_local_enum && !is_imported_enum {
+                let checked_base = self.check_expr(base, None);
+                if let Ty::Named { name, .. } = &checked_base.ty {
+                    if let Some(methods) = self.lowerer.type_methods.get(name).cloned()
+                        && let Some(mmeta) = methods.iter().find(|m| m.sig.name == field.name)
+                    {
+                        if mmeta.from_imported_module && !mmeta.is_pub {
+                            self.lowerer.emit_error(
+                                ErrorCode::E4011,
+                                format!(
+                                    "Method '{}' on '{}' is private; mark it 'pub fn' to call it here.",
+                                    field.name, name
+                                ),
+                                field.span,
+                                "private method cannot be called outside its defining module",
+                            );
+                        }
+
+                        // Bind impl generic parameters from receiver type (e.g. `Box<T>` vs `Box<i64>`)
+                        let mut initial_subst = HashMap::new();
+                        Ty::infer_generic_bindings(
+                            &mmeta.target_type,
+                            &checked_base.ty,
+                            &mmeta.impl_generic_params,
+                            &mut initial_subst,
+                        );
+
+                        // Strip leading `self` receiver from callable argument signature
+                        let mut call_sig = mmeta.sig.clone();
+                        let is_mut_self = call_sig
+                            .params
+                            .first()
+                            .is_some_and(|p| p.is_self && p.is_mut);
+                        if call_sig.params.first().is_some_and(|p| p.is_self) {
+                            call_sig.params.remove(0);
+                        }
+
+                        let (lowered_args, ret_ty, param_muts) = self.check_sig_call_args(
+                            &call_sig,
+                            &resolved_generic_args,
+                            args,
+                            span,
+                            initial_subst,
+                        );
+
+                        return HirExpr {
+                            kind: HirExprKind::Call {
+                                callee: HirCallee::Method {
+                                    receiver: Box::new(checked_base),
+                                    method: field.name.clone(),
+                                    is_mut_self,
+                                    param_muts,
+                                },
+                                args: lowered_args,
+                            },
+                            ty: ret_ty,
+                            span,
+                        };
+                    }
+
+                    // If it's not a callable struct field, report E4008 unknown method
+                    let is_struct_fn_field = self
+                        .lowerer
+                        .lookup_struct_info(name)
+                        .is_some_and(|(_, fs)| fs.iter().any(|f| f.name == field.name));
+                    if !is_struct_fn_field && !checked_base.ty.is_error() {
+                        self.lowerer.emit_error(
+                            ErrorCode::E4008,
+                            format!("Unknown method '{}' on type '{name}'.", field.name),
+                            field.span,
+                            format!("type '{name}' has no method '{}'", field.name),
+                        );
+                        let lowered_args = args.iter().map(|a| self.check_expr(a, None)).collect();
+                        return HirExpr {
+                            kind: HirExprKind::Call {
+                                callee: HirCallee::Method {
+                                    receiver: Box::new(checked_base),
+                                    method: field.name.clone(),
+                                    is_mut_self: false,
+                                    param_muts: Vec::new(),
+                                },
+                                args: lowered_args,
+                            },
+                            ty: Ty::Error,
+                            span,
+                        };
+                    }
+                }
+            }
+        }
+
+        // Case 2: Direct named call (user function, built-in numeric cast, or print)
         if let ast::ExprKind::Ident(id) = &callee.kind {
             if let Some(target_ty) = Ty::from_primitive_name(&id.name)
                 && target_ty.is_numeric()
@@ -1684,60 +2731,25 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 && let Some(&fn_id) = self.lowerer.fn_map.get(&id.name)
             {
                 let sig = self.lowerer.fn_sigs[fn_id.0].clone();
-                if args.len() < sig.min_arity() || args.len() > sig.max_arity() {
-                    let expected_desc = if sig.min_arity() == sig.max_arity() {
-                        format!("{}", sig.max_arity())
-                    } else {
-                        format!("{}..={}", sig.min_arity(), sig.max_arity())
-                    };
-                    self.lowerer.diagnostics.push(
-                        Diagnostic::builder(
-                            ErrorCode::E4003,
-                            format!(
-                                "Function '{}' expects {} argument(s), found {}.",
-                                sig.name,
-                                expected_desc,
-                                args.len()
-                            ),
-                        )
-                        .with_span(self.lowerer.source.diagnostic_span(
-                            span,
-                            SpanRole::Primary,
-                            Some(format!("expected {expected_desc} argument(s)")),
-                            true,
-                        ))
-                        .with_context_symbol(sig.to_context_symbol())
-                        .build(),
-                    );
-                }
-
-                let mut lowered_args = Vec::with_capacity(args.len());
-                for (i, arg) in args.iter().enumerate() {
-                    let param_ty = sig.params.get(i).map(|p| &p.ty);
-                    let checked = self.check_expr(arg, param_ty);
-                    if let Some(expected_ty) = param_ty {
-                        self.expect_assignable(
-                            expected_ty,
-                            &checked.ty,
-                            checked.span,
-                            &format!("argument {} to '{}'", i + 1, sig.name),
-                        );
-                    }
-                    lowered_args.push(checked);
-                }
-
+                let (lowered_args, ret_ty, _) = self.check_sig_call_args(
+                    &sig,
+                    &resolved_generic_args,
+                    args,
+                    span,
+                    HashMap::new(),
+                );
                 return HirExpr {
                     kind: HirExprKind::Call {
                         callee: HirCallee::Function(fn_id),
                         args: lowered_args,
                     },
-                    ty: sig.return_type,
+                    ty: ret_ty,
                     span,
                 };
             }
         }
 
-        // Indirect / function-value call
+        // Case 3: Indirect / function-value / enum-tuple-variant call
         let checked_callee = self.check_expr(callee, None);
         let mut lowered_args = Vec::with_capacity(args.len());
         match checked_callee.ty.clone() {
@@ -1804,6 +2816,99 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 }
             }
         }
+    }
+
+    fn check_sig_call_args(
+        &mut self,
+        sig: &FnSig,
+        explicit_generic_args: &[Ty],
+        args: &[ast::Expr],
+        span: ByteSpan,
+        mut subst: HashMap<String, Ty>,
+    ) -> (Vec<HirExpr>, Ty, Vec<bool>) {
+        if !explicit_generic_args.is_empty() {
+            if explicit_generic_args.len() != sig.generic_params.len() {
+                self.lowerer.emit_error(
+                    ErrorCode::E4003,
+                    format!(
+                        "Function '{}' expects {} generic type argument(s), found {}.",
+                        sig.name,
+                        sig.generic_params.len(),
+                        explicit_generic_args.len()
+                    ),
+                    span,
+                    format!("expected {} type argument(s)", sig.generic_params.len()),
+                );
+            }
+            for (g, ty) in sig.generic_params.iter().zip(explicit_generic_args.iter()) {
+                subst.insert(g.clone(), ty.clone());
+            }
+        }
+
+        if args.len() < sig.min_arity() || args.len() > sig.max_arity() {
+            let expected_desc = if sig.min_arity() == sig.max_arity() {
+                format!("{}", sig.max_arity())
+            } else {
+                format!("{}..={}", sig.min_arity(), sig.max_arity())
+            };
+            self.lowerer.diagnostics.push(
+                Diagnostic::builder(
+                    ErrorCode::E4003,
+                    format!(
+                        "Function '{}' expects {} argument(s), found {}.",
+                        sig.name,
+                        expected_desc,
+                        args.len()
+                    ),
+                )
+                .with_span(self.lowerer.source.diagnostic_span(
+                    span,
+                    SpanRole::Primary,
+                    Some(format!("expected {expected_desc} argument(s)")),
+                    true,
+                ))
+                .with_context_symbol(sig.to_context_symbol())
+                .build(),
+            );
+        }
+
+        let mut lowered_args = Vec::with_capacity(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            let raw_param_ty = sig.params.get(i).map(|p| &p.ty);
+            let hint_ty = raw_param_ty.and_then(|pt| {
+                let s = pt.substitute(&subst);
+                if s.named_type_name()
+                    .is_some_and(|n| sig.generic_params.iter().any(|g| g == n))
+                {
+                    None
+                } else {
+                    Some(s)
+                }
+            });
+            let checked = self.check_expr(arg, hint_ty.as_ref());
+            if let Some(raw_pt) = raw_param_ty {
+                if !sig.generic_params.is_empty() {
+                    Ty::infer_generic_bindings(
+                        raw_pt,
+                        &checked.ty,
+                        &sig.generic_params,
+                        &mut subst,
+                    );
+                }
+                let expected_ty = raw_pt.substitute(&subst);
+                self.expect_assignable(
+                    &expected_ty,
+                    &checked.ty,
+                    checked.span,
+                    &format!("argument {} to '{}'", i + 1, sig.name),
+                );
+            }
+            lowered_args.push(checked);
+        }
+
+        let ret_ty = sig.return_type.substitute(&subst);
+        let param_muts = sig.params.iter().map(|p| p.is_mut).collect();
+        (lowered_args, ret_ty, param_muts)
     }
 }
 

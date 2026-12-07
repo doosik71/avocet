@@ -3,9 +3,10 @@ use avocet_lexer::{Token, TokenKind};
 
 use crate::ast::{
     AssertStmt, AssignOp, AssignStmt, BinaryOp, Block, ConstDecl, ContractClause, ContractKind,
-    ElseBranch, EnumDecl, EnumVariant, EnumVariantKind, Expr, ExprKind, FnDecl, Ident,
-    InvariantClause, Item, LetStmt, Param, Path, Program, ReturnStmt, Stmt, StringPart, StructDecl,
-    StructField, StructLitField, TestDecl, TypeExpr, TypeKind, UnaryOp, UseDecl, WhileStmt,
+    ElseBranch, EnumDecl, EnumVariant, EnumVariantKind, Expr, ExprKind, FnDecl, FnSignature, Ident,
+    ImplDecl, InvariantClause, Item, LetStmt, Param, Path, Program, ReturnStmt, Stmt, StringPart,
+    StructDecl, StructField, StructLitField, TestDecl, TraitDecl, TypeExpr, TypeKind, UnaryOp,
+    UseDecl, WhileStmt,
 };
 
 pub(crate) struct Parser<'a> {
@@ -227,6 +228,8 @@ impl<'a> Parser<'a> {
             TokenKind::Const => self.parse_const_decl(false, start).map(Item::Const),
             TokenKind::Struct => self.parse_struct_decl(false, start).map(Item::Struct),
             TokenKind::Enum => self.parse_enum_decl(false, start).map(Item::Enum),
+            TokenKind::Trait => self.parse_trait_decl(false, start).map(Item::Trait),
+            TokenKind::Impl => self.parse_impl_decl(start).map(Item::Impl),
             TokenKind::Fn | TokenKind::Async => self.parse_fn_decl(false, start).map(Item::Fn),
             TokenKind::Pub => {
                 self.bump();
@@ -237,12 +240,13 @@ impl<'a> Parser<'a> {
                     TokenKind::Const => self.parse_const_decl(true, start).map(Item::Const),
                     TokenKind::Struct => self.parse_struct_decl(true, start).map(Item::Struct),
                     TokenKind::Enum => self.parse_enum_decl(true, start).map(Item::Enum),
+                    TokenKind::Trait => self.parse_trait_decl(true, start).map(Item::Trait),
                     _ => {
                         let found = self.current().clone();
                         self.emit_error(
                             ErrorCode::E1020,
                             format!(
-                                "Expected 'fn', 'const', 'struct', or 'enum' after 'pub', found {}.",
+                                "Expected 'fn', 'const', 'struct', 'enum', or 'trait' after 'pub', found {}.",
                                 found.kind
                             ),
                             found.span,
@@ -540,11 +544,69 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parse_fn_decl(&mut self, is_pub: bool, start: ByteSpan) -> Option<FnDecl> {
+    fn parse_trait_decl(&mut self, is_pub: bool, start: ByteSpan) -> Option<TraitDecl> {
+        self.expect(&TokenKind::Trait, ErrorCode::E1020)?;
+        let name = self.parse_ident("trait name")?;
+        let generic_params = if self.check(&TokenKind::Lt) {
+            self.parse_generic_params()
+        } else {
+            Vec::new()
+        };
+
+        let Some(open) = self.expect(&TokenKind::LBrace, ErrorCode::E1024) else {
+            return Some(TraitDecl {
+                is_pub,
+                span: start.merge(name.span),
+                name,
+                generic_params,
+                methods: Vec::new(),
+            });
+        };
+
+        let mut methods = Vec::new();
+        while !self.is_eof() && !self.check(&TokenKind::RBrace) {
+            let before = self.pos;
+            match self.peek_kind() {
+                TokenKind::Fn | TokenKind::Async => {
+                    if let Some(sig) = self.parse_fn_signature() {
+                        methods.push(sig);
+                    }
+                }
+                _ => {
+                    let found = self.current().clone();
+                    self.emit_error(
+                        ErrorCode::E1020,
+                        format!(
+                            "Expected method signature ('fn') inside trait '{}', found {}.",
+                            name.name, found.kind
+                        ),
+                        found.span,
+                        "expected 'fn' method signature",
+                    );
+                    self.bump();
+                }
+            }
+            if self.pos == before {
+                self.bump();
+            }
+        }
+
+        let close = self.expect_closing(&TokenKind::RBrace, open.span, "'{'");
+        Some(TraitDecl {
+            is_pub,
+            name,
+            generic_params,
+            methods,
+            span: start.merge(close),
+        })
+    }
+
+    fn parse_fn_signature(&mut self) -> Option<FnSignature> {
+        let start = self.current().span;
         let is_async = self.eat(&TokenKind::Async).is_some();
         self.expect(&TokenKind::Fn, ErrorCode::E1020)?;
 
-        let name = match self.parse_ident("function name") {
+        let name = match self.parse_ident("method name") {
             Some(id) => id,
             None => Ident {
                 name: "<missing>".to_string(),
@@ -558,6 +620,128 @@ impl<'a> Parser<'a> {
             Vec::new()
         };
 
+        let params = self.parse_param_list();
+
+        let return_type = if self.eat(&TokenKind::Arrow).is_some() {
+            Some(self.parse_type())
+        } else {
+            None
+        };
+
+        let contracts = self.parse_contract_clauses();
+        let end = self.prev_span();
+
+        Some(FnSignature {
+            is_async,
+            name,
+            generic_params,
+            params,
+            return_type,
+            contracts,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_impl_decl(&mut self, start: ByteSpan) -> Option<ImplDecl> {
+        self.expect(&TokenKind::Impl, ErrorCode::E1020)?;
+        let generic_params = if self.check(&TokenKind::Lt) {
+            self.parse_generic_params()
+        } else {
+            Vec::new()
+        };
+
+        let first_ty = self.parse_type();
+        let (trait_path, trait_generic_args, target_type) = if self.eat(&TokenKind::For).is_some() {
+            let (trait_path, trait_generic_args) = match first_ty.kind {
+                TypeKind::Named { path, generic_args } => (Some(path), generic_args),
+                _ => {
+                    self.emit_error(
+                        ErrorCode::E1022,
+                        "Expected a trait path before 'for' in 'impl' declaration.",
+                        first_ty.span,
+                        "expected trait path here",
+                    );
+                    (None, Vec::new())
+                }
+            };
+            let target = self.parse_type();
+            (trait_path, trait_generic_args, target)
+        } else {
+            (None, Vec::new(), first_ty)
+        };
+
+        let Some(open) = self.expect(&TokenKind::LBrace, ErrorCode::E1024) else {
+            return Some(ImplDecl {
+                span: start.merge(target_type.span),
+                generic_params,
+                trait_path,
+                trait_generic_args,
+                target_type,
+                methods: Vec::new(),
+            });
+        };
+
+        let mut methods = Vec::new();
+        while !self.is_eof() && !self.check(&TokenKind::RBrace) {
+            let before = self.pos;
+            let method_start = self.current().span;
+            match self.peek_kind() {
+                TokenKind::Pub => {
+                    self.bump();
+                    if matches!(self.peek_kind(), TokenKind::Fn | TokenKind::Async) {
+                        if let Some(m) = self.parse_fn_decl(true, method_start) {
+                            methods.push(m);
+                        }
+                    } else {
+                        let found = self.current().clone();
+                        self.emit_error(
+                            ErrorCode::E1020,
+                            format!(
+                                "Expected 'fn' after 'pub' inside 'impl', found {}.",
+                                found.kind
+                            ),
+                            found.span,
+                            "expected 'fn' method declaration",
+                        );
+                        self.bump();
+                    }
+                }
+                TokenKind::Fn | TokenKind::Async => {
+                    if let Some(m) = self.parse_fn_decl(false, method_start) {
+                        methods.push(m);
+                    }
+                }
+                _ => {
+                    let found = self.current().clone();
+                    self.emit_error(
+                        ErrorCode::E1020,
+                        format!(
+                            "Expected method declaration ('fn') inside 'impl', found {}.",
+                            found.kind
+                        ),
+                        found.span,
+                        "expected 'fn' method declaration",
+                    );
+                    self.bump();
+                }
+            }
+            if self.pos == before {
+                self.bump();
+            }
+        }
+
+        let close = self.expect_closing(&TokenKind::RBrace, open.span, "'{'");
+        Some(ImplDecl {
+            generic_params,
+            trait_path,
+            trait_generic_args,
+            target_type,
+            methods,
+            span: start.merge(close),
+        })
+    }
+
+    fn parse_param_list(&mut self) -> Vec<Param> {
         let mut params = Vec::new();
         if let Some(lparen) = self.expect(&TokenKind::LParen, ErrorCode::E1020) {
             while !self.is_eof() && !self.check(&TokenKind::RParen) {
@@ -603,13 +787,10 @@ impl<'a> Parser<'a> {
             }
             self.expect_closing(&TokenKind::RParen, lparen.span, "'('");
         }
+        params
+    }
 
-        let return_type = if self.eat(&TokenKind::Arrow).is_some() {
-            Some(self.parse_type())
-        } else {
-            None
-        };
-
+    fn parse_contract_clauses(&mut self) -> Vec<ContractClause> {
         let mut contracts = Vec::new();
         while matches!(self.peek_kind(), TokenKind::Requires | TokenKind::Ensures) {
             let clause_start = self.current().span;
@@ -651,6 +832,36 @@ impl<'a> Parser<'a> {
                 span: clause_span,
             });
         }
+        contracts
+    }
+
+    fn parse_fn_decl(&mut self, is_pub: bool, start: ByteSpan) -> Option<FnDecl> {
+        let is_async = self.eat(&TokenKind::Async).is_some();
+        self.expect(&TokenKind::Fn, ErrorCode::E1020)?;
+
+        let name = match self.parse_ident("function name") {
+            Some(id) => id,
+            None => Ident {
+                name: "<missing>".to_string(),
+                span: self.current().span,
+            },
+        };
+
+        let generic_params = if self.check(&TokenKind::Lt) {
+            self.parse_generic_params()
+        } else {
+            Vec::new()
+        };
+
+        let params = self.parse_param_list();
+
+        let return_type = if self.eat(&TokenKind::Arrow).is_some() {
+            Some(self.parse_type())
+        } else {
+            None
+        };
+
+        let contracts = self.parse_contract_clauses();
 
         let body = if self.check(&TokenKind::LBrace) {
             self.parse_block()
@@ -707,7 +918,50 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_param(&mut self) -> Option<Param> {
+        // Method receiver shorthand: `mut self` or `self`
+        if self.check(&TokenKind::Mut)
+            && matches!(self.peek_offset_kind(1), TokenKind::Ident(s) if s == "self")
+        {
+            let mut_tok = self.bump();
+            let self_tok = self.bump();
+            let span = mut_tok.span.merge(self_tok.span);
+            return Some(Param {
+                name: Ident {
+                    name: "self".to_string(),
+                    span: self_tok.span,
+                },
+                is_mut: true,
+                is_self: true,
+                ty: TypeExpr {
+                    kind: TypeKind::SelfType,
+                    span: self_tok.span,
+                },
+                default: None,
+                span,
+            });
+        }
+        if matches!(self.peek_kind(), TokenKind::Ident(s) if s == "self")
+            && !matches!(self.peek_offset_kind(1), TokenKind::Colon)
+        {
+            let self_tok = self.bump();
+            return Some(Param {
+                name: Ident {
+                    name: "self".to_string(),
+                    span: self_tok.span,
+                },
+                is_mut: false,
+                is_self: true,
+                ty: TypeExpr {
+                    kind: TypeKind::SelfType,
+                    span: self_tok.span,
+                },
+                default: None,
+                span: self_tok.span,
+            });
+        }
+
         let name = self.parse_ident("parameter name")?;
+        let is_self = name.name == "self";
         if self.eat(&TokenKind::Colon).is_none() {
             let found = self.current().clone();
             self.emit_error(
@@ -723,6 +977,7 @@ impl<'a> Parser<'a> {
                 span: name.span,
                 name,
                 is_mut: false,
+                is_self,
                 ty: TypeExpr {
                     kind: TypeKind::Error,
                     span: found.span,
@@ -742,6 +997,7 @@ impl<'a> Parser<'a> {
             span: name.span.merge(end),
             name,
             is_mut,
+            is_self,
             ty,
             default,
         })
@@ -915,9 +1171,19 @@ impl<'a> Parser<'a> {
                     }
                     end = self.expect_closing(&TokenKind::Gt, open.span, "'<'");
                 }
-                TypeExpr {
-                    kind: TypeKind::Named { path, generic_args },
-                    span: start.merge(end),
+                if path.segments.len() == 1
+                    && path.segments[0].name == "Self"
+                    && generic_args.is_empty()
+                {
+                    TypeExpr {
+                        kind: TypeKind::SelfType,
+                        span: start.merge(end),
+                    }
+                } else {
+                    TypeExpr {
+                        kind: TypeKind::Named { path, generic_args },
+                        span: start.merge(end),
+                    }
                 }
             }
             _ => {
@@ -1262,6 +1528,48 @@ impl<'a> Parser<'a> {
                 Some(Expr {
                     kind: ExprKind::Call {
                         callee: Box::new(lhs),
+                        generic_args: Vec::new(),
+                        args,
+                    },
+                    span,
+                })
+            }
+            TokenKind::Lt
+                if !self.current().leading_newline
+                    && matches!(lhs.kind, ExprKind::Ident(_) | ExprKind::Field { .. })
+                    && self.looks_like_generic_call() =>
+            {
+                let lt_open = self.bump();
+                let mut generic_args = Vec::new();
+                while !self.is_eof() && !self.check(&TokenKind::Gt) {
+                    let before = self.pos;
+                    generic_args.push(self.parse_type());
+                    if self.eat(&TokenKind::Comma).is_none() {
+                        break;
+                    }
+                    if self.pos == before {
+                        break;
+                    }
+                }
+                self.expect_closing(&TokenKind::Gt, lt_open.span, "'<'");
+                let open = self.expect(&TokenKind::LParen, ErrorCode::E1020)?;
+                let mut args = Vec::new();
+                while !self.is_eof() && !self.check(&TokenKind::RParen) {
+                    let before = self.pos;
+                    args.push(self.parse_expr());
+                    if self.eat(&TokenKind::Comma).is_none() {
+                        break;
+                    }
+                    if self.pos == before {
+                        break;
+                    }
+                }
+                let close = self.expect_closing(&TokenKind::RParen, open.span, "'('");
+                let span = lhs.span.merge(close);
+                Some(Expr {
+                    kind: ExprKind::Call {
+                        callee: Box::new(lhs),
+                        generic_args,
                         args,
                     },
                     span,
@@ -1352,6 +1660,46 @@ impl<'a> Parser<'a> {
             TokenKind::RBrace => true,
             TokenKind::Ident(_) => matches!(self.peek_offset_kind(2), TokenKind::Colon),
             _ => false,
+        }
+    }
+
+    fn looks_like_generic_call(&self) -> bool {
+        if !self.check(&TokenKind::Lt) {
+            return false;
+        }
+        let mut depth: usize = 0;
+        let mut offset: usize = 0;
+        loop {
+            match self.peek_offset_kind(offset) {
+                TokenKind::Lt => {
+                    depth += 1;
+                }
+                TokenKind::Gt => {
+                    if depth == 0 {
+                        return false;
+                    }
+                    depth -= 1;
+                    if depth == 0 {
+                        if offset <= 1 {
+                            return false;
+                        }
+                        let after = self.tokens.get(self.pos + offset + 1);
+                        return matches!(
+                            after,
+                            Some(tok)
+                                if tok.kind == TokenKind::LParen && !tok.leading_newline
+                        );
+                    }
+                }
+                TokenKind::Ident(_)
+                | TokenKind::Dot
+                | TokenKind::Comma
+                | TokenKind::LBracket
+                | TokenKind::RBracket
+                | TokenKind::Question => {}
+                _ => return false,
+            }
+            offset += 1;
         }
     }
 

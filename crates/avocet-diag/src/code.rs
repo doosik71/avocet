@@ -58,6 +58,8 @@ pub enum ErrorCode {
     E4007,
     E4008,
     E4009,
+    E4010,
+    E4011,
 
     // E5xxx: GPU / Parallel
     E5010,
@@ -110,6 +112,8 @@ impl ErrorCode {
             Self::E4007 => "E4007",
             Self::E4008 => "E4008",
             Self::E4009 => "E4009",
+            Self::E4010 => "E4010",
+            Self::E4011 => "E4011",
             Self::E5010 => "E5010",
             Self::E6010 => "E6010",
             Self::E6022 => "E6022",
@@ -160,6 +164,8 @@ impl ErrorCode {
             Self::E4007 => "non_const_expression",
             Self::E4008 => "unknown_member",
             Self::E4009 => "missing_field",
+            Self::E4010 => "missing_trait_method",
+            Self::E4011 => "private_symbol",
             Self::E5010 => "dynamic_rc_in_kernel",
             Self::E6010 => "ffi_view_escape",
             Self::E6022 => "ffi_unchecked_null",

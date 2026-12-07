@@ -1,0 +1,87 @@
+---
+source: crates/avocet-hir/tests/ui_hir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 4,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E4010",
+      "severity": "error",
+      "category": "missing_trait_method",
+      "message": "Missing method 'label' in implementation of trait 'Printable' for 'Temperature'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_trait_impl_errors.avo",
+          "line": 10,
+          "col_start": 1,
+          "col_end": 33,
+          "snippet": "impl Printable for Temperature {",
+          "label": "missing required trait method 'pub fn label(self) -> str'"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Return type of method 'format' in 'impl Printable for Temperature' is 'i64', expected 'str'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_trait_impl_errors.avo",
+          "line": 11,
+          "col_start": 8,
+          "col_end": 14,
+          "snippet": "fn format(self) -> i64 {",
+          "label": "expected return type 'str'"
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E4008",
+      "severity": "error",
+      "category": "unknown_member",
+      "message": "Method 'extra_method' is not a member of trait 'Printable'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_trait_impl_errors.avo",
+          "line": 15,
+          "col_start": 8,
+          "col_end": 20,
+          "snippet": "fn extra_method(self) -> str {",
+          "label": "trait 'Printable' does not declare method 'extra_method'"
+        }
+      ]
+    },
+    {
+      "id": "diag_04",
+      "code": "E4002",
+      "severity": "error",
+      "category": "undefined_symbol",
+      "message": "Undefined trait 'UnknownTrait'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_trait_impl_errors.avo",
+          "line": 20,
+          "col_start": 6,
+          "col_end": 18,
+          "snippet": "impl UnknownTrait for Temperature {",
+          "label": "trait 'UnknownTrait' is not defined in this scope"
+        }
+      ]
+    }
+  ]
+}

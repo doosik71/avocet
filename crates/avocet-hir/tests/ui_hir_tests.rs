@@ -61,6 +61,9 @@ fn hir_typechecks_self_contained_pass_files() {
         "struct_user_defaults_and_invariants.avo",
         "enum_struct_variant.avo",
         "struct_nested_field_access.avo",
+        "trait_printable_temperature.avo",
+        "generics_fn_and_struct.avo",
+        "impl_mut_self_method.avo",
     ];
 
     for file_name in self_contained {
@@ -118,5 +121,91 @@ fn ui_fail_hir_suite_emits_e4xxx_ai_json_snapshots() {
 
             insta::assert_json_snapshot!(format!("hir_{stem}"), report);
         }
+    });
+}
+
+#[test]
+fn multi_file_module_import_and_trait_impl_passes_cleanly() {
+    let mod_dir = workspace_root().join("tests").join("ui").join("modules");
+    let temp_src = SourceFile::new(
+        "tests/ui/modules/temp.avo",
+        fs::read_to_string(mod_dir.join("temp.avo")).unwrap(),
+    );
+    let main_src = SourceFile::new(
+        "tests/ui/modules/main_ok.avo",
+        fs::read_to_string(mod_dir.join("main_ok.avo")).unwrap(),
+    );
+
+    let temp_ast = avocet_parser::parse(&temp_src);
+    assert!(
+        temp_ast.diagnostics.is_empty(),
+        "{:?}",
+        temp_ast.diagnostics
+    );
+    let main_ast = avocet_parser::parse(&main_src);
+    assert!(
+        main_ast.diagnostics.is_empty(),
+        "{:?}",
+        main_ast.diagnostics
+    );
+
+    // Intentionally pass dependent `main` before `geometry.temp` to verify dependency ordering.
+    let project = avocet_hir::lower_project(&[
+        ("main".to_string(), &main_src, &main_ast.program),
+        ("geometry.temp".to_string(), &temp_src, &temp_ast.program),
+    ]);
+
+    assert!(
+        !project.has_errors(),
+        "expected zero diagnostics across multi-file project, got:\n{}",
+        avocet_diag::AiJsonReport::from_diagnostics(project.diagnostics)
+            .to_json_pretty()
+            .unwrap()
+    );
+    let main_hir = project.modules.get("main").expect("main module lowered");
+    assert_eq!(main_hir.imports.len(), 1);
+    assert_eq!(main_hir.impls.len(), 1);
+    assert_eq!(
+        main_hir.impls[0].trait_name.as_deref(),
+        Some("geometry.temp.Printable")
+    );
+}
+
+#[test]
+fn multi_file_module_privacy_and_missing_module_emits_snapshot() {
+    let mod_dir = workspace_root().join("tests").join("ui").join("modules");
+    let temp_src = SourceFile::new(
+        "tests/ui/modules/temp.avo",
+        fs::read_to_string(mod_dir.join("temp.avo")).unwrap(),
+    );
+    let err_src = SourceFile::new(
+        "tests/ui/modules/main_privacy_err.avo",
+        fs::read_to_string(mod_dir.join("main_privacy_err.avo")).unwrap(),
+    );
+
+    let temp_ast = avocet_parser::parse(&temp_src);
+    assert!(temp_ast.diagnostics.is_empty());
+    let err_ast = avocet_parser::parse(&err_src);
+    assert!(err_ast.diagnostics.is_empty());
+
+    let project = avocet_hir::lower_project(&[
+        ("geometry.temp".to_string(), &temp_src, &temp_ast.program),
+        ("main".to_string(), &err_src, &err_ast.program),
+    ]);
+
+    let report = avocet_diag::AiJsonReport::from_diagnostics(project.diagnostics);
+    assert_eq!(report.status, ReportStatus::Error);
+    let json = report.to_json_value().unwrap();
+    assert_eq!(validate_v1_schema(&json), Ok(()));
+
+    let codes: Vec<&str> = report.diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert!(codes.contains(&"E4002"), "expected E4002, got {codes:?}");
+    assert!(codes.contains(&"E4011"), "expected E4011, got {codes:?}");
+
+    let mut settings = insta::Settings::clone_current();
+    settings.set_snapshot_path(workspace_root().join("tests").join("ui").join("snapshots"));
+    settings.set_prepend_module_to_snapshot(false);
+    settings.bind(|| {
+        insta::assert_json_snapshot!("hir_module_privacy_and_missing", report);
     });
 }

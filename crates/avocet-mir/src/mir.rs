@@ -1,7 +1,7 @@
 use avocet_diag::ByteSpan;
 use avocet_hir::{
-    EnumId, FnId, FnSig, HirConst, HirContract, HirEnum, HirStruct, LocalId, LocalInfo, StructId,
-    Ty,
+    EnumId, FnId, FnSig, HirConst, HirContract, HirEnum, HirStruct, HirTrait, HirUse, LocalId,
+    LocalInfo, StructId, TraitId, Ty,
 };
 use avocet_parser::{AssignOp, BinaryOp, UnaryOp};
 use serde::{Deserialize, Serialize};
@@ -9,11 +9,24 @@ use serde::{Deserialize, Serialize};
 /// Mid-level IR program ready for MVS verification and backend code generation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MirProgram {
+    pub imports: Vec<HirUse>,
     pub consts: Vec<HirConst>,
     pub structs: Vec<HirStruct>,
     pub enums: Vec<HirEnum>,
+    pub traits: Vec<HirTrait>,
+    pub impls: Vec<MirImpl>,
     pub functions: Vec<MirFn>,
     pub tests: Vec<MirTest>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirImpl {
+    pub generic_params: Vec<String>,
+    pub trait_id: Option<TraitId>,
+    pub trait_name: Option<String>,
+    pub target_type: Ty,
+    pub methods: Vec<MirFn>,
+    pub span: ByteSpan,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,6 +94,15 @@ pub struct MirCallArg {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MirCallee {
     Function(FnId),
+    ImportedFunction {
+        module: String,
+        name: String,
+    },
+    Method {
+        receiver: Box<MirExpr>,
+        method: String,
+        is_mut_self: bool,
+    },
     BuiltinCast(Ty),
     BuiltinPrint,
     Dynamic(Box<MirExpr>),

@@ -1,0 +1,9 @@
+use geometry.temp as t
+use nonexistent.missing
+
+pub fn violate_privacy() -> f64 {
+    let _s: i64 = t.secret_helper()
+    let _internal = t.InternalState { x: 1 }
+    let temp = t.freezing()
+    return temp.private_step()
+}

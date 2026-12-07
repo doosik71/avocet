@@ -1,0 +1,23 @@
+pub struct Temperature {
+    pub celsius: f64
+}
+
+pub trait Printable {
+    fn format(self) -> str
+    fn label(self) -> str
+}
+
+impl Printable for Temperature {
+    fn format(self) -> i64 {
+        return 42
+    }
+
+    fn extra_method(self) -> str {
+        return "oops"
+    }
+}
+
+impl UnknownTrait for Temperature {
+    fn dummy(self) {
+    }
+}

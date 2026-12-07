@@ -1,0 +1,23 @@
+pub struct Counter {
+    pub value: i64 = 0
+    invariant value >= 0
+}
+
+impl Counter {
+    pub fn inc(mut self, delta: i64)
+        requires delta > 0
+    {
+        self.value += delta
+    }
+
+    pub fn current(self) -> i64 {
+        return self.value
+    }
+}
+
+pub fn bump_counter() -> i64 {
+    let mut c = Counter {}
+    c.inc(5)
+    c.inc(3)
+    return c.current()
+}

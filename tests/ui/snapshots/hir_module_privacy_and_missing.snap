@@ -1,0 +1,87 @@
+---
+source: crates/avocet-hir/tests/ui_hir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 4,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E4002",
+      "severity": "error",
+      "category": "undefined_symbol",
+      "message": "Undefined module 'nonexistent.missing'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/modules/main_privacy_err.avo",
+          "line": 2,
+          "col_start": 5,
+          "col_end": 24,
+          "snippet": "use nonexistent.missing",
+          "label": "module 'nonexistent.missing' was not found"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E4011",
+      "severity": "error",
+      "category": "private_symbol",
+      "message": "Function 'secret_helper' from module 'geometry.temp' is private; mark it 'pub fn' to call it here.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/modules/main_privacy_err.avo",
+          "line": 5,
+          "col_start": 21,
+          "col_end": 34,
+          "snippet": "let _s: i64 = t.secret_helper()",
+          "label": "private function cannot be called outside its module"
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E4011",
+      "severity": "error",
+      "category": "private_symbol",
+      "message": "Struct 'InternalState' from module 'geometry.temp' is private; mark it 'pub struct' to construct it here.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/modules/main_privacy_err.avo",
+          "line": 6,
+          "col_start": 23,
+          "col_end": 36,
+          "snippet": "let _internal = t.InternalState { x: 1 }",
+          "label": "private struct cannot be accessed outside its module"
+        }
+      ]
+    },
+    {
+      "id": "diag_04",
+      "code": "E4011",
+      "severity": "error",
+      "category": "private_symbol",
+      "message": "Method 'private_step' on 'geometry.temp.Temperature' is private; mark it 'pub fn' to call it here.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/modules/main_privacy_err.avo",
+          "line": 8,
+          "col_start": 17,
+          "col_end": 29,
+          "snippet": "return temp.private_step()",
+          "label": "private method cannot be called outside its defining module"
+        }
+      ]
+    }
+  ]
+}

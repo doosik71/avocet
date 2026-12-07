@@ -28,25 +28,30 @@ fn collect_avo_files(dir: &Path) -> Vec<PathBuf> {
 }
 
 #[test]
-fn mir_passes_bank_ok_with_zero_diagnostics() {
-    let path = workspace_root()
-        .join("tests")
-        .join("ui")
-        .join("pass")
-        .join("bank_ok.avo");
-    let content = fs::read_to_string(&path).unwrap();
-    let source = SourceFile::new("tests/ui/pass/bank_ok.avo", content);
+fn mir_passes_bank_ok_and_week8_trait_impls_with_zero_diagnostics() {
+    let pass_dir = workspace_root().join("tests").join("ui").join("pass");
+    for file_name in [
+        "bank_ok.avo",
+        "trait_printable_temperature.avo",
+        "generics_fn_and_struct.avo",
+        "impl_mut_self_method.avo",
+    ] {
+        let path = pass_dir.join(file_name);
+        let content = fs::read_to_string(&path).unwrap();
+        let rel = format!("tests/ui/pass/{file_name}");
+        let source = SourceFile::new(&rel, content);
 
-    let parsed = avocet_parser::parse(&source);
-    assert!(parsed.diagnostics.is_empty());
-    let hir = avocet_hir::lower_and_check(&source, &parsed.program);
-    assert!(hir.diagnostics.is_empty());
-    let mir = avocet_mir::lower_and_check(&source, &hir.program);
-    assert!(
-        mir.diagnostics.is_empty(),
-        "expected zero MIR diagnostics for bank_ok.avo, got:\n{}",
-        mir.to_ai_json_report().to_json_pretty().unwrap()
-    );
+        let parsed = avocet_parser::parse(&source);
+        assert!(parsed.diagnostics.is_empty(), "parse failed for {rel}");
+        let hir = avocet_hir::lower_and_check(&source, &parsed.program);
+        assert!(hir.diagnostics.is_empty(), "hir failed for {rel}");
+        let mir = avocet_mir::lower_and_check(&source, &hir.program);
+        assert!(
+            mir.diagnostics.is_empty(),
+            "expected zero MIR diagnostics for {rel}, got:\n{}",
+            mir.to_ai_json_report().to_json_pretty().unwrap()
+        );
+    }
 }
 
 #[test]

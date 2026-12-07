@@ -1079,6 +1079,12 @@ impl<'a, 'b> FnTranslator<'a, 'b> {
                 }
             }
             MirCallee::BuiltinPrint => Ok(self.builder.ins().iconst(types::I64, 0)),
+            MirCallee::ImportedFunction { .. } => {
+                Err("cross-module function calls are not yet supported in Phase 1 JIT".to_string())
+            }
+            MirCallee::Method { .. } => {
+                Err("method calls are not yet supported in Phase 1 JIT".to_string())
+            }
             MirCallee::Dynamic(_) => {
                 Err("indirect function calls are not yet supported in Phase 1 JIT".to_string())
             }

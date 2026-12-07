@@ -13,8 +13,40 @@ pub enum Item {
     Const(ConstDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
+    Trait(TraitDecl),
+    Impl(ImplDecl),
     Fn(FnDecl),
     Test(TestDecl),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraitDecl {
+    pub is_pub: bool,
+    pub name: Ident,
+    pub generic_params: Vec<Ident>,
+    pub methods: Vec<FnSignature>,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FnSignature {
+    pub is_async: bool,
+    pub name: Ident,
+    pub generic_params: Vec<Ident>,
+    pub params: Vec<Param>,
+    pub return_type: Option<TypeExpr>,
+    pub contracts: Vec<ContractClause>,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImplDecl {
+    pub generic_params: Vec<Ident>,
+    pub trait_path: Option<Path>,
+    pub trait_generic_args: Vec<TypeExpr>,
+    pub target_type: TypeExpr,
+    pub methods: Vec<FnDecl>,
+    pub span: ByteSpan,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +144,7 @@ pub struct FnDecl {
 pub struct Param {
     pub name: Ident,
     pub is_mut: bool,
+    pub is_self: bool,
     pub ty: TypeExpr,
     pub default: Option<Expr>,
     pub span: ByteSpan,
@@ -163,6 +196,7 @@ pub enum TypeKind {
         params: Vec<TypeExpr>,
         return_type: Option<Box<TypeExpr>>,
     },
+    SelfType,
     Error,
 }
 
@@ -279,6 +313,7 @@ pub enum ExprKind {
     },
     Call {
         callee: Box<Expr>,
+        generic_args: Vec<TypeExpr>,
         args: Vec<Expr>,
     },
     Field {

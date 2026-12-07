@@ -2,12 +2,16 @@
 
 pub mod hir;
 mod lower;
+pub mod modules;
 pub mod ty;
+
+use std::collections::HashMap;
 
 use avocet_diag::{AiJsonReport, Diagnostic, Severity, SourceFile};
 use avocet_parser::Program;
 
 pub use hir::*;
+pub use modules::{ExportedMethod, ModuleExport, ModuleRegistry, ProjectHirResult};
 pub use ty::Ty;
 
 /// Output of lowering an AST `Program` into typed HIR.
@@ -31,11 +35,51 @@ impl HirResult {
 
 /// Builds the module symbol table, checks function-boundary types, and infers local variable types.
 pub fn lower_and_check(source: &SourceFile, ast: &Program) -> HirResult {
-    let mut lowerer = lower::Lowerer::new(source);
+    let mut lowerer = lower::Lowerer::new(source, None);
     let program = lowerer.lower_program(ast);
     HirResult {
         program,
         diagnostics: lowerer.diagnostics,
+    }
+}
+
+/// Lowers and checks a single module against a registry of imported modules.
+pub fn lower_with_registry(
+    source: &SourceFile,
+    ast: &Program,
+    registry: &ModuleRegistry,
+) -> HirResult {
+    let mut lowerer = lower::Lowerer::new(source, Some(registry));
+    let program = lowerer.lower_program(ast);
+    HirResult {
+        program,
+        diagnostics: lowerer.diagnostics,
+    }
+}
+
+/// Lowers and type-checks a multi-file Avocet project in dependency order.
+///
+/// Each entry is `(module_path, source_file, parsed_program)` where `module_path` uses dot
+/// notation matching `use` statements (e.g. `"geometry.temp"` or `"temp"`).
+pub fn lower_project(modules: &[(String, &SourceFile, &Program)]) -> ProjectHirResult {
+    let order = modules::toposort_module_indices(modules);
+    let mut registry = ModuleRegistry::new();
+    let mut lowered_modules = HashMap::with_capacity(modules.len());
+    let mut diagnostics = Vec::new();
+
+    for idx in order {
+        let (mod_path, source, ast) = &modules[idx];
+        let res = lower_with_registry(source, ast, &registry);
+        diagnostics.extend(res.diagnostics);
+        let export = ModuleExport::from_hir(mod_path.clone(), &res.program);
+        registry.register(export);
+        lowered_modules.insert(mod_path.clone(), res.program);
+    }
+
+    ProjectHirResult {
+        modules: lowered_modules,
+        registry,
+        diagnostics,
     }
 }
 

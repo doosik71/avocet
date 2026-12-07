@@ -1,0 +1,38 @@
+pub struct Temperature {
+    pub celsius: f64
+    invariant celsius >= -273.15
+}
+
+pub enum Unit {
+    Celsius,
+    Fahrenheit,
+    Kelvin,
+}
+
+pub trait Printable {
+    fn format(self) -> str
+}
+
+impl Temperature {
+    pub fn to_kelvin(self) -> f64 {
+        return self.celsius + 273.15
+    }
+
+    pub fn to_fahrenheit(self) -> f64 {
+        return self.celsius * 9.0 / 5.0 + 32.0
+    }
+}
+
+impl Printable for Temperature {
+    fn format(self) -> str {
+        return "{self.celsius:.1} °C"
+    }
+}
+
+pub fn describe_temp(c: f64) -> str {
+    let t = Temperature { celsius: c }
+    let k: f64 = t.to_kelvin()
+    let f: f64 = t.to_fahrenheit()
+    let s: str = t.format()
+    return "{s} ({k:.2} K / {f:.1} F)"
+}

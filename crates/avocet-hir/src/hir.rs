@@ -14,6 +14,9 @@ pub struct StructId(pub usize);
 pub struct EnumId(pub usize);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct TraitId(pub usize);
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LocalId(pub usize);
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +42,7 @@ pub struct HirParam {
     pub local_id: LocalId,
     pub name: String,
     pub is_mut: bool,
+    pub is_self: bool,
     pub ty: Ty,
     pub has_default: bool,
     pub span: ByteSpan,
@@ -87,12 +91,20 @@ impl FnSig {
             if i > 0 {
                 out.push_str(", ");
             }
-            out.push_str(&p.name);
-            out.push_str(": ");
-            if p.is_mut {
-                out.push_str("mut ");
+            if p.is_self {
+                if p.is_mut {
+                    out.push_str("mut self");
+                } else {
+                    out.push_str("self");
+                }
+            } else {
+                out.push_str(&p.name);
+                out.push_str(": ");
+                if p.is_mut {
+                    out.push_str("mut ");
+                }
+                out.push_str(&p.ty.to_string());
             }
-            out.push_str(&p.ty.to_string());
         }
         out.push(')');
         if self.return_type != Ty::Unit {
@@ -196,10 +208,40 @@ pub struct HirEnum {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirUse {
+    pub path: Vec<String>,
+    pub alias: String,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirTrait {
+    pub id: TraitId,
+    pub is_pub: bool,
+    pub name: String,
+    pub generic_params: Vec<String>,
+    pub methods: Vec<FnSig>,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirImpl {
+    pub generic_params: Vec<String>,
+    pub trait_id: Option<TraitId>,
+    pub trait_name: Option<String>,
+    pub target_type: Ty,
+    pub methods: Vec<HirFn>,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HirProgram {
+    pub imports: Vec<HirUse>,
     pub consts: Vec<HirConst>,
     pub structs: Vec<HirStruct>,
     pub enums: Vec<HirEnum>,
+    pub traits: Vec<HirTrait>,
+    pub impls: Vec<HirImpl>,
     pub functions: Vec<HirFn>,
     pub tests: Vec<HirTest>,
 }
@@ -259,6 +301,17 @@ pub struct HirExpr {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HirCallee {
     Function(FnId),
+    ImportedFunction {
+        module: String,
+        name: String,
+        param_muts: Vec<bool>,
+    },
+    Method {
+        receiver: Box<HirExpr>,
+        method: String,
+        is_mut_self: bool,
+        param_muts: Vec<bool>,
+    },
     BuiltinCast(Ty),
     BuiltinPrint,
     Dynamic(Box<HirExpr>),

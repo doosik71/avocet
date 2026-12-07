@@ -1,0 +1,38 @@
+pub const ABSOLUTE_ZERO: f64 = -273.15
+
+pub struct Temperature {
+    pub celsius: f64
+    invariant celsius >= -273.15
+}
+
+pub enum Unit {
+    Celsius,
+    Fahrenheit,
+    Kelvin,
+}
+
+pub trait Printable {
+    fn format(self) -> str
+}
+
+struct InternalState {
+    x: i64
+}
+
+impl Temperature {
+    pub fn to_kelvin(self) -> f64 {
+        return self.celsius + 273.15
+    }
+
+    fn private_step(self) -> f64 {
+        return self.celsius + 1.0
+    }
+}
+
+pub fn freezing() -> Temperature {
+    return Temperature { celsius: 0.0 }
+}
+
+fn secret_helper() -> i64 {
+    return 42
+}

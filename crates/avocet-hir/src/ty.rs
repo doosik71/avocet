@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -98,6 +99,89 @@ impl Ty {
             return true;
         }
         false
+    }
+
+    /// Returns the base type name if this is a `Ty::Named`.
+    pub fn named_type_name(&self) -> Option<&str> {
+        match self {
+            Self::Named { name, .. } => Some(name.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Substitutes generic type parameters (e.g. `T -> i64`) recursively.
+    pub fn substitute(&self, mapping: &HashMap<String, Self>) -> Self {
+        if mapping.is_empty() {
+            return self.clone();
+        }
+        match self {
+            Self::Named { name, args } => {
+                if args.is_empty()
+                    && let Some(bound) = mapping.get(name)
+                {
+                    return bound.clone();
+                }
+                Self::Named {
+                    name: name.clone(),
+                    args: args.iter().map(|a| a.substitute(mapping)).collect(),
+                }
+            }
+            Self::List(inner) => Self::List(Box::new(inner.substitute(mapping))),
+            Self::Map { key, value } => Self::Map {
+                key: Box::new(key.substitute(mapping)),
+                value: Box::new(value.substitute(mapping)),
+            },
+            Self::Tuple(elems) => {
+                Self::Tuple(elems.iter().map(|e| e.substitute(mapping)).collect())
+            }
+            Self::Optional(inner) => Self::Optional(Box::new(inner.substitute(mapping))),
+            Self::Fn { params, ret } => Self::Fn {
+                params: params.iter().map(|p| p.substitute(mapping)).collect(),
+                ret: Box::new(ret.substitute(mapping)),
+            },
+            other => other.clone(),
+        }
+    }
+
+    /// Attempts to infer generic parameter bindings by matching `pattern` against `actual`.
+    pub fn infer_generic_bindings(
+        pattern: &Self,
+        actual: &Self,
+        generic_params: &[String],
+        bindings: &mut HashMap<String, Self>,
+    ) {
+        if actual.is_error() {
+            return;
+        }
+        match (pattern, actual) {
+            (Self::Named { name, args }, _)
+                if args.is_empty() && generic_params.iter().any(|g| g == name) =>
+            {
+                bindings
+                    .entry(name.clone())
+                    .or_insert_with(|| actual.clone());
+            }
+            (Self::Named { name: n1, args: a1 }, Self::Named { name: n2, args: a2 })
+                if n1 == n2 && a1.len() == a2.len() =>
+            {
+                for (p, a) in a1.iter().zip(a2.iter()) {
+                    Self::infer_generic_bindings(p, a, generic_params, bindings);
+                }
+            }
+            (Self::List(p), Self::List(a)) | (Self::Optional(p), Self::Optional(a)) => {
+                Self::infer_generic_bindings(p, a, generic_params, bindings);
+            }
+            (Self::Map { key: pk, value: pv }, Self::Map { key: ak, value: av }) => {
+                Self::infer_generic_bindings(pk, ak, generic_params, bindings);
+                Self::infer_generic_bindings(pv, av, generic_params, bindings);
+            }
+            (Self::Tuple(ps), Self::Tuple(as_)) if ps.len() == as_.len() => {
+                for (p, a) in ps.iter().zip(as_.iter()) {
+                    Self::infer_generic_bindings(p, a, generic_params, bindings);
+                }
+            }
+            _ => {}
+        }
     }
 }
 

@@ -10,7 +10,7 @@ use avocet_hir::{
 };
 
 use crate::mir::{
-    MirBlock, MirCallArg, MirCallee, MirExpr, MirExprKind, MirFn, MirProgram, MirStmt,
+    MirBlock, MirCallArg, MirCallee, MirExpr, MirExprKind, MirFn, MirImpl, MirProgram, MirStmt,
     MirStringPart, MirStructLitField, MirTest, RootPlace,
 };
 
@@ -42,6 +42,28 @@ impl<'a> MirBuilder<'a> {
             });
         }
 
+        let mut impls = Vec::with_capacity(hir.impls.len());
+        for imp in &hir.impls {
+            let mut methods = Vec::with_capacity(imp.methods.len());
+            for m in &imp.methods {
+                let body = self.lower_block(&m.body, &m.locals);
+                methods.push(MirFn {
+                    sig: m.sig.clone(),
+                    locals: m.locals.clone(),
+                    contracts: m.contracts.clone(),
+                    body,
+                });
+            }
+            impls.push(MirImpl {
+                generic_params: imp.generic_params.clone(),
+                trait_id: imp.trait_id,
+                trait_name: imp.trait_name.clone(),
+                target_type: imp.target_type.clone(),
+                methods,
+                span: imp.span,
+            });
+        }
+
         let mut tests = Vec::with_capacity(hir.tests.len());
         for t in &hir.tests {
             let body = self.lower_block(&t.body, &t.locals);
@@ -54,9 +76,12 @@ impl<'a> MirBuilder<'a> {
         }
 
         MirProgram {
+            imports: hir.imports.clone(),
             consts: hir.consts.clone(),
             structs: hir.structs.clone(),
             enums: hir.enums.clone(),
+            traits: hir.traits.clone(),
+            impls,
             functions,
             tests,
         }
@@ -246,11 +271,95 @@ impl<'a> MirBuilder<'a> {
         span: ByteSpan,
         locals: &[LocalInfo],
     ) -> MirExpr {
-        let mir_callee = match callee {
-            HirCallee::Function(fn_id) => MirCallee::Function(*fn_id),
-            HirCallee::BuiltinCast(t) => MirCallee::BuiltinCast(t.clone()),
-            HirCallee::BuiltinPrint => MirCallee::BuiltinPrint,
-            HirCallee::Dynamic(expr) => MirCallee::Dynamic(Box::new(self.lower_expr(expr, locals))),
+        let mut seen_mut_locals: HashMap<LocalId, ByteSpan> = HashMap::new();
+
+        let (mir_callee, param_muts_override): (MirCallee, Option<&[bool]>) = match callee {
+            HirCallee::Function(fn_id) => (MirCallee::Function(*fn_id), None),
+            HirCallee::ImportedFunction {
+                module,
+                name,
+                param_muts,
+            } => (
+                MirCallee::ImportedFunction {
+                    module: module.clone(),
+                    name: name.clone(),
+                },
+                Some(param_muts.as_slice()),
+            ),
+            HirCallee::Method {
+                receiver,
+                method,
+                is_mut_self,
+                param_muts,
+            } => {
+                let mir_recv = self.lower_expr(receiver, locals);
+                if *is_mut_self {
+                    match mir_recv.root_place() {
+                        RootPlace::Local(local_id) => {
+                            let local = &locals[local_id.0];
+                            if !local.is_mut {
+                                let patch_site = origin_to_patch_site(local.origin);
+                                self.diagnostics.push(build_immutability_violation(
+                                    self.source,
+                                    &local.name,
+                                    mir_recv.span,
+                                    format!(
+                                        "cannot call 'mut self' method '{method}' on immutable variable '{}'",
+                                        local.name
+                                    ),
+                                    Some(local.decl_span),
+                                    patch_site,
+                                    None,
+                                ));
+                            }
+                            seen_mut_locals.insert(local_id, mir_recv.span);
+                        }
+                        RootPlace::Const { name, decl_span } => {
+                            self.diagnostics.push(build_immutability_violation(
+                                self.source,
+                                &name,
+                                mir_recv.span,
+                                format!(
+                                    "cannot call 'mut self' method '{method}' on compile-time constant '{name}'"
+                                ),
+                                Some(decl_span),
+                                ImmutableBindingPatchSite::NotPatchable,
+                                None,
+                            ));
+                        }
+                        RootPlace::NonPlace => {
+                            if !matches!(mir_recv.kind, MirExprKind::Error) {
+                                let raw = self.source.slice(mir_recv.span).trim();
+                                self.diagnostics.push(build_immutability_violation(
+                                    self.source,
+                                    raw,
+                                    mir_recv.span,
+                                    format!(
+                                        "cannot call 'mut self' method '{method}' on a temporary value"
+                                    ),
+                                    None,
+                                    ImmutableBindingPatchSite::NotPatchable,
+                                    None,
+                                ));
+                            }
+                        }
+                    }
+                }
+                (
+                    MirCallee::Method {
+                        receiver: Box::new(mir_recv),
+                        method: method.clone(),
+                        is_mut_self: *is_mut_self,
+                    },
+                    Some(param_muts.as_slice()),
+                )
+            }
+            HirCallee::BuiltinCast(t) => (MirCallee::BuiltinCast(t.clone()), None),
+            HirCallee::BuiltinPrint => (MirCallee::BuiltinPrint, None),
+            HirCallee::Dynamic(expr) => (
+                MirCallee::Dynamic(Box::new(self.lower_expr(expr, locals))),
+                None,
+            ),
         };
 
         let callee_sig = match callee {
@@ -259,14 +368,17 @@ impl<'a> MirBuilder<'a> {
         };
 
         let mut mir_args = Vec::with_capacity(args.len());
-        let mut seen_mut_locals: HashMap<LocalId, ByteSpan> = HashMap::new();
 
         for (i, arg) in args.iter().enumerate() {
             let mir_expr = self.lower_expr(arg, locals);
-            let pass_by_mut = callee_sig
-                .as_ref()
-                .and_then(|sig| sig.params.get(i))
-                .is_some_and(|p| p.is_mut);
+            let pass_by_mut = if let Some(muts) = param_muts_override {
+                muts.get(i).copied().unwrap_or(false)
+            } else {
+                callee_sig
+                    .as_ref()
+                    .and_then(|sig| sig.params.get(i))
+                    .is_some_and(|p| p.is_mut)
+            };
 
             if pass_by_mut {
                 let ctx_sym = callee_sig.as_ref().map(FnSig::to_context_symbol);
