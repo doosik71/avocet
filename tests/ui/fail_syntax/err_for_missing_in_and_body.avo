@@ -1,0 +1,11 @@
+fn broken_for(items: [i64]) {
+    for x items {
+        let a = x
+    }
+    for in items {
+        let b = 1
+    }
+    for y in {
+        let c = 2
+    }
+}

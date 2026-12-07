@@ -1,0 +1,11 @@
+enum BadEnum {
+    123
+    GoodVariant
+}
+
+enum UnclosedEnum {
+    A(i64
+
+fn after_enum() -> i64 {
+    return 1
+}

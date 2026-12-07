@@ -1,0 +1,69 @@
+---
+source: crates/avocet-parser/tests/ui_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 3,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E1020",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected 'in', found identifier 'items'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_for_missing_in_and_body.avo",
+          "line": 2,
+          "col_start": 11,
+          "col_end": 16,
+          "snippet": "for x items {",
+          "label": "expected 'in' here"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E1023",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected loop variable pattern after 'for'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_for_missing_in_and_body.avo",
+          "line": 5,
+          "col_start": 9,
+          "col_end": 11,
+          "snippet": "for in items {",
+          "label": "missing pattern after 'for'"
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E1023",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected iterable expression after 'in' in 'for' loop.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_for_missing_in_and_body.avo",
+          "line": 8,
+          "col_start": 14,
+          "col_end": 15,
+          "snippet": "for y in {",
+          "label": "missing iterable expression"
+        }
+      ]
+    }
+  ]
+}

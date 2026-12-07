@@ -1,0 +1,51 @@
+---
+source: crates/avocet-parser/tests/ui_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 2,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E1023",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected block or cleanup expression after 'defer'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_defer_missing_body.avo",
+          "line": 3,
+          "col_start": 5,
+          "col_end": 8,
+          "snippet": "let x = 1",
+          "label": "missing 'defer' body"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E1023",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected block or cleanup expression after 'defer'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_defer_missing_body.avo",
+          "line": 5,
+          "col_start": 1,
+          "col_end": 2,
+          "snippet": "}",
+          "label": "missing 'defer' body"
+        }
+      ]
+    }
+  ]
+}

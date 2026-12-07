@@ -1,0 +1,7 @@
+trait BadTrait {
+    let x = 1
+    fn ok(self) -> i64
+}
+
+trait UnclosedTrait {
+    fn missing_brace(self) -> str

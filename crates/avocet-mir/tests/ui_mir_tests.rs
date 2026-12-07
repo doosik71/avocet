@@ -38,6 +38,9 @@ fn mir_passes_bank_ok_and_week8_trait_impls_with_zero_diagnostics() {
         "load_config_result_match.avo",
         "collections_and_optional_coalesce.avo",
         "match_guards_and_lambdas.avo",
+        "for_and_defer_control_flow.avo",
+        "async_await_and_defer_user.avo",
+        "async_scope_dashboard.avo",
     ] {
         let path = pass_dir.join(file_name);
         let content = fs::read_to_string(&path).unwrap();

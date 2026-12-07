@@ -1,0 +1,6 @@
+const MISSING_TYPE = 10
+const MISSING_EQ: i64
+
+fn after_const() -> i64 {
+    return 1
+}

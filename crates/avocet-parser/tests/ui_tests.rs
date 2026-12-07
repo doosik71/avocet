@@ -97,8 +97,8 @@ fn ui_fail_syntax_suite_emits_e1xxx_ai_json_snapshots() {
         .join("fail_syntax");
     let files = collect_avo_files(&fail_dir);
     assert!(
-        files.len() >= 10,
-        "expected at least 10 syntax-error UI test files, found {}",
+        files.len() >= 30,
+        "Week 10 exit criteria requires at least 30 broken syntax-error UI test files, found {}",
         files.len()
     );
 

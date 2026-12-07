@@ -1,0 +1,9 @@
+fn broken_match(x: i64) {
+    let _a = match {
+        1 => 10
+    }
+    let _b = match x {
+        1 10
+        2 => 20
+    }
+}

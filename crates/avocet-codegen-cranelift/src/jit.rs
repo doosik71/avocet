@@ -769,6 +769,12 @@ impl<'a, 'b> FnTranslator<'a, 'b> {
                 self.builder.switch_to_block(exit_block);
                 self.terminated = false;
             }
+            MirStmt::For { .. } => {
+                return Err("'for' loops are not yet supported in Phase 1 JIT".to_string());
+            }
+            MirStmt::Defer { .. } => {
+                return Err("'defer' statements are not yet supported in Phase 1 JIT".to_string());
+            }
             MirStmt::Expr(e) => {
                 let _ = self.translate_expr(e)?;
             }

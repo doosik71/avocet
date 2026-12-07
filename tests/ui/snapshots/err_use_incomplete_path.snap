@@ -1,0 +1,69 @@
+---
+source: crates/avocet-parser/tests/ui_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 3,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E1021",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected path identifier, found 'use'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_use_incomplete_path.avo",
+          "line": 2,
+          "col_start": 1,
+          "col_end": 4,
+          "snippet": "use std.",
+          "label": "expected path identifier"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E1021",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected path segment after '.', found 'use'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_use_incomplete_path.avo",
+          "line": 3,
+          "col_start": 1,
+          "col_end": 4,
+          "snippet": "use a.b as",
+          "label": "expected path segment after '.'"
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E1021",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected alias identifier after 'as', found 'fn'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_use_incomplete_path.avo",
+          "line": 5,
+          "col_start": 1,
+          "col_end": 3,
+          "snippet": "fn still_parsed() -> i64 {",
+          "label": "expected alias identifier after 'as'"
+        }
+      ]
+    }
+  ]
+}

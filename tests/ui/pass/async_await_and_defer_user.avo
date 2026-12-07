@@ -1,0 +1,58 @@
+pub enum DbError {
+    ConnectionFailed(str)
+    QueryFailed(str)
+}
+
+pub struct Tx {
+    pub id: u64
+}
+
+impl Tx {
+    pub async fn insert(mut self, table: str, row: {str: str}) -> Result<u64, DbError> {
+        let _t = table
+        let _r = row
+        self.id += 1
+        return Ok(self.id)
+    }
+
+    pub async fn commit(mut self) -> Result<bool, DbError> {
+        return Ok(true)
+    }
+}
+
+pub struct Conn {
+    pub open: bool = true
+}
+
+impl Conn {
+    pub fn release(mut self) {
+        self.open = false
+    }
+
+    pub async fn begin(mut self) -> Result<Tx, DbError> {
+        return Ok(Tx { id: 0 })
+    }
+}
+
+pub struct Pool {
+    pub max_conns: u32 = 8
+}
+
+impl Pool {
+    pub async fn acquire(self) -> Result<Conn, DbError> {
+        return Ok(Conn {})
+    }
+}
+
+pub async fn register_user(pool: Pool, email: str, age: u8) -> Result<u64, DbError>
+    requires age >= 14
+{
+    let mut conn = await pool.acquire()?
+    defer conn.release()
+
+    let mut tx = await conn.begin()?
+    let user_id = await tx.insert("users", {"email": email})?
+    let _committed = await tx.commit()?
+
+    return Ok(user_id)
+}

@@ -3,11 +3,11 @@ use avocet_lexer::{Token, TokenKind};
 
 use crate::ast::{
     AssertStmt, AssignOp, AssignStmt, BinaryOp, Block, ConstDecl, ContractClause, ContractKind,
-    ElseBranch, EnumDecl, EnumVariant, EnumVariantKind, Expr, ExprKind, FieldPattern, FnDecl,
-    FnSignature, Ident, ImplDecl, InvariantClause, Item, LambdaParam, LetStmt, MapEntry, MatchArm,
-    Param, Path, Pattern, PatternKind, Program, ReturnStmt, Stmt, StringPart, StructDecl,
-    StructField, StructLitField, TestDecl, TraitDecl, TypeExpr, TypeKind, UnaryOp, UseDecl,
-    WhileStmt,
+    DeferStmt, ElseBranch, EnumDecl, EnumVariant, EnumVariantKind, Expr, ExprKind, FieldPattern,
+    FnDecl, FnSignature, ForStmt, Ident, ImplDecl, InvariantClause, Item, LambdaParam, LetStmt,
+    MapEntry, MatchArm, Param, Path, Pattern, PatternKind, Program, ReturnStmt, Stmt, StringPart,
+    StructDecl, StructField, StructLitField, TestDecl, TraitDecl, TypeExpr, TypeKind, UnaryOp,
+    UseDecl, WhileStmt,
 };
 
 pub(crate) struct Parser<'a> {
@@ -155,21 +155,41 @@ impl<'a> Parser<'a> {
         );
     }
 
+    fn is_top_level_sync(kind: &TokenKind) -> bool {
+        matches!(
+            kind,
+            TokenKind::Pub
+                | TokenKind::Async
+                | TokenKind::Fn
+                | TokenKind::Test
+                | TokenKind::Const
+                | TokenKind::Use
+                | TokenKind::Struct
+                | TokenKind::Enum
+                | TokenKind::Trait
+                | TokenKind::Impl
+        )
+    }
+
+    fn is_stmt_sync(kind: &TokenKind) -> bool {
+        matches!(
+            kind,
+            TokenKind::RBrace
+                | TokenKind::Let
+                | TokenKind::Const
+                | TokenKind::Return
+                | TokenKind::Assert
+                | TokenKind::If
+                | TokenKind::Match
+                | TokenKind::While
+                | TokenKind::For
+                | TokenKind::Defer
+        ) || Self::is_top_level_sync(kind)
+    }
+
     fn synchronize_top_level(&mut self) {
         while !self.is_eof() {
-            if matches!(
-                self.peek_kind(),
-                TokenKind::Pub
-                    | TokenKind::Async
-                    | TokenKind::Fn
-                    | TokenKind::Test
-                    | TokenKind::Const
-                    | TokenKind::Use
-                    | TokenKind::Struct
-                    | TokenKind::Enum
-                    | TokenKind::Trait
-                    | TokenKind::Impl
-            ) {
+            if Self::is_top_level_sync(self.peek_kind()) {
                 break;
             }
             self.bump();
@@ -178,20 +198,7 @@ impl<'a> Parser<'a> {
 
     fn synchronize_stmt(&mut self) {
         while !self.is_eof() {
-            if self.current().leading_newline
-                || matches!(
-                    self.peek_kind(),
-                    TokenKind::RBrace
-                        | TokenKind::Let
-                        | TokenKind::Return
-                        | TokenKind::Assert
-                        | TokenKind::If
-                        | TokenKind::Match
-                        | TokenKind::While
-                        | TokenKind::For
-                        | TokenKind::Defer
-                )
-            {
+            if self.current().leading_newline || Self::is_stmt_sync(self.peek_kind()) {
                 break;
             }
             self.bump();
@@ -1257,6 +1264,14 @@ impl<'a> Parser<'a> {
                     let stmt = self.parse_while_stmt();
                     stmts.push(Stmt::While(stmt));
                 }
+                TokenKind::For => {
+                    let stmt = self.parse_for_stmt();
+                    stmts.push(Stmt::For(stmt));
+                }
+                TokenKind::Defer => {
+                    let stmt = self.parse_defer_stmt();
+                    stmts.push(Stmt::Defer(stmt));
+                }
                 _ => {
                     let expr = self.parse_expr();
                     if let Some(op) = self.try_eat_assign_op() {
@@ -1400,7 +1415,21 @@ impl<'a> Parser<'a> {
 
     fn parse_while_stmt(&mut self) -> WhileStmt {
         let while_tok = self.bump();
-        let condition = self.parse_expr_no_struct_lit();
+        let condition = if self.check(&TokenKind::LBrace) || self.is_eof() {
+            let span = self.current().span;
+            self.emit_error(
+                ErrorCode::E1023,
+                "Expected loop condition expression after 'while'.",
+                span,
+                "missing 'while' condition",
+            );
+            Expr {
+                kind: ExprKind::Error,
+                span,
+            }
+        } else {
+            self.parse_expr_no_struct_lit()
+        };
         let body = self.parse_block();
         let span = while_tok.span.merge(body.span);
         WhileStmt {
@@ -1408,6 +1437,77 @@ impl<'a> Parser<'a> {
             body,
             span,
         }
+    }
+
+    fn parse_for_stmt(&mut self) -> ForStmt {
+        let for_tok = self.bump();
+        let pattern =
+            if self.check(&TokenKind::In) || self.check(&TokenKind::LBrace) || self.is_eof() {
+                let span = self.current().span;
+                self.emit_error(
+                    ErrorCode::E1023,
+                    "Expected loop variable pattern after 'for'.",
+                    span,
+                    "missing pattern after 'for'",
+                );
+                Pattern {
+                    kind: PatternKind::Error,
+                    span,
+                }
+            } else {
+                self.parse_pattern()
+            };
+
+        self.expect(&TokenKind::In, ErrorCode::E1020);
+
+        let iterable = if self.check(&TokenKind::LBrace) || self.is_eof() {
+            let span = self.current().span;
+            self.emit_error(
+                ErrorCode::E1023,
+                "Expected iterable expression after 'in' in 'for' loop.",
+                span,
+                "missing iterable expression",
+            );
+            Expr {
+                kind: ExprKind::Error,
+                span,
+            }
+        } else {
+            self.parse_expr_no_struct_lit()
+        };
+
+        let body = self.parse_block();
+        let span = for_tok.span.merge(body.span);
+        ForStmt {
+            pattern,
+            iterable,
+            body,
+            span,
+        }
+    }
+
+    fn parse_defer_stmt(&mut self) -> DeferStmt {
+        let defer_tok = self.bump();
+        let body = if self.is_eof()
+            || self.check(&TokenKind::RBrace)
+            || (self.current().leading_newline && !self.check(&TokenKind::LBrace))
+        {
+            let span = self.current().span;
+            self.emit_error(
+                ErrorCode::E1023,
+                "Expected block or cleanup expression after 'defer'.",
+                span,
+                "missing 'defer' body",
+            );
+            Expr {
+                kind: ExprKind::Error,
+                span,
+            }
+        } else {
+            self.parse_expr()
+        };
+        let span = defer_tok.span.merge(body.span);
+        DeferStmt { body, span }
     }
 
     fn parse_expr_no_struct_lit(&mut self) -> Expr {
@@ -1718,6 +1818,15 @@ impl<'a> Parser<'a> {
         match self.peek_kind().clone() {
             TokenKind::If => self.parse_if_expr(),
             TokenKind::Match => self.parse_match_expr(),
+            TokenKind::Async => {
+                let async_tok = self.bump();
+                let block = self.parse_block();
+                let span = async_tok.span.merge(block.span);
+                Expr {
+                    kind: ExprKind::AsyncBlock(block),
+                    span,
+                }
+            }
             TokenKind::PipePipe => self.parse_lambda_zero_args(),
             TokenKind::Pipe => self.parse_lambda_expr(),
             TokenKind::LBrace => {
@@ -2052,10 +2161,18 @@ impl<'a> Parser<'a> {
                 self.bump();
             }
         }
-        self.expect_closing(&TokenKind::Pipe, open.span, "'|'");
+        let closed = self.check(&TokenKind::Pipe);
+        let close_span = self.expect_closing(&TokenKind::Pipe, open.span, "'|'");
         let prev_allow = self.allow_struct_lit;
         self.allow_struct_lit = true;
-        let body = self.parse_expr();
+        let body = if !closed && (self.is_eof() || self.is_stmt_or_item_boundary()) {
+            Expr {
+                kind: ExprKind::Error,
+                span: close_span,
+            }
+        } else {
+            self.parse_expr()
+        };
         self.allow_struct_lit = prev_allow;
         let span = open.span.merge(body.span);
         Expr {
@@ -2069,7 +2186,21 @@ impl<'a> Parser<'a> {
 
     fn parse_match_expr(&mut self) -> Expr {
         let match_tok = self.bump();
-        let scrutinee = self.parse_expr_no_struct_lit();
+        let scrutinee = if self.check(&TokenKind::LBrace) || self.is_eof() {
+            let span = self.current().span;
+            self.emit_error(
+                ErrorCode::E1023,
+                "Expected scrutinee expression after 'match'.",
+                span,
+                "missing 'match' expression",
+            );
+            Expr {
+                kind: ExprKind::Error,
+                span,
+            }
+        } else {
+            self.parse_expr_no_struct_lit()
+        };
         let Some(open) = self.expect(&TokenKind::LBrace, ErrorCode::E1024) else {
             return Expr {
                 span: match_tok.span.merge(scrutinee.span),
@@ -2092,7 +2223,22 @@ impl<'a> Parser<'a> {
             } else {
                 None
             };
-            self.expect(&TokenKind::FatArrow, ErrorCode::E1020);
+            if self
+                .expect(&TokenKind::FatArrow, ErrorCode::E1020)
+                .is_none()
+            {
+                // Recover to next line or '}' so subsequent arms still parse.
+                while !self.is_eof()
+                    && !self.check(&TokenKind::RBrace)
+                    && !self.current().leading_newline
+                {
+                    self.bump();
+                }
+                if self.pos == before {
+                    self.bump();
+                }
+                continue;
+            }
             let body = self.parse_expr();
             let arm_span = pattern.span.merge(body.span);
             arms.push(MatchArm {
@@ -2310,17 +2456,11 @@ impl<'a> Parser<'a> {
     }
 
     fn is_stmt_or_item_boundary(&self) -> bool {
-        matches!(
-            self.peek_kind(),
-            TokenKind::Let
-                | TokenKind::Return
-                | TokenKind::Assert
-                | TokenKind::Fn
-                | TokenKind::Pub
-                | TokenKind::Test
-                | TokenKind::Requires
-                | TokenKind::Ensures
-        )
+        Self::is_stmt_sync(self.peek_kind())
+            || matches!(
+                self.peek_kind(),
+                TokenKind::Requires | TokenKind::Ensures | TokenKind::Invariant
+            )
     }
 
     fn parse_old_expr(&mut self) -> Expr {
@@ -2395,7 +2535,21 @@ impl<'a> Parser<'a> {
 
     fn parse_if_expr(&mut self) -> Expr {
         let if_tok = self.bump();
-        let condition = self.parse_expr_no_struct_lit();
+        let condition = if self.check(&TokenKind::LBrace) || self.is_eof() {
+            let span = self.current().span;
+            self.emit_error(
+                ErrorCode::E1023,
+                "Expected condition expression after 'if'.",
+                span,
+                "missing 'if' condition",
+            );
+            Expr {
+                kind: ExprKind::Error,
+                span,
+            }
+        } else {
+            self.parse_expr_no_struct_lit()
+        };
         let then_branch = self.parse_block();
         let mut end = then_branch.span;
 

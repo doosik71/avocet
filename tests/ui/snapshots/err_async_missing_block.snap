@@ -1,0 +1,51 @@
+---
+source: crates/avocet-parser/tests/ui_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 2,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E1021",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected function name, found '('.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_async_missing_block.avo",
+          "line": 1,
+          "col_start": 10,
+          "col_end": 11,
+          "snippet": "async fn (x: i64) -> i64 {",
+          "label": "expected function name"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E1024",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected '{', found integer '123'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_async_missing_block.avo",
+          "line": 2,
+          "col_start": 19,
+          "col_end": 22,
+          "snippet": "let v = async 123",
+          "label": "expected '{' here"
+        }
+      ]
+    }
+  ]
+}

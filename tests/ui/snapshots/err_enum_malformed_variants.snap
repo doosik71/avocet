@@ -1,0 +1,211 @@
+---
+source: crates/avocet-parser/tests/ui_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 10,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E1021",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected enum variant name, found integer '123'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_enum_malformed_variants.avo",
+          "line": 2,
+          "col_start": 5,
+          "col_end": 8,
+          "snippet": "123",
+          "label": "expected enum variant name"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E1020",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Unexpected integer '123' inside enum 'BadEnum'; expected variant name.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_enum_malformed_variants.avo",
+          "line": 2,
+          "col_start": 5,
+          "col_end": 8,
+          "snippet": "123",
+          "label": "unexpected token in enum body"
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E1025",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Unclosed delimiter '('; expected ')', found 'fn'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_enum_malformed_variants.avo",
+          "line": 9,
+          "col_start": 1,
+          "col_end": 3,
+          "snippet": "fn after_enum() -> i64 {",
+          "label": "expected ')' here"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_syntax/err_enum_malformed_variants.avo",
+          "line": 7,
+          "col_start": 6,
+          "col_end": 7,
+          "label": "opening '(' is here"
+        }
+      ]
+    },
+    {
+      "id": "diag_04",
+      "code": "E1021",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected enum variant name, found 'fn'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_enum_malformed_variants.avo",
+          "line": 9,
+          "col_start": 1,
+          "col_end": 3,
+          "snippet": "fn after_enum() -> i64 {",
+          "label": "expected enum variant name"
+        }
+      ]
+    },
+    {
+      "id": "diag_05",
+      "code": "E1020",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Unexpected 'fn' inside enum 'UnclosedEnum'; expected variant name.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_enum_malformed_variants.avo",
+          "line": 9,
+          "col_start": 1,
+          "col_end": 3,
+          "snippet": "fn after_enum() -> i64 {",
+          "label": "unexpected token in enum body"
+        }
+      ]
+    },
+    {
+      "id": "diag_06",
+      "code": "E1021",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected enum variant name, found '->'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_enum_malformed_variants.avo",
+          "line": 9,
+          "col_start": 17,
+          "col_end": 19,
+          "snippet": "fn after_enum() -> i64 {",
+          "label": "expected enum variant name"
+        }
+      ]
+    },
+    {
+      "id": "diag_07",
+      "code": "E1020",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Unexpected '->' inside enum 'UnclosedEnum'; expected variant name.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_enum_malformed_variants.avo",
+          "line": 9,
+          "col_start": 17,
+          "col_end": 19,
+          "snippet": "fn after_enum() -> i64 {",
+          "label": "unexpected token in enum body"
+        }
+      ]
+    },
+    {
+      "id": "diag_08",
+      "code": "E1021",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected struct field name, found 'return'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_enum_malformed_variants.avo",
+          "line": 10,
+          "col_start": 5,
+          "col_end": 11,
+          "snippet": "return 1",
+          "label": "expected struct field name"
+        }
+      ]
+    },
+    {
+      "id": "diag_09",
+      "code": "E1021",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected struct field name, found integer '1'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_enum_malformed_variants.avo",
+          "line": 10,
+          "col_start": 12,
+          "col_end": 13,
+          "snippet": "return 1",
+          "label": "expected struct field name"
+        }
+      ]
+    },
+    {
+      "id": "diag_10",
+      "code": "E1025",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Unclosed delimiter '{'; expected '}', found end of file.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_enum_malformed_variants.avo",
+          "line": 12,
+          "col_start": 1,
+          "col_end": 1,
+          "snippet": "",
+          "label": "expected '}' here"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_syntax/err_enum_malformed_variants.avo",
+          "line": 6,
+          "col_start": 19,
+          "col_end": 20,
+          "label": "opening '{' is here"
+        }
+      ]
+    }
+  ]
+}

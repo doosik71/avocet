@@ -81,6 +81,16 @@ pub enum MirStmt {
         body: MirBlock,
         span: ByteSpan,
     },
+    For {
+        pattern: HirPattern,
+        iterable: MirExpr,
+        body: MirBlock,
+        span: ByteSpan,
+    },
+    Defer {
+        body: MirExpr,
+        span: ByteSpan,
+    },
     Expr(MirExpr),
 }
 
@@ -217,6 +227,7 @@ pub enum MirExprKind {
         else_branch: Option<Box<MirExpr>>,
     },
     Block(MirBlock),
+    AsyncBlock(MirBlock),
     Error,
 }
 

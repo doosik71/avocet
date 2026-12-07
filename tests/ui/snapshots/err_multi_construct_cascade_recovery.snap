@@ -1,0 +1,177 @@
+---
+source: crates/avocet-parser/tests/ui_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 9,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E1021",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected path segment after '.', found 'struct'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_multi_construct_cascade_recovery.avo",
+          "line": 3,
+          "col_start": 1,
+          "col_end": 7,
+          "snippet": "struct Broken {",
+          "label": "expected path segment after '.'"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E1022",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Struct field 'a' requires an explicit type annotation (': Type').",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_multi_construct_cascade_recovery.avo",
+          "line": 5,
+          "col_start": 1,
+          "col_end": 2,
+          "snippet": "}",
+          "label": "expected ':' followed by field type"
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E1022",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Function parameter 'x' requires an explicit type annotation (': Type').",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_multi_construct_cascade_recovery.avo",
+          "line": 7,
+          "col_start": 13,
+          "col_end": 14,
+          "snippet": "fn cascade(x) -> i64 {",
+          "label": "expected ':' followed by parameter type"
+        }
+      ]
+    },
+    {
+      "id": "diag_04",
+      "code": "E1020",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected '=' to initialize variable 'y', found integer '10'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_multi_construct_cascade_recovery.avo",
+          "line": 8,
+          "col_start": 11,
+          "col_end": 13,
+          "snippet": "let y 10",
+          "label": "expected '=' and initializer expression"
+        }
+      ]
+    },
+    {
+      "id": "diag_05",
+      "code": "E1023",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected iterable expression after 'in' in 'for' loop.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_multi_construct_cascade_recovery.avo",
+          "line": 9,
+          "col_start": 14,
+          "col_end": 15,
+          "snippet": "for k in {",
+          "label": "missing iterable expression"
+        }
+      ]
+    },
+    {
+      "id": "diag_06",
+      "code": "E1023",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected block or cleanup expression after 'defer'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_multi_construct_cascade_recovery.avo",
+          "line": 11,
+          "col_start": 5,
+          "col_end": 6,
+          "snippet": "}",
+          "label": "missing 'defer' body"
+        }
+      ]
+    },
+    {
+      "id": "diag_07",
+      "code": "E1023",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected scrutinee expression after 'match'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_multi_construct_cascade_recovery.avo",
+          "line": 12,
+          "col_start": 11,
+          "col_end": 12,
+          "snippet": "match {",
+          "label": "missing 'match' expression"
+        }
+      ]
+    },
+    {
+      "id": "diag_08",
+      "code": "E1020",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected '=>', found integer '2'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_multi_construct_cascade_recovery.avo",
+          "line": 13,
+          "col_start": 11,
+          "col_end": 12,
+          "snippet": "1 2",
+          "label": "expected '=>' here"
+        }
+      ]
+    },
+    {
+      "id": "diag_09",
+      "code": "E1023",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected expression, found '}'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_multi_construct_cascade_recovery.avo",
+          "line": 16,
+          "col_start": 1,
+          "col_end": 2,
+          "snippet": "}",
+          "label": "expected an expression here"
+        }
+      ]
+    }
+  ]
+}

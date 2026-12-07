@@ -1363,6 +1363,42 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     span: w.span,
                 }
             }
+            ast::Stmt::For(f) => {
+                let iterable = self.check_expr(&f.iterable, None);
+                let elem_ty = match &iterable.ty {
+                    Ty::List(inner) => inner.as_ref().clone(),
+                    Ty::Map { key, value } => {
+                        Ty::Tuple(vec![key.as_ref().clone(), value.as_ref().clone()])
+                    }
+                    Ty::Str => Ty::Str,
+                    Ty::Error => Ty::Error,
+                    other => {
+                        self.lowerer.emit_error(
+                            ErrorCode::E4001,
+                            format!(
+                                "Cannot iterate over non-iterable type '{other}' in 'for' loop."
+                            ),
+                            iterable.span,
+                            format!("expected list, map, or string, found '{other}'"),
+                        );
+                        Ty::Error
+                    }
+                };
+                self.push_scope();
+                let pattern = self.check_pattern(&f.pattern, &elem_ty);
+                let body = self.check_block(&f.body, None);
+                self.pop_scope();
+                HirStmt::For {
+                    pattern,
+                    iterable,
+                    body,
+                    span: f.span,
+                }
+            }
+            ast::Stmt::Defer(d) => {
+                let body = self.check_expr(&d.body, None);
+                HirStmt::Defer { body, span: d.span }
+            }
             ast::Stmt::Assign(a) => {
                 let target = self.check_expr(&a.target, None);
                 let value = self.check_expr(&a.value, Some(&target.ty));
@@ -1791,6 +1827,24 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 let ty = blk.ty.clone();
                 HirExpr {
                     kind: HirExprKind::Block(blk),
+                    ty,
+                    span: expr.span,
+                }
+            }
+            ast::ExprKind::AsyncBlock(b) => {
+                let blk = self.check_block(b, expect_ty);
+                let ty = if blk.tail_expr.is_some() {
+                    blk.ty.clone()
+                } else if let Some(ret_ty) = blk.stmts.iter().rev().find_map(|s| match s {
+                    HirStmt::Return { value: Some(v), .. } => Some(v.ty.clone()),
+                    _ => None,
+                }) {
+                    ret_ty
+                } else {
+                    blk.ty.clone()
+                };
+                HirExpr {
+                    kind: HirExprKind::AsyncBlock(blk),
                     ty,
                     span: expr.span,
                 }

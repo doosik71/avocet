@@ -214,6 +214,8 @@ pub enum Stmt {
     Return(ReturnStmt),
     Assert(AssertStmt),
     While(WhileStmt),
+    For(ForStmt),
+    Defer(DeferStmt),
     Assign(AssignStmt),
     Expr(Expr),
 }
@@ -244,6 +246,20 @@ pub struct AssertStmt {
 pub struct WhileStmt {
     pub condition: Expr,
     pub body: Block,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForStmt {
+    pub pattern: Pattern,
+    pub iterable: Expr,
+    pub body: Block,
+    pub span: ByteSpan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeferStmt {
+    pub body: Expr,
     pub span: ByteSpan,
 }
 
@@ -401,6 +417,7 @@ pub enum ExprKind {
         else_branch: Option<ElseBranch>,
     },
     Block(Block),
+    AsyncBlock(Block),
     Error,
 }
 

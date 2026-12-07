@@ -282,6 +282,16 @@ pub enum HirStmt {
         body: HirBlock,
         span: ByteSpan,
     },
+    For {
+        pattern: HirPattern,
+        iterable: HirExpr,
+        body: HirBlock,
+        span: ByteSpan,
+    },
+    Defer {
+        body: HirExpr,
+        span: ByteSpan,
+    },
     Assign {
         target: HirExpr,
         op: AssignOp,
@@ -464,5 +474,6 @@ pub enum HirExprKind {
         else_branch: Option<Box<HirExpr>>,
     },
     Block(HirBlock),
+    AsyncBlock(HirBlock),
     Error,
 }

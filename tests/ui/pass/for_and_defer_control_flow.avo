@@ -1,0 +1,22 @@
+pub fn sum_items(items: [i64], weights: {str: i64}) -> i64 {
+    let mut total = 0
+    defer {
+        print("sum_items finished")
+    }
+
+    for item in items {
+        total += item
+    }
+
+    for (label, weight) in weights {
+        total += weight + label.len
+    }
+
+    let mut i = 0
+    while i < 3 {
+        total += i
+        i += 1
+    }
+
+    return total
+}

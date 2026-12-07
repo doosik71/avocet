@@ -1,0 +1,8 @@
+fn broken_conditions() {
+    if {
+        let a = 1
+    }
+    while {
+        let b = 2
+    }
+}

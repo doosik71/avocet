@@ -155,6 +155,21 @@ impl<'a> MirBuilder<'a> {
                 body: self.lower_block(body, locals),
                 span: *span,
             },
+            HirStmt::For {
+                pattern,
+                iterable,
+                body,
+                span,
+            } => MirStmt::For {
+                pattern: pattern.clone(),
+                iterable: self.lower_expr(iterable, locals),
+                body: self.lower_block(body, locals),
+                span: *span,
+            },
+            HirStmt::Defer { body, span } => MirStmt::Defer {
+                body: self.lower_expr(body, locals),
+                span: *span,
+            },
             HirStmt::Expr(e) => MirStmt::Expr(self.lower_expr(e, locals)),
         }
     }
@@ -279,6 +294,7 @@ impl<'a> MirBuilder<'a> {
                     .map(|e| Box::new(self.lower_expr(e, locals))),
             },
             HirExprKind::Block(b) => MirExprKind::Block(self.lower_block(b, locals)),
+            HirExprKind::AsyncBlock(b) => MirExprKind::AsyncBlock(self.lower_block(b, locals)),
             HirExprKind::Error => MirExprKind::Error,
         };
 

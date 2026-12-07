@@ -1,0 +1,69 @@
+---
+source: crates/avocet-parser/tests/ui_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 3,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E1021",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected struct field name, found integer '123'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_struct_malformed_fields.avo",
+          "line": 4,
+          "col_start": 5,
+          "col_end": 8,
+          "snippet": "123",
+          "label": "expected struct field name"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E1020",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Unexpected integer '123' inside struct 'BadStruct'; expected field declaration or 'invariant'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_struct_malformed_fields.avo",
+          "line": 4,
+          "col_start": 5,
+          "col_end": 8,
+          "snippet": "123",
+          "label": "unexpected token in struct body"
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E1024",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected '{', found 'fn'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_struct_malformed_fields.avo",
+          "line": 9,
+          "col_start": 1,
+          "col_end": 3,
+          "snippet": "fn recovered() -> i64 {",
+          "label": "expected '{' here"
+        }
+      ]
+    }
+  ]
+}

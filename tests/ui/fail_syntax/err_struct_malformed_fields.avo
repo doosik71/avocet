@@ -1,0 +1,11 @@
+struct BadStruct {
+    x
+    : i64
+    123
+}
+
+struct NoBody
+
+fn recovered() -> i64 {
+    return 0
+}

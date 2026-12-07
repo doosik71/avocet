@@ -67,6 +67,9 @@ fn hir_typechecks_self_contained_pass_files() {
         "load_config_result_match.avo",
         "collections_and_optional_coalesce.avo",
         "match_guards_and_lambdas.avo",
+        "for_and_defer_control_flow.avo",
+        "async_await_and_defer_user.avo",
+        "async_scope_dashboard.avo",
     ];
 
     for file_name in self_contained {

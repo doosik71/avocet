@@ -1,0 +1,36 @@
+pub enum HttpError {
+    Timeout(str)
+    Network(str)
+}
+
+pub struct UserProfile {
+    pub id: u64
+    pub name: str
+}
+
+pub struct Order {
+    pub id: u64
+    pub total: f64
+}
+
+pub struct Dashboard {
+    pub profile: UserProfile
+    pub orders: [Order]
+}
+
+async fn fetch_profile(user_id: u64) -> Result<UserProfile, HttpError> {
+    return Ok(UserProfile { id: user_id, name: "Ada" })
+}
+
+async fn fetch_orders(user_id: u64) -> Result<[Order], HttpError> {
+    let list: [Order] = [Order { id: user_id, total: 99.5 }]
+    return Ok(list)
+}
+
+pub async fn fetch_dashboard(user_id: u64) -> Result<Dashboard, HttpError> {
+    return await async {
+        let profile = await fetch_profile(user_id)?
+        let orders = await fetch_orders(user_id)?
+        return Ok(Dashboard { profile: profile, orders: orders })
+    }
+}

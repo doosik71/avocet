@@ -1,0 +1,4 @@
+fn broken_lambda() {
+    let f = |x
+    let y = 1
+}

@@ -1,0 +1,3 @@
+pub let x = 1
+pub impl Foo {}
+pub 42

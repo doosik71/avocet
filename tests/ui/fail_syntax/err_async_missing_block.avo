@@ -1,0 +1,4 @@
+async fn (x: i64) -> i64 {
+    let v = async 123
+    return v
+}

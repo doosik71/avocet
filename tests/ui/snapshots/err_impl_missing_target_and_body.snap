@@ -1,0 +1,221 @@
+---
+source: crates/avocet-parser/tests/ui_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 11,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E1022",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected type annotation, found 'let'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_impl_missing_target_and_body.avo",
+          "line": 2,
+          "col_start": 5,
+          "col_end": 8,
+          "snippet": "let bad = 1",
+          "label": "expected a type here"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E1022",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected ':', found 'let'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_impl_missing_target_and_body.avo",
+          "line": 2,
+          "col_start": 5,
+          "col_end": 8,
+          "snippet": "let bad = 1",
+          "label": "expected ':' here"
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E1022",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected type annotation, found 'let'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_impl_missing_target_and_body.avo",
+          "line": 2,
+          "col_start": 5,
+          "col_end": 8,
+          "snippet": "let bad = 1",
+          "label": "expected a type here"
+        }
+      ]
+    },
+    {
+      "id": "diag_04",
+      "code": "E1025",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Unclosed delimiter '{'; expected '}', found 'let'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_impl_missing_target_and_body.avo",
+          "line": 2,
+          "col_start": 5,
+          "col_end": 8,
+          "snippet": "let bad = 1",
+          "label": "expected '}' here"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_syntax/err_impl_missing_target_and_body.avo",
+          "line": 1,
+          "col_start": 20,
+          "col_end": 21,
+          "label": "opening '{' is here"
+        }
+      ]
+    },
+    {
+      "id": "diag_05",
+      "code": "E1024",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected '{', found 'let'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_impl_missing_target_and_body.avo",
+          "line": 2,
+          "col_start": 5,
+          "col_end": 8,
+          "snippet": "let bad = 1",
+          "label": "expected '{' here"
+        }
+      ]
+    },
+    {
+      "id": "diag_06",
+      "code": "E1020",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Unexpected 'let' at top level; expected 'fn', 'pub', 'const', 'use', or 'test'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_impl_missing_target_and_body.avo",
+          "line": 2,
+          "col_start": 5,
+          "col_end": 8,
+          "snippet": "let bad = 1",
+          "label": "unexpected top-level token"
+        }
+      ]
+    },
+    {
+      "id": "diag_07",
+      "code": "E1020",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected 'fn', 'const', 'struct', 'enum', or 'trait' after 'pub', found 'let'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_impl_missing_target_and_body.avo",
+          "line": 3,
+          "col_start": 9,
+          "col_end": 12,
+          "snippet": "pub let also_bad = 2",
+          "label": "expected declaration after 'pub'"
+        }
+      ]
+    },
+    {
+      "id": "diag_08",
+      "code": "E1022",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected type annotation, found integer '123'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_impl_missing_target_and_body.avo",
+          "line": 6,
+          "col_start": 6,
+          "col_end": 9,
+          "snippet": "impl 123 for Foo {",
+          "label": "expected a type here"
+        }
+      ]
+    },
+    {
+      "id": "diag_09",
+      "code": "E1024",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected '{', found integer '123'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_impl_missing_target_and_body.avo",
+          "line": 6,
+          "col_start": 6,
+          "col_end": 9,
+          "snippet": "impl 123 for Foo {",
+          "label": "expected '{' here"
+        }
+      ]
+    },
+    {
+      "id": "diag_10",
+      "code": "E1020",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Unexpected integer '123' at top level; expected 'fn', 'pub', 'const', 'use', or 'test'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_impl_missing_target_and_body.avo",
+          "line": 6,
+          "col_start": 6,
+          "col_end": 9,
+          "snippet": "impl 123 for Foo {",
+          "label": "unexpected top-level token"
+        }
+      ]
+    },
+    {
+      "id": "diag_11",
+      "code": "E1020",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Unexpected '}' at top level; expected 'fn', 'pub', 'const', 'use', or 'test'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_impl_missing_target_and_body.avo",
+          "line": 8,
+          "col_start": 1,
+          "col_end": 2,
+          "snippet": "}",
+          "label": "unexpected top-level token"
+        }
+      ]
+    }
+  ]
+}

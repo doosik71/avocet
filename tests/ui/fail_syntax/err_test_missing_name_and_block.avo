@@ -1,0 +1,5 @@
+test {
+    assert true
+}
+
+test "missing block"

@@ -1,0 +1,8 @@
+impl Printable for {
+    let bad = 1
+    pub let also_bad = 2
+}
+
+impl 123 for Foo {
+    fn ok(self) {}
+}

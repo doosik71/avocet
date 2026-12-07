@@ -1,0 +1,4 @@
+fn broken_collections() {
+    let m = {"a": 1, "b": }
+    let l = [1, , 2
+}

@@ -1,0 +1,69 @@
+---
+source: crates/avocet-parser/tests/ui_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 3,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E1020",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected 'fn', 'const', 'struct', 'enum', or 'trait' after 'pub', found 'let'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_pub_unexpected_keyword.avo",
+          "line": 1,
+          "col_start": 5,
+          "col_end": 8,
+          "snippet": "pub let x = 1",
+          "label": "expected declaration after 'pub'"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E1020",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected 'fn', 'const', 'struct', 'enum', or 'trait' after 'pub', found 'impl'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_pub_unexpected_keyword.avo",
+          "line": 2,
+          "col_start": 5,
+          "col_end": 9,
+          "snippet": "pub impl Foo {}",
+          "label": "expected declaration after 'pub'"
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E1020",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Expected 'fn', 'const', 'struct', 'enum', or 'trait' after 'pub', found integer '42'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_pub_unexpected_keyword.avo",
+          "line": 3,
+          "col_start": 5,
+          "col_end": 7,
+          "snippet": "pub 42",
+          "label": "expected declaration after 'pub'"
+        }
+      ]
+    }
+  ]
+}

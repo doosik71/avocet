@@ -1,0 +1,5 @@
+fn broken_defer() {
+    defer
+    let x = 1
+    defer
+}

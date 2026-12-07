@@ -1,0 +1,7 @@
+use
+use std.
+use a.b as
+
+fn still_parsed() -> i64 {
+    return 42
+}
