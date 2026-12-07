@@ -1,0 +1,256 @@
+use std::io::Cursor;
+use std::time::Instant;
+
+use avocet_diag::validate_v1_schema;
+use avocet_mcp::{COMPACT_SPEC, COMPACT_SPEC_URI, McpServer};
+use serde_json::{Value, json};
+
+fn extract_tool_json(resp: &Value) -> Value {
+    assert_eq!(
+        resp["result"]["isError"],
+        Value::Bool(false),
+        "unexpected MCP tool error: {resp}"
+    );
+    let text = resp["result"]["content"][0]["text"]
+        .as_str()
+        .expect("MCP tool result must carry text content");
+    serde_json::from_str(text).expect("tool content must be valid JSON")
+}
+
+#[test]
+fn mcp_stdio_handshake_lists_tools_and_serves_embedded_compact_spec() {
+    let input = [
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "test-agent", "version": "1.0" }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list",
+            "params": {}
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "resources/list",
+            "params": {}
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "resources/read",
+            "params": { "uri": COMPACT_SPEC_URI }
+        }),
+    ]
+    .iter()
+    .map(|v| serde_json::to_string(v).unwrap())
+    .collect::<Vec<_>>()
+    .join("\n")
+        + "\n";
+
+    let mut server = McpServer::new();
+    let mut output = Vec::new();
+    server
+        .serve_stdio(Cursor::new(input.as_bytes()), &mut output)
+        .unwrap();
+
+    let lines: Vec<Value> = String::from_utf8(output)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+
+    // Notification produces no response -> exactly 4 responses for IDs 1..=4
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0]["id"], 1);
+    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "avocet-mcp");
+
+    let tools = lines[1]["result"]["tools"].as_array().unwrap();
+    let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(
+        tool_names,
+        vec!["avocet_check", "avocet_apply_patch", "avocet_run_tests"]
+    );
+
+    let resources = lines[2]["result"]["resources"].as_array().unwrap();
+    assert_eq!(resources[0]["uri"], COMPACT_SPEC_URI);
+
+    let spec_text = lines[3]["result"]["contents"][0]["text"].as_str().unwrap();
+    assert_eq!(spec_text, COMPACT_SPEC);
+    assert!(spec_text.contains("Avocet Language Compact Specification"));
+}
+
+#[test]
+fn self_healing_loop_completes_within_2_iterations_and_under_10ms() {
+    let mut server = McpServer::new();
+
+    // Code with 2 distinct mistakes: forbidden semicolon (E1010) + immutable variable (E2042)
+    let broken_src = r#"pub fn withdraw(balance: mut i64, amount: i64) -> i64
+    requires amount > 0
+    requires balance >= amount
+    ensures  balance == old(balance) - amount
+    ensures  result == balance
+{
+    balance -= amount;
+    return balance
+}
+
+test "withdraw updates balance" {
+    let b = 1000
+    assert withdraw(b, 400) == 600
+    assert b == 600
+}
+"#;
+
+    // Iteration 1: avocet_check detects E1010 (semicolon) in < 10ms
+    let t0 = Instant::now();
+    let check_resp = server
+        .handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "avocet_check",
+                "arguments": {
+                    "files": [{ "path": "virtual/bank.avo", "content": broken_src }],
+                    "include_patches": true
+                }
+            }
+        }))
+        .unwrap();
+    let check_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        check_ms < 10.0,
+        "virtual buffer avocet_check must be < 10ms, took {check_ms:.2}ms"
+    );
+
+    let check_payload = extract_tool_json(&check_resp);
+    assert_eq!(validate_v1_schema(&check_payload), Ok(()));
+    assert_eq!(check_payload["status"], "error");
+    assert_eq!(check_payload["diagnostics"][0]["code"], "E1010");
+    assert_eq!(
+        check_payload["diagnostics"][0]["patches"][0]["safe_auto_apply"],
+        true
+    );
+
+    // Apply patch 1 (`p1` removes `;`) -> re-check automatically reveals E2042
+    let patch1_resp = server
+        .handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "avocet_apply_patch",
+                "arguments": {
+                    "file": "virtual/bank.avo",
+                    "patch_id": "p1",
+                    "run_tests": false
+                }
+            }
+        }))
+        .unwrap();
+    let patch1_payload = extract_tool_json(&patch1_resp);
+    assert_eq!(patch1_payload["applied"], true);
+    assert_eq!(patch1_payload["check"]["status"], "error");
+    assert_eq!(patch1_payload["check"]["diagnostics"][0]["code"], "E2042");
+    assert_eq!(
+        patch1_payload["check"]["diagnostics"][0]["patches"][0]["safe_auto_apply"],
+        true
+    );
+
+    // Iteration 2: Apply patch 2 (`p1` adds `mut ` to `let b = 1000`) with `run_tests: true`
+    let patch2_resp = server
+        .handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "avocet_apply_patch",
+                "arguments": {
+                    "file": "virtual/bank.avo",
+                    "patch_id": "p1",
+                    "run_tests": true
+                }
+            }
+        }))
+        .unwrap();
+    let patch2_payload = extract_tool_json(&patch2_resp);
+    assert_eq!(patch2_payload["applied"], true);
+    assert_eq!(patch2_payload["check"]["status"], "ok");
+    assert_eq!(patch2_payload["tests"]["status"], "ok");
+    assert_eq!(patch2_payload["tests"]["passed"], 1);
+    assert_eq!(patch2_payload["tests"]["failed"], 0);
+
+    // Explicitly verify avocet_run_tests against the healed virtual buffer
+    let run_resp = server
+        .handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "avocet_run_tests",
+                "arguments": {
+                    "target_files": ["virtual/bank.avo"]
+                }
+            }
+        }))
+        .unwrap();
+    let run_payload = extract_tool_json(&run_resp);
+    assert_eq!(run_payload["status"], "ok");
+    assert_eq!(run_payload["summary"]["passed"], 1);
+    assert_eq!(run_payload["summary"]["failed"], 0);
+}
+
+#[test]
+fn repeat_error_triggers_escalation_guardrail_and_salsa_cache_stays_under_10ms() {
+    let mut server = McpServer::new();
+    let alias_src = r#"pub fn transfer(from: mut i64, to: mut i64, amount: i64) -> i64
+    requires amount > 0
+{
+    from -= amount
+    to += amount
+    return to
+}
+
+fn demo() {
+    let mut acc = 1000
+    let _r = transfer(acc, acc, 300)
+}
+"#;
+
+    // 1st check: E2041 without escalation
+    let first = server
+        .tool_check(json!({
+            "files": [{ "path": "src/bank.avo", "content": alias_src }],
+            "include_patches": true
+        }))
+        .unwrap();
+    assert_eq!(first["diagnostics"][0]["code"], "E2041");
+    assert!(first.get("escalation_recommended").is_none());
+
+    // 2nd identical check (cached by salsa + triggers escalation guardrail)
+    let start = Instant::now();
+    let second = server
+        .tool_check(json!({
+            "files": [{ "path": "src/bank.avo", "content": alias_src }],
+            "include_patches": true
+        }))
+        .unwrap();
+    let cached_ms = start.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        cached_ms < 10.0,
+        "cached salsa virtual buffer check must be < 10ms, took {cached_ms:.2}ms"
+    );
+    assert_eq!(second["escalation_recommended"], true);
+}

@@ -1,4 +1,5 @@
 use std::fs;
+use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -23,6 +24,11 @@ enum ErrorFormat {
     AiJson,
 }
 
+#[derive(Copy, Clone, Debug, ValueEnum)]
+enum McpTransport {
+    Stdio,
+}
+
 #[derive(Subcommand, Debug)]
 enum Commands {
     /// Lex, parse, type-check (HIR), and verify MVS safety (MIR) for an Avocet source file.
@@ -44,6 +50,12 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
         error_format: ErrorFormat,
     },
+    /// Start the built-in Model Context Protocol (MCP) server for AI coding agents.
+    Mcp {
+        /// Transport layer (stdio for Cursor / Claude Code / local agents).
+        #[arg(long, value_enum, default_value_t = McpTransport::Stdio)]
+        transport: McpTransport,
+    },
 }
 
 fn main() -> ExitCode {
@@ -56,6 +68,22 @@ fn main() -> ExitCode {
             filter,
             error_format,
         } => run_test(&file, filter.as_deref(), error_format),
+        Commands::Mcp { transport } => run_mcp(transport),
+    }
+}
+
+fn run_mcp(transport: McpTransport) -> ExitCode {
+    match transport {
+        McpTransport::Stdio => {
+            let stdin = io::stdin();
+            let stdout = io::stdout();
+            let mut server = avocet_mcp::McpServer::new();
+            if let Err(err) = server.serve_stdio(stdin.lock(), stdout.lock()) {
+                eprintln!("error: MCP stdio server exited with error: {err}");
+                return ExitCode::from(2);
+            }
+            ExitCode::SUCCESS
+        }
     }
 }
 
