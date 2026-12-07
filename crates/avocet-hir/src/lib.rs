@@ -2,6 +2,7 @@
 
 pub mod exhaustiveness;
 pub mod hir;
+pub mod incremental;
 pub mod infer;
 mod lower;
 pub mod modules;
@@ -13,6 +14,11 @@ use avocet_diag::{AiJsonReport, Diagnostic, Severity, SourceFile};
 use avocet_parser::Program;
 
 pub use hir::*;
+pub use incremental::{
+    CheckedHirModule, HirIncrementalStats, ModuleInterface, ParsedModule, ProjectDeps,
+    SourceModule, check_module_hir, hir_incremental_stats, module_export, module_interface,
+    parse_module, reset_hir_incremental_stats,
+};
 pub use modules::{ExportedMethod, ModuleExport, ModuleRegistry, ProjectHirResult};
 pub use ty::Ty;
 

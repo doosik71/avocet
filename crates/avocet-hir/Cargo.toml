@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 avocet-diag.workspace = true
 avocet-parser.workspace = true
+salsa.workspace = true
 serde.workspace = true
 
 [dev-dependencies]

@@ -128,6 +128,7 @@ dependencies = [
  "cranelift-native",
  "cranelift-object",
  "insta",
+ "salsa",
  "serde",
  "serde_json",
 ]
@@ -148,6 +149,7 @@ dependencies = [
  "avocet-diag",
  "avocet-parser",
  "insta",
+ "salsa",
  "serde",
  "serde_json",
 ]
@@ -184,6 +186,7 @@ dependencies = [
  "avocet-parser",
  "avocet-rt",
  "insta",
+ "salsa",
  "serde",
  "serde_json",
 ]

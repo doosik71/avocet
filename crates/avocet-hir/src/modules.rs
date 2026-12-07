@@ -16,7 +16,7 @@ pub struct ExportedMethod {
 }
 
 /// Exported symbol surface of a single compiled Avocet module.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModuleExport {
     pub module_path: String,
     pub functions: HashMap<String, (bool, FnSig)>,
@@ -126,6 +126,51 @@ impl ModuleExport {
         }
 
         export
+    }
+
+    /// Zeroes all source byte spans in this export surface so `salsa` early-cutoff compares
+    /// pure semantic API signatures (immune to line-number shifts from function body edits).
+    pub fn strip_spans(&mut self) {
+        let z = ByteSpan::new(0, 0);
+        for (_, sig) in self.functions.values_mut() {
+            strip_fn_sig_spans(sig, z);
+        }
+        for (_, _, span) in self.consts.values_mut() {
+            *span = z;
+        }
+        for (_, s) in self.structs.values_mut() {
+            s.span = z;
+            for f in &mut s.fields {
+                f.span = z;
+                f.default = None;
+            }
+            s.invariants.clear();
+        }
+        for (_, e) in self.enums.values_mut() {
+            e.span = z;
+            for v in &mut e.variants {
+                v.span = z;
+            }
+        }
+        for (_, t) in self.traits.values_mut() {
+            t.span = z;
+            for m in &mut t.methods {
+                strip_fn_sig_spans(m, z);
+            }
+        }
+        for methods in self.methods_by_type.values_mut() {
+            for m in methods {
+                strip_fn_sig_spans(&mut m.sig, z);
+            }
+        }
+    }
+}
+
+fn strip_fn_sig_spans(sig: &mut FnSig, z: ByteSpan) {
+    sig.span = z;
+    for p in &mut sig.params {
+        p.span = z;
+        p.insert_mut_at = 0;
     }
 }
 

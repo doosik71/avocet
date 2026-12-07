@@ -2,12 +2,14 @@
 //! (`requires` / `old(...)` / `ensures`) and inline `test` execution.
 
 mod aot;
+mod incremental;
 mod jit;
 mod linker;
 mod monomorph;
 mod runtime;
 
 pub use aot::{AotObjectArtifact, ObjectOptions};
+pub use incremental::{IncrementalBuildReport, IncrementalProject};
 pub use linker::{BuildOptions, BuildReport};
 
 use std::fmt::Write;

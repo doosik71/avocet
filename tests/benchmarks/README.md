@@ -6,7 +6,7 @@ Avocet의 핵심 성능 KPI와 바이브 코딩 효율을 정량적으로 추적
 
 | 영역 | 목표 지표 | 검증 시점 |
 | :--- | :--- | :--- |
-| **증분 Debug 빌드 (Cranelift)** | 1만 줄 기준 증분 빌드 **100ms 미만** | Phase 1~2 |
+| **증분 Debug 빌드 (Cranelift)** | 1만 줄 기준 증분 빌드 **100ms 미만** | Phase 1~2 (`[incremental_10k.md](incremental_10k.md)`: **8.22ms** Release / **23.01ms** Debug 달성) |
 | **MCP 가상 버퍼 검사 (`avocet_check`)** | `salsa` 캐시 기반 응답 시간 **10ms 미만** | Week 4 / Phase 3 |
 | **단위 테스트 JIT 실행 (`avocet test`)** | `bank_ok.avo` 네이티브 JIT **50ms 이내** | Week 3 |
 | **Release CPU 실행 속도 (MLIR/LLVM)** | C(`-O3`) 대비 **90~100%** 수준 | Phase 2~3 |

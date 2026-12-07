@@ -54,6 +54,8 @@ pub struct AotObjectArtifact {
     pub compile_ms: f64,
 }
 
+type ImportedFnSigs = HashMap<(String, String), (Vec<(Ty, bool)>, Ty)>;
+
 /// Compiles `raw_mir` into a native relocatable object file (`.o` on Unix, `.obj` on Windows).
 pub(crate) fn compile_to_object(
     raw_mir: &MirProgram,
@@ -181,6 +183,7 @@ pub(crate) fn compile_to_object(
         enums: &mir.enums,
         enum_by_name,
         methods,
+        imported_fns: HashMap::new(),
         fn_ids,
     };
 
@@ -265,6 +268,276 @@ pub(crate) fn compile_to_object(
         has_main,
         compile_ms,
     })
+}
+
+/// Compiles a **single** concrete function or `impl` method from `raw_mir` into a standalone
+/// relocatable native `.o`/`.obj` unit (declaring sibling module functions as `Linkage::Import`).
+///
+/// Used by [`crate::IncrementalProject`] for function-level selective recompilation so editing
+/// one function body in a 10,000-line project recompiles only that single function.
+pub(crate) fn compile_single_unit_object(
+    raw_mir: &MirProgram,
+    module_name: &str,
+    loc: avocet_mir::FnMirLoc,
+) -> Result<Vec<u8>, String> {
+    let mir = monomorphize_program(raw_mir);
+
+    let mut flag_builder = settings::builder();
+    flag_builder
+        .set("use_colocated_libcalls", "false")
+        .map_err(|e| format!("cranelift flag error: {e}"))?;
+    flag_builder
+        .set("is_pic", "true")
+        .map_err(|e| format!("cranelift flag error: {e}"))?;
+    flag_builder
+        .set("opt_level", "speed")
+        .map_err(|e| format!("cranelift flag error: {e}"))?;
+
+    let isa_builder =
+        cranelift_native::builder().map_err(|e| format!("host ISA unavailable: {e}"))?;
+    let isa = isa_builder
+        .finish(settings::Flags::new(flag_builder))
+        .map_err(|e| format!("failed to build host ISA: {e}"))?;
+
+    let unit_name = match loc {
+        avocet_mir::FnMirLoc::Function(idx) => {
+            let fname = mir
+                .functions
+                .get(idx)
+                .map_or("unknown", |f| f.sig.name.as_str());
+            format!("{module_name}__{fname}")
+        }
+        avocet_mir::FnMirLoc::ImplMethod {
+            impl_idx,
+            method_idx,
+        } => format!("{module_name}__impl_{impl_idx}_{method_idx}"),
+    };
+
+    let obj_builder = ObjectBuilder::new(isa, unit_name, cranelift_module::default_libcall_names())
+        .map_err(|e| format!("failed to create Cranelift ObjectBuilder: {e}"))?;
+
+    let mut module = ObjectModule::new(obj_builder);
+    let ptr_ty = module.target_config().pointer_type();
+    let rt_funcs = declare_runtime_funcs(&mut module, true)?;
+    let const_values = eval_consts(&mir)?;
+
+    // Collect strings ONLY for the single target function/method + consts/struct defaults.
+    let target_fn: &MirFn = match loc {
+        avocet_mir::FnMirLoc::Function(idx) => mir
+            .functions
+            .get(idx)
+            .ok_or_else(|| format!("function index {idx} out of bounds"))?,
+        avocet_mir::FnMirLoc::ImplMethod {
+            impl_idx,
+            method_idx,
+        } => mir
+            .impls
+            .get(impl_idx)
+            .and_then(|imp| imp.methods.get(method_idx))
+            .ok_or_else(|| format!("impl method ({impl_idx}, {method_idx}) out of bounds"))?,
+    };
+    let string_data_ids = emit_rodata_strings_for_fn(&mut module, target_fn, &mir, &const_values)?;
+
+    let mut struct_by_name = HashMap::new();
+    for (i, s) in mir.structs.iter().enumerate() {
+        struct_by_name.insert(s.name.clone(), i);
+    }
+    let mut enum_by_name = HashMap::new();
+    for (i, e) in mir.enums.iter().enumerate() {
+        enum_by_name.insert(e.name.clone(), i);
+    }
+
+    let safe_mod = module_name.replace('.', "_");
+    let mut fn_ids: Vec<Option<FuncId>> = Vec::with_capacity(mir.functions.len());
+    let mut target_func_id: Option<FuncId> = None;
+    for (idx, f) in mir.functions.iter().enumerate() {
+        if !f.sig.generic_params.is_empty() {
+            fn_ids.push(None);
+            continue;
+        }
+        let mut sig = module.make_signature();
+        for p in &f.sig.params {
+            let param_ty = if p.is_mut { ptr_ty } else { clif_val_ty(&p.ty) };
+            sig.params.push(AbiParam::new(param_ty));
+        }
+        sig.returns
+            .push(AbiParam::new(clif_val_ty(&f.sig.return_type)));
+        let is_target = matches!(loc, avocet_mir::FnMirLoc::Function(i) if i == idx);
+        let linkage = if is_target {
+            Linkage::Export
+        } else {
+            Linkage::Import
+        };
+        let symbol = format!("avocet_mod_{safe_mod}_fn_{}", f.sig.name);
+        let id = module
+            .declare_function(&symbol, linkage, &sig)
+            .map_err(|e| format!("failed to declare incremental fn '{}': {e}", f.sig.name))?;
+        if is_target {
+            target_func_id = Some(id);
+        }
+        fn_ids.push(Some(id));
+    }
+
+    let mut methods: HashMap<(String, String), (FuncId, Ty, bool)> = HashMap::new();
+    for (imp_idx, imp) in mir.impls.iter().enumerate() {
+        let tname = target_type_name(&imp.target_type);
+        for (m_idx, m) in imp.methods.iter().enumerate() {
+            if !m.sig.generic_params.is_empty() {
+                continue;
+            }
+            let mut sig = module.make_signature();
+            for p in &m.sig.params {
+                let param_ty = if p.is_mut { ptr_ty } else { clif_val_ty(&p.ty) };
+                sig.params.push(AbiParam::new(param_ty));
+            }
+            sig.returns
+                .push(AbiParam::new(clif_val_ty(&m.sig.return_type)));
+            let is_target = matches!(
+                loc,
+                avocet_mir::FnMirLoc::ImplMethod {
+                    impl_idx: i,
+                    method_idx: j
+                } if i == imp_idx && j == m_idx
+            );
+            let linkage = if is_target {
+                Linkage::Export
+            } else {
+                Linkage::Import
+            };
+            let symbol = format!(
+                "avocet_{safe_mod}_impl_{imp_idx}_{m_idx}_{}_{}",
+                tname.replace('.', "_"),
+                m.sig.name
+            );
+            let id = module
+                .declare_function(&symbol, linkage, &sig)
+                .map_err(|e| {
+                    format!(
+                        "failed to declare incremental method '{tname}.{}': {e}",
+                        m.sig.name
+                    )
+                })?;
+            if is_target {
+                target_func_id = Some(id);
+            }
+            let is_mut_self = m.sig.params.first().is_some_and(|p| p.is_self && p.is_mut);
+            methods.insert(
+                (tname.clone(), m.sig.name.clone()),
+                (id, m.sig.return_type.clone(), is_mut_self),
+            );
+        }
+    }
+
+    let target_fid = target_func_id.ok_or_else(|| {
+        "target function for incremental compilation was generic or missing".to_string()
+    })?;
+
+    let mut imported_sigs: ImportedFnSigs = HashMap::new();
+    collect_imported_calls_in_block(&target_fn.body, &mut imported_sigs);
+    let mut imported_fns: HashMap<(String, String), FuncId> = HashMap::new();
+    for ((dep_mod, dep_fn), (params, ret_ty)) in imported_sigs {
+        let mut sig = module.make_signature();
+        for (pty, is_mut) in params {
+            let ct = if is_mut { ptr_ty } else { clif_val_ty(&pty) };
+            sig.params.push(AbiParam::new(ct));
+        }
+        sig.returns.push(AbiParam::new(clif_val_ty(&ret_ty)));
+        let sym = format!("avocet_mod_{}_fn_{dep_fn}", dep_mod.replace('.', "_"));
+        let fid = module
+            .declare_function(&sym, Linkage::Import, &sig)
+            .map_err(|e| format!("failed to import cross-module fn '{dep_mod}.{dep_fn}': {e}"))?;
+        imported_fns.insert((dep_mod, dep_fn), fid);
+    }
+
+    let meta = ProgramMeta {
+        structs: &mir.structs,
+        struct_by_name,
+        enums: &mir.enums,
+        enum_by_name,
+        methods,
+        imported_fns,
+        fn_ids,
+    };
+
+    let mut traps = TrapTable::default();
+    let mut builder_ctx = FunctionBuilderContext::new();
+    let mut ctx = module.make_context();
+
+    if target_fn.cfg.rc_stats().reuse_sites > 0 && target_fn.contracts.is_empty() {
+        compile_fbip_cfg_fn(
+            &mut module,
+            &mut ctx,
+            &mut builder_ctx,
+            target_fid,
+            target_fn,
+            &meta,
+            &rt_funcs,
+            StringSource::Aot(&string_data_ids),
+            ptr_ty,
+        )?;
+    } else {
+        compile_user_fn(
+            &mut module,
+            &mut ctx,
+            &mut builder_ctx,
+            target_fid,
+            target_fn,
+            &meta,
+            &rt_funcs,
+            &const_values,
+            &mut traps,
+            StringSource::Aot(&string_data_ids),
+            ptr_ty,
+        )?;
+    }
+
+    let product = module.finish();
+    product
+        .emit()
+        .map_err(|e| format!("failed to emit incremental function object: {e}"))
+}
+
+fn emit_rodata_strings_for_fn(
+    module: &mut ObjectModule,
+    target_fn: &MirFn,
+    mir: &MirProgram,
+    const_values: &HashMap<String, ConstVal>,
+) -> Result<HashMap<String, DataId>, String> {
+    let mut all_strings = BTreeSet::new();
+    all_strings.insert(String::new());
+    for val in const_values.values() {
+        if let ConstVal::Str(s) = val {
+            all_strings.insert(s.clone());
+        }
+    }
+    for s in &mir.structs {
+        for f in &s.fields {
+            if let Some(def) = &f.default {
+                collect_hir_strings(def, &mut all_strings);
+            }
+        }
+    }
+    collect_fn_strings(target_fn, &mut all_strings);
+
+    let mut out = HashMap::with_capacity(all_strings.len());
+    for (idx, s) in all_strings.into_iter().enumerate() {
+        let sym = format!("avocet_rostr_{idx}");
+        let data_id = module
+            .declare_data(&sym, Linkage::Local, false, false)
+            .map_err(|e| format!("failed to declare rodata string '{sym}': {e}"))?;
+        let mut desc = DataDescription::new();
+        let bytes = if s.is_empty() {
+            vec![0u8].into_boxed_slice()
+        } else {
+            s.as_bytes().to_vec().into_boxed_slice()
+        };
+        desc.define(bytes);
+        module
+            .define_data(data_id, &desc)
+            .map_err(|e| format!("failed to define rodata string '{sym}': {e}"))?;
+        out.insert(s, data_id);
+    }
+    Ok(out)
 }
 
 fn emit_user_main_wrapper(
@@ -600,6 +873,125 @@ fn collect_hir_strings(expr: &HirExpr, out: &mut BTreeSet<String>) {
             }
         }
         HirExprKind::Field { base, .. } => collect_hir_strings(base, out),
+        _ => {}
+    }
+}
+
+fn collect_imported_calls_in_block(block: &MirBlock, out: &mut ImportedFnSigs) {
+    for stmt in &block.stmts {
+        match stmt {
+            MirStmt::Let { value, .. } => collect_imported_calls_in_expr(value, out),
+            MirStmt::Assign { target, value, .. } => {
+                collect_imported_calls_in_expr(target, out);
+                collect_imported_calls_in_expr(value, out);
+            }
+            MirStmt::Expr(e) => collect_imported_calls_in_expr(e, out),
+            MirStmt::Defer { body, .. } => collect_imported_calls_in_expr(body, out),
+            MirStmt::Return { value, .. } => {
+                if let Some(v) = value {
+                    collect_imported_calls_in_expr(v, out);
+                }
+            }
+            MirStmt::While {
+                condition, body, ..
+            } => {
+                collect_imported_calls_in_expr(condition, out);
+                collect_imported_calls_in_block(body, out);
+            }
+            MirStmt::For { iterable, body, .. } => {
+                collect_imported_calls_in_expr(iterable, out);
+                collect_imported_calls_in_block(body, out);
+            }
+            MirStmt::Assert { condition, .. } => collect_imported_calls_in_expr(condition, out),
+            MirStmt::Const(_) => {}
+        }
+    }
+    if let Some(tail) = &block.tail_expr {
+        collect_imported_calls_in_expr(tail, out);
+    }
+}
+
+fn collect_imported_calls_in_expr(expr: &MirExpr, out: &mut ImportedFnSigs) {
+    match &expr.kind {
+        MirExprKind::Call { callee, args } => {
+            if let MirCallee::ImportedFunction { module, name } = callee {
+                let params: Vec<(Ty, bool)> = args
+                    .iter()
+                    .map(|a| (a.expr.ty.clone(), a.pass_by_mut))
+                    .collect();
+                out.entry((module.clone(), name.clone()))
+                    .or_insert_with(|| (params, expr.ty.clone()));
+            }
+            match callee {
+                MirCallee::Method { receiver, .. } => {
+                    collect_imported_calls_in_expr(receiver, out);
+                }
+                MirCallee::Dynamic(inner) => collect_imported_calls_in_expr(inner, out),
+                _ => {}
+            }
+            for a in args {
+                collect_imported_calls_in_expr(&a.expr, out);
+            }
+        }
+        MirExprKind::Unary { operand, .. } | MirExprKind::Try(operand) => {
+            collect_imported_calls_in_expr(operand, out);
+        }
+        MirExprKind::Binary { left, right, .. } => {
+            collect_imported_calls_in_expr(left, out);
+            collect_imported_calls_in_expr(right, out);
+        }
+        MirExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            collect_imported_calls_in_expr(condition, out);
+            collect_imported_calls_in_block(then_branch, out);
+            if let Some(eb) = else_branch {
+                collect_imported_calls_in_expr(eb, out);
+            }
+        }
+        MirExprKind::Block(b) | MirExprKind::AsyncBlock(b) => {
+            collect_imported_calls_in_block(b, out);
+        }
+        MirExprKind::StructLit { fields, .. } => {
+            for f in fields {
+                collect_imported_calls_in_expr(&f.value, out);
+            }
+        }
+        MirExprKind::Field { base, .. } => collect_imported_calls_in_expr(base, out),
+        MirExprKind::ListLit(es) | MirExprKind::TupleLit(es) => {
+            for e in es {
+                collect_imported_calls_in_expr(e, out);
+            }
+        }
+        MirExprKind::MapLit(entries) => {
+            for e in entries {
+                collect_imported_calls_in_expr(&e.key, out);
+                collect_imported_calls_in_expr(&e.value, out);
+            }
+        }
+        MirExprKind::Index { base, index } => {
+            collect_imported_calls_in_expr(base, out);
+            collect_imported_calls_in_expr(index, out);
+        }
+        MirExprKind::Match { scrutinee, arms } => {
+            collect_imported_calls_in_expr(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_imported_calls_in_expr(g, out);
+                }
+                collect_imported_calls_in_expr(&arm.body, out);
+            }
+        }
+        MirExprKind::StringInterp(parts) => {
+            for p in parts {
+                if let MirStringPart::Expr { expr, .. } = p {
+                    collect_imported_calls_in_expr(expr, out);
+                }
+            }
+        }
+        MirExprKind::Lambda { body, .. } => collect_imported_calls_in_expr(body, out),
         _ => {}
     }
 }

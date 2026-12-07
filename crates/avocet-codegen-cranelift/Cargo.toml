@@ -17,6 +17,7 @@ cranelift-jit.workspace = true
 cranelift-module.workspace = true
 cranelift-native.workspace = true
 cranelift-object.workspace = true
+salsa.workspace = true
 serde.workspace = true
 
 [dev-dependencies]

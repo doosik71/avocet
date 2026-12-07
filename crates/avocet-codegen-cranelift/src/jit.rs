@@ -249,6 +249,8 @@ pub(crate) struct ProgramMeta<'a> {
     pub(crate) enum_by_name: HashMap<String, usize>,
     /// `(type_name, method_name) -> (FuncId, return_ty, is_mut_self)`
     pub(crate) methods: HashMap<(String, String), (FuncId, Ty, bool)>,
+    /// Cross-module imported functions: `(module_name, fn_name) -> FuncId`
+    pub(crate) imported_fns: HashMap<(String, String), FuncId>,
     pub(crate) fn_ids: Vec<Option<FuncId>>,
 }
 
@@ -460,6 +462,7 @@ pub(crate) fn compile_and_run_tests(
         enums: &mir.enums,
         enum_by_name,
         methods,
+        imported_fns: HashMap::new(),
         fn_ids,
     };
 
@@ -1180,6 +1183,11 @@ pub(crate) fn compile_user_fn<M: Module>(
             )
         })
         .collect();
+    let local_imported_refs: HashMap<(String, String), FuncRef> = meta
+        .imported_fns
+        .iter()
+        .map(|(k, fid)| (k.clone(), module.declare_func_in_func(*fid, &mut ctx.func)))
+        .collect();
 
     {
         let mut builder = FunctionBuilder::new(&mut ctx.func, builder_ctx);
@@ -1218,6 +1226,7 @@ pub(crate) fn compile_user_fn<M: Module>(
             storage,
             fn_refs: local_fn_refs,
             method_refs: local_method_refs,
+            imported_fn_refs: local_imported_refs,
             meta,
             rt,
             const_values: const_values.clone(),
@@ -1358,6 +1367,11 @@ fn compile_test_fn(
             )
         })
         .collect();
+    let local_imported_refs: HashMap<(String, String), FuncRef> = meta
+        .imported_fns
+        .iter()
+        .map(|(k, fid)| (k.clone(), module.declare_func_in_func(*fid, &mut ctx.func)))
+        .collect();
 
     {
         let mut builder = FunctionBuilder::new(&mut ctx.func, builder_ctx);
@@ -1375,6 +1389,7 @@ fn compile_test_fn(
             storage,
             fn_refs: local_fn_refs,
             method_refs: local_method_refs,
+            imported_fn_refs: local_imported_refs,
             meta,
             rt,
             const_values: const_values.clone(),
@@ -1482,6 +1497,7 @@ struct FnTranslator<'a, 'b, 'c> {
     storage: Vec<LocalStorage>,
     fn_refs: Vec<Option<FuncRef>>,
     method_refs: HashMap<(String, String), (FuncRef, Ty, bool)>,
+    imported_fn_refs: HashMap<(String, String), FuncRef>,
     meta: &'c ProgramMeta<'c>,
     rt: LocalRtRefs,
     const_values: HashMap<String, ConstVal>,
@@ -3082,9 +3098,37 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 }
                 Err("indirect closure calls are not yet supported in Cranelift JIT".to_string())
             }
-            MirCallee::ImportedFunction { .. } => Err(
-                "cross-module function calls are not yet supported in single-file JIT".to_string(),
-            ),
+            MirCallee::ImportedFunction { module, name } => {
+                let Some(&func_ref) = self.imported_fn_refs.get(&(module.clone(), name.clone()))
+                else {
+                    return Err(format!(
+                        "unresolved cross-module call '{module}.{name}' in Cranelift codegen"
+                    ));
+                };
+                let mut arg_vals = Vec::with_capacity(args.len());
+                for arg in args {
+                    if arg.pass_by_mut {
+                        let MirExprKind::Local(local_id) = arg.expr.kind else {
+                            return Err("mut call argument must be a local variable".to_string());
+                        };
+                        arg_vals.push(self.addr_of_local(local_id));
+                    } else {
+                        let v = self.translate_expr(&arg.expr)?;
+                        if self.terminated {
+                            return Ok(Value::from_u32(0));
+                        }
+                        arg_vals.push(v);
+                    }
+                }
+                let cs_id = self.traps.register_call_site(call_span);
+                let cs_val = self.builder.ins().iconst(types::I64, i64::from(cs_id));
+                self.builder.ins().call(self.rt.set_cs, &[cs_val]);
+
+                let call = self.builder.ins().call(func_ref, &arg_vals);
+                let result = self.builder.inst_results(call)[0];
+                self.emit_trap_unwind_check();
+                Ok(result)
+            }
         }
     }
 

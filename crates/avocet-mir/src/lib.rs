@@ -6,6 +6,7 @@ pub mod cfg;
 mod cfg_builder;
 pub mod escape;
 pub mod fbip;
+pub mod incremental;
 pub mod mir;
 mod mvs;
 pub mod perceus;
@@ -17,6 +18,11 @@ pub use aliasing::*;
 pub use cfg::*;
 pub use escape::{MAX_STACK_LIST_ELEMS, run_escape_analysis_pass};
 pub use fbip::run_fbip_and_elision_pass;
+pub use incremental::{
+    CheckedMirModule, FnMirFingerprint, FnMirLoc, MirIncrementalStats,
+    compute_program_fingerprints, hash_mir_fn, lower_module_mir, mir_incremental_stats,
+    reset_mir_incremental_stats,
+};
 pub use mir::*;
 pub use perceus::{needs_rc, run_perceus_pass};
 
