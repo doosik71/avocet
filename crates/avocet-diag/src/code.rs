@@ -43,6 +43,7 @@ pub enum ErrorCode {
     E2041,
     E2042,
     E2043,
+    E2044,
 
     // E3xxx: Contracts & Assertions
     E3012,
@@ -105,6 +106,7 @@ impl ErrorCode {
             Self::E2041 => "E2041",
             Self::E2042 => "E2042",
             Self::E2043 => "E2043",
+            Self::E2044 => "E2044",
             Self::E3012 => "E3012",
             Self::E3013 => "E3013",
             Self::E3099 => "E3099",
@@ -161,6 +163,7 @@ impl ErrorCode {
             Self::E2041 => "aliasing_violation",
             Self::E2042 => "immutability_violation",
             Self::E2043 => "second_class_reference_escape",
+            Self::E2044 => "orphan_task_escape",
             Self::E3012 => "contract_unmet",
             Self::E3013 => "postcondition_failed",
             Self::E3099 => "assertion_failed",

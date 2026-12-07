@@ -1,0 +1,19 @@
+pub struct BadHolder {
+    pub leaked: TaskHandle<i64>
+}
+
+pub async fn leak_via_return() -> TaskHandle<i64> {
+    return task.scope(|s| {
+        let h = s.spawn(|| 42)
+        h
+    })
+}
+
+pub async fn leak_via_outer_var() -> i64 {
+    let mut escaped: TaskHandle<i64>? = none
+    await task.scope(|s| async {
+        let h = s.spawn(|| 10)
+        escaped = Some(h)
+    })
+    return 0
+}

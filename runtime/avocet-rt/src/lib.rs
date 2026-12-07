@@ -15,6 +15,7 @@ pub mod aot;
 pub mod collections;
 pub mod deferred;
 pub mod header;
+pub mod task;
 
 pub use alloc::{
     AllocStats, AuditReport, AuditScope, DropFn, JitAllocScope, StaticBox, alloc_at_typed,
@@ -42,4 +43,10 @@ pub use deferred::{
 pub use header::{
     DropAction, FLAG_DEBUG_INVARIANT, FLAG_PINNED, FLAGS_MASK, FLAGS_SHIFT, HeaderKind, KIND_MASK,
     KIND_SHIFT, ObjHeader, RC_MASK, RC_MAX,
+};
+pub use task::{
+    CancelToken, Coroutine, Poll, ScopedHandle, TaskContext, TaskError, TaskScope,
+    avocet_task_is_cancelled, avocet_task_scope_cancel, avocet_task_scope_enter,
+    avocet_task_scope_exit, avocet_task_sleep_ms, block_on, task_scope, task_scope_with_token,
+    task_timeout,
 };

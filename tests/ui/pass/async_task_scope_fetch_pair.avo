@@ -1,0 +1,47 @@
+pub enum HttpError {
+    Timeout(str)
+    Network(str)
+}
+
+pub struct Conn {
+    pub open: bool = true
+}
+
+impl Conn {
+    pub fn release(mut self) {
+        self.open = false
+    }
+}
+
+pub struct Pool {
+    pub max_conns: i64 = 4
+}
+
+impl Pool {
+    pub async fn acquire(self) -> Result<Conn, HttpError> {
+        return Ok(Conn {})
+    }
+}
+
+async fn get_text(url: str) -> Result<str, HttpError> {
+    if task.is_cancelled() {
+        return Err(HttpError.Timeout("cancelled"))
+    }
+    task.sleep_ms(1)
+    return Ok("ok:{url}")
+}
+
+pub async fn fetch_pair(pool: Pool, u1: str, u2: str) -> Result<(str, str), HttpError> {
+    let mut conn = await pool.acquire()?
+    defer conn.release()
+
+    return await task.scope(|s| async {
+        let t1 = s.spawn(|| get_text(u1))
+        let t2 = s.spawn(|| get_text(u2))
+        return Ok((await t1?, await t2?))
+    })
+}
+
+pub async fn fetch_with_timeout(url: str) -> Result<str, HttpError> {
+    return await task.timeout(50, || get_text(url))
+}

@@ -1766,8 +1766,33 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     }
                 }
                 ast::UnaryOp::Await => {
+                    // `await expr?` applies `await` first (unwrapping `TaskHandle<Result<T, E>>` ->
+                    // `Result<T, E>`) and then propagates `?` on the awaited result!
+                    if let ast::ExprKind::Try(inner_try) = &operand.kind {
+                        let inner = self.check_expr(inner_try, None);
+                        let awaited_ty = match &inner.ty {
+                            Ty::Named { name, args } if name == "TaskHandle" && args.len() == 1 => {
+                                args[0].clone()
+                            }
+                            other => other.clone(),
+                        };
+                        let awaited = HirExpr {
+                            kind: HirExprKind::Unary {
+                                op: *op,
+                                operand: Box::new(inner),
+                            },
+                            ty: awaited_ty,
+                            span: expr.span,
+                        };
+                        return self.check_try_checked(awaited, expr.span);
+                    }
                     let inner = self.check_expr(operand, expect_ty);
-                    let ty = inner.ty.clone();
+                    let ty = match &inner.ty {
+                        Ty::Named { name, args } if name == "TaskHandle" && args.len() == 1 => {
+                            args[0].clone()
+                        }
+                        other => other.clone(),
+                    };
                     HirExpr {
                         kind: HirExprKind::Unary {
                             op: *op,
@@ -1809,70 +1834,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             }
             ast::ExprKind::Try(inner) => {
                 let checked = self.check_expr(inner, None);
-                let fn_ret = self.return_type.clone();
-                let ty = match &checked.ty {
-                    Ty::Optional(t) => {
-                        if !matches!(fn_ret, Ty::Optional(_) | Ty::Error) {
-                            self.lowerer.emit_error(
-                                ErrorCode::E4001,
-                                format!(
-                                    "Cannot use '?' on optional type '{}' in a function returning '{}'.",
-                                    checked.ty, fn_ret
-                                ),
-                                expr.span,
-                                "enclosing function must return an optional type 'T?'",
-                            );
-                        }
-                        t.as_ref().clone()
-                    }
-                    Ty::Result { ok, err } => {
-                        match &fn_ret {
-                            Ty::Result { err: fn_err, .. } => {
-                                if !fn_err.is_assignable_from(err) {
-                                    self.lowerer.emit_error(
-                                        ErrorCode::E4001,
-                                        format!(
-                                            "Cannot propagate error type '{}' with '?' in function returning '{}'.",
-                                            err, fn_ret
-                                        ),
-                                        expr.span,
-                                        format!("error type '{err}' does not match '{fn_err}'"),
-                                    );
-                                }
-                            }
-                            Ty::Error => {}
-                            _ => {
-                                self.lowerer.emit_error(
-                                    ErrorCode::E4001,
-                                    format!(
-                                        "Cannot use '?' on '{}' in a function returning '{}'.",
-                                        checked.ty, fn_ret
-                                    ),
-                                    expr.span,
-                                    "enclosing function must return 'Result<T, E>'",
-                                );
-                            }
-                        }
-                        ok.as_ref().clone()
-                    }
-                    Ty::Error => Ty::Error,
-                    other => {
-                        self.lowerer.emit_error(
-                            ErrorCode::E4001,
-                            format!(
-                                "Operator '?' can only be applied to 'Option<T>' ('T?') or 'Result<T, E>', found '{other}'."
-                            ),
-                            expr.span,
-                            format!("cannot apply '?' to '{other}'"),
-                        );
-                        Ty::Error
-                    }
-                };
-                HirExpr {
-                    kind: HirExprKind::Try(Box::new(checked)),
-                    ty,
-                    span: expr.span,
-                }
+                self.check_try_checked(checked, expr.span)
             }
             ast::ExprKind::Old { inner, raw_text } => {
                 let checked = self.check_expr(inner, expect_ty);
@@ -2680,6 +2642,73 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         }
     }
 
+    fn check_try_checked(&mut self, checked: HirExpr, span: ByteSpan) -> HirExpr {
+        let fn_ret = self.return_type.clone();
+        let ty = match &checked.ty {
+            Ty::Optional(t) => {
+                if !matches!(fn_ret, Ty::Optional(_) | Ty::Error) {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4001,
+                        format!(
+                            "Cannot use '?' on optional type '{}' in a function returning '{}'.",
+                            checked.ty, fn_ret
+                        ),
+                        span,
+                        "enclosing function must return an optional type 'T?'",
+                    );
+                }
+                t.as_ref().clone()
+            }
+            Ty::Result { ok, err } => {
+                match &fn_ret {
+                    Ty::Result { err: fn_err, .. } => {
+                        if !fn_err.is_assignable_from(err) {
+                            self.lowerer.emit_error(
+                                ErrorCode::E4001,
+                                format!(
+                                    "Cannot propagate error type '{}' with '?' in function returning '{}'.",
+                                    err, fn_ret
+                                ),
+                                span,
+                                format!("error type '{err}' does not match '{fn_err}'"),
+                            );
+                        }
+                    }
+                    Ty::Error => {}
+                    _ => {
+                        self.lowerer.emit_error(
+                            ErrorCode::E4001,
+                            format!(
+                                "Cannot use '?' on '{}' in a function returning '{}'.",
+                                checked.ty, fn_ret
+                            ),
+                            span,
+                            "enclosing function must return 'Result<T, E>'",
+                        );
+                    }
+                }
+                ok.as_ref().clone()
+            }
+            Ty::Error => Ty::Error,
+            other => {
+                self.lowerer.emit_error(
+                    ErrorCode::E4001,
+                    format!(
+                        "Operator '?' can only be applied to 'Option<T>' ('T?') or 'Result<T, E>', found '{other}'."
+                    ),
+                    span,
+                    format!("cannot apply '?' to '{other}'"),
+                );
+                Ty::Error
+            }
+        };
+        HirExpr {
+            kind: HirExprKind::Try(Box::new(checked)),
+            ty,
+            span,
+        }
+    }
+
     fn check_binary(
         &mut self,
         op: ast::BinaryOp,
@@ -2921,6 +2950,161 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 }
             }
 
+            // 1a-builtin. Built-in structured concurrency namespace: `task.scope`, `task.timeout`,
+            // `task.is_cancelled`, `task.sleep_ms`
+            if let ast::ExprKind::Ident(id) = &base.kind
+                && id.name == "task"
+                && self.lookup_local("task").is_none()
+                && !self.lowerer.import_aliases.contains_key("task")
+            {
+                match field.name.as_str() {
+                    "scope" => {
+                        let scope_ty = Ty::Named {
+                            name: "TaskScope".to_string(),
+                            args: Vec::new(),
+                        };
+                        let fn_hint = Ty::Fn {
+                            params: vec![scope_ty],
+                            ret: Box::new(expect_ty.cloned().unwrap_or(Ty::Error)),
+                        };
+                        let mut lowered_args = Vec::with_capacity(args.len());
+                        if args.len() != 1 {
+                            self.lowerer.emit_error(
+                                ErrorCode::E4003,
+                                format!(
+                                    "'task.scope' expects 1 closure argument, found {}.",
+                                    args.len()
+                                ),
+                                span,
+                                "expected '|s| async { ... }' closure",
+                            );
+                        }
+                        let mut ret_ty = expect_ty.cloned().unwrap_or(Ty::Unit);
+                        for (i, arg) in args.iter().enumerate() {
+                            let hint = if i == 0 { Some(&fn_hint) } else { None };
+                            let checked = self.check_expr(arg, hint);
+                            if i == 0
+                                && let Ty::Fn { ret, .. } = &checked.ty
+                                && !ret.is_error()
+                            {
+                                ret_ty = ret.as_ref().clone();
+                            }
+                            lowered_args.push(checked);
+                        }
+                        return HirExpr {
+                            kind: HirExprKind::Call {
+                                callee: HirCallee::ImportedFunction {
+                                    module: "task".to_string(),
+                                    name: "scope".to_string(),
+                                    param_muts: vec![false],
+                                },
+                                args: lowered_args,
+                            },
+                            ty: ret_ty,
+                            span,
+                        };
+                    }
+                    "timeout" => {
+                        let mut lowered_args = Vec::with_capacity(args.len());
+                        if args.len() != 2 {
+                            self.lowerer.emit_error(
+                                ErrorCode::E4003,
+                                format!(
+                                    "'task.timeout' expects 2 arguments (ms, closure), found {}.",
+                                    args.len()
+                                ),
+                                span,
+                                "expected (ms: i64, || ...)",
+                            );
+                        }
+                        let mut inner_ret = Ty::Unit;
+                        for (i, arg) in args.iter().enumerate() {
+                            if i == 0 {
+                                let ms_expr = self.check_expr(arg, Some(&Ty::I64));
+                                self.expect_assignable(
+                                    &Ty::I64,
+                                    &ms_expr.ty,
+                                    ms_expr.span,
+                                    "timeout duration",
+                                );
+                                lowered_args.push(ms_expr);
+                            } else {
+                                let fn_hint = Ty::Fn {
+                                    params: Vec::new(),
+                                    ret: Box::new(Ty::Error),
+                                };
+                                let checked = self.check_expr(arg, Some(&fn_hint));
+                                match &checked.ty {
+                                    Ty::Fn { ret, .. } => inner_ret = ret.as_ref().clone(),
+                                    other => inner_ret = other.clone(),
+                                }
+                                lowered_args.push(checked);
+                            }
+                        }
+                        let ret_ty = match inner_ret {
+                            Ty::Result { ok, err } => Ty::Result { ok, err },
+                            other => Ty::Result {
+                                ok: Box::new(other),
+                                err: Box::new(Ty::Str),
+                            },
+                        };
+                        return HirExpr {
+                            kind: HirExprKind::Call {
+                                callee: HirCallee::ImportedFunction {
+                                    module: "task".to_string(),
+                                    name: "timeout".to_string(),
+                                    param_muts: vec![false, false],
+                                },
+                                args: lowered_args,
+                            },
+                            ty: ret_ty,
+                            span,
+                        };
+                    }
+                    "is_cancelled" => {
+                        let lowered_args = args.iter().map(|a| self.check_expr(a, None)).collect();
+                        return HirExpr {
+                            kind: HirExprKind::Call {
+                                callee: HirCallee::ImportedFunction {
+                                    module: "task".to_string(),
+                                    name: "is_cancelled".to_string(),
+                                    param_muts: Vec::new(),
+                                },
+                                args: lowered_args,
+                            },
+                            ty: Ty::Bool,
+                            span,
+                        };
+                    }
+                    "sleep_ms" => {
+                        let mut lowered_args = Vec::with_capacity(args.len());
+                        for arg in args {
+                            let ms_expr = self.check_expr(arg, Some(&Ty::I64));
+                            self.expect_assignable(
+                                &Ty::I64,
+                                &ms_expr.ty,
+                                ms_expr.span,
+                                "sleep duration",
+                            );
+                            lowered_args.push(ms_expr);
+                        }
+                        return HirExpr {
+                            kind: HirExprKind::Call {
+                                callee: HirCallee::ImportedFunction {
+                                    module: "task".to_string(),
+                                    name: "sleep_ms".to_string(),
+                                    param_muts: vec![false],
+                                },
+                                args: lowered_args,
+                            },
+                            ty: Ty::Unit,
+                            span,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+
             // 1b. Skip enum tuple variant constructors (`Enum.Variant(x)` or `alias.Enum.Variant(x)`)
             let is_local_enum = matches!(&base.kind, ast::ExprKind::Ident(id)
                 if self.lookup_local(&id.name).is_none() && self.lowerer.enum_map.contains_key(&id.name));
@@ -2940,8 +3124,54 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
 
             if !is_local_enum && !is_imported_enum {
                 let checked_base = self.check_expr(base, None);
-                // Built-in combinator methods on `Result<T, E>` and `Option<T>` (`T?`)
+                // Built-in combinator methods on `Result<T, E>`, `Option<T>` (`T?`), and `TaskScope`
                 match &checked_base.ty {
+                    Ty::Named { name, .. } if name == "TaskScope" && field.name == "spawn" => {
+                        let fn_hint = Ty::Fn {
+                            params: Vec::new(),
+                            ret: Box::new(Ty::Error),
+                        };
+                        let mut lowered_args = Vec::with_capacity(args.len());
+                        if args.len() != 1 {
+                            self.lowerer.emit_error(
+                                ErrorCode::E4003,
+                                format!(
+                                    "'TaskScope.spawn' expects 1 closure argument, found {}.",
+                                    args.len()
+                                ),
+                                span,
+                                "expected '|| expr' closure",
+                            );
+                        }
+                        let mut inner_ty = Ty::Unit;
+                        for (i, arg) in args.iter().enumerate() {
+                            let hint = if i == 0 { Some(&fn_hint) } else { None };
+                            let checked = self.check_expr(arg, hint);
+                            if i == 0 {
+                                match &checked.ty {
+                                    Ty::Fn { ret, .. } => inner_ty = ret.as_ref().clone(),
+                                    other => inner_ty = other.clone(),
+                                }
+                            }
+                            lowered_args.push(checked);
+                        }
+                        return HirExpr {
+                            kind: HirExprKind::Call {
+                                callee: HirCallee::Method {
+                                    receiver: Box::new(checked_base),
+                                    method: "spawn".to_string(),
+                                    is_mut_self: false,
+                                    param_muts: vec![false],
+                                },
+                                args: lowered_args,
+                            },
+                            ty: Ty::Named {
+                                name: "TaskHandle".to_string(),
+                                args: vec![inner_ty],
+                            },
+                            span,
+                        };
+                    }
                     Ty::Result { ok, err } if field.name == "map_err" => {
                         let ok_ty = ok.as_ref().clone();
                         let err_ty = err.as_ref().clone();

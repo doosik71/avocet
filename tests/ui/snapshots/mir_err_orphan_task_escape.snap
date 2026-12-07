@@ -1,0 +1,181 @@
+---
+source: crates/avocet-mir/tests/ui_mir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 4,
+    "warnings": 0,
+    "auto_fixable": 3
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E2044",
+      "severity": "error",
+      "category": "orphan_task_escape",
+      "message": "Struct field 'BadHolder.leaked' cannot store 'TaskHandle' (structured concurrency forbids escaping tasks).",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_mir/err_orphan_task_escape.avo",
+          "line": 2,
+          "col_start": 5,
+          "col_end": 32,
+          "snippet": "pub leaked: TaskHandle<i64>",
+          "label": "'TaskHandle' cannot be stored in a struct field"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_mir/err_orphan_task_escape.avo",
+          "line": 1,
+          "col_start": 1,
+          "col_end": 23,
+          "label": "struct 'BadHolder' declared here"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Keep 'TaskScope' and 'TaskHandle' confined to 'task.scope(|s| ...)'",
+          "strategy": "confine_task_to_scope",
+          "confidence": 0.88,
+          "safe_auto_apply": false,
+          "hint": "Spawned tasks must complete before 'task.scope' exits; do not store TaskHandle/TaskScope in structs or outer variables."
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E2044",
+      "severity": "error",
+      "category": "orphan_task_escape",
+      "message": "Function 'leak_via_return' cannot return 'TaskHandle' (orphan tasks cannot escape their 'task.scope').",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_mir/err_orphan_task_escape.avo",
+          "line": 5,
+          "col_start": 14,
+          "col_end": 29,
+          "snippet": "pub async fn leak_via_return() -> TaskHandle<i64> {",
+          "label": "cannot return 'TaskHandle' across function boundary"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Await the task inside 'task.scope' before returning its result",
+          "strategy": "await_in_scope",
+          "confidence": 0.92,
+          "safe_auto_apply": false,
+          "hint": "Structured concurrency forbids orphan tasks: await every spawned TaskHandle inside its enclosing 'task.scope(|s| ...)'.",
+          "edits": [
+            {
+              "file": "tests/ui/fail_mir/err_orphan_task_escape.avo",
+              "line_start": 5,
+              "col_start": 14,
+              "line_end": 5,
+              "col_end": 29,
+              "replacement": "await leak_via_return"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E2044",
+      "severity": "error",
+      "category": "orphan_task_escape",
+      "message": "Cannot return 'TaskHandle' from 'task.scope'; await spawned tasks before scope exit.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_mir/err_orphan_task_escape.avo",
+          "line": 8,
+          "col_start": 9,
+          "col_end": 10,
+          "snippet": "h",
+          "label": "'TaskHandle' escapes 'task.scope'"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_mir/err_orphan_task_escape.avo",
+          "line": 6,
+          "col_start": 12,
+          "col_end": 28,
+          "label": "enclosing 'task.scope' starts here"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Await the task inside 'task.scope' before returning its result",
+          "strategy": "await_in_scope",
+          "confidence": 0.92,
+          "safe_auto_apply": false,
+          "hint": "Structured concurrency forbids orphan tasks: await every spawned TaskHandle inside its enclosing 'task.scope(|s| ...)'.",
+          "edits": [
+            {
+              "file": "tests/ui/fail_mir/err_orphan_task_escape.avo",
+              "line_start": 8,
+              "col_start": 9,
+              "line_end": 8,
+              "col_end": 10,
+              "replacement": "await h"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_04",
+      "code": "E2044",
+      "severity": "error",
+      "category": "orphan_task_escape",
+      "message": "Cannot assign 'TaskHandle' to outer variable 'escaped'; tasks cannot escape 'task.scope'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_mir/err_orphan_task_escape.avo",
+          "line": 16,
+          "col_start": 9,
+          "col_end": 26,
+          "snippet": "escaped = Some(h)",
+          "label": "'TaskHandle' escapes enclosing 'task.scope' via 'escaped'"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_mir/err_orphan_task_escape.avo",
+          "line": 14,
+          "col_start": 11,
+          "col_end": 33,
+          "label": "enclosing 'task.scope' starts here"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Await the task inside 'task.scope' before returning its result",
+          "strategy": "await_in_scope",
+          "confidence": 0.92,
+          "safe_auto_apply": false,
+          "hint": "Structured concurrency forbids orphan tasks: await every spawned TaskHandle inside its enclosing 'task.scope(|s| ...)'.",
+          "edits": [
+            {
+              "file": "tests/ui/fail_mir/err_orphan_task_escape.avo",
+              "line_start": 16,
+              "col_start": 9,
+              "line_end": 16,
+              "col_end": 26,
+              "replacement": "await escaped = Some(h)"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

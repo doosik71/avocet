@@ -212,6 +212,69 @@ pub fn build_reference_escape_violation(
     builder.build()
 }
 
+/// Builds an `E2044` (`orphan_task_escape`) diagnostic when a `TaskHandle<T>` or `TaskScope`
+/// attempts to escape its enclosing `task.scope(|s| ...)` boundary (structured concurrency ban
+/// on orphan tasks).
+pub fn build_orphan_task_violation(
+    source: &SourceFile,
+    message: impl Into<String>,
+    primary_span: ByteSpan,
+    primary_label: impl Into<String>,
+    secondary: Option<(ByteSpan, String)>,
+    suggest_await: bool,
+) -> Diagnostic {
+    let mut builder =
+        Diagnostic::builder(ErrorCode::E2044, message).with_span(source.diagnostic_span(
+            primary_span,
+            SpanRole::Primary,
+            Some(primary_label.into()),
+            true,
+        ));
+
+    if let Some((sec_span, sec_label)) = secondary {
+        builder = builder.with_span(source.diagnostic_span(
+            sec_span,
+            SpanRole::Secondary,
+            Some(sec_label),
+            false,
+        ));
+    }
+
+    if suggest_await {
+        let raw = source.slice(primary_span).trim();
+        let edits = if raw.is_empty() {
+            Vec::new()
+        } else {
+            vec![source.text_edit(primary_span, format!("await {raw}"))]
+        };
+        builder = builder.with_patch(Patch {
+            patch_id: "p1".to_string(),
+            title: "Await the task inside 'task.scope' before returning its result".to_string(),
+            strategy: "await_in_scope".to_string(),
+            confidence: 0.92,
+            safe_auto_apply: false,
+            hint: Some(
+                "Structured concurrency forbids orphan tasks: await every spawned TaskHandle inside its enclosing 'task.scope(|s| ...)'.".to_string(),
+            ),
+            edits,
+        });
+    } else {
+        builder = builder.with_patch(Patch {
+            patch_id: "p1".to_string(),
+            title: "Keep 'TaskScope' and 'TaskHandle' confined to 'task.scope(|s| ...)'".to_string(),
+            strategy: "confine_task_to_scope".to_string(),
+            confidence: 0.88,
+            safe_auto_apply: false,
+            hint: Some(
+                "Spawned tasks must complete before 'task.scope' exits; do not store TaskHandle/TaskScope in structs or outer variables.".to_string(),
+            ),
+            edits: Vec::new(),
+        });
+    }
+
+    builder.build()
+}
+
 /// Describes how an immutable binding was declared so `E2042` can emit an exact AST patch.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ImmutableBindingPatchSite {

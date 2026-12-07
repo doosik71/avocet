@@ -62,6 +62,7 @@ impl<'a> MirBuilder<'a> {
                 contracts: f.contracts.clone(),
                 body,
                 cfg,
+                async_sm: None,
             });
         }
 
@@ -85,6 +86,7 @@ impl<'a> MirBuilder<'a> {
                     contracts: m.contracts.clone(),
                     body,
                     cfg,
+                    async_sm: None,
                 });
             }
             impls.push(MirImpl {

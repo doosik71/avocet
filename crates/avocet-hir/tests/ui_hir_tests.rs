@@ -84,6 +84,7 @@ fn hir_typechecks_self_contained_pass_files() {
         "jit_temperature_and_generics.avo",
         "jit_node_fbip_native.avo",
         "jit_load_config_native.avo",
+        "async_task_scope_fetch_pair.avo",
     ];
 
     for file_name in self_contained {

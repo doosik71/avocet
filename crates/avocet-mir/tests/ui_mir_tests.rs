@@ -55,6 +55,7 @@ fn mir_passes_bank_ok_and_week8_trait_impls_with_zero_diagnostics() {
         "jit_temperature_and_generics.avo",
         "jit_node_fbip_native.avo",
         "jit_load_config_native.avo",
+        "async_task_scope_fetch_pair.avo",
     ] {
         let path = pass_dir.join(file_name);
         let content = fs::read_to_string(&path).unwrap();
@@ -183,8 +184,11 @@ fn ui_fail_mir_suite_emits_e2xxx_ai_json_snapshots() {
             assert_eq!(report.status, ReportStatus::Error);
             for diag in &report.diagnostics {
                 assert!(
-                    diag.code == "E2041" || diag.code == "E2042" || diag.code == "E2043",
-                    "expected E2041/E2042/E2043 in {rel}, got {}",
+                    diag.code == "E2041"
+                        || diag.code == "E2042"
+                        || diag.code == "E2043"
+                        || diag.code == "E2044",
+                    "expected E2041/E2042/E2043/E2044 in {rel}, got {}",
                     diag.code
                 );
             }

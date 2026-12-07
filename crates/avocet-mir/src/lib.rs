@@ -2,6 +2,7 @@
 //! (`E2041` exclusive mutable access and `E2042` immutability violation).
 
 pub mod aliasing;
+pub mod async_lower;
 pub mod cfg;
 mod cfg_builder;
 pub mod escape;
@@ -15,6 +16,10 @@ use avocet_diag::{AiJsonReport, Diagnostic, Severity, SourceFile};
 use avocet_hir::HirProgram;
 
 pub use aliasing::*;
+pub use async_lower::{
+    AsyncFrameField, AsyncState, AsyncStateMachine, SuspendPoint, TaskScopeSite,
+    run_async_and_task_scope_pass, ty_contains_task_capability,
+};
 pub use cfg::*;
 pub use escape::{MAX_STACK_LIST_ELEMS, run_escape_analysis_pass};
 pub use fbip::run_fbip_and_elision_pass;
@@ -50,6 +55,7 @@ impl MirResult {
 pub fn lower_and_check(source: &SourceFile, hir: &HirProgram) -> MirResult {
     let mut builder = mvs::MirBuilder::new(source, hir);
     let mut program = builder.lower_and_verify(hir);
+    async_lower::run_async_and_task_scope_pass(source, &mut program, &mut builder.diagnostics);
     perceus::run_perceus_pass(&mut program);
     fbip::run_fbip_and_elision_pass(&mut program);
     escape::run_escape_analysis_pass(&mut program);

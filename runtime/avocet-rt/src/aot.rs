@@ -22,6 +22,10 @@ use crate::deferred::{
     avocet_deferred_pending, avocet_drain_deferred, avocet_drain_deferred_all,
     avocet_drop_deferred, avocet_drop_deferred_budget, avocet_enqueue_deferred_child,
 };
+use crate::task::{
+    avocet_task_is_cancelled, avocet_task_scope_cancel, avocet_task_scope_enter,
+    avocet_task_scope_exit, avocet_task_sleep_ms,
+};
 
 thread_local! {
     static LAST_CALL_SITE: Cell<i64> = const { Cell::new(0) };
@@ -121,7 +125,7 @@ pub fn force_link() {
         avocet_drop_deferred as *const u8,
         avocet_enqueue_deferred_child as *const u8,
     ];
-    let aot_syms: [*const u8; 8] = [
+    let aot_syms: [*const u8; 13] = [
         avocet_aot_set_call_site as *const u8,
         avocet_aot_trap as *const u8,
         avocet_aot_has_trap as *const u8,
@@ -130,6 +134,11 @@ pub fn force_link() {
         avocet_aot_print_f64 as *const u8,
         avocet_aot_print_bool as *const u8,
         avocet_drop_deferred_budget as *const u8,
+        avocet_task_scope_enter as *const u8,
+        avocet_task_scope_cancel as *const u8,
+        avocet_task_is_cancelled as *const u8,
+        avocet_task_sleep_ms as *const u8,
+        avocet_task_scope_exit as *const u8,
     ];
     black_box((syms, aot_syms));
 }
