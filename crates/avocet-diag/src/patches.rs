@@ -148,6 +148,190 @@ pub fn build_immutability_violation(
     builder.build()
 }
 
+/// Deterministic repair strategy for an `E4001` (`type_mismatch`) diagnostic.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TypeMismatchFix {
+    /// No deterministic conversion patch applies.
+    None,
+    /// Explicit numeric cast (`f64(expr)`, `i64(expr)`, ...).
+    NumericCast { target_type: String },
+    /// Optional value `T?` used where `T` is expected.
+    UnwrapOptional {
+        default_literal: Option<String>,
+        can_try_propagate: bool,
+    },
+    /// `Result<T, E>` used where `T` is expected.
+    UnwrapResult {
+        default_literal: Option<String>,
+        can_try_propagate: bool,
+    },
+    /// Plain `T` used where `Result<T, E>` is expected.
+    WrapOk,
+}
+
+fn wrap_for_postfix(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.contains(' ') && !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
+        format!("({trimmed})")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Builds an RFC-0002 `E4001` (`type_mismatch`) diagnostic with exact expected/actual types
+/// and deterministic conversion/unwrapping patches when applicable.
+pub fn build_type_mismatch(
+    source: &SourceFile,
+    context: &str,
+    expected: &str,
+    actual: &str,
+    span: ByteSpan,
+    fix: TypeMismatchFix,
+) -> Diagnostic {
+    let raw = source.slice(span).trim();
+    let mut message =
+        format!("Type mismatch in {context}: expected '{expected}', found '{actual}'.");
+
+    match &fix {
+        TypeMismatchFix::NumericCast { target_type } => {
+            message.push_str(&format!(
+                " Avocet forbids implicit numeric casts; convert explicitly with '{target_type}(...)'."
+            ));
+        }
+        TypeMismatchFix::UnwrapOptional { .. } => {
+            message.push_str(" Unwrap optional values with '?? <default>' or '?'.");
+        }
+        TypeMismatchFix::UnwrapResult { .. } => {
+            message
+                .push_str(" Propagate 'Result' errors with '?' or provide a fallback with '??'.");
+        }
+        TypeMismatchFix::WrapOk => {
+            message.push_str(" Wrap the success value in 'Ok(...)'.");
+        }
+        TypeMismatchFix::None => {}
+    }
+
+    let mut builder =
+        Diagnostic::builder(ErrorCode::E4001, message).with_span(source.diagnostic_span(
+            span,
+            SpanRole::Primary,
+            Some(format!("expected '{expected}', found '{actual}'")),
+            true,
+        ));
+
+    if !raw.is_empty() {
+        let mut next_id = 1usize;
+        let mut add_patch = |b: crate::DiagnosticBuilder,
+                             title: String,
+                             strategy: &str,
+                             confidence: f32,
+                             safe_auto_apply: bool,
+                             hint: Option<String>,
+                             replacement: String| {
+            let pid = format!("p{next_id}");
+            next_id += 1;
+            b.with_patch(Patch {
+                patch_id: pid,
+                title,
+                strategy: strategy.to_string(),
+                confidence,
+                safe_auto_apply,
+                hint,
+                edits: vec![source.text_edit(span, replacement)],
+            })
+        };
+
+        match fix {
+            TypeMismatchFix::NumericCast { target_type } => {
+                let replacement = format!("{target_type}({raw})");
+                builder = add_patch(
+                    builder,
+                    format!("Convert '{actual}' to '{target_type}' using '{target_type}(...)'"),
+                    "explicit_numeric_cast",
+                    0.96,
+                    true,
+                    None,
+                    replacement,
+                );
+            }
+            TypeMismatchFix::UnwrapOptional {
+                default_literal,
+                can_try_propagate,
+            } => {
+                if can_try_propagate {
+                    let target = wrap_for_postfix(raw);
+                    builder = add_patch(
+                        builder,
+                        format!("Propagate 'none' with '?' ('{target}?')"),
+                        "propagate_try",
+                        0.92,
+                        true,
+                        None,
+                        format!("{target}?"),
+                    );
+                }
+                if let Some(def) = default_literal {
+                    builder = add_patch(
+                        builder,
+                        format!("Provide a default fallback with '?? {def}'"),
+                        "coalesce_default",
+                        0.82,
+                        false,
+                        Some(format!(
+                            "Verify that '{def}' is the right fallback value when '{raw}' is 'none'."
+                        )),
+                        format!("{raw} ?? {def}"),
+                    );
+                }
+            }
+            TypeMismatchFix::UnwrapResult {
+                default_literal,
+                can_try_propagate,
+            } => {
+                if can_try_propagate {
+                    let target = wrap_for_postfix(raw);
+                    builder = add_patch(
+                        builder,
+                        format!("Propagate error with '?' ('{target}?')"),
+                        "propagate_try",
+                        0.95,
+                        true,
+                        None,
+                        format!("{target}?"),
+                    );
+                }
+                if let Some(def) = default_literal {
+                    builder = add_patch(
+                        builder,
+                        format!("Provide a fallback value with '?? {def}'"),
+                        "coalesce_default",
+                        0.78,
+                        false,
+                        Some(format!(
+                            "Using '?? {def}' discards the error payload when '{raw}' is 'Err'."
+                        )),
+                        format!("{raw} ?? {def}"),
+                    );
+                }
+            }
+            TypeMismatchFix::WrapOk => {
+                builder = add_patch(
+                    builder,
+                    format!("Wrap value in 'Ok(...)' ('Ok({raw})')"),
+                    "wrap_ok",
+                    0.95,
+                    true,
+                    None,
+                    format!("Ok({raw})"),
+                );
+            }
+            TypeMismatchFix::None => {}
+        }
+    }
+
+    builder.build()
+}
+
 /// Builds an RFC-0002 `E3012` (`contract_unmet`) diagnostic for a runtime `requires` violation.
 pub fn build_precondition_violation(
     source: &SourceFile,

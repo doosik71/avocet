@@ -321,3 +321,70 @@ test "healed forbidden syntax runs natively" {
     assert_eq!(final_run["summary"]["passed"], 1);
     assert_eq!(final_run["summary"]["failed"], 0);
 }
+
+#[test]
+fn e4001_type_conversion_and_result_patches_self_heal_via_mcp() {
+    let mut server = McpServer::new();
+    let src = r#"pub fn compute(n: i64, res: Result<i64, str>) -> Result<f64, str> {
+    let v: i64 = res
+    let f: f64 = n
+    return f + f64(v)
+}
+"#;
+
+    let mut current = src.to_string();
+    for step in 0..6 {
+        let report = server
+            .tool_check(json!({
+                "files": [{ "path": "virtual/type_heal.avo", "content": current }],
+                "include_patches": true
+            }))
+            .unwrap();
+        assert_eq!(validate_v1_schema(&report), Ok(()));
+        if report["status"] == "ok" {
+            break;
+        }
+        let diag = &report["diagnostics"][0];
+        assert_eq!(
+            diag["code"], "E4001",
+            "step {step}: expected E4001, got {diag}"
+        );
+        let patch = &diag["patches"][0];
+        assert_eq!(
+            patch["safe_auto_apply"], true,
+            "step {step}: expected safe_auto_apply patch on {diag}"
+        );
+        let applied = server
+            .tool_apply_patch(json!({
+                "file": "virtual/type_heal.avo",
+                "patch_id": format!("{}:{}", diag["id"].as_str().unwrap(), patch["patch_id"].as_str().unwrap()),
+                "run_tests": false
+            }))
+            .unwrap();
+        assert_eq!(applied["applied"], true);
+        current = applied["content"].as_str().unwrap().to_string();
+    }
+
+    let final_check = server
+        .tool_check(json!({
+            "files": [{ "path": "virtual/type_heal.avo", "content": current }],
+            "include_patches": true
+        }))
+        .unwrap();
+    assert_eq!(
+        final_check["status"], "ok",
+        "expected healed code to pass with 0 errors:\n{current}\nreport: {final_check}"
+    );
+    assert!(
+        current.contains("res?"),
+        "expected '?' patch in:\n{current}"
+    );
+    assert!(
+        current.contains("f64(n)"),
+        "expected 'f64(n)' patch in:\n{current}"
+    );
+    assert!(
+        current.contains("Ok(f + f64(v))"),
+        "expected 'Ok(...)' patch in:\n{current}"
+    );
+}

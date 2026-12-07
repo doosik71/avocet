@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use avocet_diag::{ByteSpan, Diagnostic, ErrorCode, SourceFile, SpanRole};
+use avocet_diag::{ByteSpan, Diagnostic, ErrorCode, SourceFile, SpanRole, build_type_mismatch};
 use avocet_parser as ast;
 
 use crate::hir::{
@@ -10,6 +10,7 @@ use crate::hir::{
     HirStmt, HirStringPart, HirStruct, HirStructField, HirStructLitField, HirTest, HirTrait,
     HirUse, LocalId, LocalInfo, StructId, TraitId,
 };
+use crate::infer::{classify_type_mismatch_fix, unify_branch_types};
 use crate::modules::ModuleRegistry;
 use crate::ty::Ty;
 
@@ -1206,19 +1207,16 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         if expected.is_assignable_from(actual) {
             return;
         }
-        let mut msg =
-            format!("Type mismatch in {context}: expected '{expected}', found '{actual}'.");
-        if expected.is_numeric() && actual.is_numeric() {
-            msg.push_str(&format!(
-                " Avocet forbids implicit numeric casts; convert explicitly with '{expected}(...)'."
-            ));
-        }
-        self.lowerer.emit_error(
-            ErrorCode::E4001,
-            msg,
+        let fix = classify_type_mismatch_fix(expected, actual, &self.return_type);
+        let diag = build_type_mismatch(
+            self.lowerer.source,
+            context,
+            &expected.to_string(),
+            &actual.to_string(),
             span,
-            format!("expected '{expected}', found '{actual}'"),
+            fix,
         );
+        self.lowerer.diagnostics.push(diag);
     }
 
     fn check_block(&mut self, block: &ast::Block, expect_ty: Option<&Ty>) -> HirBlock {
@@ -1790,12 +1788,12 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 });
 
                 let ty = if let Some(el) = &else_hir {
-                    if then_hir.ty != Ty::Unit && el.ty != Ty::Unit {
-                        self.expect_assignable(&then_hir.ty, &el.ty, el.span, "'if'/'else' branch");
-                    }
-                    if then_hir.ty == Ty::Unit {
+                    if then_hir.ty == Ty::Unit || el.ty == Ty::Unit {
                         Ty::Unit
+                    } else if let Some(unified) = unify_branch_types(&then_hir.ty, &el.ty) {
+                        unified
                     } else {
+                        self.expect_assignable(&then_hir.ty, &el.ty, el.span, "'if'/'else' branch");
                         then_hir.ty.clone()
                     }
                 } else {
@@ -2670,7 +2668,11 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             | ast::BinaryOp::Div
             | ast::BinaryOp::Mod => {
                 let l = self.check_expr(left, expect_ty);
-                let r = self.check_expr(right, Some(&l.ty));
+                let rhs_hint = match expect_ty {
+                    Some(exp) if exp.is_numeric() && l.ty != *exp => Some(exp),
+                    _ => Some(&l.ty),
+                };
+                let r = self.check_expr(right, rhs_hint);
                 if matches!(op, ast::BinaryOp::Mod) && !l.ty.is_error() && !l.ty.is_int() {
                     self.lowerer.emit_error(
                         ErrorCode::E4001,
@@ -2692,8 +2694,20 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         "expected numeric type",
                     );
                 }
-                self.expect_assignable(&l.ty, &r.ty, r.span, "arithmetic operation");
-                let ty = l.ty.clone();
+                let ty = if let Some(exp) = expect_ty
+                    && exp.is_numeric()
+                    && l.ty.is_numeric()
+                    && r.ty == *exp
+                    && l.ty != *exp
+                {
+                    // Bidirectional check: RHS matches expected numeric type, so LHS is the
+                    // operand that requires an explicit conversion (prevents cascading errors).
+                    self.expect_assignable(exp, &l.ty, l.span, "arithmetic operation");
+                    exp.clone()
+                } else {
+                    self.expect_assignable(&l.ty, &r.ty, r.span, "arithmetic operation");
+                    l.ty.clone()
+                };
                 HirExpr {
                     kind: HirExprKind::Binary {
                         op,
@@ -3469,7 +3483,11 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             let body = self.check_expr(&arm.body, inferred_ty.as_ref());
             if let Some(exp) = &inferred_ty {
                 if *exp != Ty::Unit && body.ty != Ty::Unit && !expr_always_returns(&body) {
-                    self.expect_assignable(exp, &body.ty, body.span, "match arm");
+                    if let Some(unified) = unify_branch_types(exp, &body.ty) {
+                        inferred_ty = Some(unified);
+                    } else {
+                        self.expect_assignable(exp, &body.ty, body.span, "match arm");
+                    }
                 }
             } else if !body.ty.is_error() && !expr_always_returns(&body) {
                 inferred_ty = Some(body.ty.clone());

@@ -1,0 +1,14 @@
+pub fn numeric_cast_patch(n: i64) -> f64 {
+    let y: f64 = n
+    return y
+}
+
+pub fn optional_unwrap_patch(opt: str?) -> str? {
+    let s: str = opt
+    return Some(s)
+}
+
+pub fn result_propagate_and_wrap_ok(res: Result<i64, str>) -> Result<i64, str> {
+    let v: i64 = res
+    return v + 1
+}

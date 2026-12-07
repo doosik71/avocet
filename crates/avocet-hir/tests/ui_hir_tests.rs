@@ -74,6 +74,7 @@ fn hir_typechecks_self_contained_pass_files() {
         "tuple_and_nested_collections.avo",
         "generic_pair_and_trait.avo",
         "optional_try_propagation.avo",
+        "bidirectional_inference_and_unification.avo",
     ];
 
     for file_name in self_contained {

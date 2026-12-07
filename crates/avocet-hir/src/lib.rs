@@ -1,6 +1,7 @@
 //! Avocet High-Level Intermediate Representation (HIR), symbol table, and static type checking.
 
 pub mod hir;
+pub mod infer;
 mod lower;
 pub mod modules;
 pub mod ty;

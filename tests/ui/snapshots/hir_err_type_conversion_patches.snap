@@ -1,0 +1,199 @@
+---
+source: crates/avocet-hir/tests/ui_hir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 4,
+    "warnings": 0,
+    "auto_fixable": 4
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Type mismatch in variable initializer: expected 'f64', found 'i64'. Avocet forbids implicit numeric casts; convert explicitly with 'f64(...)'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_type_conversion_patches.avo",
+          "line": 2,
+          "col_start": 18,
+          "col_end": 19,
+          "snippet": "let y: f64 = n",
+          "label": "expected 'f64', found 'i64'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Convert 'i64' to 'f64' using 'f64(...)'",
+          "strategy": "explicit_numeric_cast",
+          "confidence": 0.96,
+          "safe_auto_apply": true,
+          "edits": [
+            {
+              "file": "tests/ui/fail_hir/err_type_conversion_patches.avo",
+              "line_start": 2,
+              "col_start": 18,
+              "line_end": 2,
+              "col_end": 19,
+              "replacement": "f64(n)"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Type mismatch in variable initializer: expected 'str', found 'str?'. Unwrap optional values with '?? <default>' or '?'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_type_conversion_patches.avo",
+          "line": 7,
+          "col_start": 18,
+          "col_end": 21,
+          "snippet": "let s: str = opt",
+          "label": "expected 'str', found 'str?'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Propagate 'none' with '?' ('opt?')",
+          "strategy": "propagate_try",
+          "confidence": 0.92,
+          "safe_auto_apply": true,
+          "edits": [
+            {
+              "file": "tests/ui/fail_hir/err_type_conversion_patches.avo",
+              "line_start": 7,
+              "col_start": 18,
+              "line_end": 7,
+              "col_end": 21,
+              "replacement": "opt?"
+            }
+          ]
+        },
+        {
+          "patch_id": "p2",
+          "title": "Provide a default fallback with '?? \"\"'",
+          "strategy": "coalesce_default",
+          "confidence": 0.82,
+          "safe_auto_apply": false,
+          "hint": "Verify that '\"\"' is the right fallback value when 'opt' is 'none'.",
+          "edits": [
+            {
+              "file": "tests/ui/fail_hir/err_type_conversion_patches.avo",
+              "line_start": 7,
+              "col_start": 18,
+              "line_end": 7,
+              "col_end": 21,
+              "replacement": "opt ?? \"\""
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Type mismatch in variable initializer: expected 'i64', found 'Result<i64, str>'. Propagate 'Result' errors with '?' or provide a fallback with '??'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_type_conversion_patches.avo",
+          "line": 12,
+          "col_start": 18,
+          "col_end": 21,
+          "snippet": "let v: i64 = res",
+          "label": "expected 'i64', found 'Result<i64, str>'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Propagate error with '?' ('res?')",
+          "strategy": "propagate_try",
+          "confidence": 0.95,
+          "safe_auto_apply": true,
+          "edits": [
+            {
+              "file": "tests/ui/fail_hir/err_type_conversion_patches.avo",
+              "line_start": 12,
+              "col_start": 18,
+              "line_end": 12,
+              "col_end": 21,
+              "replacement": "res?"
+            }
+          ]
+        },
+        {
+          "patch_id": "p2",
+          "title": "Provide a fallback value with '?? 0'",
+          "strategy": "coalesce_default",
+          "confidence": 0.78,
+          "safe_auto_apply": false,
+          "hint": "Using '?? 0' discards the error payload when 'res' is 'Err'.",
+          "edits": [
+            {
+              "file": "tests/ui/fail_hir/err_type_conversion_patches.avo",
+              "line_start": 12,
+              "col_start": 18,
+              "line_end": 12,
+              "col_end": 21,
+              "replacement": "res ?? 0"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_04",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Type mismatch in return statement: expected 'Result<i64, str>', found 'i64'. Wrap the success value in 'Ok(...)'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_type_conversion_patches.avo",
+          "line": 13,
+          "col_start": 12,
+          "col_end": 17,
+          "snippet": "return v + 1",
+          "label": "expected 'Result<i64, str>', found 'i64'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Wrap value in 'Ok(...)' ('Ok(v + 1)')",
+          "strategy": "wrap_ok",
+          "confidence": 0.95,
+          "safe_auto_apply": true,
+          "edits": [
+            {
+              "file": "tests/ui/fail_hir/err_type_conversion_patches.avo",
+              "line_start": 13,
+              "col_start": 12,
+              "line_end": 13,
+              "col_end": 17,
+              "replacement": "Ok(v + 1)"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

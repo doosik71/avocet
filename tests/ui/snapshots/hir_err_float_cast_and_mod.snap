@@ -8,7 +8,7 @@ expression: report
   "summary": {
     "errors": 3,
     "warnings": 0,
-    "auto_fixable": 0
+    "auto_fixable": 1
   },
   "diagnostics": [
     {
@@ -26,6 +26,25 @@ expression: report
           "col_end": 20,
           "snippet": "let mix = a + b",
           "label": "expected 'f32', found 'f64'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Convert 'f64' to 'f32' using 'f32(...)'",
+          "strategy": "explicit_numeric_cast",
+          "confidence": 0.96,
+          "safe_auto_apply": true,
+          "edits": [
+            {
+              "file": "tests/ui/fail_hir/err_float_cast_and_mod.avo",
+              "line_start": 2,
+              "col_start": 19,
+              "line_end": 2,
+              "col_end": 20,
+              "replacement": "f32(b)"
+            }
+          ]
         }
       ]
     },

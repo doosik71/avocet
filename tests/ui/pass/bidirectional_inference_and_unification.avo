@@ -1,0 +1,38 @@
+pub fn unify_optional_branches(cond: bool) -> str? {
+    let a = if cond {
+        none
+    } else {
+        "present"
+    }
+    let b = if cond {
+        "present"
+    } else {
+        none
+    }
+    let _first: str = a ?? "fallback"
+    return b
+}
+
+pub fn unify_empty_collections(cond: bool) -> f64 {
+    let xs = if cond {
+        []
+    } else {
+        [1.5, 2.5]
+    }
+    let m = if cond {
+        {:}
+    } else {
+        {"score": 9.5}
+    }
+    return xs[0] + m["score"]
+}
+
+pub fn unify_result_match_arms(n: i64) -> Result<i64, str> {
+    let res = match n {
+        0 => Err("zero")
+        x if x < 0 => Err("negative")
+        x => Ok(x * 2)
+    }
+    let doubled: i64 = res?
+    return Ok(doubled + 1)
+}

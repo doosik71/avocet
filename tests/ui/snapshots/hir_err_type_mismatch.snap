@@ -6,9 +6,9 @@ expression: report
   "schema_version": "1.0",
   "status": "error",
   "summary": {
-    "errors": 5,
+    "errors": 4,
     "warnings": 0,
-    "auto_fixable": 0
+    "auto_fixable": 2
   },
   "diagnostics": [
     {
@@ -52,39 +52,40 @@ expression: report
       "code": "E4001",
       "severity": "error",
       "category": "type_mismatch",
-      "message": "Type mismatch in return statement: expected 'f64', found 'i64'. Avocet forbids implicit numeric casts; convert explicitly with 'f64(...)'.",
+      "message": "Type mismatch in arithmetic operation: expected 'f64', found 'i64'. Avocet forbids implicit numeric casts; convert explicitly with 'f64(...)'.",
       "spans": [
         {
           "role": "primary",
           "file": "tests/ui/fail_hir/err_type_mismatch.avo",
           "line": 4,
           "col_start": 16,
-          "col_end": 21,
+          "col_end": 17,
           "snippet": "return a + b",
           "label": "expected 'f64', found 'i64'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Convert 'i64' to 'f64' using 'f64(...)'",
+          "strategy": "explicit_numeric_cast",
+          "confidence": 0.96,
+          "safe_auto_apply": true,
+          "edits": [
+            {
+              "file": "tests/ui/fail_hir/err_type_mismatch.avo",
+              "line_start": 4,
+              "col_start": 16,
+              "line_end": 4,
+              "col_end": 17,
+              "replacement": "f64(a)"
+            }
+          ]
         }
       ]
     },
     {
       "id": "diag_04",
-      "code": "E4001",
-      "severity": "error",
-      "category": "type_mismatch",
-      "message": "Type mismatch in arithmetic operation: expected 'i64', found 'f64'. Avocet forbids implicit numeric casts; convert explicitly with 'i64(...)'.",
-      "spans": [
-        {
-          "role": "primary",
-          "file": "tests/ui/fail_hir/err_type_mismatch.avo",
-          "line": 4,
-          "col_start": 20,
-          "col_end": 21,
-          "snippet": "return a + b",
-          "label": "expected 'i64', found 'f64'"
-        }
-      ]
-    },
-    {
-      "id": "diag_05",
       "code": "E4001",
       "severity": "error",
       "category": "type_mismatch",
@@ -98,6 +99,25 @@ expression: report
           "col_end": 13,
           "snippet": "return a",
           "label": "expected 'f64', found 'i64'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Convert 'i64' to 'f64' using 'f64(...)'",
+          "strategy": "explicit_numeric_cast",
+          "confidence": 0.96,
+          "safe_auto_apply": true,
+          "edits": [
+            {
+              "file": "tests/ui/fail_hir/err_type_mismatch.avo",
+              "line_start": 6,
+              "col_start": 12,
+              "line_end": 6,
+              "col_end": 13,
+              "replacement": "f64(a)"
+            }
+          ]
         }
       ]
     }
