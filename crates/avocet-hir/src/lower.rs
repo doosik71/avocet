@@ -2904,6 +2904,21 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         }
     }
 
+    /// Returns `true` if `expr` refers to the built-in `std.par` namespace (`std.par` or `par` alias).
+    fn is_std_par_expr(&self, expr: &ast::Expr) -> bool {
+        match &expr.kind {
+            ast::ExprKind::Field { base, field } if field.name == "par" => {
+                matches!(&base.kind, ast::ExprKind::Ident(s) if s.name == "std" && self.lookup_local("std").is_none())
+            }
+            ast::ExprKind::Ident(alias) if self.lookup_local(&alias.name).is_none() => self
+                .lowerer
+                .import_aliases
+                .get(&alias.name)
+                .is_some_and(|(m, _)| m == "std.par"),
+            _ => false,
+        }
+    }
+
     /// Returns `true` if `expr` refers to the built-in `std.arena.Pool` type
     /// (`Pool`, `arena.Pool`, or `std.arena.Pool`) and is not shadowed locally.
     fn is_arena_pool_type_expr(&self, expr: &ast::Expr) -> bool {
@@ -3007,6 +3022,148 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         ty: Ty::Error,
                         span,
                     };
+                }
+            }
+
+            // 1a-par. Built-in data-parallel namespace: `std.par.map`, `std.par.zip_map`, `std.par.reduce`
+            if self.is_std_par_expr(base)
+                && matches!(field.name.as_str(), "map" | "zip_map" | "reduce")
+            {
+                match field.name.as_str() {
+                    "map" => {
+                        let mut lowered_args = Vec::with_capacity(args.len());
+                        let mut elem_ty = Ty::Error;
+                        let mut out_elem = Ty::Error;
+                        for (i, arg) in args.iter().enumerate() {
+                            if i == 0 {
+                                let xs = self.check_expr(arg, None);
+                                if let Ty::List(inner) = &xs.ty {
+                                    elem_ty = inner.as_ref().clone();
+                                }
+                                lowered_args.push(xs);
+                            } else if i == 1 {
+                                let hint = Ty::Fn {
+                                    params: vec![elem_ty.clone()],
+                                    ret: Box::new(Ty::Error),
+                                };
+                                let f = self.check_expr(arg, Some(&hint));
+                                if let Ty::Fn { ret, .. } = &f.ty {
+                                    out_elem = ret.as_ref().clone();
+                                }
+                                lowered_args.push(f);
+                            } else {
+                                lowered_args.push(self.check_expr(arg, None));
+                            }
+                        }
+                        if out_elem.is_error() {
+                            out_elem = elem_ty;
+                        }
+                        return HirExpr {
+                            kind: HirExprKind::Call {
+                                callee: HirCallee::ImportedFunction {
+                                    module: "std.par".to_string(),
+                                    name: "map".to_string(),
+                                    param_muts: vec![false; lowered_args.len()],
+                                },
+                                args: lowered_args,
+                            },
+                            ty: Ty::List(Box::new(out_elem)),
+                            span,
+                        };
+                    }
+                    "zip_map" => {
+                        let mut lowered_args = Vec::with_capacity(args.len());
+                        let mut elem_a = Ty::Error;
+                        let mut elem_b = Ty::Error;
+                        let mut out_elem = Ty::Error;
+                        for (i, arg) in args.iter().enumerate() {
+                            if i == 0 {
+                                let xs = self.check_expr(arg, None);
+                                if let Ty::List(inner) = &xs.ty {
+                                    elem_a = inner.as_ref().clone();
+                                }
+                                lowered_args.push(xs);
+                            } else if i == 1 {
+                                let ys = self.check_expr(arg, None);
+                                if let Ty::List(inner) = &ys.ty {
+                                    elem_b = inner.as_ref().clone();
+                                }
+                                lowered_args.push(ys);
+                            } else if i == 2 {
+                                let hint = Ty::Fn {
+                                    params: vec![elem_a.clone(), elem_b.clone()],
+                                    ret: Box::new(Ty::Error),
+                                };
+                                let f = self.check_expr(arg, Some(&hint));
+                                if let Ty::Fn { ret, .. } = &f.ty {
+                                    out_elem = ret.as_ref().clone();
+                                }
+                                lowered_args.push(f);
+                            } else {
+                                lowered_args.push(self.check_expr(arg, None));
+                            }
+                        }
+                        if out_elem.is_error() {
+                            out_elem = elem_a;
+                        }
+                        return HirExpr {
+                            kind: HirExprKind::Call {
+                                callee: HirCallee::ImportedFunction {
+                                    module: "std.par".to_string(),
+                                    name: "zip_map".to_string(),
+                                    param_muts: vec![false; lowered_args.len()],
+                                },
+                                args: lowered_args,
+                            },
+                            ty: Ty::List(Box::new(out_elem)),
+                            span,
+                        };
+                    }
+                    "reduce" => {
+                        let mut lowered_args = Vec::with_capacity(args.len());
+                        let mut elem_ty = Ty::Error;
+                        let mut acc_ty = Ty::Error;
+                        for (i, arg) in args.iter().enumerate() {
+                            if i == 0 {
+                                let xs = self.check_expr(arg, None);
+                                if let Ty::List(inner) = &xs.ty {
+                                    elem_ty = inner.as_ref().clone();
+                                }
+                                lowered_args.push(xs);
+                            } else if i == 1 {
+                                let init = self.check_expr(arg, Some(&elem_ty));
+                                acc_ty = init.ty.clone();
+                                lowered_args.push(init);
+                            } else if i == 2 {
+                                let hint = Ty::Fn {
+                                    params: vec![acc_ty.clone(), elem_ty.clone()],
+                                    ret: Box::new(acc_ty.clone()),
+                                };
+                                let f = self.check_expr(arg, Some(&hint));
+                                if let Ty::Fn { ret, .. } = &f.ty
+                                    && !ret.is_error()
+                                {
+                                    acc_ty = ret.as_ref().clone();
+                                }
+                                lowered_args.push(f);
+                            } else {
+                                lowered_args.push(self.check_expr(arg, None));
+                            }
+                        }
+                        return HirExpr {
+                            kind: HirExprKind::Call {
+                                callee: HirCallee::ImportedFunction {
+                                    module: "std.par".to_string(),
+                                    name: "reduce".to_string(),
+                                    param_muts: vec![false; lowered_args.len()],
+                                },
+                                args: lowered_args,
+                            },
+                            ty: acc_ty,
+                            span,
+                        };
+                    }
+                    _ => {}
                 }
             }
 

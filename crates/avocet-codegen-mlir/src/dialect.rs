@@ -57,6 +57,8 @@ pub enum MlirType {
     Index,
     /// Dynamic 1D tensor (`tensor<?xT>`) used for `std.par` data-parallel kernels.
     TensorDyn(Box<MlirType>),
+    /// 0D stack memory slot (`memref<T>`) for mutable scalar locals after bufferization.
+    MemRef0D(Box<MlirType>),
     /// Dynamic 1D memory buffer (`memref<?xT>`) produced after bufferization.
     MemRefDyn(Box<MlirType>),
     /// Perceus heap-managed object pointer (`!avocet.obj`).
@@ -73,6 +75,24 @@ pub enum MlirType {
     AvocetPtr,
 }
 
+impl MlirType {
+    /// Returns `true` if this type satisfies upstream MLIR's `MemRefElementTypeInterface`
+    /// (signless integers, floats, and `index`).
+    pub fn is_valid_memref_elem(&self) -> bool {
+        matches!(
+            self,
+            MlirType::I1
+                | MlirType::I8
+                | MlirType::I16
+                | MlirType::I32
+                | MlirType::I64
+                | MlirType::F32
+                | MlirType::F64
+                | MlirType::Index
+        )
+    }
+}
+
 impl fmt::Display for MlirType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -85,6 +105,7 @@ impl fmt::Display for MlirType {
             MlirType::F64 => write!(f, "f64"),
             MlirType::Index => write!(f, "index"),
             MlirType::TensorDyn(elem) => write!(f, "tensor<?x{elem}>"),
+            MlirType::MemRef0D(elem) => write!(f, "memref<{elem}>"),
             MlirType::MemRefDyn(elem) => write!(f, "memref<?x{elem}>"),
             MlirType::AvocetObj => write!(f, "!avocet.obj"),
             MlirType::AvocetStr => write!(f, "!avocet.str"),
@@ -239,6 +260,16 @@ pub enum MlirOp {
         result: MlirValue,
         value: bool,
     },
+    ConstIndex {
+        result: MlirValue,
+        value: i64,
+    },
+    IndexCast {
+        result: MlirValue,
+        value: MlirValue,
+        from_ty: MlirType,
+        to_ty: MlirType,
+    },
     ArithIntBin {
         result: MlirValue,
         op: ArithIntBinOp,
@@ -266,6 +297,60 @@ pub enum MlirOp {
         lhs: MlirValue,
         rhs: MlirValue,
         ty: MlirType,
+    },
+
+    // --- Standard MLIR `memref` Dialect (Week 28 Bufferization / Progressive Lowering) ---
+    MemRefAlloca {
+        result: MlirValue,
+        elem_ty: MlirType,
+    },
+    MemRefAlloc {
+        result: MlirValue,
+        size: MlirValue,
+        elem_ty: MlirType,
+    },
+    MemRefDim {
+        result: MlirValue,
+        memref: MlirValue,
+        dim_idx: MlirValue,
+        memref_ty: MlirType,
+    },
+    MemRefLoad {
+        result: MlirValue,
+        memref: MlirValue,
+        indices: Vec<MlirValue>,
+        memref_ty: MlirType,
+        elem_ty: MlirType,
+    },
+    MemRefStore {
+        value: MlirValue,
+        memref: MlirValue,
+        indices: Vec<MlirValue>,
+        memref_ty: MlirType,
+        elem_ty: MlirType,
+    },
+    MemRefDealloc {
+        memref: MlirValue,
+        memref_ty: MlirType,
+    },
+
+    // --- Standard MLIR `scf` Dialect (Week 28 Structured Control Flow) ---
+    /// `scf.if %cond { ... } [else { ... }]` (0-result structured branch, e.g. bounds trap guard).
+    ScfIf {
+        cond: MlirValue,
+        then_ops: Vec<MlirOp>,
+        else_ops: Vec<MlirOp>,
+    },
+    /// `scf.for %iv = %lb to %ub step %step [iter_args(%acc = %init) -> (T)] { ... }`
+    ScfFor {
+        results: Vec<(MlirValue, MlirType)>,
+        iv: MlirValue,
+        lower: MlirValue,
+        upper: MlirValue,
+        step: MlirValue,
+        iter_args: Vec<(MlirValue, MlirValue, MlirType)>,
+        body_ops: Vec<MlirOp>,
+        yield_vals: Vec<(MlirValue, MlirType)>,
     },
 
     // --- Standard MLIR `func` Dialect ---
@@ -323,6 +408,17 @@ pub enum MlirOp {
         cond: MlirValue,
         contract_kind: String,
         expr_text: String,
+    },
+    /// `avocet.bounds_check`: Explicit array/slice index bounds check (`0 <= idx < base.len`)
+    /// emitted before `index_get`/`index_set` and eliminated when proven safe by `avocet.assume`
+    /// range propagation (Week 28).
+    AvocetBoundsCheck {
+        base: MlirValue,
+        base_ty: MlirType,
+        base_name: String,
+        index: MlirValue,
+        index_ty: MlirType,
+        index_name: Option<String>,
     },
 
     // --- Dedicated `avocet` Dialect: Data Parallelism & Structured Concurrency ---
@@ -422,6 +518,11 @@ pub struct DialectOpCounts {
     pub promote_atomic: usize,
     pub assume: usize,
     pub assert: usize,
+    pub bounds_check: usize,
+    pub bounds_trap: usize,
+    pub scf_for: usize,
+    pub scf_if: usize,
+    pub memref_ops: usize,
     pub par_map: usize,
     pub par_reduce: usize,
     pub task_scope: usize,
@@ -429,27 +530,52 @@ pub struct DialectOpCounts {
 }
 
 impl MlirModule {
-    /// Counts all core `avocet.*` dialect operations across every function in this module.
+    /// Counts all core `avocet.*`, `scf.*`, and `memref.*` operations across every function
+    /// (including nested `scf.for` / `scf.if` regions).
     pub fn dialect_op_counts(&self) -> DialectOpCounts {
+        fn count_ops(ops: &[MlirOp], counts: &mut DialectOpCounts) {
+            for op in ops {
+                match op {
+                    MlirOp::AvocetDup { .. } => counts.dup += 1,
+                    MlirOp::AvocetDrop { .. } => counts.drop += 1,
+                    MlirOp::AvocetDropReuse { .. } => counts.drop_reuse += 1,
+                    MlirOp::AvocetAllocAt { .. } => counts.alloc_at += 1,
+                    MlirOp::AvocetPromoteAtomic { .. } => counts.promote_atomic += 1,
+                    MlirOp::AvocetAssume { .. } => counts.assume += 1,
+                    MlirOp::AvocetAssert { .. } => counts.assert += 1,
+                    MlirOp::AvocetBoundsCheck { .. } => counts.bounds_check += 1,
+                    MlirOp::AvocetParMap { .. } => counts.par_map += 1,
+                    MlirOp::AvocetParReduce { .. } => counts.par_reduce += 1,
+                    MlirOp::AvocetTaskScope { .. } => counts.task_scope += 1,
+                    MlirOp::AvocetTaskSpawn { .. } => counts.task_spawn += 1,
+                    MlirOp::AvocetGeneric { op_name, .. } if op_name == "avocet.bounds_trap" => {
+                        counts.bounds_trap += 1;
+                    }
+                    MlirOp::MemRefAlloca { .. }
+                    | MlirOp::MemRefAlloc { .. }
+                    | MlirOp::MemRefDim { .. }
+                    | MlirOp::MemRefLoad { .. }
+                    | MlirOp::MemRefStore { .. }
+                    | MlirOp::MemRefDealloc { .. } => counts.memref_ops += 1,
+                    MlirOp::ScfIf {
+                        then_ops, else_ops, ..
+                    } => {
+                        counts.scf_if += 1;
+                        count_ops(then_ops, counts);
+                        count_ops(else_ops, counts);
+                    }
+                    MlirOp::ScfFor { body_ops, .. } => {
+                        counts.scf_for += 1;
+                        count_ops(body_ops, counts);
+                    }
+                    _ => {}
+                }
+            }
+        }
         let mut counts = DialectOpCounts::default();
         for func in &self.functions {
             for bb in &func.blocks {
-                for op in &bb.ops {
-                    match op {
-                        MlirOp::AvocetDup { .. } => counts.dup += 1,
-                        MlirOp::AvocetDrop { .. } => counts.drop += 1,
-                        MlirOp::AvocetDropReuse { .. } => counts.drop_reuse += 1,
-                        MlirOp::AvocetAllocAt { .. } => counts.alloc_at += 1,
-                        MlirOp::AvocetPromoteAtomic { .. } => counts.promote_atomic += 1,
-                        MlirOp::AvocetAssume { .. } => counts.assume += 1,
-                        MlirOp::AvocetAssert { .. } => counts.assert += 1,
-                        MlirOp::AvocetParMap { .. } => counts.par_map += 1,
-                        MlirOp::AvocetParReduce { .. } => counts.par_reduce += 1,
-                        MlirOp::AvocetTaskScope { .. } => counts.task_scope += 1,
-                        MlirOp::AvocetTaskSpawn { .. } => counts.task_spawn += 1,
-                        _ => {}
-                    }
-                }
+                count_ops(&bb.ops, &mut counts);
             }
         }
         counts
@@ -506,15 +632,17 @@ fn print_func(out: &mut String, func: &MlirFunc, mode: MlirPrintMode) {
             let _ = writeln!(out, "  ^{}:", bb.label);
         }
         for op in &bb.ops {
-            print_op(out, op, mode);
+            print_op(out, op, mode, 4);
         }
         print_terminator(out, &bb.terminator);
     }
     out.push_str("  }\n");
 }
 
-fn print_op(out: &mut String, op: &MlirOp, mode: MlirPrintMode) {
-    out.push_str("    ");
+fn print_op(out: &mut String, op: &MlirOp, mode: MlirPrintMode, indent: usize) {
+    for _ in 0..indent {
+        out.push(' ');
+    }
     match op {
         MlirOp::ConstInt { result, value, ty } => {
             let _ = writeln!(out, "{result} = arith.constant {value} : {ty}");
@@ -525,6 +653,163 @@ fn print_op(out: &mut String, op: &MlirOp, mode: MlirPrintMode) {
         }
         MlirOp::ConstBool { result, value } => {
             let _ = writeln!(out, "{result} = arith.constant {value} : i1");
+        }
+        MlirOp::ConstIndex { result, value } => {
+            let _ = writeln!(out, "{result} = arith.constant {value} : index");
+        }
+        MlirOp::IndexCast {
+            result,
+            value,
+            from_ty,
+            to_ty,
+        } => {
+            let _ = writeln!(
+                out,
+                "{result} = arith.index_cast {value} : {from_ty} to {to_ty}"
+            );
+        }
+        MlirOp::MemRefAlloca { result, elem_ty } => {
+            let _ = writeln!(out, "{result} = memref.alloca() : memref<{elem_ty}>");
+        }
+        MlirOp::MemRefAlloc {
+            result,
+            size,
+            elem_ty,
+        } => {
+            let _ = writeln!(out, "{result} = memref.alloc({size}) : memref<?x{elem_ty}>");
+        }
+        MlirOp::MemRefDim {
+            result,
+            memref,
+            dim_idx,
+            memref_ty,
+        } => {
+            let _ = writeln!(
+                out,
+                "{result} = memref.dim {memref}, {dim_idx} : {memref_ty}"
+            );
+        }
+        MlirOp::MemRefLoad {
+            result,
+            memref,
+            indices,
+            memref_ty,
+            ..
+        } => {
+            let idx_str: Vec<String> = indices.iter().map(|i| i.to_string()).collect();
+            let _ = writeln!(
+                out,
+                "{result} = memref.load {memref}[{}] : {memref_ty}",
+                idx_str.join(", ")
+            );
+        }
+        MlirOp::MemRefStore {
+            value,
+            memref,
+            indices,
+            memref_ty,
+            ..
+        } => {
+            let idx_str: Vec<String> = indices.iter().map(|i| i.to_string()).collect();
+            let _ = writeln!(
+                out,
+                "memref.store {value}, {memref}[{}] : {memref_ty}",
+                idx_str.join(", ")
+            );
+        }
+        MlirOp::MemRefDealloc { memref, memref_ty } => {
+            let _ = writeln!(out, "memref.dealloc {memref} : {memref_ty}");
+        }
+        MlirOp::ScfIf {
+            cond,
+            then_ops,
+            else_ops,
+        } => {
+            let _ = writeln!(out, "scf.if {cond} {{");
+            for inner in then_ops {
+                print_op(out, inner, mode, indent + 2);
+            }
+            for _ in 0..indent {
+                out.push(' ');
+            }
+            if else_ops.is_empty() {
+                out.push_str("}\n");
+            } else {
+                out.push_str("} else {\n");
+                for inner in else_ops {
+                    print_op(out, inner, mode, indent + 2);
+                }
+                for _ in 0..indent {
+                    out.push(' ');
+                }
+                out.push_str("}\n");
+            }
+        }
+        MlirOp::ScfFor {
+            results,
+            iv,
+            lower,
+            upper,
+            step,
+            iter_args,
+            body_ops,
+            yield_vals,
+        } => {
+            if !results.is_empty() {
+                for (i, (rv, _)) in results.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{rv}");
+                }
+                out.push_str(" = ");
+            }
+            let _ = write!(out, "scf.for {iv} = {lower} to {upper} step {step}");
+            if !iter_args.is_empty() {
+                out.push_str(" iter_args(");
+                for (i, (arg_v, init_v, _)) in iter_args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{arg_v} = {init_v}");
+                }
+                out.push_str(") -> (");
+                for (i, (_, _, ty)) in iter_args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{ty}");
+                }
+                out.push(')');
+            }
+            out.push_str(" {\n");
+            for inner in body_ops {
+                print_op(out, inner, mode, indent + 2);
+            }
+            if !yield_vals.is_empty() {
+                for _ in 0..(indent + 2) {
+                    out.push(' ');
+                }
+                out.push_str("scf.yield ");
+                for (i, (yv, _)) in yield_vals.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{yv}");
+                }
+                out.push_str(" : ");
+                for (i, (_, ty)) in yield_vals.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{ty}");
+                }
+                out.push('\n');
+            }
+            for _ in 0..indent {
+                out.push(' ');
+            }
+            out.push_str("}\n");
         }
         MlirOp::ArithIntBin {
             result,
@@ -771,6 +1056,39 @@ fn print_op(out: &mut String, op: &MlirOp, mode: MlirPrintMode) {
                 let _ = writeln!(out, "avocet.assert {cond} // {contract_kind}: {expr_text}");
             }
         },
+        MlirOp::AvocetBoundsCheck {
+            base,
+            base_ty,
+            base_name,
+            index,
+            index_ty,
+            index_name,
+        } => {
+            let mut attrs = vec![("base".to_string(), MlirAttr::Str(base_name.clone()))];
+            if let Some(iname) = index_name {
+                attrs.push(("index".to_string(), MlirAttr::Str(iname.clone())));
+            }
+            match mode {
+                MlirPrintMode::Generic => {
+                    print_generic_op(
+                        out,
+                        "avocet.bounds_check",
+                        None,
+                        &[
+                            (base.clone(), base_ty.clone()),
+                            (index.clone(), index_ty.clone()),
+                        ],
+                        &attrs,
+                    );
+                }
+                MlirPrintMode::Pretty => {
+                    let _ = writeln!(
+                        out,
+                        "avocet.bounds_check {base}[{index}] : {base_ty}, {index_ty}"
+                    );
+                }
+            }
+        }
         MlirOp::AvocetParMap {
             result,
             inputs,

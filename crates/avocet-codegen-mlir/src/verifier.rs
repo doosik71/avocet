@@ -165,8 +165,8 @@ fn verify_mlir_func(func: &MlirFunc) -> Result<(), String> {
         }
     }
 
-    // 4. First pass: record every SSA definition `(def_block, def_op_idx, MlirType)` and check
-    //    single-definition SSA property.
+    // 4. First pass: record every top-level SSA definition `(def_block, def_op_idx, MlirType)`
+    //    and check single-definition SSA property.
     //    Function params live at `(0, None)`.
     let mut defs: HashMap<String, (usize, Option<usize>, MlirType)> = HashMap::new();
     for p in &func.params {
@@ -182,25 +182,37 @@ fn verify_mlir_func(func: &MlirFunc) -> Result<(), String> {
     }
     for (bb_idx, bb) in func.blocks.iter().enumerate() {
         for (op_idx, op) in bb.ops.iter().enumerate() {
-            if let Some((res, ty)) = op_result(op)
-                && defs
-                    .insert(res.0.clone(), (bb_idx, Some(op_idx), ty.clone()))
+            for (res, ty) in op_results(op) {
+                if defs
+                    .insert(res.0.clone(), (bb_idx, Some(op_idx), ty))
                     .is_some()
-            {
-                return Err(format!(
-                    "MLIR verify error in '@{}': SSA value '{}' defined multiple times",
-                    func.name, res
-                ));
+                {
+                    return Err(format!(
+                        "MLIR verify error in '@{}': SSA value '{}' defined multiple times",
+                        func.name, res
+                    ));
+                }
             }
         }
     }
 
-    // 5. Second pass: verify dominance and exact operand types for every op and terminator.
+    // 5. Second pass: verify dominance, memref element interfaces, nested `scf` regions,
+    //    and exact operand types for every op and terminator.
     let check_use = |use_bb: usize,
                      use_op_idx: Option<usize>,
                      val: &MlirValue,
-                     expected_ty: &MlirType|
+                     expected_ty: &MlirType,
+                     region_locals: &HashMap<String, MlirType>|
      -> Result<(), String> {
+        if let Some(actual_ty) = region_locals.get(&val.0) {
+            if actual_ty != expected_ty {
+                return Err(format!(
+                    "MLIR verify error in '@{}': type mismatch for region SSA value '{}': expected '{expected_ty}', defined as '{actual_ty}'",
+                    func.name, val
+                ));
+            }
+            return Ok(());
+        }
         let Some((def_bb, def_op_idx, actual_ty)) = defs.get(&val.0) else {
             return Err(format!(
                 "MLIR verify error in '@{}': use of undefined SSA value '{}'",
@@ -234,16 +246,113 @@ fn verify_mlir_func(func: &MlirFunc) -> Result<(), String> {
         Ok(())
     };
 
+    #[allow(clippy::too_many_arguments)]
+    fn verify_op_recursive<F>(
+        func_name: &str,
+        bb_idx: usize,
+        op_idx: Option<usize>,
+        op: &MlirOp,
+        region_locals: &HashMap<String, MlirType>,
+        check_use: &F,
+    ) -> Result<(), String>
+    where
+        F: Fn(
+            usize,
+            Option<usize>,
+            &MlirValue,
+            &MlirType,
+            &HashMap<String, MlirType>,
+        ) -> Result<(), String>,
+    {
+        // Validate MemRefElementTypeInterface on memref allocation ops.
+        match op {
+            MlirOp::MemRefAlloca { elem_ty, .. } | MlirOp::MemRefAlloc { elem_ty, .. } => {
+                if !elem_ty.is_valid_memref_elem() {
+                    return Err(format!(
+                        "MLIR verify error in '@{func_name}': invalid memref element type '{elem_ty}'"
+                    ));
+                }
+            }
+            _ => {}
+        }
+
+        for (operand, expected_ty) in op_operands(op) {
+            check_use(bb_idx, op_idx, operand, &expected_ty, region_locals)?;
+        }
+
+        match op {
+            MlirOp::ScfIf {
+                then_ops, else_ops, ..
+            } => {
+                let mut then_scope = region_locals.clone();
+                for inner in then_ops {
+                    verify_op_recursive(func_name, bb_idx, op_idx, inner, &then_scope, check_use)?;
+                    for (rv, rty) in op_results(inner) {
+                        then_scope.insert(rv.0.clone(), rty);
+                    }
+                }
+                let mut else_scope = region_locals.clone();
+                for inner in else_ops {
+                    verify_op_recursive(func_name, bb_idx, op_idx, inner, &else_scope, check_use)?;
+                    for (rv, rty) in op_results(inner) {
+                        else_scope.insert(rv.0.clone(), rty);
+                    }
+                }
+            }
+            MlirOp::ScfFor {
+                results,
+                iv,
+                iter_args,
+                body_ops,
+                yield_vals,
+                ..
+            } => {
+                if results.len() != iter_args.len() || yield_vals.len() != iter_args.len() {
+                    return Err(format!(
+                        "MLIR verify error in '@{func_name}': scf.for results/iter_args/yield arity mismatch"
+                    ));
+                }
+                let mut body_scope = region_locals.clone();
+                body_scope.insert(iv.0.clone(), MlirType::Index);
+                for (arg_v, _, ty) in iter_args {
+                    body_scope.insert(arg_v.0.clone(), ty.clone());
+                }
+                for inner in body_ops {
+                    verify_op_recursive(func_name, bb_idx, op_idx, inner, &body_scope, check_use)?;
+                    for (rv, rty) in op_results(inner) {
+                        body_scope.insert(rv.0.clone(), rty);
+                    }
+                }
+                for ((yv, yty), (_, _, expected_ty)) in yield_vals.iter().zip(iter_args.iter()) {
+                    if yty != expected_ty {
+                        return Err(format!(
+                            "MLIR verify error in '@{func_name}': scf.yield type '{yty}' does not match iter_arg type '{expected_ty}'"
+                        ));
+                    }
+                    check_use(bb_idx, op_idx, yv, expected_ty, &body_scope)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    let empty_region: HashMap<String, MlirType> = HashMap::new();
     for (bb_idx, bb) in func.blocks.iter().enumerate() {
         for (op_idx, op) in bb.ops.iter().enumerate() {
-            for (operand, expected_ty) in op_operands(op) {
-                check_use(bb_idx, Some(op_idx), operand, expected_ty)?;
-            }
+            verify_op_recursive(
+                &func.name,
+                bb_idx,
+                Some(op_idx),
+                op,
+                &empty_region,
+                &check_use,
+            )?;
         }
         match &bb.terminator {
             MlirTerminator::Br { .. } => {}
             MlirTerminator::CondBr { cond, .. } => {
-                check_use(bb_idx, None, cond, &MlirType::I1)?;
+                check_use(bb_idx, None, cond, &MlirType::I1, &empty_region)?;
             }
             MlirTerminator::Return { value } => match (&func.return_ty, value) {
                 (Some(expected_ret), Some((v, vty))) => {
@@ -253,7 +362,7 @@ fn verify_mlir_func(func: &MlirFunc) -> Result<(), String> {
                             func.name
                         ));
                     }
-                    check_use(bb_idx, None, v, expected_ret)?;
+                    check_use(bb_idx, None, v, expected_ret, &empty_region)?;
                 }
                 (None, None) => {}
                 (expected, actual) => {
@@ -269,19 +378,35 @@ fn verify_mlir_func(func: &MlirFunc) -> Result<(), String> {
     Ok(())
 }
 
-fn op_result(op: &MlirOp) -> Option<(&MlirValue, &MlirType)> {
+fn op_results(op: &MlirOp) -> Vec<(&MlirValue, MlirType)> {
     match op {
         MlirOp::ConstInt { result, ty, .. }
         | MlirOp::ConstFloat { result, ty, .. }
         | MlirOp::ArithIntBin { result, ty, .. }
-        | MlirOp::ArithFloatBin { result, ty, .. } => Some((result, ty)),
+        | MlirOp::ArithFloatBin { result, ty, .. } => vec![(result, ty.clone())],
         MlirOp::ConstBool { result, .. }
         | MlirOp::CmpI { result, .. }
-        | MlirOp::CmpF { result, .. } => Some((result, &MlirType::I1)),
+        | MlirOp::CmpF { result, .. } => vec![(result, MlirType::I1)],
+        MlirOp::ConstIndex { result, .. } | MlirOp::MemRefDim { result, .. } => {
+            vec![(result, MlirType::Index)]
+        }
+        MlirOp::IndexCast { result, to_ty, .. } => vec![(result, to_ty.clone())],
+        MlirOp::MemRefAlloca {
+            result, elem_ty, ..
+        } => vec![(result, MlirType::MemRef0D(Box::new(elem_ty.clone())))],
+        MlirOp::MemRefAlloc {
+            result, elem_ty, ..
+        } => vec![(result, MlirType::MemRefDyn(Box::new(elem_ty.clone())))],
+        MlirOp::MemRefLoad {
+            result, elem_ty, ..
+        } => vec![(result, elem_ty.clone())],
+        MlirOp::ScfFor { results, .. } => results.iter().map(|(v, t)| (v, t.clone())).collect(),
         MlirOp::FuncCall { result, .. }
         | MlirOp::AvocetTaskScope { result, .. }
-        | MlirOp::AvocetGeneric { result, .. } => result.as_ref().map(|(v, t)| (v, t)),
-        MlirOp::AvocetDropReuse { result, .. } => Some((result, &MlirType::AvocetReuseToken)),
+        | MlirOp::AvocetGeneric { result, .. } => {
+            result.iter().map(|(v, t)| (v, t.clone())).collect()
+        }
+        MlirOp::AvocetDropReuse { result, .. } => vec![(result, MlirType::AvocetReuseToken)],
         MlirOp::AvocetAllocAt {
             result, result_ty, ..
         }
@@ -290,52 +415,121 @@ fn op_result(op: &MlirOp) -> Option<(&MlirValue, &MlirType)> {
         }
         | MlirOp::AvocetParReduce {
             result, result_ty, ..
-        } => Some((result, result_ty)),
-        MlirOp::AvocetTaskSpawn { result, .. } => Some((result, &MlirType::AvocetTaskHandle)),
+        } => vec![(result, result_ty.clone())],
+        MlirOp::AvocetTaskSpawn { result, .. } => vec![(result, MlirType::AvocetTaskHandle)],
         MlirOp::AvocetDup { .. }
         | MlirOp::AvocetDrop { .. }
         | MlirOp::AvocetPromoteAtomic { .. }
         | MlirOp::AvocetAssume { .. }
-        | MlirOp::AvocetAssert { .. } => None,
+        | MlirOp::AvocetAssert { .. }
+        | MlirOp::AvocetBoundsCheck { .. }
+        | MlirOp::MemRefStore { .. }
+        | MlirOp::MemRefDealloc { .. }
+        | MlirOp::ScfIf { .. } => Vec::new(),
     }
 }
 
-fn op_operands(op: &MlirOp) -> Vec<(&MlirValue, &MlirType)> {
+fn op_operands(op: &MlirOp) -> Vec<(&MlirValue, MlirType)> {
     match op {
-        MlirOp::ConstInt { .. } | MlirOp::ConstFloat { .. } | MlirOp::ConstBool { .. } => {
-            Vec::new()
+        MlirOp::ConstInt { .. }
+        | MlirOp::ConstFloat { .. }
+        | MlirOp::ConstBool { .. }
+        | MlirOp::ConstIndex { .. }
+        | MlirOp::MemRefAlloca { .. } => Vec::new(),
+        MlirOp::IndexCast { value, from_ty, .. } => vec![(value, from_ty.clone())],
+        MlirOp::MemRefAlloc { size, .. } => vec![(size, MlirType::Index)],
+        MlirOp::MemRefDim {
+            memref,
+            dim_idx,
+            memref_ty,
+            ..
+        } => vec![(memref, memref_ty.clone()), (dim_idx, MlirType::Index)],
+        MlirOp::MemRefLoad {
+            memref,
+            indices,
+            memref_ty,
+            ..
+        } => {
+            let mut ops = vec![(memref, memref_ty.clone())];
+            for idx in indices {
+                ops.push((idx, MlirType::Index));
+            }
+            ops
+        }
+        MlirOp::MemRefStore {
+            value,
+            memref,
+            indices,
+            memref_ty,
+            elem_ty,
+        } => {
+            let mut ops = vec![(value, elem_ty.clone()), (memref, memref_ty.clone())];
+            for idx in indices {
+                ops.push((idx, MlirType::Index));
+            }
+            ops
+        }
+        MlirOp::MemRefDealloc { memref, memref_ty } => vec![(memref, memref_ty.clone())],
+        MlirOp::ScfIf { cond, .. } => vec![(cond, MlirType::I1)],
+        MlirOp::ScfFor {
+            lower,
+            upper,
+            step,
+            iter_args,
+            ..
+        } => {
+            let mut ops = vec![
+                (lower, MlirType::Index),
+                (upper, MlirType::Index),
+                (step, MlirType::Index),
+            ];
+            for (_, init_v, ty) in iter_args {
+                ops.push((init_v, ty.clone()));
+            }
+            ops
         }
         MlirOp::ArithIntBin { lhs, rhs, ty, .. }
         | MlirOp::ArithFloatBin { lhs, rhs, ty, .. }
         | MlirOp::CmpI { lhs, rhs, ty, .. }
-        | MlirOp::CmpF { lhs, rhs, ty, .. } => vec![(lhs, ty), (rhs, ty)],
+        | MlirOp::CmpF { lhs, rhs, ty, .. } => vec![(lhs, ty.clone()), (rhs, ty.clone())],
         MlirOp::FuncCall { args, .. }
         | MlirOp::AvocetTaskScope { args, .. }
-        | MlirOp::AvocetTaskSpawn { args, .. } => args.iter().map(|(v, t)| (v, t)).collect(),
+        | MlirOp::AvocetTaskSpawn { args, .. } => {
+            args.iter().map(|(v, t)| (v, t.clone())).collect()
+        }
         MlirOp::AvocetDup { value, ty, .. }
         | MlirOp::AvocetDrop { value, ty, .. }
-        | MlirOp::AvocetPromoteAtomic { value, ty, .. } => vec![(value, ty)],
+        | MlirOp::AvocetPromoteAtomic { value, ty, .. } => vec![(value, ty.clone())],
         MlirOp::AvocetDropReuse {
             value, value_ty, ..
-        } => vec![(value, value_ty)],
+        } => vec![(value, value_ty.clone())],
         MlirOp::AvocetAllocAt { token, fields, .. } => {
             let mut ops = Vec::new();
             if let Some(tok) = token {
-                ops.push((tok, &MlirType::AvocetReuseToken));
+                ops.push((tok, MlirType::AvocetReuseToken));
             }
             for (_, v, t) in fields {
-                ops.push((v, t));
+                ops.push((v, t.clone()));
             }
             ops
         }
         MlirOp::AvocetAssume { cond, .. } | MlirOp::AvocetAssert { cond, .. } => {
-            vec![(cond, &MlirType::I1)]
+            vec![(cond, MlirType::I1)]
         }
-        MlirOp::AvocetParMap { inputs, .. } => inputs.iter().map(|(v, t)| (v, t)).collect(),
+        MlirOp::AvocetBoundsCheck {
+            base,
+            base_ty,
+            index,
+            index_ty,
+            ..
+        } => vec![(base, base_ty.clone()), (index, index_ty.clone())],
+        MlirOp::AvocetParMap { inputs, .. } => inputs.iter().map(|(v, t)| (v, t.clone())).collect(),
         MlirOp::AvocetParReduce { input, init, .. } => {
-            vec![(&input.0, &input.1), (&init.0, &init.1)]
+            vec![(&input.0, input.1.clone()), (&init.0, init.1.clone())]
         }
-        MlirOp::AvocetGeneric { operands, .. } => operands.iter().map(|(v, t)| (v, t)).collect(),
+        MlirOp::AvocetGeneric { operands, .. } => {
+            operands.iter().map(|(v, t)| (v, t.clone())).collect()
+        }
     }
 }
 

@@ -78,7 +78,12 @@ pub fn increment_head(node: Node) -> Node {
 
     // Check generic `mlir-opt` syntax
     assert!(generic.contains("module @fbip_node_avo {"));
-    assert!(generic.contains("func.func @increment_head(%arg0: !avocet.obj {avocet.ownership = \"owned\"}) -> !avocet.obj"));
+    assert!(
+        generic.contains(
+            "func.func @increment_head(%arg0: !avocet.obj {avocet.name = \"node\", avocet.ownership = \"owned\"}) -> !avocet.obj"
+        ),
+        "unexpected increment_head signature:\n{generic}"
+    );
     assert!(generic.contains("\"avocet.drop_reuse\"("));
     assert!(generic.contains(") -> !avocet.token"));
     assert!(generic.contains("\"avocet.token_is_valid\"("));
@@ -113,7 +118,7 @@ pub fn withdraw(balance: mut i64, amount: i64) -> i64
     assert_eq!(counts.assert, 2, "expected 2 avocet.assert ops\n{generic}");
 
     // `balance: mut i64` carries `avocet.noalias = true` (preparing for Week 29 LLVM `noalias`)
-    assert!(generic.contains("{avocet.ownership = \"mut\", avocet.noalias = true}"));
+    assert!(generic.contains("avocet.ownership = \"mut\", avocet.noalias = true"));
     // Simple `requires` contracts lower to concrete `arith.cmpi` feeding `avocet.assume`!
     assert!(generic.contains("arith.cmpi sgt,"));
     assert!(generic.contains("arith.cmpi sge,"));

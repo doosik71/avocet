@@ -114,6 +114,9 @@ enum Commands {
         /// Emit RFC-0003 pretty custom assembly syntax instead of generic `mlir-opt` syntax.
         #[arg(long)]
         pretty: bool,
+        /// Run `avocet.assume` bounds-check elimination and lower to `scf` + `memref` + `arith`.
+        #[arg(long)]
+        lower_scf: bool,
         /// Also verify emitted MLIR using external `mlir-opt --allow-unregistered-dialect` if installed.
         #[arg(long)]
         verify: bool,
@@ -159,9 +162,17 @@ fn main() -> ExitCode {
             file,
             output,
             pretty,
+            lower_scf,
             verify,
             error_format,
-        } => run_emit_mlir(&file, output.as_deref(), pretty, verify, error_format),
+        } => run_emit_mlir(
+            &file,
+            output.as_deref(),
+            pretty,
+            lower_scf,
+            verify,
+            error_format,
+        ),
     }
 }
 
@@ -506,6 +517,7 @@ fn run_emit_mlir(
     path: &PathBuf,
     output: Option<&Path>,
     pretty: bool,
+    lower_scf: bool,
     verify_opt: bool,
     error_format: ErrorFormat,
 ) -> ExitCode {
@@ -543,11 +555,21 @@ fn run_emit_mlir(
         avocet_codegen_mlir::MlirPrintMode::Generic
     };
 
-    let (module, text) = match avocet_codegen_mlir::emit_avocet_mlir(&mir.program, &opts, mode) {
-        Ok(pair) => pair,
-        Err(err) => {
-            eprintln!("error: MLIR lowering/verification failed: {err}");
-            return ExitCode::from(1);
+    let (module, text) = if lower_scf {
+        match avocet_codegen_mlir::emit_scf_memref_mlir(&mir.program, &opts, mode) {
+            Ok((m, t, _, _)) => (m, t),
+            Err(err) => {
+                eprintln!("error: MLIR scf/memref lowering/verification failed: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        match avocet_codegen_mlir::emit_avocet_mlir(&mir.program, &opts, mode) {
+            Ok(pair) => pair,
+            Err(err) => {
+                eprintln!("error: MLIR lowering/verification failed: {err}");
+                return ExitCode::from(1);
+            }
         }
     };
 
@@ -574,6 +596,7 @@ fn run_emit_mlir(
     _path: &PathBuf,
     _output: Option<&Path>,
     _pretty: bool,
+    _lower_scf: bool,
     _verify_opt: bool,
     _error_format: ErrorFormat,
 ) -> ExitCode {

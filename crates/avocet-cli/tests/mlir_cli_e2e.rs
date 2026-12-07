@@ -37,6 +37,35 @@ fn cli_emit_mlir_outputs_verified_avocet_dialect_ir() {
     assert!(stdout.contains("avocet.noalias = true"));
 }
 
+#[cfg(feature = "mlir")]
+#[test]
+fn cli_emit_mlir_lower_scf_eliminates_loop_bounds_checks() {
+    let sample = workspace_root()
+        .join("tests")
+        .join("ui")
+        .join("pass")
+        .join("mlir_contract_loop_bce.avo");
+    let out = Command::new(avocet_bin())
+        .args([
+            "emit-mlir",
+            &sample.to_string_lossy(),
+            "--lower-scf",
+            "--verify",
+        ])
+        .output()
+        .expect("failed to execute avocet emit-mlir --lower-scf");
+    assert!(
+        out.status.success(),
+        "avocet emit-mlir --lower-scf failed:\nstderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("scf.for "));
+    assert!(stdout.contains("memref.load "));
+    assert!(stdout.contains("memref<?xf64>"));
+    assert!(!stdout.contains("avocet.bounds_trap"));
+}
+
 #[cfg(not(feature = "mlir"))]
 #[test]
 fn cli_emit_mlir_reports_feature_hint_when_mlir_disabled() {

@@ -87,6 +87,7 @@ fn hir_typechecks_self_contained_pass_files() {
         "async_task_scope_fetch_pair.avo",
         "atomic_rc_promote_spawn.avo",
         "arena_cyclic_graph.avo",
+        "mlir_contract_loop_bce.avo",
     ];
 
     for file_name in self_contained {

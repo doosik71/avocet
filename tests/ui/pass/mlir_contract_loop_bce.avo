@@ -1,0 +1,17 @@
+pub fn dot_product(a: [f64], b: [f64]) -> f64
+    requires a.len == b.len
+{
+    let mut i = 0
+    let mut acc = 0.0
+    while i < a.len {
+        acc += a[i] * b[i]
+        i += 1
+    }
+    return acc
+}
+
+pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
+    requires a.len == b.len
+{
+    return std.par.zip_map(a, b, |x, y| alpha * x + y)
+}

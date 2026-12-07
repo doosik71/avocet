@@ -102,11 +102,14 @@ pub fn ty_to_mlir(ty: &Ty) -> MlirType {
         Ty::F32 => MlirType::F32,
         Ty::F64 => MlirType::F64,
         Ty::Str => MlirType::AvocetStr,
-        Ty::List(inner) => match inner.as_ref() {
-            Ty::F32 => MlirType::TensorDyn(Box::new(MlirType::F32)),
-            Ty::F64 => MlirType::TensorDyn(Box::new(MlirType::F64)),
-            _ => MlirType::AvocetList,
-        },
+        Ty::List(inner) => {
+            let elem = ty_to_mlir(inner);
+            if elem.is_valid_memref_elem() {
+                MlirType::TensorDyn(Box::new(elem))
+            } else {
+                MlirType::AvocetList
+            }
+        }
         Ty::Named { name, .. } if name == "TaskHandle" => MlirType::AvocetTaskHandle,
         Ty::Named { name, .. } if name == "std.arena.Id" => MlirType::I64,
         Ty::Unit | Ty::Error => MlirType::I64,
@@ -242,12 +245,13 @@ impl<'a> FnLowerer<'a> {
         }
         for (&k, &count) in &write_counts {
             let crosses_blocks = def_block.get(&k).is_some_and(|&db| {
-                db > 0
-                    && used_blocks
-                        .get(&k)
-                        .is_some_and(|ub| ub.iter().any(|&b| b != db))
+                used_blocks
+                    .get(&k)
+                    .is_some_and(|ub| ub.iter().any(|&b| b != db))
             });
-            if count > 1 || written_outside_entry.contains(&k) || crosses_blocks {
+            let non_entry_local =
+                written_outside_entry.contains(&k) && !matches!(k, SlotKey::Temp(_));
+            if count > 1 || crosses_blocks || non_entry_local {
                 needs_slot.insert(k);
             }
         }
@@ -343,6 +347,23 @@ impl<'a> FnLowerer<'a> {
             MirPlace::Field { base, field } => {
                 let (base_v, base_ty) = self.lower_place_read(base, ops);
                 let res = self.fresh_val();
+                if field == "len"
+                    && matches!(
+                        base_ty,
+                        MlirType::TensorDyn(_)
+                            | MlirType::MemRefDyn(_)
+                            | MlirType::AvocetList
+                            | MlirType::AvocetStr
+                    )
+                {
+                    ops.push(MlirOp::AvocetGeneric {
+                        op_name: "avocet.len".to_string(),
+                        result: Some((res.clone(), MlirType::I64)),
+                        operands: vec![(base_v, base_ty)],
+                        attrs: vec![("base".to_string(), MlirAttr::Str(place_symbolic_name(base)))],
+                    });
+                    return (res, MlirType::I64);
+                }
                 let field_ty = MlirType::I64;
                 ops.push(MlirOp::AvocetGeneric {
                     op_name: "avocet.field_get".to_string(),
@@ -355,6 +376,16 @@ impl<'a> FnLowerer<'a> {
             MirPlace::Index { base, index } => {
                 let (base_v, base_ty) = self.lower_place_read(base, ops);
                 let (idx_v, idx_ty) = self.lower_operand(index, ops);
+                // Emit explicit `avocet.bounds_check` before every array/list load so Week 28
+                // `avocet.assume` range propagation can statically prove and eliminate it.
+                ops.push(MlirOp::AvocetBoundsCheck {
+                    base: base_v.clone(),
+                    base_ty: base_ty.clone(),
+                    base_name: place_symbolic_name(base),
+                    index: idx_v.clone(),
+                    index_ty: idx_ty.clone(),
+                    index_name: operand_symbolic_name(index),
+                });
                 let elem_ty = match &base_ty {
                     MlirType::TensorDyn(inner) | MlirType::MemRefDyn(inner) => {
                         inner.as_ref().clone()
@@ -366,7 +397,7 @@ impl<'a> FnLowerer<'a> {
                     op_name: "avocet.index_get".to_string(),
                     result: Some((res.clone(), elem_ty.clone())),
                     operands: vec![(base_v, base_ty), (idx_v, idx_ty)],
-                    attrs: Vec::new(),
+                    attrs: vec![("base".to_string(), MlirAttr::Str(place_symbolic_name(base)))],
                 });
                 (res, elem_ty)
             }
@@ -417,11 +448,19 @@ impl<'a> FnLowerer<'a> {
             MirPlace::Index { base, index } => {
                 let (base_v, base_ty) = self.lower_place_read(base, ops);
                 let (idx_v, idx_ty) = self.lower_operand(index, ops);
+                ops.push(MlirOp::AvocetBoundsCheck {
+                    base: base_v.clone(),
+                    base_ty: base_ty.clone(),
+                    base_name: place_symbolic_name(base),
+                    index: idx_v.clone(),
+                    index_ty: idx_ty.clone(),
+                    index_name: operand_symbolic_name(index),
+                });
                 ops.push(MlirOp::AvocetGeneric {
                     op_name: "avocet.index_set".to_string(),
                     result: None,
                     operands: vec![(base_v, base_ty), (idx_v, idx_ty), (val, val_ty)],
-                    attrs: Vec::new(),
+                    attrs: vec![("base".to_string(), MlirAttr::Str(place_symbolic_name(base)))],
                 });
             }
         }
@@ -1169,7 +1208,7 @@ impl<'a> FnLowerer<'a> {
                 op_name: "avocet.len".to_string(),
                 result: Some((res.clone(), MlirType::I64)),
                 operands: vec![(base_v, base_ty)],
-                attrs: Vec::new(),
+                attrs: vec![("base".to_string(), MlirAttr::Str(base_name.to_string()))],
             });
             return Some((res, MlirType::I64));
         }
@@ -1202,10 +1241,13 @@ fn lower_cfg_body(
             ParamOwnership::Owned => "owned",
             ParamOwnership::MutRef => "mut",
         };
-        let mut attrs = vec![(
-            "avocet.ownership".to_string(),
-            MlirAttr::Str(ownership_str.to_string()),
-        )];
+        let mut attrs = vec![
+            ("avocet.name".to_string(), MlirAttr::Str(p.name.clone())),
+            (
+                "avocet.ownership".to_string(),
+                MlirAttr::Str(ownership_str.to_string()),
+            ),
+        ];
         if p.ownership == ParamOwnership::MutRef {
             attrs.push(("avocet.noalias".to_string(), MlirAttr::Bool(true)));
         }
@@ -1755,6 +1797,24 @@ fn ensure_int_ty(ty: &MlirType) -> MlirType {
     match ty {
         MlirType::I1 | MlirType::I8 | MlirType::I16 | MlirType::I32 | MlirType::I64 => ty.clone(),
         _ => MlirType::I64,
+    }
+}
+
+fn place_symbolic_name(place: &MirPlace) -> String {
+    match place {
+        MirPlace::Local { name, .. } => name.clone(),
+        MirPlace::Temp(t) => format!("_t{}", t.0),
+        MirPlace::ReturnSlot => "_ret".to_string(),
+        MirPlace::Field { base, field } => format!("{}.{field}", place_symbolic_name(base)),
+        MirPlace::Index { base, .. } => format!("{}[]", place_symbolic_name(base)),
+    }
+}
+
+fn operand_symbolic_name(op: &MirOperand) -> Option<String> {
+    match op {
+        MirOperand::Place(p) => Some(place_symbolic_name(p)),
+        MirOperand::ConstInt(raw) => Some(raw.chars().filter(|&c| c != '_').collect()),
+        _ => None,
     }
 }
 
