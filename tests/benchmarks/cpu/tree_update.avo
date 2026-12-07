@@ -1,0 +1,25 @@
+// Phase 2 CPU Benchmark 3: Functional-But-In-Place (FBIP) Tree Node Update (Week 31)
+// `bump_node` triggers 100% Perceus FBIP `drop_reuse` + `alloc_at` with 0 malloc/free!
+
+pub struct TreeNode {
+    pub val: i64
+    pub left: TreeNode?
+    pub right: TreeNode?
+}
+
+pub fn bump_node(node: TreeNode, delta: i64) -> TreeNode {
+    return TreeNode { val: node.val + delta, left: node.left, right: node.right }
+}
+
+pub fn main() {
+    let leaf_l = TreeNode { val: 10, left: none, right: none }
+    let leaf_r = TreeNode { val: 20, left: none, right: none }
+    let mut root = TreeNode { val: 0, left: leaf_l, right: leaf_r }
+    let mut i = 0
+    while i < 50000000 {
+        let delta = (i % 7) + 1
+        root = bump_node(root, delta)
+        i += 1
+    }
+    print(root.val)
+}

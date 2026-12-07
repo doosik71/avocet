@@ -13,8 +13,11 @@ use crate::cfg::{MirCfgBody, MirInst, MirOperand, MirPlace, MirRvalue, ParamOwne
 use crate::mir::MirProgram;
 use crate::perceus::needs_rc;
 
-/// Maximum number of elements in a literal `[e0, ..., ek]` eligible for stack promotion.
+/// Default maximum number of elements in a literal `[e0, ..., ek]` eligible for stack promotion.
 pub const MAX_STACK_LIST_ELEMS: usize = 16;
+
+/// Release-tuned maximum stack-promoted list length (64 × 8 bytes = 512 bytes) for scratch arrays.
+pub const RELEASE_MAX_STACK_LIST_ELEMS: usize = 64;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 enum VarKey {
@@ -22,8 +25,14 @@ enum VarKey {
     Temp(usize),
 }
 
-/// Runs Escape Analysis & Stack Promotion across every function, impl method, and inline test.
+/// Runs Escape Analysis & Stack Promotion across every function, impl method, and inline test
+/// using the default stack-list threshold (`MAX_STACK_LIST_ELEMS`).
 pub fn run_escape_analysis_pass(program: &mut MirProgram) {
+    run_escape_analysis_pass_with_limit(program, MAX_STACK_LIST_ELEMS);
+}
+
+/// Runs Escape Analysis & Stack Promotion with a configurable stack-list element limit.
+pub fn run_escape_analysis_pass_with_limit(program: &mut MirProgram, max_stack_list_elems: usize) {
     let mut callee_ownership: HashMap<String, Vec<ParamOwnership>> = HashMap::new();
     for f in &program.functions {
         callee_ownership.insert(
@@ -42,21 +51,22 @@ pub fn run_escape_analysis_pass(program: &mut MirProgram) {
     }
 
     for f in &mut program.functions {
-        promote_non_escaping_in_body(&mut f.cfg, &callee_ownership);
+        promote_non_escaping_in_body(&mut f.cfg, &callee_ownership, max_stack_list_elems);
     }
     for imp in &mut program.impls {
         for m in &mut imp.methods {
-            promote_non_escaping_in_body(&mut m.cfg, &callee_ownership);
+            promote_non_escaping_in_body(&mut m.cfg, &callee_ownership, max_stack_list_elems);
         }
     }
     for t in &mut program.tests {
-        promote_non_escaping_in_body(&mut t.cfg, &callee_ownership);
+        promote_non_escaping_in_body(&mut t.cfg, &callee_ownership, max_stack_list_elems);
     }
 }
 
 fn promote_non_escaping_in_body(
     body: &mut MirCfgBody,
     callee_ownership: &HashMap<String, Vec<ParamOwnership>>,
+    max_stack_list_elems: usize,
 ) {
     // 1. Collect variable types and mark parameters as non-promotable (caller-owned/borrowed).
     let mut var_types: HashMap<VarKey, Ty> = HashMap::new();
@@ -99,7 +109,7 @@ fn promote_non_escaping_in_body(
                             fields.iter().map(|(_, op)| op.clone()).collect();
                         alloc_children.entry(dst_key).or_default().extend(ops);
                     }
-                    MirRvalue::ListInit(elems) if elems.len() <= MAX_STACK_LIST_ELEMS => {
+                    MirRvalue::ListInit(elems) if elems.len() <= max_stack_list_elems => {
                         alloc_roots.insert(dst_key);
                         alloc_children
                             .entry(dst_key)

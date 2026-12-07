@@ -1,0 +1,66 @@
+// Phase 2 CPU Benchmark 2: In-Place Heapsort over 200,000 i64 Elements (Week 31)
+
+pub fn lcg_next(seed: i64) -> i64 {
+    return (seed * 1103515245 + 12345) % 2147483647
+}
+
+pub fn sift_down(xs: mut [i64], start: i64, end: i64) {
+    let mut root = start
+    let mut running = true
+    while running {
+        let left = root * 2 + 1
+        if left > end {
+            running = false
+        } else {
+            let mut swap_idx = root
+            if xs[swap_idx] < xs[left] {
+                swap_idx = left
+            }
+            let right = left + 1
+            if right <= end {
+                if xs[swap_idx] < xs[right] {
+                    swap_idx = right
+                }
+            }
+            if swap_idx == root {
+                running = false
+            } else {
+                let tmp = xs[root]
+                xs[root] = xs[swap_idx]
+                xs[swap_idx] = tmp
+                root = swap_idx
+            }
+        }
+    }
+}
+
+pub fn heapsort(xs: mut [i64], n: i64) {
+    let mut start = (n - 2) / 2
+    while start >= 0 {
+        sift_down(xs, start, n - 1)
+        start -= 1
+    }
+    let mut end = n - 1
+    while end > 0 {
+        let tmp = xs[end]
+        xs[end] = xs[0]
+        xs[0] = tmp
+        end -= 1
+        sift_down(xs, 0, end)
+    }
+}
+
+pub fn main() {
+    let n = 400000
+    let mut xs: [i64] = []
+    let mut seed = 42
+    let mut i = 0
+    while i < n {
+        seed = lcg_next(seed)
+        xs.push(seed)
+        i += 1
+    }
+    heapsort(xs, n)
+    let checksum = xs[0] + xs[n / 2] + xs[n - 1]
+    print(checksum)
+}

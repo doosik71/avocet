@@ -9,6 +9,7 @@
 
 pub mod contract_opt;
 pub mod dialect;
+pub mod hot_opt;
 pub mod llvm_lower;
 pub mod lower;
 pub mod noalias;
@@ -21,6 +22,9 @@ pub use dialect::{
     ArithFloatBinOp, ArithIntBinOp, CmpFPred, CmpIPred, DialectOpCounts, MlirAttr, MlirBlock,
     MlirFunc, MlirModule, MlirOp, MlirParam, MlirPrintMode, MlirTerminator, MlirType, MlirValue,
     format_mlir_sym,
+};
+pub use hot_opt::{
+    HotLoopOptStats, MLIR_ALWAYSINLINE_MAX_OPS, MLIR_INLINEHINT_MAX_OPS, run_hot_loop_opt_pass,
 };
 pub use llvm_lower::{
     LlvmEmitReport, LlvmToolStatus, compile_llvm_ir_to_object, emit_llvm_dialect_mlir,
@@ -44,6 +48,7 @@ pub struct ReleasePipelineReport {
     pub module: MlirModule,
     pub contract_opt: ContractOptStats,
     pub scf_memref: ScfMemRefLowerStats,
+    pub hot_opt: HotLoopOptStats,
     pub llvm: LlvmEmitReport,
 }
 
@@ -93,11 +98,14 @@ pub fn emit_llvm_release(
     verify_mlir_module(&module)?;
     let scf_memref = lower_avocet_to_scf_memref(&mut module);
     verify_mlir_module(&module)?;
+    let hot_opt = run_hot_loop_opt_pass(&mut module);
+    verify_mlir_module(&module)?;
     let llvm = lower_to_llvm_ir(&mut module)?;
     Ok(ReleasePipelineReport {
         module,
         contract_opt,
         scf_memref,
+        hot_opt,
         llvm,
     })
 }

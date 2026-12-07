@@ -2,4 +2,4 @@ docs/*.pdf
 PROMPTS.md
 /target/
 *.snap.new
-
+commit_message.txt

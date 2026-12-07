@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use avocet_diag::SourceFile;
@@ -72,6 +72,7 @@ pub(crate) struct RtFuncs {
 }
 
 #[derive(Copy, Clone)]
+#[allow(dead_code)]
 struct LocalRtRefs {
     set_cs: FuncRef,
     trap: FuncRef,
@@ -231,7 +232,9 @@ impl LocalStringSource<'_> {
 
 #[derive(Copy, Clone)]
 enum LocalStorage {
-    /// Owned value stored in an 8-byte stack slot (addressable for `mut` arg passing).
+    /// SSA register-promoted local variable (zero stack loads/stores in tight loops).
+    Reg(Variable, Type),
+    /// Owned value stored in an 8-byte stack slot (only when address-taken for `mut` arg passing).
     Slot(StackSlot, Type),
     /// Mutable parameter passed by pointer; holds the pointer `Variable` and pointee Cranelift type.
     MutPtr(Variable, Type),
@@ -342,6 +345,43 @@ impl<'a> ProgramMeta<'a> {
             None
         }
     }
+}
+
+/// Computes Granlund–Montgomery `(magic, shift, add_lhs)` for exact signed 64-bit
+/// division by any positive constant `d >= 2` (Hacker's Delight §10-3).
+pub(crate) fn signed_magic_i64(d: i64) -> (i64, u32, bool) {
+    debug_assert!(d >= 2);
+    let ad = d as u128;
+    let two63: u128 = 1u128 << 63;
+    let anc = two63 - 1 - (two63 % ad);
+    let mut p: u32 = 63;
+    let mut q1 = two63 / anc;
+    let mut r1 = two63 % anc;
+    let mut q2 = two63 / ad;
+    let mut r2 = two63 % ad;
+    loop {
+        p += 1;
+        q1 <<= 1;
+        r1 <<= 1;
+        if r1 >= anc {
+            q1 += 1;
+            r1 -= anc;
+        }
+        q2 <<= 1;
+        r2 <<= 1;
+        if r2 >= ad {
+            q2 += 1;
+            r2 -= ad;
+        }
+        let delta = ad - r2;
+        if !(q1 < delta || (q1 == delta && r1 == 0)) {
+            break;
+        }
+    }
+    let m = q2 + 1;
+    let shift = p - 64;
+    let add_lhs = m >= two63;
+    (m as i64, shift, add_lhs)
 }
 
 pub(crate) fn clif_val_ty(ty: &Ty) -> Type {
@@ -1072,6 +1112,7 @@ pub(crate) fn compile_fbip_cfg_fn<M: Module>(
     ctx.func.signature.returns.push(AbiParam::new(ret_clif_ty));
 
     let rt = rt_funcs.import_into(module, &mut ctx.func);
+    let is_aot = matches!(string_src, StringSource::Aot(_));
     let mut local_strings = string_src.bind_in_func(module, &mut ctx.func);
 
     {
@@ -1242,8 +1283,38 @@ pub(crate) fn compile_fbip_cfg_fn<M: Module>(
                             MirRvalue::DropReuse { place: old_p, .. } => {
                                 let (old_ptr, _) =
                                     eval_place(&mut builder, old_p, &local_vars, &temp_vars)?;
-                                let call = builder.ins().call(rt.drop_reuse, &[old_ptr]);
-                                builder.inst_results(call)[0]
+                                if is_aot {
+                                    // Inline RFC-0001 §4.1 Perceus uniqueness check:
+                                    // `*(old_ptr - 8) == 0` iff `rc == 0 && kind == ThreadLocal && !pinned`.
+                                    let fast_bb = builder.create_block();
+                                    let slow_bb = builder.create_block();
+                                    let merge_bb = builder.create_block();
+                                    builder.append_block_param(merge_bb, types::I64);
+
+                                    let hdr = builder.ins().load(
+                                        types::I64,
+                                        MemFlags::new(),
+                                        old_ptr,
+                                        -8,
+                                    );
+                                    let zero = builder.ins().iconst(types::I64, 0);
+                                    let is_unique = builder.ins().icmp(IntCC::Equal, hdr, zero);
+                                    builder.ins().brif(is_unique, fast_bb, &[], slow_bb, &[]);
+
+                                    builder.switch_to_block(fast_bb);
+                                    builder.ins().jump(merge_bb, &[old_ptr]);
+
+                                    builder.switch_to_block(slow_bb);
+                                    let call = builder.ins().call(rt.drop_reuse, &[old_ptr]);
+                                    let slow_tok = builder.inst_results(call)[0];
+                                    builder.ins().jump(merge_bb, &[slow_tok]);
+
+                                    builder.switch_to_block(merge_bb);
+                                    builder.block_params(merge_bb)[0]
+                                } else {
+                                    let call = builder.ins().call(rt.drop_reuse, &[old_ptr]);
+                                    builder.inst_results(call)[0]
+                                }
                             }
                             MirRvalue::StructInit {
                                 type_name, fields, ..
@@ -1280,8 +1351,10 @@ pub(crate) fn compile_fbip_cfg_fn<M: Module>(
                                 fields,
                                 ..
                             } => {
-                                let tok_v = match token {
-                                    Some(tok_op) => {
+                                let ptr = match token {
+                                    Some(tok_op) if is_aot => {
+                                        // On `fbip.fast` in AOT mode, `tok_op` is already verified
+                                        // non-null and unique — reuse memory in-place with 0 calls!
                                         eval_op(
                                             &mut builder,
                                             tok_op,
@@ -1291,13 +1364,32 @@ pub(crate) fn compile_fbip_cfg_fn<M: Module>(
                                         )?
                                         .0
                                     }
-                                    None => builder.ins().iconst(types::I64, 0),
+                                    Some(tok_op) => {
+                                        let tok_v = eval_op(
+                                            &mut builder,
+                                            tok_op,
+                                            &mut local_strings,
+                                            &local_vars,
+                                            &temp_vars,
+                                        )?
+                                        .0;
+                                        let sz = meta.struct_payload_size(type_name) as i64;
+                                        let sz_v = builder.ins().iconst(types::I64, sz);
+                                        let al_v = builder.ins().iconst(types::I64, 8);
+                                        let call =
+                                            builder.ins().call(rt.alloc_at, &[tok_v, sz_v, al_v]);
+                                        builder.inst_results(call)[0]
+                                    }
+                                    None => {
+                                        let tok_v = builder.ins().iconst(types::I64, 0);
+                                        let sz = meta.struct_payload_size(type_name) as i64;
+                                        let sz_v = builder.ins().iconst(types::I64, sz);
+                                        let al_v = builder.ins().iconst(types::I64, 8);
+                                        let call =
+                                            builder.ins().call(rt.alloc_at, &[tok_v, sz_v, al_v]);
+                                        builder.inst_results(call)[0]
+                                    }
                                 };
-                                let sz = meta.struct_payload_size(type_name) as i64;
-                                let sz_v = builder.ins().iconst(types::I64, sz);
-                                let al_v = builder.ins().iconst(types::I64, 8);
-                                let call = builder.ins().call(rt.alloc_at, &[tok_v, sz_v, al_v]);
-                                let ptr = builder.inst_results(call)[0];
                                 // In `fbip.fast`, `fields` contains ONLY changed fields (preserved
                                 // fields stay untouched in-place!). In `fbip.cow`, `fields` has all fields.
                                 for (fname, fop) in fields {
@@ -1495,10 +1587,13 @@ pub(crate) fn compile_user_fn<M: Module>(
         builder.append_block_param(epilogue_block, ret_clif_ty);
 
         let mut next_var = 0u32;
+        let mut addr_taken = HashSet::new();
+        collect_addr_taken_in_block(&mir_fn.body, &mut addr_taken);
         let storage = allocate_locals(
             &mut builder,
             &mir_fn.locals,
             mir_fn.sig.params.len(),
+            &addr_taken,
             ptr_ty,
             &mut next_var,
         );
@@ -1508,18 +1603,22 @@ pub(crate) fn compile_user_fn<M: Module>(
         for (idx, param) in mir_fn.sig.params.iter().enumerate() {
             let val = entry_params[idx];
             match storage[param.local_id.0] {
+                LocalStorage::Reg(var, _) | LocalStorage::MutPtr(var, _) => {
+                    builder.def_var(var, val);
+                }
                 LocalStorage::Slot(slot, _) => {
                     builder.ins().stack_store(val, slot, 0);
-                }
-                LocalStorage::MutPtr(var, _) => {
-                    builder.def_var(var, val);
                 }
             }
         }
 
+        let cached_list_params = hoist_stable_list_params(&mut builder, mir_fn, &storage, ptr_ty);
+
+        let is_aot = matches!(local_strings, LocalStringSource::Aot(_));
         let mut tr = FnTranslator {
             builder,
             storage,
+            cached_list_params,
             fn_refs: local_fn_refs,
             method_refs: local_method_refs,
             imported_fn_refs: local_imported_refs,
@@ -1528,6 +1627,7 @@ pub(crate) fn compile_user_fn<M: Module>(
             const_values: const_values.clone(),
             traps,
             strings: local_strings,
+            is_aot,
             epilogue_block,
             ret_clif_ty,
             old_vars: Vec::new(),
@@ -1678,11 +1778,21 @@ fn compile_test_fn(
         builder.append_block_param(epilogue_block, types::I64);
 
         let mut next_var = 0u32;
-        let storage = allocate_locals(&mut builder, &test.locals, 0, ptr_ty, &mut next_var);
+        let mut addr_taken = HashSet::new();
+        collect_addr_taken_in_block(&test.body, &mut addr_taken);
+        let storage = allocate_locals(
+            &mut builder,
+            &test.locals,
+            0,
+            &addr_taken,
+            ptr_ty,
+            &mut next_var,
+        );
 
         let mut tr = FnTranslator {
             builder,
             storage,
+            cached_list_params: HashMap::new(),
             fn_refs: local_fn_refs,
             method_refs: local_method_refs,
             imported_fn_refs: local_imported_refs,
@@ -1691,6 +1801,7 @@ fn compile_test_fn(
             const_values: const_values.clone(),
             traps,
             strings: local_strings,
+            is_aot: false,
             epilogue_block,
             ret_clif_ty: types::I64,
             old_vars: Vec::new(),
@@ -1729,6 +1840,7 @@ fn allocate_locals(
     builder: &mut FunctionBuilder<'_>,
     locals: &[LocalInfo],
     param_count: usize,
+    addr_taken: &HashSet<usize>,
     ptr_ty: Type,
     next_var: &mut u32,
 ) -> Vec<LocalStorage> {
@@ -1742,16 +1854,158 @@ fn allocate_locals(
                 *next_var += 1;
                 builder.declare_var(var, ptr_ty);
                 LocalStorage::MutPtr(var, val_ty)
-            } else {
+            } else if addr_taken.contains(&idx) {
                 let slot = builder.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
                     3,
                 ));
                 LocalStorage::Slot(slot, val_ty)
+            } else {
+                let var = Variable::from_u32(*next_var);
+                *next_var += 1;
+                builder.declare_var(var, val_ty);
+                if idx >= param_count {
+                    let zero = if val_ty == types::F32 {
+                        builder.ins().f32const(0.0)
+                    } else if val_ty == types::F64 {
+                        builder.ins().f64const(0.0)
+                    } else {
+                        builder.ins().iconst(types::I64, 0)
+                    };
+                    builder.def_var(var, zero);
+                }
+                LocalStorage::Reg(var, val_ty)
             }
         })
         .collect()
+}
+
+fn collect_addr_taken_in_block(block: &MirBlock, out: &mut HashSet<usize>) {
+    for stmt in &block.stmts {
+        match stmt {
+            MirStmt::Let { value, .. } => collect_addr_taken_in_expr(value, out),
+            MirStmt::Assign { target, value, .. } => {
+                collect_addr_taken_in_expr(target, out);
+                collect_addr_taken_in_expr(value, out);
+            }
+            MirStmt::Return { value: Some(v), .. } | MirStmt::Expr(v) => {
+                collect_addr_taken_in_expr(v, out);
+            }
+            MirStmt::Assert {
+                condition, message, ..
+            } => {
+                collect_addr_taken_in_expr(condition, out);
+                if let Some(m) = message {
+                    collect_addr_taken_in_expr(m, out);
+                }
+            }
+            MirStmt::While {
+                condition, body, ..
+            } => {
+                collect_addr_taken_in_expr(condition, out);
+                collect_addr_taken_in_block(body, out);
+            }
+            MirStmt::For { iterable, body, .. } => {
+                collect_addr_taken_in_expr(iterable, out);
+                collect_addr_taken_in_block(body, out);
+            }
+            MirStmt::Defer { body, .. } => collect_addr_taken_in_expr(body, out),
+            MirStmt::Return { value: None, .. } | MirStmt::Const(_) => {}
+        }
+    }
+    if let Some(tail) = &block.tail_expr {
+        collect_addr_taken_in_expr(tail, out);
+    }
+}
+
+fn collect_addr_taken_in_expr(expr: &MirExpr, out: &mut HashSet<usize>) {
+    match &expr.kind {
+        MirExprKind::Unary { operand, .. } | MirExprKind::Try(operand) => {
+            collect_addr_taken_in_expr(operand, out);
+        }
+        MirExprKind::Binary { left, right, .. } => {
+            collect_addr_taken_in_expr(left, out);
+            collect_addr_taken_in_expr(right, out);
+        }
+        MirExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            collect_addr_taken_in_expr(condition, out);
+            collect_addr_taken_in_block(then_branch, out);
+            if let Some(eb) = else_branch {
+                collect_addr_taken_in_expr(eb, out);
+            }
+        }
+        MirExprKind::Block(b) | MirExprKind::AsyncBlock(b) => {
+            collect_addr_taken_in_block(b, out);
+        }
+        MirExprKind::StructLit { fields, .. } => {
+            for f in fields {
+                collect_addr_taken_in_expr(&f.value, out);
+            }
+        }
+        MirExprKind::Field { base, .. } => collect_addr_taken_in_expr(base, out),
+        MirExprKind::ListLit(es) | MirExprKind::TupleLit(es) => {
+            for e in es {
+                collect_addr_taken_in_expr(e, out);
+            }
+        }
+        MirExprKind::MapLit(entries) => {
+            for e in entries {
+                collect_addr_taken_in_expr(&e.key, out);
+                collect_addr_taken_in_expr(&e.value, out);
+            }
+        }
+        MirExprKind::Index { base, index } => {
+            collect_addr_taken_in_expr(base, out);
+            collect_addr_taken_in_expr(index, out);
+        }
+        MirExprKind::Match { scrutinee, arms } => {
+            collect_addr_taken_in_expr(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_addr_taken_in_expr(g, out);
+                }
+                collect_addr_taken_in_expr(&arm.body, out);
+            }
+        }
+        MirExprKind::StringInterp(parts) => {
+            for p in parts {
+                if let MirStringPart::Expr { expr: e, .. } = p {
+                    collect_addr_taken_in_expr(e, out);
+                }
+            }
+        }
+        MirExprKind::Lambda { body, .. } => collect_addr_taken_in_expr(body, out),
+        MirExprKind::Call { callee, args } => {
+            match callee {
+                MirCallee::Method {
+                    receiver,
+                    is_mut_self,
+                    ..
+                } => {
+                    if *is_mut_self && let MirExprKind::Local(id) = receiver.kind {
+                        out.insert(id.0);
+                    }
+                    collect_addr_taken_in_expr(receiver, out);
+                }
+                MirCallee::Dynamic(inner) => collect_addr_taken_in_expr(inner, out),
+                _ => {}
+            }
+            for a in args {
+                if a.pass_by_mut
+                    && let MirExprKind::Local(id) = a.expr.kind
+                {
+                    out.insert(id.0);
+                }
+                collect_addr_taken_in_expr(&a.expr, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn collect_old_exprs<'a>(expr: &'a HirExpr, out: &mut Vec<&'a HirExpr>) {
@@ -1788,9 +2042,177 @@ fn collect_old_exprs<'a>(expr: &'a HirExpr, out: &mut Vec<&'a HirExpr>) {
     }
 }
 
+/// Hoists `(len, data_ptr)` of stable list parameters (`xs: [T]` or `xs: mut [T]` that are
+/// never reassigned, never `.push(...)`-ed, and never forwarded as `mut` arguments) into
+/// entry-block SSA registers so tight sorting/parsing/numerical loops avoid reloading
+/// `AvocetList` header fields on every element access.
+fn hoist_stable_list_params(
+    builder: &mut FunctionBuilder<'_>,
+    mir_fn: &MirFn,
+    storage: &[LocalStorage],
+    ptr_ty: Type,
+) -> HashMap<usize, (Value, Value)> {
+    let mut candidate_ids: HashSet<usize> = HashSet::new();
+    for p in &mir_fn.sig.params {
+        if matches!(p.ty, Ty::List(_)) {
+            candidate_ids.insert(p.local_id.0);
+        }
+    }
+    if candidate_ids.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut invalidated: HashSet<usize> = HashSet::new();
+    find_invalidated_lists_in_block(&mir_fn.body, &mut invalidated);
+
+    let mut cached = HashMap::new();
+    for id in candidate_ids {
+        if invalidated.contains(&id) {
+            continue;
+        }
+        let list_ptr = match storage[id] {
+            LocalStorage::Reg(var, _) => builder.use_var(var),
+            LocalStorage::Slot(slot, ty) => builder.ins().stack_load(ty, slot, 0),
+            LocalStorage::MutPtr(var, ty) => {
+                let p = builder.use_var(var);
+                builder.ins().load(ty, MemFlags::new(), p, 0)
+            }
+        };
+        let len = builder.ins().load(types::I64, MemFlags::new(), list_ptr, 0);
+        let data = builder.ins().load(ptr_ty, MemFlags::new(), list_ptr, 16);
+        cached.insert(id, (len, data));
+    }
+    cached
+}
+
+fn find_invalidated_lists_in_block(block: &MirBlock, out: &mut HashSet<usize>) {
+    for stmt in &block.stmts {
+        match stmt {
+            MirStmt::Let { value, .. } => find_invalidated_lists_in_expr(value, out),
+            MirStmt::Assign { target, value, .. } => {
+                if let MirExprKind::Local(id) = target.kind {
+                    out.insert(id.0);
+                }
+                find_invalidated_lists_in_expr(target, out);
+                find_invalidated_lists_in_expr(value, out);
+            }
+            MirStmt::Return { value: Some(v), .. } | MirStmt::Expr(v) => {
+                find_invalidated_lists_in_expr(v, out);
+            }
+            MirStmt::Assert {
+                condition, message, ..
+            } => {
+                find_invalidated_lists_in_expr(condition, out);
+                if let Some(m) = message {
+                    find_invalidated_lists_in_expr(m, out);
+                }
+            }
+            MirStmt::While {
+                condition, body, ..
+            } => {
+                find_invalidated_lists_in_expr(condition, out);
+                find_invalidated_lists_in_block(body, out);
+            }
+            MirStmt::For { iterable, body, .. } => {
+                find_invalidated_lists_in_expr(iterable, out);
+                find_invalidated_lists_in_block(body, out);
+            }
+            MirStmt::Defer { body, .. } => find_invalidated_lists_in_expr(body, out),
+            MirStmt::Return { value: None, .. } | MirStmt::Const(_) => {}
+        }
+    }
+    if let Some(tail) = &block.tail_expr {
+        find_invalidated_lists_in_expr(tail, out);
+    }
+}
+
+fn find_invalidated_lists_in_expr(expr: &MirExpr, out: &mut HashSet<usize>) {
+    match &expr.kind {
+        MirExprKind::Unary { operand, .. } | MirExprKind::Try(operand) => {
+            find_invalidated_lists_in_expr(operand, out);
+        }
+        MirExprKind::Binary { left, right, .. } => {
+            find_invalidated_lists_in_expr(left, out);
+            find_invalidated_lists_in_expr(right, out);
+        }
+        MirExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            find_invalidated_lists_in_expr(condition, out);
+            find_invalidated_lists_in_block(then_branch, out);
+            if let Some(eb) = else_branch {
+                find_invalidated_lists_in_expr(eb, out);
+            }
+        }
+        MirExprKind::Block(b) | MirExprKind::AsyncBlock(b) => {
+            find_invalidated_lists_in_block(b, out);
+        }
+        MirExprKind::StructLit { fields, .. } => {
+            for f in fields {
+                find_invalidated_lists_in_expr(&f.value, out);
+            }
+        }
+        MirExprKind::Field { base, .. } => find_invalidated_lists_in_expr(base, out),
+        MirExprKind::ListLit(es) | MirExprKind::TupleLit(es) => {
+            for e in es {
+                find_invalidated_lists_in_expr(e, out);
+            }
+        }
+        MirExprKind::MapLit(entries) => {
+            for e in entries {
+                find_invalidated_lists_in_expr(&e.key, out);
+                find_invalidated_lists_in_expr(&e.value, out);
+            }
+        }
+        MirExprKind::Index { base, index } => {
+            find_invalidated_lists_in_expr(base, out);
+            find_invalidated_lists_in_expr(index, out);
+        }
+        MirExprKind::Match { scrutinee, arms } => {
+            find_invalidated_lists_in_expr(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    find_invalidated_lists_in_expr(g, out);
+                }
+                find_invalidated_lists_in_expr(&arm.body, out);
+            }
+        }
+        MirExprKind::Call { callee, args } => {
+            match callee {
+                MirCallee::Method {
+                    receiver,
+                    method,
+                    is_mut_self,
+                } => {
+                    if (*is_mut_self || method == "push")
+                        && let MirExprKind::Local(id) = receiver.kind
+                    {
+                        out.insert(id.0);
+                    }
+                    find_invalidated_lists_in_expr(receiver, out);
+                }
+                MirCallee::Dynamic(inner) => find_invalidated_lists_in_expr(inner, out),
+                _ => {}
+            }
+            for a in args {
+                if a.pass_by_mut
+                    && let MirExprKind::Local(id) = a.expr.kind
+                {
+                    out.insert(id.0);
+                }
+                find_invalidated_lists_in_expr(&a.expr, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 struct FnTranslator<'a, 'b, 'c> {
     builder: FunctionBuilder<'a>,
     storage: Vec<LocalStorage>,
+    cached_list_params: HashMap<usize, (Value, Value)>,
     fn_refs: Vec<Option<FuncRef>>,
     method_refs: HashMap<(String, String), (FuncRef, Ty, bool)>,
     imported_fn_refs: HashMap<(String, String), FuncRef>,
@@ -1799,6 +2221,7 @@ struct FnTranslator<'a, 'b, 'c> {
     const_values: HashMap<String, ConstVal>,
     traps: &'b mut TrapTable,
     strings: LocalStringSource<'b>,
+    is_aot: bool,
     epilogue_block: Block,
     ret_clif_ty: Type,
     old_vars: Vec<Variable>,
@@ -1844,6 +2267,210 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
         }
     }
 
+    fn emit_list_len_inline(&mut self, list_ptr: Value) -> Value {
+        let non_null_bb = self.builder.create_block();
+        let null_bb = self.builder.create_block();
+        let merge_bb = self.builder.create_block();
+        self.builder.append_block_param(merge_bb, types::I64);
+
+        let zero = self.builder.ins().iconst(types::I64, 0);
+        let is_valid = self.builder.ins().icmp(IntCC::NotEqual, list_ptr, zero);
+        self.builder
+            .ins()
+            .brif(is_valid, non_null_bb, &[], null_bb, &[]);
+
+        self.builder.switch_to_block(non_null_bb);
+        let len = self
+            .builder
+            .ins()
+            .load(types::I64, MemFlags::new(), list_ptr, 0);
+        self.builder.ins().jump(merge_bb, &[len]);
+
+        self.builder.switch_to_block(null_bb);
+        let z = self.builder.ins().iconst(types::I64, 0);
+        self.builder.ins().jump(merge_bb, &[z]);
+
+        self.builder.switch_to_block(merge_bb);
+        self.builder.block_params(merge_bb)[0]
+    }
+
+    /// Inline fast-path for `list.push(val)`: when `len < cap`, writes `data[len] = val`
+    /// and increments `list.len` directly without a C-ABI call; calls `avocet_list_push`
+    /// only on geometric capacity growth (`O(log N)` calls total).
+    fn emit_list_push_inline(&mut self, list_ptr: Value, boxed_val: Value) {
+        let fast_bb = self.builder.create_block();
+        let grow_bb = self.builder.create_block();
+        let done_bb = self.builder.create_block();
+
+        let len = self
+            .builder
+            .ins()
+            .load(types::I64, MemFlags::new(), list_ptr, 0);
+        let cap = self
+            .builder
+            .ins()
+            .load(types::I64, MemFlags::new(), list_ptr, 8);
+        let has_cap = self.builder.ins().icmp(IntCC::UnsignedLessThan, len, cap);
+        self.builder.ins().brif(has_cap, fast_bb, &[], grow_bb, &[]);
+
+        self.builder.switch_to_block(fast_bb);
+        let data_ptr = self
+            .builder
+            .ins()
+            .load(self.ptr_ty, MemFlags::new(), list_ptr, 16);
+        let byte_off = self.builder.ins().ishl_imm(len, 3);
+        let elem_ptr = self.builder.ins().iadd(data_ptr, byte_off);
+        self.builder
+            .ins()
+            .store(MemFlags::new(), boxed_val, elem_ptr, 0);
+        let new_len = self.builder.ins().iadd_imm(len, 1);
+        self.builder
+            .ins()
+            .store(MemFlags::new(), new_len, list_ptr, 0);
+        self.builder.ins().jump(done_bb, &[]);
+
+        self.builder.switch_to_block(grow_bb);
+        self.builder
+            .ins()
+            .call(self.rt.list_push, &[list_ptr, boxed_val]);
+        self.builder.ins().jump(done_bb, &[]);
+
+        self.builder.switch_to_block(done_bb);
+    }
+
+    fn emit_list_get_cached(&mut self, len: Value, data_ptr: Value, idx_val: Value) -> Value {
+        let fast_bb = self.builder.create_block();
+        let oob_bb = self.builder.create_block();
+        let merge_bb = self.builder.create_block();
+        self.builder.append_block_param(merge_bb, types::I64);
+
+        let in_bounds = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, idx_val, len);
+        self.builder
+            .ins()
+            .brif(in_bounds, fast_bb, &[], oob_bb, &[]);
+
+        self.builder.switch_to_block(fast_bb);
+        let byte_off = self.builder.ins().ishl_imm(idx_val, 3);
+        let elem_ptr = self.builder.ins().iadd(data_ptr, byte_off);
+        let val = self
+            .builder
+            .ins()
+            .load(types::I64, MemFlags::new(), elem_ptr, 0);
+        self.builder.ins().jump(merge_bb, &[val]);
+
+        self.builder.switch_to_block(oob_bb);
+        let fallback = self.builder.ins().iconst(types::I64, 0);
+        self.builder.ins().jump(merge_bb, &[fallback]);
+
+        self.builder.switch_to_block(merge_bb);
+        self.builder.block_params(merge_bb)[0]
+    }
+
+    fn emit_list_set_cached(
+        &mut self,
+        len: Value,
+        data_ptr: Value,
+        idx_val: Value,
+        boxed_val: Value,
+    ) {
+        let fast_bb = self.builder.create_block();
+        let done_bb = self.builder.create_block();
+
+        let in_bounds = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, idx_val, len);
+        self.builder
+            .ins()
+            .brif(in_bounds, fast_bb, &[], done_bb, &[]);
+
+        self.builder.switch_to_block(fast_bb);
+        let byte_off = self.builder.ins().ishl_imm(idx_val, 3);
+        let elem_ptr = self.builder.ins().iadd(data_ptr, byte_off);
+        self.builder
+            .ins()
+            .store(MemFlags::new(), boxed_val, elem_ptr, 0);
+        self.builder.ins().jump(done_bb, &[]);
+
+        self.builder.switch_to_block(done_bb);
+    }
+
+    /// Inline fast-path for `list[idx]` directly accessing `AvocetList { len@0, cap@8, data@16 }`
+    /// with a single unsigned bounds check (0 C-ABI calls in hot sorting/parsing/numeric loops).
+    fn emit_list_get_inline(&mut self, list_ptr: Value, idx_val: Value) -> Value {
+        let fast_bb = self.builder.create_block();
+        let oob_bb = self.builder.create_block();
+        let merge_bb = self.builder.create_block();
+        self.builder.append_block_param(merge_bb, types::I64);
+
+        let len = self
+            .builder
+            .ins()
+            .load(types::I64, MemFlags::new(), list_ptr, 0);
+        let in_bounds = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, idx_val, len);
+        self.builder
+            .ins()
+            .brif(in_bounds, fast_bb, &[], oob_bb, &[]);
+
+        self.builder.switch_to_block(fast_bb);
+        let data_ptr = self
+            .builder
+            .ins()
+            .load(self.ptr_ty, MemFlags::new(), list_ptr, 16);
+        let byte_off = self.builder.ins().ishl_imm(idx_val, 3);
+        let elem_ptr = self.builder.ins().iadd(data_ptr, byte_off);
+        let val = self
+            .builder
+            .ins()
+            .load(types::I64, MemFlags::new(), elem_ptr, 0);
+        self.builder.ins().jump(merge_bb, &[val]);
+
+        self.builder.switch_to_block(oob_bb);
+        let fallback = self.builder.ins().iconst(types::I64, 0);
+        self.builder.ins().jump(merge_bb, &[fallback]);
+
+        self.builder.switch_to_block(merge_bb);
+        self.builder.block_params(merge_bb)[0]
+    }
+
+    /// Inline fast-path for `list[idx] = val` directly writing `AvocetList.data[idx]`.
+    fn emit_list_set_inline(&mut self, list_ptr: Value, idx_val: Value, boxed_val: Value) {
+        let fast_bb = self.builder.create_block();
+        let done_bb = self.builder.create_block();
+
+        let len = self
+            .builder
+            .ins()
+            .load(types::I64, MemFlags::new(), list_ptr, 0);
+        let in_bounds = self
+            .builder
+            .ins()
+            .icmp(IntCC::UnsignedLessThan, idx_val, len);
+        self.builder
+            .ins()
+            .brif(in_bounds, fast_bb, &[], done_bb, &[]);
+
+        self.builder.switch_to_block(fast_bb);
+        let data_ptr = self
+            .builder
+            .ins()
+            .load(self.ptr_ty, MemFlags::new(), list_ptr, 16);
+        let byte_off = self.builder.ins().ishl_imm(idx_val, 3);
+        let elem_ptr = self.builder.ins().iadd(data_ptr, byte_off);
+        self.builder
+            .ins()
+            .store(MemFlags::new(), boxed_val, elem_ptr, 0);
+        self.builder.ins().jump(done_bb, &[]);
+
+        self.builder.switch_to_block(done_bb);
+    }
+
     fn emit_string_literal(&mut self, s: &str) -> Result<Value, String> {
         let (pv, lv) = self
             .strings
@@ -1854,12 +2481,15 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
 
     fn local_clif_ty(&self, id: LocalId) -> Type {
         match self.storage[id.0] {
-            LocalStorage::Slot(_, ty) | LocalStorage::MutPtr(_, ty) => ty,
+            LocalStorage::Reg(_, ty) | LocalStorage::Slot(_, ty) | LocalStorage::MutPtr(_, ty) => {
+                ty
+            }
         }
     }
 
     fn load_local(&mut self, id: LocalId) -> Value {
         match self.storage[id.0] {
+            LocalStorage::Reg(var, _) => self.builder.use_var(var),
             LocalStorage::Slot(slot, ty) => self.builder.ins().stack_load(ty, slot, 0),
             LocalStorage::MutPtr(var, ty) => {
                 let ptr = self.builder.use_var(var);
@@ -1870,6 +2500,9 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
 
     fn store_local(&mut self, id: LocalId, val: Value) {
         match self.storage[id.0] {
+            LocalStorage::Reg(var, _) => {
+                self.builder.def_var(var, val);
+            }
             LocalStorage::Slot(slot, _) => {
                 self.builder.ins().stack_store(val, slot, 0);
             }
@@ -1884,6 +2517,9 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
         match self.storage[id.0] {
             LocalStorage::Slot(slot, _) => self.builder.ins().stack_addr(self.ptr_ty, slot, 0),
             LocalStorage::MutPtr(var, _) => self.builder.use_var(var),
+            LocalStorage::Reg(_, _) => {
+                unreachable!("address-taken local must be allocated as Slot or MutPtr")
+            }
         }
     }
 
@@ -2043,10 +2679,20 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                             .store(MemFlags::new(), new_val, base_ptr, offset);
                     }
                     MirExprKind::Index { base, index } => {
-                        let list_ptr = self.translate_expr(base)?;
-                        if self.terminated {
-                            return Ok(());
-                        }
+                        let cached = if let MirExprKind::Local(id) = base.kind {
+                            self.cached_list_params.get(&id.0).copied()
+                        } else {
+                            None
+                        };
+                        let list_ptr = if cached.is_some() {
+                            Value::from_u32(0)
+                        } else {
+                            let lp = self.translate_expr(base)?;
+                            if self.terminated {
+                                return Ok(());
+                            }
+                            lp
+                        };
                         let idx_val = self.translate_expr(index)?;
                         if self.terminated {
                             return Ok(());
@@ -2059,18 +2705,20 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                         let new_val = if *op == AssignOp::Assign {
                             rhs
                         } else {
-                            let call = self
-                                .builder
-                                .ins()
-                                .call(self.rt.list_get, &[list_ptr, idx_val]);
-                            let cur =
-                                self.unbox_from_i64(self.builder.inst_results(call)[0], &elem_ty);
+                            let raw = if let Some((len, data)) = cached {
+                                self.emit_list_get_cached(len, data, idx_val)
+                            } else {
+                                self.emit_list_get_inline(list_ptr, idx_val)
+                            };
+                            let cur = self.unbox_from_i64(raw, &elem_ty);
                             self.apply_assign_op(*op, cur, rhs, is_float)
                         };
                         let boxed = self.box_to_i64(new_val, &elem_ty);
-                        self.builder
-                            .ins()
-                            .call(self.rt.list_set, &[list_ptr, idx_val, boxed]);
+                        if let Some((len, data)) = cached {
+                            self.emit_list_set_cached(len, data, idx_val, boxed);
+                        } else {
+                            self.emit_list_set_inline(list_ptr, idx_val, boxed);
+                        }
                     }
                     _ => {
                         return Err(
@@ -2179,11 +2827,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
 
                 self.builder.switch_to_block(body_block);
                 self.terminated = false;
-                let elem_call = self
-                    .builder
-                    .ins()
-                    .call(self.rt.list_get, &[list_ptr, idx_cur]);
-                let elem_raw = self.builder.inst_results(elem_call)[0];
+                let elem_raw = self.emit_list_get_inline(list_ptr, idx_cur);
                 let elem_ty = match &iterable.ty {
                     Ty::List(e) => e.as_ref().clone(),
                     _ => Ty::I64,
@@ -2483,6 +3127,16 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 ))
             }
             MirExprKind::Index { base, index } => {
+                if let MirExprKind::Local(id) = base.kind
+                    && let Some((len, data)) = self.cached_list_params.get(&id.0).copied()
+                {
+                    let idx_val = self.translate_expr(index)?;
+                    if self.terminated {
+                        return Ok(Value::from_u32(0));
+                    }
+                    let raw = self.emit_list_get_cached(len, data, idx_val);
+                    return Ok(self.unbox_from_i64(raw, &expr.ty));
+                }
                 let list_ptr = self.translate_expr(base)?;
                 if self.terminated {
                     return Ok(Value::from_u32(0));
@@ -2491,11 +3145,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 if self.terminated {
                     return Ok(Value::from_u32(0));
                 }
-                let call = self
-                    .builder
-                    .ins()
-                    .call(self.rt.list_get, &[list_ptr, idx_val]);
-                let raw = self.builder.inst_results(call)[0];
+                let raw = self.emit_list_get_inline(list_ptr, idx_val);
                 Ok(self.unbox_from_i64(raw, &expr.ty))
             }
             MirExprKind::Try(inner) => {
@@ -2972,6 +3622,21 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
             return Ok(self.builder.block_params(merge_block)[0]);
         }
 
+        // Week 31: Strength-reduce signed integer `/` and `%` by positive constant divisors
+        // using Granlund-Montgomery magic multiplication (replaces 35-cycle `idiv` with ~5 cycles).
+        if !left.ty.is_float()
+            && matches!(op, BinaryOp::Div | BinaryOp::Mod)
+            && let MirExprKind::IntLit(raw) = &right.kind
+            && let Ok(d) = raw.replace('_', "").parse::<i64>()
+            && d >= 2
+        {
+            let lhs = self.translate_expr(left)?;
+            if self.terminated {
+                return Ok(Value::from_u32(0));
+            }
+            return Ok(self.emit_sdiv_srem_by_const(lhs, d, op == BinaryOp::Mod));
+        }
+
         let lhs = self.translate_expr(left)?;
         if self.terminated {
             return Ok(Value::from_u32(0));
@@ -3094,6 +3759,36 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
         Ok(val)
     }
 
+    /// Emits exact signed division or remainder by positive constant `d >= 2` using
+    /// Granlund–Montgomery magic multiplication (Hacker's Delight §10-3), avoiding x86 `idiv`.
+    fn emit_sdiv_srem_by_const(&mut self, lhs: Value, d: i64, is_rem: bool) -> Value {
+        let q = if d > 0 && (d & (d - 1)) == 0 {
+            let k = d.trailing_zeros() as i64;
+            let sign = self.builder.ins().sshr_imm(lhs, 63);
+            let bias = self.builder.ins().ushr_imm(sign, 64 - k);
+            let adj = self.builder.ins().iadd(lhs, bias);
+            self.builder.ins().sshr_imm(adj, k)
+        } else {
+            let (magic, shift, add_lhs) = signed_magic_i64(d);
+            let mval = self.builder.ins().iconst(types::I64, magic);
+            let mut q = self.builder.ins().smulhi(lhs, mval);
+            if add_lhs {
+                q = self.builder.ins().iadd(q, lhs);
+            }
+            if shift > 0 {
+                q = self.builder.ins().sshr_imm(q, i64::from(shift));
+            }
+            let sign = self.builder.ins().ushr_imm(q, 63);
+            self.builder.ins().iadd(q, sign)
+        };
+        if is_rem {
+            let prod = self.builder.ins().imul_imm(q, d);
+            self.builder.ins().isub(lhs, prod)
+        } else {
+            q
+        }
+    }
+
     fn emit_numeric_cast(&mut self, val: Value, from_ty: &Ty, to_ty: &Ty) -> Value {
         let from_clif = clif_val_ty(from_ty);
         let to_clif = clif_val_ty(to_ty);
@@ -3135,9 +3830,11 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     }
                 }
 
-                let cs_id = self.traps.register_call_site(call_span);
-                let cs_val = self.builder.ins().iconst(types::I64, i64::from(cs_id));
-                self.builder.ins().call(self.rt.set_cs, &[cs_val]);
+                if !self.is_aot {
+                    let cs_id = self.traps.register_call_site(call_span);
+                    let cs_val = self.builder.ins().iconst(types::I64, i64::from(cs_id));
+                    self.builder.ins().call(self.rt.set_cs, &[cs_val]);
+                }
 
                 let func_ref = self.fn_refs[*idx].ok_or_else(|| {
                     format!("attempted to call unmonomorphized generic function #{idx}")
@@ -3145,7 +3842,9 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 let call = self.builder.ins().call(func_ref, &arg_vals);
                 let result = self.builder.inst_results(call)[0];
 
-                self.emit_trap_unwind_check();
+                if !self.is_aot {
+                    self.emit_trap_unwind_check();
+                }
                 Ok(result)
             }
             MirCallee::Method {
@@ -3194,15 +3893,12 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     }
                     match method.as_str() {
                         "len" => {
-                            let c = self.builder.ins().call(self.rt.list_len, &[recv_val]);
-                            return Ok(self.builder.inst_results(c)[0]);
+                            return Ok(self.emit_list_len_inline(recv_val));
                         }
                         "push" => {
                             let v = self.translate_expr(&args[0].expr)?;
                             let boxed = self.box_to_i64(v, elem_ty);
-                            self.builder
-                                .ins()
-                                .call(self.rt.list_push, &[recv_val, boxed]);
+                            self.emit_list_push_inline(recv_val, boxed);
                             return Ok(self.builder.ins().iconst(types::I64, 0));
                         }
                         _ => {}
@@ -3258,13 +3954,17 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     }
                 }
 
-                let cs_id = self.traps.register_call_site(call_span);
-                let cs_val = self.builder.ins().iconst(types::I64, i64::from(cs_id));
-                self.builder.ins().call(self.rt.set_cs, &[cs_val]);
+                if !self.is_aot {
+                    let cs_id = self.traps.register_call_site(call_span);
+                    let cs_val = self.builder.ins().iconst(types::I64, i64::from(cs_id));
+                    self.builder.ins().call(self.rt.set_cs, &[cs_val]);
+                }
 
                 let call = self.builder.ins().call(func_ref, &arg_vals);
                 let result = self.builder.inst_results(call)[0];
-                self.emit_trap_unwind_check();
+                if !self.is_aot {
+                    self.emit_trap_unwind_check();
+                }
                 Ok(result)
             }
             MirCallee::BuiltinCast(target_ty) => {
@@ -3416,13 +4116,17 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                         arg_vals.push(v);
                     }
                 }
-                let cs_id = self.traps.register_call_site(call_span);
-                let cs_val = self.builder.ins().iconst(types::I64, i64::from(cs_id));
-                self.builder.ins().call(self.rt.set_cs, &[cs_val]);
+                if !self.is_aot {
+                    let cs_id = self.traps.register_call_site(call_span);
+                    let cs_val = self.builder.ins().iconst(types::I64, i64::from(cs_id));
+                    self.builder.ins().call(self.rt.set_cs, &[cs_val]);
+                }
 
                 let call = self.builder.ins().call(func_ref, &arg_vals);
                 let result = self.builder.inst_results(call)[0];
-                self.emit_trap_unwind_check();
+                if !self.is_aot {
+                    self.emit_trap_unwind_check();
+                }
                 Ok(result)
             }
         }

@@ -123,6 +123,7 @@ impl<'a> MirBuilder<'a> {
             tests,
             promote_fns: Vec::new(),
             spawn_promotions: Vec::new(),
+            inlining_stats: crate::inline::InliningStats::default(),
         }
     }
 

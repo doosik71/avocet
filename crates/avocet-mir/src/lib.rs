@@ -8,6 +8,7 @@ mod cfg_builder;
 pub mod escape;
 pub mod fbip;
 pub mod incremental;
+pub mod inline;
 pub mod mir;
 mod mvs;
 pub mod perceus;
@@ -22,13 +23,17 @@ pub use async_lower::{
     run_async_and_task_scope_pass, ty_contains_task_capability,
 };
 pub use cfg::*;
-pub use escape::{MAX_STACK_LIST_ELEMS, run_escape_analysis_pass};
+pub use escape::{
+    MAX_STACK_LIST_ELEMS, RELEASE_MAX_STACK_LIST_ELEMS, run_escape_analysis_pass,
+    run_escape_analysis_pass_with_limit,
+};
 pub use fbip::run_fbip_and_elision_pass;
 pub use incremental::{
     CheckedMirModule, FnMirFingerprint, FnMirLoc, MirIncrementalStats,
     compute_program_fingerprints, hash_mir_fn, lower_module_mir, mir_incremental_stats,
     reset_mir_incremental_stats,
 };
+pub use inline::{InliningStats, MAX_INLINE_EXPR_NODES, MAX_INLINE_STMTS, run_hot_inlining_pass};
 pub use mir::*;
 pub use perceus::{needs_rc, run_perceus_pass};
 pub use promote::{
@@ -60,6 +65,7 @@ impl MirResult {
 pub fn lower_and_check(source: &SourceFile, hir: &HirProgram) -> MirResult {
     let mut builder = mvs::MirBuilder::new(source, hir);
     let mut program = builder.lower_and_verify(hir);
+    inline::run_hot_inlining_pass(source, &mut program, true);
     async_lower::run_async_and_task_scope_pass(source, &mut program, &mut builder.diagnostics);
     perceus::run_perceus_pass(&mut program);
     fbip::run_fbip_and_elision_pass(&mut program);

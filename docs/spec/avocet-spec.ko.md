@@ -79,7 +79,7 @@ while cond { ... }
 
 ## 3. 메모리 모델 및 배타적 접근 규칙 (MVS + Perceus)
 
-Avocet은 **가변 값 의미론(Mutable Value Semantics)**과 컴파일러 자동 참조 카운팅(Perceus) 및 제자리 재사용(FBIP)을 사용한다.
+Avocet은 **가변 값 의미론(Mutable Value Semantics)** 과 컴파일러 자동 참조 카운팅(Perceus) 및 제자리 재사용(FBIP)을 사용한다.
 
 1. **참조는 2급 시민:** 포인터나 참조(`&T`, `&mut T`)를 구조체 필드에 저장하거나 함수에서 반환할 수 없다.
 2. **값 전달 + `mut` 매개변수:**

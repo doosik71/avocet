@@ -30,6 +30,7 @@ use crate::dialect::{
     ArithFloatBinOp, ArithIntBinOp, MlirFunc, MlirModule, MlirOp, MlirParam, MlirTerminator,
     MlirType, MlirValue, format_mlir_sym,
 };
+use crate::hot_opt::func_has_bool_attr;
 use crate::noalias::{
     NoAliasStats, apply_mvs_noalias_attributes, param_has_bool_attr, param_ownership,
 };
@@ -622,7 +623,19 @@ impl LlvmIrEmitter {
                 let _ = write!(out, " {}", format_llvm_val(&p.value));
             }
         }
-        out.push_str(") {\n");
+        out.push(')');
+        if func_has_bool_attr(func, "llvm.alwaysinline") {
+            out.push_str(" alwaysinline");
+        } else if func_has_bool_attr(func, "llvm.inlinehint") {
+            out.push_str(" inlinehint");
+        }
+        if func_has_bool_attr(func, "llvm.nounwind") {
+            out.push_str(" nounwind");
+        }
+        if func_has_bool_attr(func, "llvm.pure_leaf") {
+            out.push_str(" willreturn");
+        }
+        out.push_str(" {\n");
 
         let mut value_remap: HashMap<String, String> = HashMap::new();
 
@@ -1038,7 +1051,7 @@ impl LlvmIrEmitter {
                     let _ = writeln!(out, "  br label %{latch_lbl}");
 
                     let _ = writeln!(out, "{latch_lbl}:");
-                    let _ = writeln!(out, "  {iv_next} = add i64 {iv_name}, {st}");
+                    let _ = writeln!(out, "  {iv_next} = add nsw i64 {iv_name}, {st}");
                     let _ = writeln!(out, "  br label %{hdr_lbl}");
 
                     let _ = writeln!(out, "{exit_lbl}:");
@@ -1094,7 +1107,26 @@ impl LlvmIrEmitter {
                                 writeln!(out, "  {} = icmp ne ptr {t}, null", format_llvm_val(res));
                         }
                     }
-                    "avocet.alloc_struct" | "avocet.stack_struct" => {
+                    "avocet.stack_struct" => {
+                        if let Some((res, _)) = result {
+                            // Zero-heap stack promotion directly into an aligned LLVM stack frame slot.
+                            let _ = writeln!(
+                                out,
+                                "  {} = alloca [2 x i64], align 8",
+                                format_llvm_val(res)
+                            );
+                        }
+                    }
+                    "avocet.stack_list" => {
+                        if let Some((res, _)) = result {
+                            let _ = writeln!(
+                                out,
+                                "  {} = alloca [16 x i64], align 8",
+                                format_llvm_val(res)
+                            );
+                        }
+                    }
+                    "avocet.alloc_struct" => {
                         if let Some((res, _)) = result {
                             self.decls
                                 .insert("declare ptr @avocet_alloc(i64, i64)".to_string());

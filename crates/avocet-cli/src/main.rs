@@ -1139,11 +1139,13 @@ fn run_mlir_release_checks(
             .map_err(|e| format!("failed to write LLVM IR '{}': {e}", ll_path.display()))?;
     }
     Ok(format!(
-        " [MLIR->LLVM: noalias={}, bce={}/{}, assumes={}]",
+        " [MLIR->LLVM: noalias={}, bce={}/{}, assumes={}, inline={}, folded={}]",
         rel.llvm.noalias_stats.total_noalias_params,
         rel.contract_opt.eliminated_bounds_checks,
         rel.contract_opt.total_bounds_checks,
         rel.llvm.assume_intrinsics,
+        rel.hot_opt.alwaysinline_fns + rel.hot_opt.inlinehint_fns,
+        rel.hot_opt.folded_arith_ops,
     ))
 }
 

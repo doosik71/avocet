@@ -1,0 +1,23 @@
+// Phase 2 CPU Benchmark 1: Numerical Loop with Hot-Loop Helper Inlining (Week 31)
+
+pub fn mix_step(acc: i64, i: i64) -> i64 {
+    let v = (i * 31 + 17) % 97
+    return acc + v
+}
+
+pub fn numeric_kernel(n: i64) -> i64
+    requires n >= 0
+{
+    let mut i = 0
+    let mut acc = 0
+    while i < n {
+        acc = mix_step(acc, i)
+        i += 1
+    }
+    return acc
+}
+
+pub fn main() {
+    let ans = numeric_kernel(50000000)
+    print(ans)
+}

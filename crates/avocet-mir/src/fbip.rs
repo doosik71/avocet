@@ -173,20 +173,34 @@ fn find_preserved_fields_and_dups(
 
     let mut preserved_dup_indices = Vec::new();
     if !preserved_fields.is_empty() {
-        // Scan backwards immediately before `s_idx` for `dup(old.<preserved_field>)`.
+        // Scan backwards before `s_idx` for `dup(old.<preserved_field>)`, skipping pure
+        // non-mutating scalar/field computations (e.g. `_t = old.val + delta`) so tree
+        // updates like `Node { val: n.val + 1, left: n.left, right: n.right }` achieve
+        // 100% preserved-field RC elision on the FBIP fast path!
         let mut cursor = s_idx;
         while cursor > 0 {
             cursor -= 1;
-            if let MirInst::Dup {
-                place: MirPlace::Field { base, field },
-                ..
-            } = &insts[cursor]
-                && base.as_ref() == old_place
-                && preserved_fields.iter().any(|pf| pf == field)
-            {
-                preserved_dup_indices.push(cursor);
-            } else {
-                break;
+            match &insts[cursor] {
+                MirInst::Dup {
+                    place: MirPlace::Field { base, field },
+                    ..
+                } if base.as_ref() == old_place
+                    && preserved_fields.iter().any(|pf| pf == field) =>
+                {
+                    preserved_dup_indices.push(cursor);
+                }
+                MirInst::Assign { place, rvalue, .. }
+                    if !places_overlap(place, old_place)
+                        && !matches!(
+                            rvalue,
+                            MirRvalue::Call { .. }
+                                | MirRvalue::DropReuse { .. }
+                                | MirRvalue::AllocAt { .. }
+                        ) =>
+                {
+                    continue;
+                }
+                _ => break,
             }
         }
         preserved_dup_indices.reverse();

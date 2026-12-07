@@ -176,4 +176,37 @@ test "withdraw updates balance" {
             report.total_ms
         );
     }
+
+    #[test]
+    fn signed_magic_i64_matches_exact_division_and_remainder() {
+        let divisors = [2i64, 3, 5, 7, 10, 16, 97, 1000, 2_147_483_647];
+        let samples = [
+            i64::MIN + 1,
+            -1_000_000_007,
+            -97,
+            -1,
+            0,
+            1,
+            7,
+            96,
+            97,
+            98,
+            1_000_000_007,
+            i64::MAX - 1,
+            i64::MAX,
+        ];
+        for d in divisors {
+            let (magic, shift, add_lhs) = jit::signed_magic_i64(d);
+            for n in samples {
+                let hi = ((i128::from(n) * i128::from(magic)) >> 64) as i64;
+                let mut q = if add_lhs { hi.wrapping_add(n) } else { hi };
+                if shift > 0 {
+                    q >>= shift;
+                }
+                q = q.wrapping_add(((q as u64) >> 63) as i64);
+                assert_eq!(q, n / d, "div mismatch for {n} / {d}");
+                assert_eq!(n - q * d, n % d, "rem mismatch for {n} % {d}");
+            }
+        }
+    }
 }

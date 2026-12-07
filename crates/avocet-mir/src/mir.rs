@@ -1,5 +1,6 @@
 use crate::async_lower::AsyncStateMachine;
 use crate::cfg::MirCfgBody;
+use crate::inline::InliningStats;
 use crate::promote::{PromoteFnSpec, SpawnBoundaryPromotion};
 use avocet_diag::ByteSpan;
 use avocet_hir::{
@@ -26,6 +27,9 @@ pub struct MirProgram {
     /// Audit table of `s.spawn` / `task.timeout` thread-boundary RC promotions (Week 26).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub spawn_promotions: Vec<SpawnBoundaryPromotion>,
+    /// Hot-loop inlining metrics collected during MIR optimization (Week 31).
+    #[serde(default)]
+    pub inlining_stats: InliningStats,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
