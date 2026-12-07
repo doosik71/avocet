@@ -1,11 +1,13 @@
 //! Error-recovering recursive descent & Pratt parser for Avocet (`.avo`).
 
 pub mod ast;
+pub mod fmt;
 mod parser;
 
 use avocet_diag::{AiJsonReport, Diagnostic, SourceFile};
 
 pub use ast::*;
+pub use fmt::{format_program, format_source};
 
 /// Output of lexing and parsing an Avocet source file.
 #[derive(Clone, Debug)]

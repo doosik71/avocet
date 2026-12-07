@@ -50,6 +50,21 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
         error_format: ErrorFormat,
     },
+    /// Format Avocet (`.avo`) source files into canonical ("One Obvious Way") style.
+    Fmt {
+        /// Paths to `.avo` files or directories to format.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+        /// Check whether files are already canonically formatted without modifying them.
+        #[arg(long)]
+        check: bool,
+        /// Print formatted source to stdout instead of writing files in-place.
+        #[arg(long)]
+        stdout: bool,
+        /// Diagnostic output format on syntax errors.
+        #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
+        error_format: ErrorFormat,
+    },
     /// Start the built-in Model Context Protocol (MCP) server for AI coding agents.
     Mcp {
         /// Transport layer (stdio for Cursor / Claude Code / local agents).
@@ -68,6 +83,12 @@ fn main() -> ExitCode {
             filter,
             error_format,
         } => run_test(&file, filter.as_deref(), error_format),
+        Commands::Fmt {
+            paths,
+            check,
+            stdout,
+            error_format,
+        } => run_fmt(&paths, check, stdout, error_format),
         Commands::Mcp { transport } => run_mcp(transport),
     }
 }
@@ -179,5 +200,90 @@ fn run_test(path: &PathBuf, filter: Option<&str>, error_format: ErrorFormat) -> 
             eprintln!("error: Cranelift JIT failed: {err}");
             ExitCode::from(2)
         }
+    }
+}
+
+fn collect_avo_targets(paths: &[PathBuf]) -> Result<Vec<PathBuf>, ExitCode> {
+    let mut files = Vec::new();
+    for path in paths {
+        if path.is_dir() {
+            collect_avo_dir_recursive(path, &mut files)?;
+        } else {
+            files.push(path.clone());
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+fn collect_avo_dir_recursive(dir: &PathBuf, out: &mut Vec<PathBuf>) -> Result<(), ExitCode> {
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(err) => {
+            eprintln!("error: failed to read directory '{}': {err}", dir.display());
+            return Err(ExitCode::from(2));
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                eprintln!("error: directory entry error in '{}': {err}", dir.display());
+                return Err(ExitCode::from(2));
+            }
+        };
+        let path = entry.path();
+        if path.is_dir() {
+            collect_avo_dir_recursive(&path, out)?;
+        } else if path.extension().and_then(|s| s.to_str()) == Some("avo") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn run_fmt(paths: &[PathBuf], check: bool, stdout: bool, error_format: ErrorFormat) -> ExitCode {
+    let files = match collect_avo_targets(paths) {
+        Ok(f) => f,
+        Err(code) => return code,
+    };
+
+    let mut had_error = false;
+    let mut needs_formatting = false;
+
+    for path in &files {
+        let source = match load_source(path) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        match avocet_parser::format_source(&source) {
+            Ok(formatted) => {
+                let original_normalized = source.content().replace("\r\n", "\n");
+                if stdout {
+                    print!("{formatted}");
+                } else if check {
+                    if original_normalized != formatted {
+                        println!("would reformat {}", path.display());
+                        needs_formatting = true;
+                    }
+                } else if original_normalized != formatted {
+                    if let Err(err) = fs::write(path, formatted) {
+                        eprintln!("error: failed to write '{}': {err}", path.display());
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+            Err(diags) => {
+                let report = AiJsonReport::from_diagnostics(diags);
+                let _ = emit_report(&report, error_format);
+                had_error = true;
+            }
+        }
+    }
+
+    if had_error || needs_formatting {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     }
 }

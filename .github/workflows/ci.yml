@@ -40,10 +40,15 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Run tests with cargo-nextest
+      - name: Run tests with cargo-nextest (includes 100k proptest parser fuzzing)
         env:
           INSTA_UPDATE: "no"
         run: cargo nextest run --workspace --profile ci
+
+      - name: Verify canonical formatter idempotence and CLI fuzz suite
+        run: |
+          cargo test -p avocet-parser --test fmt_tests
+          cargo test -p avocet-parser --test fuzz_proptest --release
 
       - name: Build avocet CLI and run Python prototype regression parity
         run: |
