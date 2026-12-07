@@ -57,24 +57,34 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
         error_format: ErrorFormat,
     },
-    /// Compile an Avocet (`.avo`) program via Cranelift AOT into a standalone native binary.
+    /// Compile an Avocet (`.avo`) program into a standalone native binary
+    /// (Debug: Cranelift AOT; `--release`: MLIR → `noalias` LLVM IR → `-O3` Release pipeline).
     Build {
         /// Path to the `.avo` entry source file.
         file: PathBuf,
         /// Output binary (or object) path. Defaults to `<stem>` (`.exe` on Windows) or `<stem>.o`/`.obj`.
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Build in optimized Release mode (MLIR contract BCE + MVS `noalias` + LLVM `-O3` pipeline).
+        #[arg(long)]
+        release: bool,
         /// Emit only the relocatable native `.o`/`.obj` object file without linking.
         #[arg(long)]
         emit_obj: bool,
+        /// Optional path to also dump the verified LLVM IR (`.ll`) generated in `--release` mode.
+        #[arg(long)]
+        emit_llvm_ir: Option<PathBuf>,
         /// Diagnostic output format.
         #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
         error_format: ErrorFormat,
     },
-    /// Build a standalone native binary via Cranelift AOT and execute it immediately.
+    /// Build a standalone native binary and execute it immediately.
     Run {
         /// Path to the `.avo` entry source file.
         file: PathBuf,
+        /// Build and run using the Release optimization pipeline.
+        #[arg(long)]
+        release: bool,
         /// Diagnostic output format.
         #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
         error_format: ErrorFormat,
@@ -117,6 +127,12 @@ enum Commands {
         /// Run `avocet.assume` bounds-check elimination and lower to `scf` + `memref` + `arith`.
         #[arg(long)]
         lower_scf: bool,
+        /// Lower all the way to MLIR `llvm` dialect with MVS `noalias` attributes.
+        #[arg(long)]
+        emit_llvm_dialect: bool,
+        /// Lower all the way to textual LLVM IR (`.ll`) with MVS `noalias` and `@llvm.assume`.
+        #[arg(long)]
+        emit_llvm: bool,
         /// Also verify emitted MLIR using external `mlir-opt --allow-unregistered-dialect` if installed.
         #[arg(long)]
         verify: bool,
@@ -143,14 +159,24 @@ fn main() -> ExitCode {
         Commands::Build {
             file,
             output,
+            release,
             emit_obj,
+            emit_llvm_ir,
             error_format,
-        } => run_build(&file, output.as_deref(), emit_obj, error_format),
+        } => run_build(
+            &file,
+            output.as_deref(),
+            release,
+            emit_obj,
+            emit_llvm_ir.as_deref(),
+            error_format,
+        ),
         Commands::Run {
             file,
+            release,
             error_format,
             args,
-        } => run_aot(&file, error_format, &args),
+        } => run_aot(&file, release, error_format, &args),
         Commands::Fmt {
             paths,
             check,
@@ -163,6 +189,8 @@ fn main() -> ExitCode {
             output,
             pretty,
             lower_scf,
+            emit_llvm_dialect,
+            emit_llvm,
             verify,
             error_format,
         } => run_emit_mlir(
@@ -170,6 +198,8 @@ fn main() -> ExitCode {
             output.as_deref(),
             pretty,
             lower_scf,
+            emit_llvm_dialect,
+            emit_llvm,
             verify,
             error_format,
         ),
@@ -342,7 +372,9 @@ fn compile_to_mir_or_emit(
 fn run_build(
     path: &PathBuf,
     output: Option<&Path>,
+    release: bool,
     emit_obj: bool,
+    emit_llvm_ir: Option<&Path>,
     error_format: ErrorFormat,
 ) -> ExitCode {
     let mir = match compile_to_mir_or_emit(path, error_format) {
@@ -353,6 +385,17 @@ fn run_build(
     let output_path = output
         .map(Path::to_path_buf)
         .unwrap_or_else(|| default_build_output(path, emit_obj));
+
+    let mut release_note = String::new();
+    if release {
+        match run_mlir_release_checks(path, &mir, emit_llvm_ir) {
+            Ok(summary) => release_note = summary,
+            Err(err) => {
+                eprintln!("error: MLIR Release optimization/LLVM lowering failed: {err}");
+                return ExitCode::from(2);
+            }
+        }
+    }
 
     let opts = BuildOptions {
         output_path,
@@ -367,14 +410,16 @@ fn run_build(
                     let _ = emit_report(&ok, error_format);
                 }
                 ErrorFormat::Human => {
+                    let profile = if release { "release" } else { "debug" };
                     println!(
-                        "Built {} ({} bytes obj, compile {:.2} ms, link {:.2} ms, total {:.2} ms via {})",
+                        "Built [{profile}] {} ({} bytes obj, compile {:.2} ms, link {:.2} ms, total {:.2} ms via {}){}",
                         report.output_path.display(),
                         report.object_bytes,
                         report.compile_ms,
                         report.link_ms,
                         report.total_ms,
                         report.linker_used,
+                        release_note,
                     );
                 }
             }
@@ -387,11 +432,59 @@ fn run_build(
     }
 }
 
-fn run_aot(path: &PathBuf, error_format: ErrorFormat, args: &[String]) -> ExitCode {
+#[cfg(feature = "mlir")]
+fn run_mlir_release_checks(
+    path: &Path,
+    mir: &avocet_mir::MirProgram,
+    emit_llvm_ir: Option<&Path>,
+) -> Result<String, String> {
+    let mod_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("avocet_release")
+        .to_string();
+    let opts = avocet_codegen_mlir::MlirLowerOptions {
+        module_name: mod_name,
+        include_tests: false,
+    };
+    let rel = avocet_codegen_mlir::emit_llvm_release(mir, &opts)?;
+    if let Some(ll_path) = emit_llvm_ir {
+        fs::write(ll_path, &rel.llvm.llvm_ir)
+            .map_err(|e| format!("failed to write LLVM IR '{}': {e}", ll_path.display()))?;
+    }
+    Ok(format!(
+        " [MLIR->LLVM: noalias={}, bce={}/{}, assumes={}]",
+        rel.llvm.noalias_stats.total_noalias_params,
+        rel.contract_opt.eliminated_bounds_checks,
+        rel.contract_opt.total_bounds_checks,
+        rel.llvm.assume_intrinsics,
+    ))
+}
+
+#[cfg(not(feature = "mlir"))]
+fn run_mlir_release_checks(
+    _path: &Path,
+    _mir: &avocet_mir::MirProgram,
+    _emit_llvm_ir: Option<&Path>,
+) -> Result<String, String> {
+    Err(
+        "Release MLIR->LLVM pipeline requires building `avocet-cli` with `--features mlir`"
+            .to_string(),
+    )
+}
+
+fn run_aot(path: &PathBuf, release: bool, error_format: ErrorFormat, args: &[String]) -> ExitCode {
     let mir = match compile_to_mir_or_emit(path, error_format) {
         Ok(m) => m,
         Err(code) => return code,
     };
+
+    if release {
+        if let Err(err) = run_mlir_release_checks(path, &mir, None) {
+            eprintln!("error: MLIR Release optimization/LLVM lowering failed: {err}");
+            return ExitCode::from(2);
+        }
+    }
 
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -513,11 +606,14 @@ fn run_fmt(paths: &[PathBuf], check: bool, stdout: bool, error_format: ErrorForm
 }
 
 #[cfg(feature = "mlir")]
+#[allow(clippy::too_many_arguments)]
 fn run_emit_mlir(
     path: &PathBuf,
     output: Option<&Path>,
     pretty: bool,
     lower_scf: bool,
+    emit_llvm_dialect: bool,
+    emit_llvm: bool,
     verify_opt: bool,
     error_format: ErrorFormat,
 ) -> ExitCode {
@@ -555,9 +651,37 @@ fn run_emit_mlir(
         avocet_codegen_mlir::MlirPrintMode::Generic
     };
 
-    let (module, text) = if lower_scf {
+    let text = if emit_llvm || emit_llvm_dialect {
+        match avocet_codegen_mlir::emit_llvm_release(&mir.program, &opts) {
+            Ok(rel) => {
+                if verify_opt
+                    && emit_llvm
+                    && let Err(err) =
+                        avocet_codegen_mlir::compile_llvm_ir_to_object(&rel.llvm.llvm_ir)
+                {
+                    eprintln!("error: LLVM -O3 object compilation failed: {err}");
+                    return ExitCode::from(1);
+                }
+                if emit_llvm {
+                    rel.llvm.llvm_ir
+                } else {
+                    rel.llvm.llvm_dialect_mlir
+                }
+            }
+            Err(err) => {
+                eprintln!("error: MLIR->LLVM lowering failed: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else if lower_scf {
         match avocet_codegen_mlir::emit_scf_memref_mlir(&mir.program, &opts, mode) {
-            Ok((m, t, _, _)) => (m, t),
+            Ok((m, t, _, _)) => {
+                if verify_opt && let Err(err) = avocet_codegen_mlir::verify_mlir_module_full(&m) {
+                    eprintln!("error: mlir-opt verification failed: {err}");
+                    return ExitCode::from(1);
+                }
+                t
+            }
             Err(err) => {
                 eprintln!("error: MLIR scf/memref lowering/verification failed: {err}");
                 return ExitCode::from(1);
@@ -565,20 +689,19 @@ fn run_emit_mlir(
         }
     } else {
         match avocet_codegen_mlir::emit_avocet_mlir(&mir.program, &opts, mode) {
-            Ok(pair) => pair,
+            Ok((m, t)) => {
+                if verify_opt && let Err(err) = avocet_codegen_mlir::verify_mlir_module_full(&m) {
+                    eprintln!("error: mlir-opt verification failed: {err}");
+                    return ExitCode::from(1);
+                }
+                t
+            }
             Err(err) => {
                 eprintln!("error: MLIR lowering/verification failed: {err}");
                 return ExitCode::from(1);
             }
         }
     };
-
-    if verify_opt {
-        if let Err(err) = avocet_codegen_mlir::verify_mlir_module_full(&module) {
-            eprintln!("error: mlir-opt verification failed: {err}");
-            return ExitCode::from(1);
-        }
-    }
 
     if let Some(out_path) = output {
         if let Err(err) = fs::write(out_path, &text) {
@@ -592,11 +715,14 @@ fn run_emit_mlir(
 }
 
 #[cfg(not(feature = "mlir"))]
+#[allow(clippy::too_many_arguments)]
 fn run_emit_mlir(
     _path: &PathBuf,
     _output: Option<&Path>,
     _pretty: bool,
     _lower_scf: bool,
+    _emit_llvm_dialect: bool,
+    _emit_llvm: bool,
     _verify_opt: bool,
     _error_format: ErrorFormat,
 ) -> ExitCode {

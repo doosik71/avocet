@@ -9,7 +9,9 @@
 
 pub mod contract_opt;
 pub mod dialect;
+pub mod llvm_lower;
 pub mod lower;
+pub mod noalias;
 pub mod scf_memref_lower;
 pub mod sys_bridge;
 pub mod verifier;
@@ -20,7 +22,12 @@ pub use dialect::{
     MlirFunc, MlirModule, MlirOp, MlirParam, MlirPrintMode, MlirTerminator, MlirType, MlirValue,
     format_mlir_sym,
 };
+pub use llvm_lower::{
+    LlvmEmitReport, LlvmToolStatus, compile_llvm_ir_to_object, emit_llvm_dialect_mlir,
+    emit_llvm_ir, find_llvm_o3_compiler, lower_to_llvm_ir, mlir_ty_to_llvm_ir, verify_llvm_ir,
+};
 pub use lower::{MlirLowerOptions, lower_mir_to_mlir, ty_to_mlir};
+pub use noalias::{NoAliasStats, apply_mvs_noalias_attributes, is_pointer_param};
 pub use scf_memref_lower::{ScfMemRefLowerStats, lower_avocet_to_scf_memref};
 pub use sys_bridge::{NativeMlirBridgeStatus, verify_in_process_c_api};
 pub use verifier::{
@@ -29,6 +36,16 @@ pub use verifier::{
 };
 
 use avocet_mir::MirProgram;
+
+/// End-to-end summary of the Week 29 Release compilation pipeline
+/// (`avocet` MIR → `avocet` MLIR → `contract_opt` BCE → `scf`/`memref` → MVS `noalias` → LLVM IR).
+#[derive(Clone, Debug)]
+pub struct ReleasePipelineReport {
+    pub module: MlirModule,
+    pub contract_opt: ContractOptStats,
+    pub scf_memref: ScfMemRefLowerStats,
+    pub llvm: LlvmEmitReport,
+}
 
 /// End-to-end convenience entry point: lowers `program` to the `avocet` MLIR dialect, runs the
 /// built-in SSA/dialect verifier, and returns the printed MLIR textual IR.
@@ -61,4 +78,26 @@ pub fn emit_scf_memref_mlir(
     verify_mlir_module(&module)?;
     let text = module.print(mode);
     Ok((module, text, opt_stats, lower_stats))
+}
+
+/// Full Week 29 Release lowering pipeline:
+/// `avocet` MIR → `avocet` MLIR → `contract_opt` (100% loop BCE) → `scf`+`memref`+`arith`
+/// → MVS `noalias` attributes → MLIR `llvm` dialect + verified opaque-pointer LLVM IR (`.ll`).
+pub fn emit_llvm_release(
+    program: &MirProgram,
+    options: &MlirLowerOptions,
+) -> Result<ReleasePipelineReport, String> {
+    let mut module = lower_mir_to_mlir(program, options);
+    verify_mlir_module(&module)?;
+    let contract_opt = run_contract_range_opt_pass(&mut module);
+    verify_mlir_module(&module)?;
+    let scf_memref = lower_avocet_to_scf_memref(&mut module);
+    verify_mlir_module(&module)?;
+    let llvm = lower_to_llvm_ir(&mut module)?;
+    Ok(ReleasePipelineReport {
+        module,
+        contract_opt,
+        scf_memref,
+        llvm,
+    })
 }

@@ -116,18 +116,20 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install MLIR (`mlir-opt`) tools
+      - name: Install MLIR (`mlir-opt`) & LLVM (`clang`) tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y mlir-19-tools || sudo apt-get install -y mlir-18-tools
+          sudo apt-get install -y mlir-19-tools clang-19 || sudo apt-get install -y mlir-18-tools clang-18
 
-      - name: Verify `avocet-codegen-mlir` and `avocet-cli --features mlir` with `mlir-opt`
+      - name: Verify `avocet-codegen-mlir` and `avocet-cli --features mlir` with `mlir-opt` and LLVM `-O3`
         env:
           INSTA_UPDATE: "no"
         run: |
           MLIR_OPT_BIN=$(command -v mlir-opt-19 || command -v mlir-opt-18 || command -v mlir-opt)
-          echo "Using MLIR_OPT=$MLIR_OPT_BIN"
-          MLIR_OPT="$MLIR_OPT_BIN" cargo test -p avocet-codegen-mlir --features mlir
+          CLANG_BIN=$(command -v clang-19 || command -v clang-18 || command -v clang)
+          echo "Using MLIR_OPT=$MLIR_OPT_BIN CLANG=$CLANG_BIN"
+          MLIR_OPT="$MLIR_OPT_BIN" AVOCET_LLVM_CLANG="$CLANG_BIN" cargo test -p avocet-codegen-mlir --features mlir
           MLIR_OPT="$MLIR_OPT_BIN" cargo run -p avocet-cli --features mlir -- emit-mlir tests/ui/pass/perceus_fbip_and_elision.avo --verify
           MLIR_OPT="$MLIR_OPT_BIN" cargo run -p avocet-cli --features mlir -- emit-mlir tests/ui/pass/bank_contract.avo --verify
           MLIR_OPT="$MLIR_OPT_BIN" cargo run -p avocet-cli --features mlir -- emit-mlir tests/ui/pass/mlir_contract_loop_bce.avo --lower-scf --verify
+          AVOCET_LLVM_CLANG="$CLANG_BIN" cargo run -p avocet-cli --features mlir -- emit-mlir tests/ui/pass/mlir_contract_loop_bce.avo --emit-llvm --verify
