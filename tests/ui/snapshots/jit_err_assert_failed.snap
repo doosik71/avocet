@@ -1,0 +1,33 @@
+---
+source: crates/avocet-codegen-cranelift/tests/ui_jit_tests.rs
+expression: ai_json
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E3099",
+      "severity": "error",
+      "category": "assertion_failed",
+      "message": "Assertion failed in test \"assert failure emits E3099\": expected sum to match (assert add(2, 2) == 5, \"expected sum to match\").",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_runtime/err_assert_failed.avo",
+          "line": 6,
+          "col_start": 5,
+          "col_end": 51,
+          "snippet": "assert add(2, 2) == 5, \"expected sum to match\"",
+          "label": "assertion evaluated to false"
+        }
+      ]
+    }
+  ]
+}

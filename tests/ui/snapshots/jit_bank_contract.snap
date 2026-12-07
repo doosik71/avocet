@@ -1,0 +1,72 @@
+---
+source: crates/avocet-codegen-cranelift/tests/ui_jit_tests.rs
+expression: ai_json
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "auto_fixable": 1
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E3012",
+      "severity": "error",
+      "category": "contract_unmet",
+      "message": "Precondition 'amount > 0' failed for call to 'withdraw'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/pass/bank_contract.avo",
+          "line": 13,
+          "col_start": 14,
+          "col_end": 31,
+          "snippet": "let _r = withdraw(b, -100)",
+          "label": "call to 'withdraw' violated 'requires amount > 0'"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/pass/bank_contract.avo",
+          "line": 3,
+          "col_start": 5,
+          "col_end": 24,
+          "label": "precondition defined here"
+        }
+      ],
+      "context_symbols": [
+        {
+          "name": "withdraw",
+          "signature": "pub fn withdraw(balance: mut i64, amount: i64) -> i64",
+          "contracts": [
+            "requires amount > 0",
+            "requires balance >= amount",
+            "ensures  balance == old(balance) - amount"
+          ]
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Guard call to 'withdraw' so 'amount > 0' holds",
+          "strategy": "insert_guard",
+          "confidence": 0.92,
+          "safe_auto_apply": true,
+          "hint": "Ensure 'amount > 0' is satisfied before calling 'withdraw'.",
+          "edits": [
+            {
+              "file": "tests/ui/pass/bank_contract.avo",
+              "line_start": 13,
+              "col_start": 1,
+              "line_end": 13,
+              "col_end": 1,
+              "replacement": "    assert amount > 0\n"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

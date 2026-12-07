@@ -147,3 +147,140 @@ pub fn build_immutability_violation(
 
     builder.build()
 }
+
+/// Builds an RFC-0002 `E3012` (`contract_unmet`) diagnostic for a runtime `requires` violation.
+pub fn build_precondition_violation(
+    source: &SourceFile,
+    fn_name: &str,
+    contract_text: &str,
+    contract_span: ByteSpan,
+    call_site_span: Option<ByteSpan>,
+    callee_symbol: ContextSymbol,
+) -> Diagnostic {
+    let cond_expr = contract_text
+        .strip_prefix("requires")
+        .map(str::trim)
+        .unwrap_or(contract_text);
+
+    let mut builder = Diagnostic::builder(
+        ErrorCode::E3012,
+        format!("Precondition '{cond_expr}' failed for call to '{fn_name}'."),
+    );
+
+    if let Some(call_span) = call_site_span {
+        builder = builder
+            .with_span(source.diagnostic_span(
+                call_span,
+                SpanRole::Primary,
+                Some(format!("call to '{fn_name}' violated '{contract_text}'")),
+                true,
+            ))
+            .with_span(source.diagnostic_span(
+                contract_span,
+                SpanRole::Secondary,
+                Some("precondition defined here".to_string()),
+                false,
+            ));
+
+        let call_pos = source.line_col(call_span.start);
+        let line_text = source.line_text(call_pos.line);
+        let indent: String = line_text
+            .chars()
+            .take_while(|c| c.is_whitespace())
+            .collect();
+        builder = builder.with_patch(Patch {
+            patch_id: "p1".to_string(),
+            title: format!("Guard call to '{fn_name}' so '{cond_expr}' holds"),
+            strategy: "insert_guard".to_string(),
+            confidence: 0.92,
+            safe_auto_apply: true,
+            hint: Some(format!(
+                "Ensure '{cond_expr}' is satisfied before calling '{fn_name}'."
+            )),
+            edits: vec![crate::ai_json::TextEdit {
+                file: source.name().to_string(),
+                line_start: call_pos.line,
+                col_start: 1,
+                line_end: call_pos.line,
+                col_end: 1,
+                replacement: format!("{indent}assert {cond_expr}\n"),
+            }],
+        });
+    } else {
+        builder = builder.with_span(source.diagnostic_span(
+            contract_span,
+            SpanRole::Primary,
+            Some(format!("precondition '{cond_expr}' evaluated to false")),
+            true,
+        ));
+    }
+
+    builder.with_context_symbol(callee_symbol).build()
+}
+
+/// Builds an RFC-0002 `E3013` (`postcondition_failed`) diagnostic for a runtime `ensures` violation.
+pub fn build_postcondition_violation(
+    source: &SourceFile,
+    fn_name: &str,
+    contract_text: &str,
+    contract_span: ByteSpan,
+    fn_span: ByteSpan,
+    fn_symbol: ContextSymbol,
+) -> Diagnostic {
+    let cond_expr = contract_text
+        .strip_prefix("ensures")
+        .map(str::trim)
+        .unwrap_or(contract_text);
+
+    Diagnostic::builder(
+        ErrorCode::E3013,
+        format!("Postcondition '{cond_expr}' failed upon returning from '{fn_name}'."),
+    )
+    .with_span(source.diagnostic_span(
+        contract_span,
+        SpanRole::Primary,
+        Some(format!("postcondition '{cond_expr}' evaluated to false")),
+        true,
+    ))
+    .with_span(source.diagnostic_span(
+        fn_span,
+        SpanRole::Secondary,
+        Some(format!("in function '{fn_name}'")),
+        false,
+    ))
+    .with_context_symbol(fn_symbol)
+    .with_patch(Patch {
+        patch_id: "p1".to_string(),
+        title: format!("Fix implementation of '{fn_name}' to satisfy '{cond_expr}'"),
+        strategy: "fix_implementation".to_string(),
+        confidence: 0.70,
+        safe_auto_apply: false,
+        hint: Some(format!(
+            "Update the body of '{fn_name}' so '{cond_expr}' holds on return. Do not delete or weaken the 'ensures' clause (W9001)."
+        )),
+        edits: Vec::new(),
+    })
+    .build()
+}
+
+/// Builds an RFC-0002 `E3099` (`assertion_failed`) diagnostic for a failed inline `assert`.
+pub fn build_assertion_violation(
+    source: &SourceFile,
+    test_name: &str,
+    assert_span: ByteSpan,
+    message: Option<&str>,
+) -> Diagnostic {
+    let snippet = source.slice(assert_span).trim();
+    let msg = match message {
+        Some(m) => format!("Assertion failed in test \"{test_name}\": {m} ({snippet})."),
+        None => format!("Assertion failed in test \"{test_name}\": {snippet}."),
+    };
+    Diagnostic::builder(ErrorCode::E3099, msg)
+        .with_span(source.diagnostic_span(
+            assert_span,
+            SpanRole::Primary,
+            Some("assertion evaluated to false".to_string()),
+            true,
+        ))
+        .build()
+}

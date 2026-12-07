@@ -1,0 +1,15 @@
+pub fn buggy_clamp(x: i64, low: i64, high: i64) -> i64
+    requires low <= high
+    ensures  result >= low
+    ensures  result <= high
+{
+    if x > high {
+        return high
+    }
+    // Intentional bug: forgets lower bound check
+    return x
+}
+
+test "postcondition catches invalid return value" {
+    let _v = buggy_clamp(-50, 0, 100)
+}

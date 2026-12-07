@@ -1,0 +1,15 @@
+pub fn buggy_withdraw(balance: mut i64, amount: i64) -> i64
+    requires amount > 0
+    requires balance >= amount
+    ensures  balance == old(balance) - amount
+    ensures  result == balance
+{
+    // Intentional bug: adds instead of subtracts
+    balance += amount
+    return balance
+}
+
+test "postcondition catches wrong mutation" {
+    let mut b = 1000
+    let _r = buggy_withdraw(b, 200)
+}

@@ -1,3 +1,141 @@
-//! Avocet Cranelift JIT / AOT debug backend.
-//!
-//! Planned for Week 3: native JIT execution and runtime contract assertions.
+//! Avocet Cranelift JIT debug backend with native `mut` pointer passing and runtime contract
+//! (`requires` / `old(...)` / `ensures`) and inline `test` execution.
+
+mod jit;
+mod runtime;
+
+use std::fmt::Write;
+
+use avocet_diag::{AiJsonReport, Diagnostic, SourceFile};
+use avocet_mir::MirProgram;
+use serde::{Deserialize, Serialize};
+
+/// Execution outcome of a single inline `test "..." { ... }` block.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TestOutcome {
+    pub name: String,
+    pub passed: bool,
+    pub duration_ms: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<Diagnostic>,
+}
+
+/// Aggregated result of JIT compiling and running inline tests.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TestRunReport {
+    pub outcomes: Vec<TestOutcome>,
+    pub compile_ms: f64,
+    pub total_ms: f64,
+}
+
+impl TestRunReport {
+    pub fn passed_count(&self) -> usize {
+        self.outcomes.iter().filter(|o| o.passed).count()
+    }
+
+    pub fn failed_count(&self) -> usize {
+        self.outcomes.iter().filter(|o| !o.passed).count()
+    }
+
+    pub fn all_passed(&self) -> bool {
+        self.failed_count() == 0
+    }
+
+    /// Converts all runtime contract/assertion failures into an RFC-0002 AI-JSON v1.0 report.
+    pub fn to_ai_json_report(&self) -> AiJsonReport {
+        let diagnostics = self
+            .outcomes
+            .iter()
+            .filter_map(|o| o.diagnostic.clone())
+            .collect();
+        AiJsonReport::from_diagnostics(diagnostics)
+    }
+
+    /// Formats the test execution summary for terminal display.
+    pub fn format_human(&self) -> String {
+        let mut out = String::new();
+        for o in &self.outcomes {
+            let status = if o.passed { "ok" } else { "FAILED" };
+            let _ = writeln!(
+                out,
+                "test \"{}\" ... {status} ({:.2} ms)",
+                o.name, o.duration_ms
+            );
+        }
+        let failures: Vec<Diagnostic> = self
+            .outcomes
+            .iter()
+            .filter_map(|o| o.diagnostic.clone())
+            .collect();
+        if !failures.is_empty() {
+            out.push('\n');
+            let report = AiJsonReport::from_diagnostics(failures);
+            out.push_str(&report.format_human());
+            out.push('\n');
+        }
+        let overall = if self.all_passed() { "ok" } else { "FAILED" };
+        let _ = write!(
+            out,
+            "test result: {overall}. {} passed; {} failed (jit compile {:.2} ms, total {:.2} ms)",
+            self.passed_count(),
+            self.failed_count(),
+            self.compile_ms,
+            self.total_ms
+        );
+        out
+    }
+}
+
+/// Compiles `mir` natively via Cranelift JIT and executes all inline `test` blocks
+/// (optionally filtered by substring).
+pub fn run_tests(
+    source: &SourceFile,
+    mir: &MirProgram,
+    filter: Option<&str>,
+) -> Result<TestRunReport, String> {
+    jit::compile_and_run_tests(source, mir, filter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn executes_bank_ok_natively_under_50ms() {
+        let src = SourceFile::new(
+            "bank_ok.avo",
+            r#"
+pub fn withdraw(balance: mut i64, amount: i64) -> i64
+    requires amount > 0
+    requires balance >= amount
+    ensures  balance == old(balance) - amount
+    ensures  result == balance
+{
+    balance -= amount
+    return balance
+}
+
+test "withdraw updates balance" {
+    let mut b = 1000
+    assert withdraw(b, 400) == 600
+    assert b == 600
+}
+"#,
+        );
+        let parsed = avocet_parser::parse(&src);
+        assert!(parsed.diagnostics.is_empty());
+        let hir = avocet_hir::lower_and_check(&src, &parsed.program);
+        assert!(hir.diagnostics.is_empty());
+        let mir = avocet_mir::lower_and_check(&src, &hir.program);
+        assert!(mir.diagnostics.is_empty());
+
+        let report = run_tests(&src, &mir.program, None).unwrap();
+        assert!(report.all_passed(), "{}", report.format_human());
+        assert_eq!(report.passed_count(), 1);
+        assert!(
+            report.total_ms < 50.0,
+            "expected JIT run under 50ms, took {:.2}ms",
+            report.total_ms
+        );
+    }
+}

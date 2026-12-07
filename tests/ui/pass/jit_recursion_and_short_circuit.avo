@@ -1,0 +1,41 @@
+const BASE: i64 = 10
+const DOUBLE_BASE: i64 = BASE * 2
+
+fn fib(n: i64) -> i64
+    requires n >= 0
+    ensures  result >= 0
+{
+    if n <= 1 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn add_to(dst: mut i64, delta: i64)
+    ensures dst == old(dst) + delta
+{
+    dst += delta
+}
+
+fn forward_mut(dst: mut i64, delta: i64)
+    ensures dst == old(dst) + delta * 2
+{
+    add_to(dst, delta)
+    add_to(dst, delta)
+}
+
+test "recursion, short-circuit, const, and mut forwarding" {
+    assert fib(10) == 55
+    assert DOUBLE_BASE == 20
+
+    // Short-circuit `and` / `or` prevents division by zero
+    let d = 0
+    let safe_and = d != 0 and (100 / d) > 1
+    let safe_or = d == 0 or (100 / d) > 1
+    assert not safe_and
+    assert safe_or
+
+    let mut total = 5
+    forward_mut(total, 7)
+    assert total == 19
+}
