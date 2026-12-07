@@ -1,0 +1,1253 @@
+//! CFG MIR builder: lowers typed HIR/MIR functions, impl methods, and inline tests
+//! into explicit basic blocks with LIFO `defer` cleanup on all exit paths (normal
+//! return, scope exit, and `?` early propagation) and `requires`/`ensures`/`invariant`
+//! contract checks.
+
+use std::collections::HashMap;
+
+use avocet_diag::{ByteSpan, SourceFile};
+use avocet_hir::{
+    FnSig, HirContract, HirEnum, HirExpr, HirExprKind, HirInvariant, HirPattern, HirPatternKind,
+    HirStruct, LocalId, LocalInfo, StructId, Ty,
+};
+use avocet_parser::{AssignOp, ContractKind};
+
+use crate::cfg::{
+    BasicBlock, BlockId, ContractCheckKind, InvariantPhase, MirCfgArg, MirCfgBody, MirCfgParam,
+    MirInst, MirOperand, MirPlace, MirRvalue, MirTempInfo, MirTerminator, TempId,
+};
+use crate::mir::{MirBlock, MirCallee, MirExpr, MirExprKind, MirStmt, MirStringPart};
+
+#[derive(Clone)]
+struct DeferEntry {
+    scope_depth: usize,
+    defer_index: usize,
+    body: MirExpr,
+    summary: String,
+    span: ByteSpan,
+}
+
+#[derive(Clone)]
+struct ScopeFrame {
+    depth: usize,
+    locals: Vec<(LocalId, String)>,
+    defers: Vec<DeferEntry>,
+}
+
+struct ParamInvariants {
+    param_name: String,
+    struct_name: String,
+    clauses: Vec<(String, ByteSpan)>,
+}
+
+/// Shared program metadata needed while lowering each function/method/test into CFG MIR.
+pub(crate) struct CfgLoweringContext<'a> {
+    pub(crate) source: &'a SourceFile,
+    pub(crate) fn_names: Vec<String>,
+    pub(crate) structs: &'a [HirStruct],
+    pub(crate) enums: &'a [HirEnum],
+    struct_by_name: HashMap<String, StructId>,
+}
+
+impl<'a> CfgLoweringContext<'a> {
+    pub(crate) fn new(
+        source: &'a SourceFile,
+        fn_sigs: &[FnSig],
+        structs: &'a [HirStruct],
+        enums: &'a [HirEnum],
+    ) -> Self {
+        let fn_names = fn_sigs.iter().map(|s| s.name.clone()).collect();
+        let mut struct_by_name = HashMap::new();
+        for s in structs {
+            struct_by_name.insert(s.name.clone(), s.id);
+        }
+        Self {
+            source,
+            fn_names,
+            structs,
+            enums,
+            struct_by_name,
+        }
+    }
+
+    fn struct_for_ty(&self, ty: &Ty) -> Option<&HirStruct> {
+        match ty {
+            Ty::Named { name, .. } => self
+                .struct_by_name
+                .get(name)
+                .and_then(|id| self.structs.get(id.0)),
+            _ => None,
+        }
+    }
+
+    fn invariants_for_ty(&self, ty: &Ty) -> Option<(&str, &[HirInvariant])> {
+        let s = self.struct_for_ty(ty)?;
+        if s.invariants.is_empty() {
+            None
+        } else {
+            Some((s.name.as_str(), s.invariants.as_slice()))
+        }
+    }
+
+    pub(crate) fn build_fn_cfg(
+        &self,
+        display_name: String,
+        sig: &FnSig,
+        locals: &[LocalInfo],
+        contracts: &[HirContract],
+        body: &MirBlock,
+    ) -> MirCfgBody {
+        let mut params = Vec::new();
+        for (idx, p) in sig.params.iter().enumerate() {
+            let local_id = locals.get(idx).map_or(LocalId(idx), |info| info.id);
+            params.push(MirCfgParam {
+                local: local_id,
+                name: p.name.clone(),
+                ty: p.ty.clone(),
+                is_mut: p.is_mut,
+            });
+        }
+        let mut builder = CfgFnBuilder::new(
+            self,
+            display_name,
+            params,
+            sig.return_type.clone(),
+            locals,
+            contracts,
+        );
+        builder.lower_function_body(body);
+        builder.finish()
+    }
+
+    pub(crate) fn build_test_cfg(
+        &self,
+        test_name: &str,
+        locals: &[LocalInfo],
+        body: &MirBlock,
+    ) -> MirCfgBody {
+        let mut builder = CfgFnBuilder::new(
+            self,
+            format!("test \"{test_name}\""),
+            Vec::new(),
+            Ty::Unit,
+            locals,
+            &[],
+        );
+        builder.lower_function_body(body);
+        builder.finish()
+    }
+}
+
+struct CfgFnBuilder<'a> {
+    ctx: &'a CfgLoweringContext<'a>,
+    name: String,
+    params: Vec<MirCfgParam>,
+    return_type: Ty,
+    locals: &'a [LocalInfo],
+    contracts: &'a [HirContract],
+    temps: Vec<MirTempInfo>,
+    blocks: Vec<BasicBlock>,
+    current_bb: BlockId,
+    terminated: bool,
+    scopes: Vec<ScopeFrame>,
+    next_defer_index: usize,
+    in_defer_unwind: bool,
+}
+
+impl<'a> CfgFnBuilder<'a> {
+    fn new(
+        ctx: &'a CfgLoweringContext<'a>,
+        name: String,
+        params: Vec<MirCfgParam>,
+        return_type: Ty,
+        locals: &'a [LocalInfo],
+        contracts: &'a [HirContract],
+    ) -> Self {
+        let entry = BasicBlock {
+            id: BlockId(0),
+            label: "entry".to_string(),
+            insts: Vec::new(),
+            terminator: MirTerminator::Unreachable,
+        };
+        Self {
+            ctx,
+            name,
+            params,
+            return_type,
+            locals,
+            contracts,
+            temps: Vec::new(),
+            blocks: vec![entry],
+            current_bb: BlockId(0),
+            terminated: false,
+            scopes: Vec::new(),
+            next_defer_index: 0,
+            in_defer_unwind: false,
+        }
+    }
+
+    fn finish(self) -> MirCfgBody {
+        MirCfgBody {
+            name: self.name,
+            params: self.params,
+            return_type: self.return_type,
+            temps: self.temps,
+            blocks: self.blocks,
+        }
+    }
+
+    fn new_block(&mut self, label: impl Into<String>) -> BlockId {
+        let id = BlockId(self.blocks.len());
+        self.blocks.push(BasicBlock {
+            id,
+            label: label.into(),
+            insts: Vec::new(),
+            terminator: MirTerminator::Unreachable,
+        });
+        id
+    }
+
+    fn switch_to(&mut self, bb: BlockId) {
+        self.current_bb = bb;
+        self.terminated = false;
+    }
+
+    fn new_temp(&mut self, ty: Ty) -> TempId {
+        let id = TempId(self.temps.len());
+        self.temps.push(MirTempInfo { id, ty });
+        id
+    }
+
+    fn push_inst(&mut self, inst: MirInst) {
+        if !self.terminated {
+            self.blocks[self.current_bb.0].insts.push(inst);
+        }
+    }
+
+    fn set_terminator(&mut self, term: MirTerminator) {
+        if !self.terminated {
+            self.blocks[self.current_bb.0].terminator = term;
+            self.terminated = true;
+        }
+    }
+
+    fn push_scope(&mut self) {
+        let depth = self.scopes.len();
+        self.scopes.push(ScopeFrame {
+            depth,
+            locals: Vec::new(),
+            defers: Vec::new(),
+        });
+    }
+
+    /// Pops the innermost lexical scope, emitting its `defer` cleanups in LIFO order
+    /// followed by `StorageDead` markers when the current block is still live.
+    fn pop_scope_normal(&mut self) {
+        let Some(frame) = self.scopes.pop() else {
+            return;
+        };
+        if self.terminated {
+            return;
+        }
+        self.emit_defer_entries_lifo(&frame.defers);
+        for (local, name) in frame.locals.into_iter().rev() {
+            self.push_inst(MirInst::StorageDead { local, name });
+        }
+    }
+
+    /// Emits all currently active `defer` cleanups from innermost scope to outermost scope
+    /// in strict LIFO order, without destroying `self.scopes` (since other CFG branches
+    /// remain inside those scopes).
+    fn emit_all_active_defers_lifo(&mut self) {
+        if self.in_defer_unwind {
+            return;
+        }
+        let all_frames: Vec<ScopeFrame> = self.scopes.iter().rev().cloned().collect();
+        for frame in &all_frames {
+            self.emit_defer_entries_lifo(&frame.defers);
+            for (local, name) in frame.locals.iter().rev() {
+                self.push_inst(MirInst::StorageDead {
+                    local: *local,
+                    name: name.clone(),
+                });
+            }
+        }
+    }
+
+    fn emit_defer_entries_lifo(&mut self, defers: &[DeferEntry]) {
+        if defers.is_empty() || self.in_defer_unwind {
+            return;
+        }
+        let prev = self.in_defer_unwind;
+        self.in_defer_unwind = true;
+        for entry in defers.iter().rev() {
+            self.push_inst(MirInst::DeferCleanup {
+                scope_depth: entry.scope_depth,
+                defer_index: entry.defer_index,
+                summary: entry.summary.clone(),
+                span: entry.span,
+            });
+            let _ = self.lower_expr(&entry.body);
+        }
+        self.in_defer_unwind = prev;
+    }
+
+    fn emit_entry_contracts(&mut self) {
+        // 1. Preconditions (`requires`)
+        for contract in self.contracts {
+            if contract.kind == ContractKind::Requires {
+                self.push_inst(MirInst::ContractCheck {
+                    kind: ContractCheckKind::Requires,
+                    condition: strip_contract_keyword(&contract.raw_text, "requires"),
+                    target: None,
+                    span: contract.span,
+                });
+            }
+        }
+
+        // 2. Capture `old(...)` snapshots referenced in `ensures` clauses
+        let mut old_exprs = Vec::new();
+        for contract in self.contracts {
+            if contract.kind == ContractKind::Ensures {
+                collect_old_exprs(&contract.condition, &mut old_exprs);
+            }
+        }
+        for (raw_text, ty, span) in old_exprs {
+            let tmp = self.new_temp(ty);
+            self.push_inst(MirInst::Assign {
+                place: MirPlace::Temp(tmp),
+                rvalue: MirRvalue::OldSnapshot(raw_text),
+                span,
+            });
+        }
+
+        // 3. Struct `invariant` entry checks on struct-typed parameters (including `self`/`mut self`)
+        let param_invariants: Vec<ParamInvariants> = self
+            .params
+            .iter()
+            .filter_map(|p| {
+                let (struct_name, invs) = self.ctx.invariants_for_ty(&p.ty)?;
+                let clauses = invs
+                    .iter()
+                    .map(|inv| (strip_contract_keyword(&inv.raw_text, "invariant"), inv.span))
+                    .collect();
+                Some(ParamInvariants {
+                    param_name: p.name.clone(),
+                    struct_name: struct_name.to_string(),
+                    clauses,
+                })
+            })
+            .collect();
+
+        for item in param_invariants {
+            for (cond, span) in item.clauses {
+                self.push_inst(MirInst::ContractCheck {
+                    kind: ContractCheckKind::Invariant {
+                        struct_name: item.struct_name.clone(),
+                        phase: InvariantPhase::Entry,
+                    },
+                    condition: cond,
+                    target: Some(item.param_name.clone()),
+                    span,
+                });
+            }
+        }
+    }
+
+    fn emit_exit_invariants(&mut self, check_return_value: bool) {
+        // Verify invariants of all `mut` struct parameters (including `mut self`) on every exit
+        let mut_param_invariants: Vec<ParamInvariants> = self
+            .params
+            .iter()
+            .filter(|p| p.is_mut)
+            .filter_map(|p| {
+                let (struct_name, invs) = self.ctx.invariants_for_ty(&p.ty)?;
+                let clauses = invs
+                    .iter()
+                    .map(|inv| (strip_contract_keyword(&inv.raw_text, "invariant"), inv.span))
+                    .collect();
+                Some(ParamInvariants {
+                    param_name: p.name.clone(),
+                    struct_name: struct_name.to_string(),
+                    clauses,
+                })
+            })
+            .collect();
+
+        for item in mut_param_invariants {
+            for (cond, span) in item.clauses {
+                self.push_inst(MirInst::ContractCheck {
+                    kind: ContractCheckKind::Invariant {
+                        struct_name: item.struct_name.clone(),
+                        phase: InvariantPhase::Exit,
+                    },
+                    condition: cond,
+                    target: Some(item.param_name.clone()),
+                    span,
+                });
+            }
+        }
+
+        // Verify invariant of returned struct value on normal return
+        if check_return_value
+            && let Some((struct_name, invs)) = self.ctx.invariants_for_ty(&self.return_type)
+        {
+            let struct_name = struct_name.to_string();
+            let clauses: Vec<(String, ByteSpan)> = invs
+                .iter()
+                .map(|inv| (strip_contract_keyword(&inv.raw_text, "invariant"), inv.span))
+                .collect();
+            for (cond, span) in clauses {
+                self.push_inst(MirInst::ContractCheck {
+                    kind: ContractCheckKind::Invariant {
+                        struct_name: struct_name.clone(),
+                        phase: InvariantPhase::Exit,
+                    },
+                    condition: cond,
+                    target: Some("_ret".to_string()),
+                    span,
+                });
+            }
+        }
+    }
+
+    fn emit_ensures_contracts(&mut self) {
+        for contract in self.contracts {
+            if contract.kind == ContractKind::Ensures {
+                self.push_inst(MirInst::ContractCheck {
+                    kind: ContractCheckKind::Ensures,
+                    condition: strip_contract_keyword(&contract.raw_text, "ensures"),
+                    target: None,
+                    span: contract.span,
+                });
+            }
+        }
+    }
+
+    fn lower_function_body(&mut self, body: &MirBlock) {
+        self.emit_entry_contracts();
+        self.push_scope();
+        let tail = self.lower_block_contents(body);
+        if !self.terminated {
+            if let Some(op) = tail {
+                if self.return_type != Ty::Unit {
+                    self.push_inst(MirInst::Assign {
+                        place: MirPlace::ReturnSlot,
+                        rvalue: MirRvalue::Use(op),
+                        span: body.span,
+                    });
+                }
+            }
+            self.pop_scope_normal();
+            self.emit_exit_invariants(true);
+            self.emit_ensures_contracts();
+            let ret_val = if self.return_type == Ty::Unit {
+                None
+            } else {
+                Some(MirOperand::Place(MirPlace::ReturnSlot))
+            };
+            self.set_terminator(MirTerminator::Return { value: ret_val });
+        } else {
+            let _ = self.scopes.pop();
+        }
+    }
+
+    fn lower_scoped_block(&mut self, block: &MirBlock) -> Option<MirOperand> {
+        self.push_scope();
+        let tail = self.lower_block_contents(block);
+        self.pop_scope_normal();
+        tail
+    }
+
+    fn lower_block_contents(&mut self, block: &MirBlock) -> Option<MirOperand> {
+        for stmt in &block.stmts {
+            if self.terminated {
+                break;
+            }
+            self.lower_stmt(stmt);
+        }
+        if self.terminated {
+            return None;
+        }
+        block.tail_expr.as_deref().map(|e| self.lower_expr(e))
+    }
+
+    fn lower_stmt(&mut self, stmt: &MirStmt) {
+        match stmt {
+            MirStmt::Let {
+                local_id,
+                value,
+                span,
+            } => {
+                let name = self.local_name(*local_id);
+                let val_op = self.lower_expr(value);
+                if self.terminated {
+                    return;
+                }
+                self.push_inst(MirInst::StorageLive {
+                    local: *local_id,
+                    name: name.clone(),
+                });
+                if let Some(scope) = self.scopes.last_mut() {
+                    scope.locals.push((*local_id, name.clone()));
+                }
+                self.push_inst(MirInst::Assign {
+                    place: MirPlace::Local {
+                        id: *local_id,
+                        name,
+                    },
+                    rvalue: MirRvalue::Use(val_op),
+                    span: *span,
+                });
+            }
+            MirStmt::Const(_) => {}
+            MirStmt::Assign {
+                target,
+                op,
+                value,
+                span,
+            } => {
+                let place = self.lower_place(target);
+                let val_op = self.lower_expr(value);
+                if self.terminated {
+                    return;
+                }
+                if *op == AssignOp::Assign {
+                    self.push_inst(MirInst::Assign {
+                        place: place.clone(),
+                        rvalue: MirRvalue::Use(val_op),
+                        span: *span,
+                    });
+                } else {
+                    self.push_inst(MirInst::CompoundAssign {
+                        place: place.clone(),
+                        op: *op,
+                        operand: val_op,
+                        span: *span,
+                    });
+                }
+
+                // If assigning to a field of a struct with invariants, verify invariant immediately.
+                if let MirExprKind::Field { base, .. } = &target.kind
+                    && let Some((struct_name, invs)) = self.ctx.invariants_for_ty(&base.ty)
+                {
+                    let base_label = self.ctx.source.slice(base.span).trim().to_string();
+                    let struct_name = struct_name.to_string();
+                    let clauses: Vec<(String, ByteSpan)> = invs
+                        .iter()
+                        .map(|inv| (strip_contract_keyword(&inv.raw_text, "invariant"), inv.span))
+                        .collect();
+                    for (cond, inv_span) in clauses {
+                        self.push_inst(MirInst::ContractCheck {
+                            kind: ContractCheckKind::Invariant {
+                                struct_name: struct_name.clone(),
+                                phase: InvariantPhase::FieldAssign,
+                            },
+                            condition: cond,
+                            target: Some(base_label.clone()),
+                            span: inv_span,
+                        });
+                    }
+                }
+            }
+            MirStmt::Return { value, span } => {
+                let ret_op = value.as_ref().map(|v| self.lower_expr(v));
+                if self.terminated {
+                    return;
+                }
+                if let Some(op) = ret_op {
+                    self.push_inst(MirInst::Assign {
+                        place: MirPlace::ReturnSlot,
+                        rvalue: MirRvalue::Use(op),
+                        span: *span,
+                    });
+                }
+                self.emit_all_active_defers_lifo();
+                self.emit_exit_invariants(true);
+                self.emit_ensures_contracts();
+                let ret_val = if value.is_some() && self.return_type != Ty::Unit {
+                    Some(MirOperand::Place(MirPlace::ReturnSlot))
+                } else {
+                    None
+                };
+                self.set_terminator(MirTerminator::Return { value: ret_val });
+            }
+            MirStmt::Assert {
+                condition, span, ..
+            } => {
+                let cond_op = self.lower_expr(condition);
+                if self.terminated {
+                    return;
+                }
+                let raw = self.ctx.source.slice(condition.span).trim().to_string();
+                let desc = if raw.is_empty() {
+                    cond_op.to_string()
+                } else {
+                    raw
+                };
+                self.push_inst(MirInst::ContractCheck {
+                    kind: ContractCheckKind::Assert,
+                    condition: desc,
+                    target: None,
+                    span: *span,
+                });
+            }
+            MirStmt::While {
+                condition, body, ..
+            } => {
+                let cond_bb = self.new_block("while.cond");
+                let body_bb = self.new_block("while.body");
+                let exit_bb = self.new_block("while.exit");
+
+                self.set_terminator(MirTerminator::Goto { target: cond_bb });
+
+                self.switch_to(cond_bb);
+                let cond_op = self.lower_expr(condition);
+                if !self.terminated {
+                    self.set_terminator(MirTerminator::SwitchBool {
+                        cond: cond_op,
+                        then_bb: body_bb,
+                        else_bb: exit_bb,
+                    });
+                }
+
+                self.switch_to(body_bb);
+                let _ = self.lower_scoped_block(body);
+                if !self.terminated {
+                    self.set_terminator(MirTerminator::Goto { target: cond_bb });
+                }
+
+                self.switch_to(exit_bb);
+            }
+            MirStmt::For {
+                iterable,
+                body,
+                span,
+                ..
+            } => {
+                let iter_op = self.lower_expr(iterable);
+                if self.terminated {
+                    return;
+                }
+                let header_bb = self.new_block("for.header");
+                let body_bb = self.new_block("for.body");
+                let exit_bb = self.new_block("for.exit");
+
+                self.set_terminator(MirTerminator::Goto { target: header_bb });
+
+                self.switch_to(header_bb);
+                let next_tmp = self.new_temp(Ty::Bool);
+                self.push_inst(MirInst::Assign {
+                    place: MirPlace::Temp(next_tmp),
+                    rvalue: MirRvalue::IterNext(iter_op),
+                    span: *span,
+                });
+                self.set_terminator(MirTerminator::SwitchBool {
+                    cond: MirOperand::Place(MirPlace::Temp(next_tmp)),
+                    then_bb: body_bb,
+                    else_bb: exit_bb,
+                });
+
+                self.switch_to(body_bb);
+                let _ = self.lower_scoped_block(body);
+                if !self.terminated {
+                    self.set_terminator(MirTerminator::Goto { target: header_bb });
+                }
+
+                self.switch_to(exit_bb);
+            }
+            MirStmt::Defer { body, span } => {
+                let summary = self
+                    .ctx
+                    .source
+                    .slice(body.span)
+                    .trim()
+                    .lines()
+                    .map(str::trim)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let defer_index = self.next_defer_index;
+                self.next_defer_index += 1;
+                if let Some(scope) = self.scopes.last_mut() {
+                    let scope_depth = scope.depth;
+                    scope.defers.push(DeferEntry {
+                        scope_depth,
+                        defer_index,
+                        body: body.clone(),
+                        summary,
+                        span: *span,
+                    });
+                }
+            }
+            MirStmt::Expr(expr) => {
+                let _ = self.lower_expr(expr);
+            }
+        }
+    }
+
+    fn lower_place(&mut self, expr: &MirExpr) -> MirPlace {
+        match &expr.kind {
+            MirExprKind::Local(id) => MirPlace::Local {
+                id: *id,
+                name: self.local_name(*id),
+            },
+            MirExprKind::Field { base, field } => {
+                let base_place = self.lower_place(base);
+                MirPlace::Field {
+                    base: Box::new(base_place),
+                    field: field.clone(),
+                }
+            }
+            MirExprKind::Index { base, index } => {
+                let base_place = self.lower_place(base);
+                let idx_op = self.lower_expr(index);
+                MirPlace::Index {
+                    base: Box::new(base_place),
+                    index: Box::new(idx_op),
+                }
+            }
+            _ => {
+                let op = self.lower_expr(expr);
+                match op {
+                    MirOperand::Place(p) => p,
+                    other => {
+                        let tmp = self.new_temp(expr.ty.clone());
+                        self.push_inst(MirInst::Assign {
+                            place: MirPlace::Temp(tmp),
+                            rvalue: MirRvalue::Use(other),
+                            span: expr.span,
+                        });
+                        MirPlace::Temp(tmp)
+                    }
+                }
+            }
+        }
+    }
+
+    fn lower_expr(&mut self, expr: &MirExpr) -> MirOperand {
+        if self.terminated {
+            return MirOperand::ConstUnit;
+        }
+        match &expr.kind {
+            MirExprKind::IntLit(v) => MirOperand::ConstInt(v.clone()),
+            MirExprKind::FloatLit(v) => MirOperand::ConstFloat(v.clone()),
+            MirExprKind::StringLit(v) => MirOperand::ConstStr(v.clone()),
+            MirExprKind::BoolLit(b) => MirOperand::ConstBool(*b),
+            MirExprKind::NoneLit => MirOperand::ConstNone,
+            MirExprKind::Local(id) => MirOperand::Place(MirPlace::Local {
+                id: *id,
+                name: self.local_name(*id),
+            }),
+            MirExprKind::ConstRef { name, .. } => MirOperand::ConstRef(name.clone()),
+            MirExprKind::FnRef(id) => {
+                let name = self
+                    .ctx
+                    .fn_names
+                    .get(id.0)
+                    .cloned()
+                    .unwrap_or_else(|| format!("fn#{}", id.0));
+                MirOperand::FnRef { id: *id, name }
+            }
+            MirExprKind::ResultRef => MirOperand::Place(MirPlace::ReturnSlot),
+            MirExprKind::EnumVariant { enum_id, variant } => {
+                let enum_name = self
+                    .ctx
+                    .enums
+                    .get(enum_id.0)
+                    .map_or("Enum", |e| e.name.as_str());
+                MirOperand::EnumVariant {
+                    enum_id: *enum_id,
+                    name: format!("{enum_name}.{variant}"),
+                }
+            }
+            MirExprKind::StringInterp(parts) => {
+                let mut ops = Vec::with_capacity(parts.len());
+                for p in parts {
+                    match p {
+                        MirStringPart::Literal(lit) => ops.push(MirOperand::ConstStr(lit.clone())),
+                        MirStringPart::Expr { expr, .. } => ops.push(self.lower_expr(expr)),
+                    }
+                }
+                self.assign_temp(expr.ty.clone(), MirRvalue::StringInterp(ops), expr.span)
+            }
+            MirExprKind::ListLit(elems) => {
+                let ops = elems.iter().map(|e| self.lower_expr(e)).collect();
+                self.assign_temp(expr.ty.clone(), MirRvalue::ListInit(ops), expr.span)
+            }
+            MirExprKind::TupleLit(elems) => {
+                let ops = elems.iter().map(|e| self.lower_expr(e)).collect();
+                self.assign_temp(expr.ty.clone(), MirRvalue::TupleInit(ops), expr.span)
+            }
+            MirExprKind::MapLit(entries) => {
+                let ops = entries
+                    .iter()
+                    .map(|e| (self.lower_expr(&e.key), self.lower_expr(&e.value)))
+                    .collect();
+                self.assign_temp(expr.ty.clone(), MirRvalue::MapInit(ops), expr.span)
+            }
+            MirExprKind::StructLit {
+                struct_id,
+                enum_variant,
+                fields,
+            } => {
+                let mut lowered_fields = Vec::with_capacity(fields.len());
+                for f in fields {
+                    lowered_fields.push((f.name.clone(), self.lower_expr(&f.value)));
+                }
+                let type_name = if let Some(sid) = struct_id {
+                    self.ctx
+                        .structs
+                        .get(sid.0)
+                        .map_or_else(|| expr.ty.to_string(), |s| s.name.clone())
+                } else if let Some((eid, vname)) = enum_variant {
+                    let ename = self
+                        .ctx
+                        .enums
+                        .get(eid.0)
+                        .map_or("Enum", |e| e.name.as_str());
+                    format!("{ename}.{vname}")
+                } else {
+                    expr.ty.to_string()
+                };
+
+                let result_op = self.assign_temp(
+                    expr.ty.clone(),
+                    MirRvalue::StructInit {
+                        struct_id: *struct_id,
+                        type_name: type_name.clone(),
+                        fields: lowered_fields,
+                    },
+                    expr.span,
+                );
+
+                // Emit struct `invariant` checks immediately after construction
+                if let Some(sid) = struct_id
+                    && let Some(s) = self.ctx.structs.get(sid.0)
+                    && !s.invariants.is_empty()
+                {
+                    let target_name = result_op.to_string();
+                    for inv in &s.invariants {
+                        self.push_inst(MirInst::ContractCheck {
+                            kind: ContractCheckKind::Invariant {
+                                struct_name: s.name.clone(),
+                                phase: InvariantPhase::Construct,
+                            },
+                            condition: strip_contract_keyword(&inv.raw_text, "invariant"),
+                            target: Some(target_name.clone()),
+                            span: inv.span,
+                        });
+                    }
+                }
+                result_op
+            }
+            MirExprKind::Lambda { params, .. } => {
+                let names = params.iter().map(|p| p.name.clone()).collect();
+                self.assign_temp(
+                    expr.ty.clone(),
+                    MirRvalue::Lambda { params: names },
+                    expr.span,
+                )
+            }
+            MirExprKind::Unary { op, operand } => {
+                let operand_op = self.lower_expr(operand);
+                self.assign_temp(
+                    expr.ty.clone(),
+                    MirRvalue::Unary {
+                        op: *op,
+                        operand: operand_op,
+                    },
+                    expr.span,
+                )
+            }
+            MirExprKind::Binary { op, left, right } => {
+                let lhs = self.lower_expr(left);
+                let rhs = self.lower_expr(right);
+                self.assign_temp(
+                    expr.ty.clone(),
+                    MirRvalue::Binary {
+                        op: *op,
+                        left: lhs,
+                        right: rhs,
+                    },
+                    expr.span,
+                )
+            }
+            MirExprKind::Call { callee, args } => {
+                let (callee_name, mut lowered_args) = match callee {
+                    MirCallee::Function(id) => {
+                        let name = self
+                            .ctx
+                            .fn_names
+                            .get(id.0)
+                            .cloned()
+                            .unwrap_or_else(|| format!("fn#{}", id.0));
+                        (name, Vec::with_capacity(args.len()))
+                    }
+                    MirCallee::ImportedFunction { module, name } => {
+                        (format!("{module}.{name}"), Vec::with_capacity(args.len()))
+                    }
+                    MirCallee::Method {
+                        receiver,
+                        method,
+                        is_mut_self,
+                    } => {
+                        let recv_op = self.lower_expr(receiver);
+                        let mut v = Vec::with_capacity(args.len() + 1);
+                        v.push(MirCfgArg {
+                            operand: recv_op,
+                            pass_by_mut: *is_mut_self,
+                        });
+                        (format!(".{method}"), v)
+                    }
+                    MirCallee::BuiltinCast(ty) => (ty.to_string(), Vec::with_capacity(args.len())),
+                    MirCallee::BuiltinPrint => {
+                        ("print".to_string(), Vec::with_capacity(args.len()))
+                    }
+                    MirCallee::BuiltinOk => ("Ok".to_string(), Vec::with_capacity(args.len())),
+                    MirCallee::BuiltinErr => ("Err".to_string(), Vec::with_capacity(args.len())),
+                    MirCallee::BuiltinSome => ("Some".to_string(), Vec::with_capacity(args.len())),
+                    MirCallee::Dynamic(inner) => {
+                        let op = self.lower_expr(inner);
+                        (op.to_string(), Vec::with_capacity(args.len()))
+                    }
+                };
+                for arg in args {
+                    let op = self.lower_expr(&arg.expr);
+                    lowered_args.push(MirCfgArg {
+                        operand: op,
+                        pass_by_mut: arg.pass_by_mut,
+                    });
+                }
+                let rvalue = MirRvalue::Call {
+                    callee: callee_name,
+                    args: lowered_args,
+                };
+                if expr.ty == Ty::Unit {
+                    self.push_inst(MirInst::Eval {
+                        rvalue,
+                        span: expr.span,
+                    });
+                    MirOperand::ConstUnit
+                } else {
+                    self.assign_temp(expr.ty.clone(), rvalue, expr.span)
+                }
+            }
+            MirExprKind::Field { base, field } => {
+                let base_place = self.lower_place(base);
+                MirOperand::Place(MirPlace::Field {
+                    base: Box::new(base_place),
+                    field: field.clone(),
+                })
+            }
+            MirExprKind::Index { base, index } => {
+                let base_place = self.lower_place(base);
+                let idx_op = self.lower_expr(index);
+                MirOperand::Place(MirPlace::Index {
+                    base: Box::new(base_place),
+                    index: Box::new(idx_op),
+                })
+            }
+            MirExprKind::Try(inner) => {
+                let scrutinee = self.lower_expr(inner);
+                if self.terminated {
+                    return MirOperand::ConstUnit;
+                }
+                let ok_bb = self.new_block("try.ok");
+                let err_bb = self.new_block("try.err");
+                self.set_terminator(MirTerminator::SwitchTry {
+                    scrutinee: scrutinee.clone(),
+                    ok_bb,
+                    err_bb,
+                });
+
+                // Early-return error/none path: unwind all active `defer`s in LIFO order
+                // and verify invariants of mutated struct parameters before returning!
+                self.switch_to(err_bb);
+                self.push_inst(MirInst::Assign {
+                    place: MirPlace::ReturnSlot,
+                    rvalue: MirRvalue::PropagateTry(scrutinee.clone()),
+                    span: expr.span,
+                });
+                self.emit_all_active_defers_lifo();
+                self.emit_exit_invariants(false);
+                self.set_terminator(MirTerminator::Return {
+                    value: Some(MirOperand::Place(MirPlace::ReturnSlot)),
+                });
+
+                // Happy path: unwrap value and continue execution
+                self.switch_to(ok_bb);
+                self.assign_temp(expr.ty.clone(), MirRvalue::UnwrapTry(scrutinee), expr.span)
+            }
+            MirExprKind::Old { raw_text, .. } => self.assign_temp(
+                expr.ty.clone(),
+                MirRvalue::OldSnapshot(raw_text.clone()),
+                expr.span,
+            ),
+            MirExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let cond_op = self.lower_expr(condition);
+                if self.terminated {
+                    return MirOperand::ConstUnit;
+                }
+                let result_tmp = if expr.ty != Ty::Unit {
+                    Some(self.new_temp(expr.ty.clone()))
+                } else {
+                    None
+                };
+                let then_bb = self.new_block("if.then");
+                let else_bb = self.new_block("if.else");
+                let merge_bb = self.new_block("if.merge");
+
+                self.set_terminator(MirTerminator::SwitchBool {
+                    cond: cond_op,
+                    then_bb,
+                    else_bb,
+                });
+
+                // Then branch
+                self.switch_to(then_bb);
+                let then_val = self.lower_scoped_block(then_branch);
+                let then_fell_through = !self.terminated;
+                if then_fell_through {
+                    if let (Some(tmp), Some(val)) = (result_tmp, then_val) {
+                        self.push_inst(MirInst::Assign {
+                            place: MirPlace::Temp(tmp),
+                            rvalue: MirRvalue::Use(val),
+                            span: then_branch.span,
+                        });
+                    }
+                    self.set_terminator(MirTerminator::Goto { target: merge_bb });
+                }
+
+                // Else branch
+                self.switch_to(else_bb);
+                let else_val = else_branch.as_deref().map(|e| self.lower_expr(e));
+                let else_fell_through = !self.terminated;
+                if else_fell_through {
+                    if let (Some(tmp), Some(val)) = (result_tmp, else_val) {
+                        self.push_inst(MirInst::Assign {
+                            place: MirPlace::Temp(tmp),
+                            rvalue: MirRvalue::Use(val),
+                            span: expr.span,
+                        });
+                    }
+                    self.set_terminator(MirTerminator::Goto { target: merge_bb });
+                }
+
+                // Merge block
+                self.switch_to(merge_bb);
+                if !then_fell_through && !else_fell_through {
+                    self.set_terminator(MirTerminator::Unreachable);
+                    return MirOperand::ConstUnit;
+                }
+                result_tmp.map_or(MirOperand::ConstUnit, |t| {
+                    MirOperand::Place(MirPlace::Temp(t))
+                })
+            }
+            MirExprKind::Match { scrutinee, arms } => {
+                let scr_op = self.lower_expr(scrutinee);
+                if self.terminated {
+                    return MirOperand::ConstUnit;
+                }
+                let result_tmp = if expr.ty != Ty::Unit {
+                    Some(self.new_temp(expr.ty.clone()))
+                } else {
+                    None
+                };
+                let merge_bb = self.new_block("match.merge");
+                let mut arm_targets = Vec::with_capacity(arms.len());
+                let mut arm_bbs = Vec::with_capacity(arms.len());
+                let mut otherwise_bb = None;
+
+                for (i, arm) in arms.iter().enumerate() {
+                    let bb = self.new_block(format!("match.arm{i}"));
+                    arm_bbs.push(bb);
+                    let pat_label = format_pattern_label(&arm.pattern, self.locals);
+                    if arm.guard.is_none()
+                        && matches!(
+                            arm.pattern.kind,
+                            HirPatternKind::Wildcard | HirPatternKind::Binding(_)
+                        )
+                        && otherwise_bb.is_none()
+                    {
+                        otherwise_bb = Some(bb);
+                    } else {
+                        arm_targets.push((pat_label, bb));
+                    }
+                }
+
+                self.set_terminator(MirTerminator::SwitchMatch {
+                    scrutinee: scr_op,
+                    arms: arm_targets,
+                    otherwise: otherwise_bb,
+                });
+
+                let mut any_fell_through = false;
+                for (i, arm) in arms.iter().enumerate() {
+                    let bb = arm_bbs[i];
+                    self.switch_to(bb);
+                    if let Some(guard) = &arm.guard {
+                        let guard_op = self.lower_expr(guard);
+                        if !self.terminated {
+                            let body_bb = self.new_block(format!("match.arm{i}.body"));
+                            let next_bb = arm_bbs.get(i + 1).copied().unwrap_or(merge_bb);
+                            self.set_terminator(MirTerminator::SwitchBool {
+                                cond: guard_op,
+                                then_bb: body_bb,
+                                else_bb: next_bb,
+                            });
+                            self.switch_to(body_bb);
+                        }
+                    }
+                    self.push_scope();
+                    let val = self.lower_expr(&arm.body);
+                    self.pop_scope_normal();
+                    if !self.terminated {
+                        any_fell_through = true;
+                        if let Some(tmp) = result_tmp {
+                            self.push_inst(MirInst::Assign {
+                                place: MirPlace::Temp(tmp),
+                                rvalue: MirRvalue::Use(val),
+                                span: arm.span,
+                            });
+                        }
+                        self.set_terminator(MirTerminator::Goto { target: merge_bb });
+                    }
+                }
+
+                self.switch_to(merge_bb);
+                if !any_fell_through {
+                    self.set_terminator(MirTerminator::Unreachable);
+                    return MirOperand::ConstUnit;
+                }
+                result_tmp.map_or(MirOperand::ConstUnit, |t| {
+                    MirOperand::Place(MirPlace::Temp(t))
+                })
+            }
+            MirExprKind::Block(block) => self
+                .lower_scoped_block(block)
+                .unwrap_or(MirOperand::ConstUnit),
+            MirExprKind::AsyncBlock(block) => {
+                let raw = format!("{} stmts", block.stmts.len());
+                self.assign_temp(expr.ty.clone(), MirRvalue::AsyncSpawn(raw), expr.span)
+            }
+            MirExprKind::Error => MirOperand::ConstUnit,
+        }
+    }
+
+    fn assign_temp(&mut self, ty: Ty, rvalue: MirRvalue, span: ByteSpan) -> MirOperand {
+        let tmp = self.new_temp(ty);
+        self.push_inst(MirInst::Assign {
+            place: MirPlace::Temp(tmp),
+            rvalue,
+            span,
+        });
+        MirOperand::Place(MirPlace::Temp(tmp))
+    }
+
+    fn local_name(&self, id: LocalId) -> String {
+        self.locals
+            .get(id.0)
+            .map_or_else(|| format!("_local{}", id.0), |l| l.name.clone())
+    }
+}
+
+fn strip_contract_keyword(raw: &str, keyword: &str) -> String {
+    raw.trim()
+        .strip_prefix(keyword)
+        .map_or_else(|| raw.trim().to_string(), |rest| rest.trim().to_string())
+}
+
+fn collect_old_exprs(expr: &HirExpr, out: &mut Vec<(String, Ty, ByteSpan)>) {
+    match &expr.kind {
+        HirExprKind::Old { raw_text, .. } => {
+            if !out.iter().any(|(r, _, _)| r == raw_text) {
+                out.push((raw_text.clone(), expr.ty.clone(), expr.span));
+            }
+        }
+        HirExprKind::Unary { operand, .. } => collect_old_exprs(operand, out),
+        HirExprKind::Binary { left, right, .. } => {
+            collect_old_exprs(left, out);
+            collect_old_exprs(right, out);
+        }
+        HirExprKind::Call { args, .. } => {
+            for a in args {
+                collect_old_exprs(a, out);
+            }
+        }
+        HirExprKind::Field { base, .. } => collect_old_exprs(base, out),
+        HirExprKind::Index { base, index } => {
+            collect_old_exprs(base, out);
+            collect_old_exprs(index, out);
+        }
+        HirExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            collect_old_exprs(condition, out);
+            if let Some(tail) = &then_branch.tail_expr {
+                collect_old_exprs(tail, out);
+            }
+            if let Some(eb) = else_branch {
+                collect_old_exprs(eb, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn format_pattern_label(pat: &HirPattern, locals: &[LocalInfo]) -> String {
+    match &pat.kind {
+        HirPatternKind::Wildcard => "_".to_string(),
+        HirPatternKind::Binding(id) => locals
+            .get(id.0)
+            .map_or_else(|| format!("_local{}", id.0), |l| l.name.clone()),
+        HirPatternKind::IntLit(v) | HirPatternKind::FloatLit(v) => v.clone(),
+        HirPatternKind::StringLit(s) => format!("{s:?}"),
+        HirPatternKind::BoolLit(b) => b.to_string(),
+        HirPatternKind::NoneLit => "none".to_string(),
+        HirPatternKind::Some(inner) => format!("Some({})", format_pattern_label(inner, locals)),
+        HirPatternKind::Ok(inner) => format!("Ok({})", format_pattern_label(inner, locals)),
+        HirPatternKind::Err(inner) => format!("Err({})", format_pattern_label(inner, locals)),
+        HirPatternKind::EnumVariant {
+            enum_name,
+            variant,
+            args,
+            ..
+        } => {
+            if args.is_empty() {
+                format!("{enum_name}.{variant}")
+            } else {
+                let inner: Vec<String> = args
+                    .iter()
+                    .map(|p| format_pattern_label(p, locals))
+                    .collect();
+                format!("{enum_name}.{variant}({})", inner.join(", "))
+            }
+        }
+        HirPatternKind::StructVariant {
+            enum_name,
+            variant,
+            fields,
+            ..
+        } => {
+            let inner: Vec<String> = fields
+                .iter()
+                .map(|(k, p)| format!("{k}: {}", format_pattern_label(p, locals)))
+                .collect();
+            format!("{enum_name}.{variant} {{ {} }}", inner.join(", "))
+        }
+        HirPatternKind::Tuple(elems) => {
+            let inner: Vec<String> = elems
+                .iter()
+                .map(|p| format_pattern_label(p, locals))
+                .collect();
+            format!("({})", inner.join(", "))
+        }
+        HirPatternKind::Error => "<error>".to_string(),
+    }
+}

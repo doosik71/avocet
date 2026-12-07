@@ -1,0 +1,28 @@
+---
+source: crates/avocet-mir/tests/ui_mir_tests.rs
+expression: bank_dump
+---
+fn withdraw(balance: mut i64, amount: i64) -> i64 {
+  bb0 (entry):
+    check_requires(amount > 0)
+    check_requires(balance >= amount)
+    _t0 = old(balance)
+    balance -= amount
+    _ret = balance
+    check_ensures(balance == old(balance) - amount)
+    check_ensures(result == balance)
+    return _ret
+}
+
+fn test "withdraw updates balance"() -> () {
+  bb0 (entry):
+    StorageLive(b)
+    b = 1000
+    _t0 = withdraw(mut b, 400)
+    _t1 = _t0 == 600
+    assert(withdraw(b, 400) == 600)
+    _t2 = b == 600
+    assert(b == 600)
+    StorageDead(b)
+    return
+}

@@ -9,6 +9,7 @@ use avocet_hir::{
     HirStringPart, LocalId, LocalInfo,
 };
 
+use crate::cfg_builder::CfgLoweringContext;
 use crate::mir::{
     MirBlock, MirCallArg, MirCallee, MirExpr, MirExprKind, MirFn, MirImpl, MirMapEntry,
     MirMatchArm, MirProgram, MirStmt, MirStringPart, MirStructLitField, MirTest, RootPlace,
@@ -31,14 +32,19 @@ impl<'a> MirBuilder<'a> {
     }
 
     pub(crate) fn lower_and_verify(&mut self, hir: &HirProgram) -> MirProgram {
+        let cfg_ctx = CfgLoweringContext::new(self.source, &self.fn_sigs, &hir.structs, &hir.enums);
+
         let mut functions = Vec::with_capacity(hir.functions.len());
         for f in &hir.functions {
             let body = self.lower_block(&f.body, &f.locals);
+            let cfg =
+                cfg_ctx.build_fn_cfg(f.sig.name.clone(), &f.sig, &f.locals, &f.contracts, &body);
             functions.push(MirFn {
                 sig: f.sig.clone(),
                 locals: f.locals.clone(),
                 contracts: f.contracts.clone(),
                 body,
+                cfg,
             });
         }
 
@@ -47,11 +53,18 @@ impl<'a> MirBuilder<'a> {
             let mut methods = Vec::with_capacity(imp.methods.len());
             for m in &imp.methods {
                 let body = self.lower_block(&m.body, &m.locals);
+                let qualified_name = match &imp.trait_name {
+                    Some(tr) => format!("<{} as {}>.{}", imp.target_type, tr, m.sig.name),
+                    None => format!("{}.{}", imp.target_type, m.sig.name),
+                };
+                let cfg =
+                    cfg_ctx.build_fn_cfg(qualified_name, &m.sig, &m.locals, &m.contracts, &body);
                 methods.push(MirFn {
                     sig: m.sig.clone(),
                     locals: m.locals.clone(),
                     contracts: m.contracts.clone(),
                     body,
+                    cfg,
                 });
             }
             impls.push(MirImpl {
@@ -67,10 +80,12 @@ impl<'a> MirBuilder<'a> {
         let mut tests = Vec::with_capacity(hir.tests.len());
         for t in &hir.tests {
             let body = self.lower_block(&t.body, &t.locals);
+            let cfg = cfg_ctx.build_test_cfg(&t.name, &t.locals, &body);
             tests.push(MirTest {
                 name: t.name.clone(),
                 locals: t.locals.clone(),
                 body,
+                cfg,
                 span: t.span,
             });
         }

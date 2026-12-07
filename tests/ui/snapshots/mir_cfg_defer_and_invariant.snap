@@ -1,0 +1,71 @@
+---
+source: crates/avocet-mir/tests/ui_mir_tests.rs
+expression: defer_dump
+---
+fn release_lock() -> () {
+  bb0 (entry):
+    return
+}
+
+fn log_negative() -> () {
+  bb0 (entry):
+    return
+}
+
+fn audit_finish() -> () {
+  bb0 (entry):
+    return
+}
+
+fn make_temp(c: f64) -> Temperature {
+  bb0 (entry):
+    check_requires(c >= -273.15)
+    _t0 = Temperature { celsius: c }
+    check_invariant[Temperature@construct](_t0: celsius >= -273.15)
+    StorageLive(t)
+    t = _t0
+    _ret = t
+    StorageDead(t)
+    check_invariant[Temperature@exit](_ret: celsius >= -273.15)
+    return _ret
+}
+
+fn Temperature.adjust(self: mut Temperature, delta: f64, step: Result<f64, str>) -> Result<f64, str> {
+  bb0 (entry):
+    check_invariant[Temperature@entry](self: celsius >= -273.15)
+    _t0 = delta < 0.0
+    switch_bool(_t0) -> [true: bb1, false: bb2]
+  bb1 (if.then):
+    switch_try(step) -> [ok: bb4, err: bb5]
+  bb2 (if.else):
+    goto -> bb3
+  bb3 (if.merge):
+    self.celsius += delta
+    check_invariant[Temperature@field_assign](self: celsius >= -273.15)
+    _t2 = Ok(self.celsius)
+    _ret = _t2
+    defer_run[scope=0, #2]: audit_finish()
+    eval audit_finish()
+    defer_run[scope=0, #0]: release_lock()
+    eval release_lock()
+    check_invariant[Temperature@exit](self: celsius >= -273.15)
+    return _ret
+  bb4 (try.ok):
+    _t1 = unwrap_try(step)
+    StorageLive(extra)
+    extra = _t1
+    self.celsius += extra
+    check_invariant[Temperature@field_assign](self: celsius >= -273.15)
+    defer_run[scope=1, #1]: log_negative()
+    eval log_negative()
+    StorageDead(extra)
+    goto -> bb3
+  bb5 (try.err):
+    _ret = propagate_try(step)
+    defer_run[scope=1, #1]: log_negative()
+    eval log_negative()
+    defer_run[scope=0, #0]: release_lock()
+    eval release_lock()
+    check_invariant[Temperature@exit](self: celsius >= -273.15)
+    return _ret
+}

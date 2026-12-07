@@ -38,6 +38,9 @@ enum Commands {
         /// Diagnostic output format.
         #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
         error_format: ErrorFormat,
+        /// Dump the lowered CFG MIR graph after successful verification.
+        #[arg(long)]
+        dump_mir: bool,
     },
     /// Compile via Cranelift JIT and execute inline `test` blocks with runtime contract checks.
     Test {
@@ -77,7 +80,11 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Check { file, error_format } => run_check(&file, error_format),
+        Commands::Check {
+            file,
+            error_format,
+            dump_mir,
+        } => run_check(&file, error_format, dump_mir),
         Commands::Test {
             file,
             filter,
@@ -141,7 +148,7 @@ fn emit_report(report: &AiJsonReport, error_format: ErrorFormat) -> ExitCode {
     }
 }
 
-fn run_check(path: &PathBuf, error_format: ErrorFormat) -> ExitCode {
+fn run_check(path: &PathBuf, error_format: ErrorFormat, dump_mir: bool) -> ExitCode {
     let source = match load_source(path) {
         Ok(s) => s,
         Err(code) => return code,
@@ -149,6 +156,7 @@ fn run_check(path: &PathBuf, error_format: ErrorFormat) -> ExitCode {
 
     let parsed = avocet_parser::parse(&source);
     let mut diagnostics = parsed.diagnostics;
+    let mut mir_dump = None;
 
     if diagnostics.is_empty() {
         let hir = avocet_hir::lower_and_check(&source, &parsed.program);
@@ -156,6 +164,14 @@ fn run_check(path: &PathBuf, error_format: ErrorFormat) -> ExitCode {
 
         let mir = avocet_mir::lower_and_check(&source, &hir.program);
         diagnostics.extend(mir.diagnostics);
+        if dump_mir && diagnostics.is_empty() {
+            mir_dump = Some(mir.program.dump_cfg());
+        }
+    }
+
+    if let Some(dump) = mir_dump {
+        println!("{dump}");
+        return ExitCode::SUCCESS;
     }
 
     let report = AiJsonReport::from_diagnostics(diagnostics);

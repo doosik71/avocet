@@ -1,3 +1,4 @@
+use crate::cfg::MirCfgBody;
 use avocet_diag::ByteSpan;
 use avocet_hir::{
     EnumId, FnId, FnSig, HirConst, HirContract, HirEnum, HirLambdaParam, HirPattern, HirStruct,
@@ -35,6 +36,7 @@ pub struct MirFn {
     pub locals: Vec<LocalInfo>,
     pub contracts: Vec<HirContract>,
     pub body: MirBlock,
+    pub cfg: MirCfgBody,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,7 +44,44 @@ pub struct MirTest {
     pub name: String,
     pub locals: Vec<LocalInfo>,
     pub body: MirBlock,
+    pub cfg: MirCfgBody,
     pub span: ByteSpan,
+}
+
+impl MirProgram {
+    /// Verifies structural well-formedness of every lowered CFG in this program.
+    pub fn verify_cfgs(&self) -> Result<(), String> {
+        for f in &self.functions {
+            f.cfg.verify()?;
+        }
+        for imp in &self.impls {
+            for m in &imp.methods {
+                m.cfg.verify()?;
+            }
+        }
+        for t in &self.tests {
+            t.cfg.verify()?;
+        }
+        Ok(())
+    }
+
+    /// Formats all CFG MIR bodies (functions, impl methods, and inline tests)
+    /// into a deterministic textual MIR graph dump.
+    pub fn dump_cfg(&self) -> String {
+        let mut parts = Vec::new();
+        for f in &self.functions {
+            parts.push(f.cfg.dump());
+        }
+        for imp in &self.impls {
+            for m in &imp.methods {
+                parts.push(m.cfg.dump());
+            }
+        }
+        for t in &self.tests {
+            parts.push(t.cfg.dump());
+        }
+        parts.join("\n\n")
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -1,0 +1,36 @@
+pub struct Temperature {
+    pub celsius: f64
+    invariant celsius >= -273.15
+}
+
+fn release_lock() {
+}
+
+fn log_negative() {
+}
+
+fn audit_finish() {
+}
+
+pub fn make_temp(c: f64) -> Temperature
+    requires c >= -273.15
+{
+    let t = Temperature { celsius: c }
+    return t
+}
+
+impl Temperature {
+    pub fn adjust(mut self, delta: f64, step: Result<f64, str>) -> Result<f64, str> {
+        defer release_lock()
+
+        if delta < 0.0 {
+            defer log_negative()
+            let extra = step?
+            self.celsius += extra
+        }
+
+        self.celsius += delta
+        defer audit_finish()
+        return Ok(self.celsius)
+    }
+}

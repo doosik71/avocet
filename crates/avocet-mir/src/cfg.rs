@@ -1,0 +1,565 @@
+//! Control-Flow Graph (CFG) representation for Avocet MIR (Week 15).
+//!
+//! Each function, method, and inline `test` is lowered into a deterministic CFG of
+//! basic blocks (`bb0`, `bb1`, ...) with explicit:
+//! - `requires` precondition checks and `old(...)` snapshots at entry
+//! - `struct invariant` checks at construction, field mutation, and method/function exit
+//! - Scoped `defer` LIFO cleanup blocks along every exit path (normal return, block exit,
+//!   `if`/`match` branches, loop exits, and `?` early-return propagation)
+//! - `ensures` postcondition checks immediately before returning
+
+use std::fmt::{self, Write};
+
+use avocet_diag::ByteSpan;
+use avocet_hir::{EnumId, FnId, LocalId, StructId, Ty};
+use avocet_parser::{AssignOp, BinaryOp, UnaryOp};
+use serde::{Deserialize, Serialize};
+
+/// Identifier of a basic block within a [`MirCfgBody`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct BlockId(pub usize);
+
+impl fmt::Display for BlockId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "bb{}", self.0)
+    }
+}
+
+/// Identifier of a compiler-generated temporary register within a [`MirCfgBody`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct TempId(pub usize);
+
+impl fmt::Display for TempId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "_t{}", self.0)
+    }
+}
+
+/// Metadata for a temporary value allocated during CFG lowering.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirTempInfo {
+    pub id: TempId,
+    pub ty: Ty,
+}
+
+/// Storage location in CFG MIR.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MirPlace {
+    Local {
+        id: LocalId,
+        name: String,
+    },
+    Temp(TempId),
+    Field {
+        base: Box<MirPlace>,
+        field: String,
+    },
+    Index {
+        base: Box<MirPlace>,
+        index: Box<MirOperand>,
+    },
+    ReturnSlot,
+}
+
+impl fmt::Display for MirPlace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MirPlace::Local { name, .. } => write!(f, "{name}"),
+            MirPlace::Temp(t) => write!(f, "{t}"),
+            MirPlace::Field { base, field } => write!(f, "{base}.{field}"),
+            MirPlace::Index { base, index } => write!(f, "{base}[{index}]"),
+            MirPlace::ReturnSlot => write!(f, "_ret"),
+        }
+    }
+}
+
+/// Pure operand consumed by a CFG MIR instruction or terminator.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MirOperand {
+    Place(MirPlace),
+    ConstInt(String),
+    ConstFloat(String),
+    ConstStr(String),
+    ConstBool(bool),
+    ConstNone,
+    ConstUnit,
+    ConstRef(String),
+    FnRef { id: FnId, name: String },
+    EnumVariant { enum_id: EnumId, name: String },
+}
+
+impl fmt::Display for MirOperand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MirOperand::Place(p) => write!(f, "{p}"),
+            MirOperand::ConstInt(v) | MirOperand::ConstFloat(v) => write!(f, "{v}"),
+            MirOperand::ConstStr(s) => write!(f, "{s:?}"),
+            MirOperand::ConstBool(b) => write!(f, "{b}"),
+            MirOperand::ConstNone => write!(f, "none"),
+            MirOperand::ConstUnit => write!(f, "()"),
+            MirOperand::ConstRef(name) => write!(f, "const({name})"),
+            MirOperand::FnRef { name, .. } => write!(f, "fn({name})"),
+            MirOperand::EnumVariant { name, .. } => write!(f, "{name}"),
+        }
+    }
+}
+
+/// Call argument in CFG MIR, preserving MVS `mut` passing semantics.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirCfgArg {
+    pub operand: MirOperand,
+    pub pass_by_mut: bool,
+}
+
+impl fmt::Display for MirCfgArg {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.pass_by_mut {
+            write!(f, "mut {}", self.operand)
+        } else {
+            write!(f, "{}", self.operand)
+        }
+    }
+}
+
+/// Right-hand-side computation producing a value in CFG MIR.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MirRvalue {
+    Use(MirOperand),
+    Unary {
+        op: UnaryOp,
+        operand: MirOperand,
+    },
+    Binary {
+        op: BinaryOp,
+        left: MirOperand,
+        right: MirOperand,
+    },
+    Call {
+        callee: String,
+        args: Vec<MirCfgArg>,
+    },
+    StructInit {
+        struct_id: Option<StructId>,
+        type_name: String,
+        fields: Vec<(String, MirOperand)>,
+    },
+    ListInit(Vec<MirOperand>),
+    TupleInit(Vec<MirOperand>),
+    MapInit(Vec<(MirOperand, MirOperand)>),
+    StringInterp(Vec<MirOperand>),
+    Lambda {
+        params: Vec<String>,
+    },
+    OldSnapshot(String),
+    UnwrapTry(MirOperand),
+    PropagateTry(MirOperand),
+    IterNext(MirOperand),
+    AsyncSpawn(String),
+}
+
+impl fmt::Display for MirRvalue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MirRvalue::Use(op) => write!(f, "{op}"),
+            MirRvalue::Unary { op, operand } => write!(f, "{op:?}({operand})"),
+            MirRvalue::Binary { op, left, right } => {
+                write!(f, "{} {} {}", left, fmt_binop(*op), right)
+            }
+            MirRvalue::Call { callee, args } => {
+                write!(f, "{callee}(")?;
+                for (i, a) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{a}")?;
+                }
+                write!(f, ")")
+            }
+            MirRvalue::StructInit {
+                type_name, fields, ..
+            } => {
+                write!(f, "{type_name} {{ ")?;
+                for (i, (k, v)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{k}: {v}")?;
+                }
+                write!(f, " }}")
+            }
+            MirRvalue::ListInit(elems) => {
+                write!(f, "[")?;
+                for (i, e) in elems.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{e}")?;
+                }
+                write!(f, "]")
+            }
+            MirRvalue::TupleInit(elems) => {
+                write!(f, "(")?;
+                for (i, e) in elems.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{e}")?;
+                }
+                write!(f, ")")
+            }
+            MirRvalue::MapInit(entries) => {
+                write!(f, "{{")?;
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{k}: {v}")?;
+                }
+                write!(f, "}}")
+            }
+            MirRvalue::StringInterp(parts) => {
+                write!(f, "interp(")?;
+                for (i, p) in parts.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{p}")?;
+                }
+                write!(f, ")")
+            }
+            MirRvalue::Lambda { params } => write!(f, "lambda(|{}| ...)", params.join(", ")),
+            MirRvalue::OldSnapshot(expr) => {
+                if expr.starts_with("old(") && expr.ends_with(')') {
+                    write!(f, "{expr}")
+                } else {
+                    write!(f, "old({expr})")
+                }
+            }
+            MirRvalue::UnwrapTry(op) => write!(f, "unwrap_try({op})"),
+            MirRvalue::PropagateTry(op) => write!(f, "propagate_try({op})"),
+            MirRvalue::IterNext(op) => write!(f, "iter_next({op})"),
+            MirRvalue::AsyncSpawn(desc) => write!(f, "async({desc})"),
+        }
+    }
+}
+
+/// Kind of runtime contract / invariant check embedded in CFG MIR.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ContractCheckKind {
+    Requires,
+    Ensures,
+    Invariant {
+        struct_name: String,
+        phase: InvariantPhase,
+    },
+    Assert,
+}
+
+/// Program point where a struct `invariant` is verified.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum InvariantPhase {
+    Construct,
+    Entry,
+    FieldAssign,
+    Exit,
+}
+
+impl fmt::Display for InvariantPhase {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            InvariantPhase::Construct => write!(f, "construct"),
+            InvariantPhase::Entry => write!(f, "entry"),
+            InvariantPhase::FieldAssign => write!(f, "field_assign"),
+            InvariantPhase::Exit => write!(f, "exit"),
+        }
+    }
+}
+
+/// A single straight-line instruction inside a [`BasicBlock`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MirInst {
+    StorageLive {
+        local: LocalId,
+        name: String,
+    },
+    StorageDead {
+        local: LocalId,
+        name: String,
+    },
+    Assign {
+        place: MirPlace,
+        rvalue: MirRvalue,
+        span: ByteSpan,
+    },
+    CompoundAssign {
+        place: MirPlace,
+        op: AssignOp,
+        operand: MirOperand,
+        span: ByteSpan,
+    },
+    ContractCheck {
+        kind: ContractCheckKind,
+        condition: String,
+        target: Option<String>,
+        span: ByteSpan,
+    },
+    /// Marks execution of a registered `defer` cleanup entry (emitted in LIFO order).
+    DeferCleanup {
+        scope_depth: usize,
+        defer_index: usize,
+        summary: String,
+        span: ByteSpan,
+    },
+    Eval {
+        rvalue: MirRvalue,
+        span: ByteSpan,
+    },
+}
+
+impl fmt::Display for MirInst {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MirInst::StorageLive { name, .. } => write!(f, "StorageLive({name})"),
+            MirInst::StorageDead { name, .. } => write!(f, "StorageDead({name})"),
+            MirInst::Assign { place, rvalue, .. } => write!(f, "{place} = {rvalue}"),
+            MirInst::CompoundAssign {
+                place, op, operand, ..
+            } => write!(f, "{place} {} {operand}", fmt_assignop(*op)),
+            MirInst::ContractCheck {
+                kind,
+                condition,
+                target,
+                ..
+            } => match kind {
+                ContractCheckKind::Requires => write!(f, "check_requires({condition})"),
+                ContractCheckKind::Ensures => write!(f, "check_ensures({condition})"),
+                ContractCheckKind::Invariant { struct_name, phase } => {
+                    if let Some(t) = target {
+                        write!(
+                            f,
+                            "check_invariant[{struct_name}@{phase}]({t}: {condition})"
+                        )
+                    } else {
+                        write!(f, "check_invariant[{struct_name}@{phase}]({condition})")
+                    }
+                }
+                ContractCheckKind::Assert => write!(f, "assert({condition})"),
+            },
+            MirInst::DeferCleanup {
+                scope_depth,
+                defer_index,
+                summary,
+                ..
+            } => write!(
+                f,
+                "defer_run[scope={scope_depth}, #{defer_index}]: {summary}"
+            ),
+            MirInst::Eval { rvalue, .. } => write!(f, "eval {rvalue}"),
+        }
+    }
+}
+
+/// Control-flow terminator at the end of a [`BasicBlock`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MirTerminator {
+    Goto {
+        target: BlockId,
+    },
+    SwitchBool {
+        cond: MirOperand,
+        then_bb: BlockId,
+        else_bb: BlockId,
+    },
+    /// Branches on a `?` (`Result<T, E>` or `Option<T>`) propagation site.
+    SwitchTry {
+        scrutinee: MirOperand,
+        ok_bb: BlockId,
+        err_bb: BlockId,
+    },
+    SwitchMatch {
+        scrutinee: MirOperand,
+        arms: Vec<(String, BlockId)>,
+        otherwise: Option<BlockId>,
+    },
+    Return {
+        value: Option<MirOperand>,
+    },
+    Unreachable,
+}
+
+impl MirTerminator {
+    /// Returns all outgoing successor [`BlockId`]s referenced by this terminator.
+    pub fn successors(&self) -> Vec<BlockId> {
+        match self {
+            MirTerminator::Goto { target } => vec![*target],
+            MirTerminator::SwitchBool {
+                then_bb, else_bb, ..
+            } => vec![*then_bb, *else_bb],
+            MirTerminator::SwitchTry { ok_bb, err_bb, .. } => vec![*ok_bb, *err_bb],
+            MirTerminator::SwitchMatch {
+                arms, otherwise, ..
+            } => {
+                let mut succs: Vec<BlockId> = arms.iter().map(|(_, bb)| *bb).collect();
+                if let Some(bb) = otherwise {
+                    succs.push(*bb);
+                }
+                succs
+            }
+            MirTerminator::Return { .. } | MirTerminator::Unreachable => Vec::new(),
+        }
+    }
+}
+
+impl fmt::Display for MirTerminator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MirTerminator::Goto { target } => write!(f, "goto -> {target}"),
+            MirTerminator::SwitchBool {
+                cond,
+                then_bb,
+                else_bb,
+            } => write!(
+                f,
+                "switch_bool({cond}) -> [true: {then_bb}, false: {else_bb}]"
+            ),
+            MirTerminator::SwitchTry {
+                scrutinee,
+                ok_bb,
+                err_bb,
+            } => write!(f, "switch_try({scrutinee}) -> [ok: {ok_bb}, err: {err_bb}]"),
+            MirTerminator::SwitchMatch {
+                scrutinee,
+                arms,
+                otherwise,
+            } => {
+                write!(f, "switch_match({scrutinee}) -> [")?;
+                for (i, (pat, bb)) in arms.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{pat}: {bb}")?;
+                }
+                if let Some(bb) = otherwise {
+                    if !arms.is_empty() {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "_: {bb}")?;
+                }
+                write!(f, "]")
+            }
+            MirTerminator::Return { value: Some(v) } => write!(f, "return {v}"),
+            MirTerminator::Return { value: None } => write!(f, "return"),
+            MirTerminator::Unreachable => write!(f, "unreachable"),
+        }
+    }
+}
+
+/// A single basic block in a [`MirCfgBody`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BasicBlock {
+    pub id: BlockId,
+    pub label: String,
+    pub insts: Vec<MirInst>,
+    pub terminator: MirTerminator,
+}
+
+/// Parameter metadata for a [`MirCfgBody`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirCfgParam {
+    pub local: LocalId,
+    pub name: String,
+    pub ty: Ty,
+    pub is_mut: bool,
+}
+
+/// Complete CFG MIR body for one function, method, or inline `test`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirCfgBody {
+    pub name: String,
+    pub params: Vec<MirCfgParam>,
+    pub return_type: Ty,
+    pub temps: Vec<MirTempInfo>,
+    pub blocks: Vec<BasicBlock>,
+}
+
+impl MirCfgBody {
+    /// Verifies structural CFG well-formedness (valid entry block and successor IDs).
+    pub fn verify(&self) -> Result<(), String> {
+        if self.blocks.is_empty() {
+            return Err(format!("CFG '{}' has no basic blocks", self.name));
+        }
+        let n = self.blocks.len();
+        for (idx, bb) in self.blocks.iter().enumerate() {
+            if bb.id.0 != idx {
+                return Err(format!(
+                    "CFG '{}' block index mismatch: expected bb{idx}, found {}",
+                    self.name, bb.id
+                ));
+            }
+            for succ in bb.terminator.successors() {
+                if succ.0 >= n {
+                    return Err(format!(
+                        "CFG '{}' block {} jumps to out-of-range block {}",
+                        self.name, bb.id, succ
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Formats this CFG body into a deterministic textual MIR dump for snapshot testing.
+    pub fn dump(&self) -> String {
+        let mut out = String::new();
+        let _ = write!(out, "fn {}(", self.name);
+        for (i, p) in self.params.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            if p.is_mut {
+                let _ = write!(out, "{}: mut {}", p.name, p.ty);
+            } else {
+                let _ = write!(out, "{}: {}", p.name, p.ty);
+            }
+        }
+        let _ = writeln!(out, ") -> {} {{", self.return_type);
+        for bb in &self.blocks {
+            let _ = writeln!(out, "  {} ({}):", bb.id, bb.label);
+            for inst in &bb.insts {
+                let _ = writeln!(out, "    {inst}");
+            }
+            let _ = writeln!(out, "    {}", bb.terminator);
+        }
+        out.push('}');
+        out
+    }
+}
+
+fn fmt_binop(op: BinaryOp) -> &'static str {
+    match op {
+        BinaryOp::Add => "+",
+        BinaryOp::Sub => "-",
+        BinaryOp::Mul => "*",
+        BinaryOp::Div => "/",
+        BinaryOp::Mod => "%",
+        BinaryOp::Eq => "==",
+        BinaryOp::Ne => "!=",
+        BinaryOp::Lt => "<",
+        BinaryOp::Le => "<=",
+        BinaryOp::Gt => ">",
+        BinaryOp::Ge => ">=",
+        BinaryOp::And => "and",
+        BinaryOp::Or => "or",
+        BinaryOp::Coalesce => "??",
+    }
+}
+
+fn fmt_assignop(op: AssignOp) -> &'static str {
+    match op {
+        AssignOp::Assign => "=",
+        AssignOp::AddAssign => "+=",
+        AssignOp::SubAssign => "-=",
+        AssignOp::MulAssign => "*=",
+        AssignOp::DivAssign => "/=",
+    }
+}

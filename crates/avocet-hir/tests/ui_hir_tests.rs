@@ -76,6 +76,7 @@ fn hir_typechecks_self_contained_pass_files() {
         "optional_try_propagation.avo",
         "bidirectional_inference_and_unification.avo",
         "generic_trait_bounds.avo",
+        "defer_and_invariant_cfg.avo",
     ];
 
     for file_name in self_contained {
