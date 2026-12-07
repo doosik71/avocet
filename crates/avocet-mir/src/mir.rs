@@ -1,5 +1,6 @@
 use crate::async_lower::AsyncStateMachine;
 use crate::cfg::MirCfgBody;
+use crate::promote::{PromoteFnSpec, SpawnBoundaryPromotion};
 use avocet_diag::ByteSpan;
 use avocet_hir::{
     EnumId, FnId, FnSig, HirConst, HirContract, HirEnum, HirLambdaParam, HirPattern, HirStruct,
@@ -19,6 +20,12 @@ pub struct MirProgram {
     pub impls: Vec<MirImpl>,
     pub functions: Vec<MirFn>,
     pub tests: Vec<MirTest>,
+    /// Compiler-generated `00 -> 01` object-tree atomic RC promotion functions (Week 26).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub promote_fns: Vec<PromoteFnSpec>,
+    /// Audit table of `s.spawn` / `task.timeout` thread-boundary RC promotions (Week 26).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub spawn_promotions: Vec<SpawnBoundaryPromotion>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

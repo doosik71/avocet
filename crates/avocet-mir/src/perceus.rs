@@ -40,6 +40,9 @@ pub fn needs_rc(ty: &Ty) -> bool {
         | Ty::Bool
         | Ty::Unit
         | Ty::Error => false,
+        // Generational arena handle `std.arena.Id<T>` packs `(index: u32, generation: u32)`
+        // into a 64-bit scalar register with zero heap allocation and zero RC overhead (RFC-0001 §5.1).
+        Ty::Named { name, .. } if name == "std.arena.Id" => false,
         Ty::Str | Ty::List(_) | Ty::Map { .. } | Ty::Named { .. } | Ty::Fn { .. } => true,
         Ty::Optional(inner) => needs_rc(inner),
         Ty::Result { ok, err } => needs_rc(ok) || needs_rc(err),
@@ -721,6 +724,7 @@ fn collect_inst_uses(inst: &MirInst, vars: &BTreeMap<VarKey, VarMeta>, out: &mut
             collect_operand_uses(operand, vars, out);
         }
         MirInst::Eval { rvalue, .. } => collect_rvalue_uses(rvalue, vars, out),
+        MirInst::PromoteAtomic { place, .. } => collect_place_uses(place, vars, out),
         MirInst::StorageLive { .. }
         | MirInst::StorageDead { .. }
         | MirInst::ContractCheck { .. }

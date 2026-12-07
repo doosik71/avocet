@@ -153,10 +153,27 @@ pub unsafe extern "C" fn avocet_str_drop(s: *mut u8) -> bool {
 // ============================================================================
 
 #[repr(C)]
-struct AvocetList {
-    len: usize,
-    cap: usize,
-    data: *mut i64,
+pub(crate) struct AvocetList {
+    pub(crate) len: usize,
+    pub(crate) cap: usize,
+    pub(crate) data: *mut i64,
+}
+
+/// Returns a raw slice view of the 64-bit elements stored inside an `AvocetList`.
+///
+/// # Safety
+/// `list` must be null or a valid pointer returned by [`avocet_list_new`].
+#[inline]
+pub(crate) unsafe fn list_elems_raw<'a>(list: *const u8) -> &'a [i64] {
+    if list.is_null() {
+        return &[];
+    }
+    let l = unsafe { &*(list as *const AvocetList) };
+    if l.len == 0 || l.data.is_null() {
+        &[]
+    } else {
+        unsafe { slice::from_raw_parts(l.data, l.len) }
+    }
 }
 
 /// Allocates a new Perceus heap list with initial capacity `cap`.

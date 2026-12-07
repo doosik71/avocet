@@ -397,6 +397,13 @@ pub enum MirInst {
         place: MirPlace,
         ty: Ty,
     },
+    /// Thread-boundary atomic RC promotion (`kind = 00 -> 01`, RFC-0001 §4.2) inserted right
+    /// before `task.scope` / `s.spawn` / `task.timeout` for captured RC-managed object trees.
+    PromoteAtomic {
+        place: MirPlace,
+        ty: Ty,
+        promote_fn: String,
+    },
 }
 
 impl fmt::Display for MirInst {
@@ -440,6 +447,9 @@ impl fmt::Display for MirInst {
             MirInst::Eval { rvalue, .. } => write!(f, "eval {rvalue}"),
             MirInst::Dup { place, .. } => write!(f, "dup({place})"),
             MirInst::Drop { place, .. } => write!(f, "drop({place})"),
+            MirInst::PromoteAtomic {
+                place, promote_fn, ..
+            } => write!(f, "promote_atomic({place}, {promote_fn})"),
         }
     }
 }
@@ -585,6 +595,7 @@ pub struct RcStats {
     pub reuse_sites: usize,
     pub elided_rc_pairs: usize,
     pub stack_promotions: usize,
+    pub promote_atomic_count: usize,
     pub borrowed_params: usize,
     pub owned_params: usize,
     pub mut_params: usize,
@@ -678,6 +689,7 @@ impl MirCfgBody {
                 match inst {
                     MirInst::Dup { .. } => stats.dup_count += 1,
                     MirInst::Drop { .. } => stats.drop_count += 1,
+                    MirInst::PromoteAtomic { .. } => stats.promote_atomic_count += 1,
                     MirInst::Assign {
                         rvalue: MirRvalue::DropReuse { .. },
                         ..

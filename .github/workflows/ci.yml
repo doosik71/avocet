@@ -81,3 +81,26 @@ jobs:
           cargo test -Z build-std --target x86_64-unknown-linux-gnu -p avocet-rt --tests
           cargo test -Z build-std --target x86_64-unknown-linux-gnu -p avocet-mir --tests
           cargo test -Z build-std --target x86_64-unknown-linux-gnu -p avocet-codegen-cranelift --tests
+
+  tsan-audit:
+    name: TSAN Multi-Threaded Atomic RC & Task Scope Audit (Linux Nightly)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust nightly toolchain with rust-src
+        uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - name: Run avocet-rt multi-threaded atomic RC promotion and task.scope stress tests under ThreadSanitizer
+        env:
+          RUSTFLAGS: "-Z sanitizer=thread"
+          TSAN_OPTIONS: "halt_on_error=1:second_deadlock_stack=1"
+          INSTA_UPDATE: "no"
+        run: |
+          cargo test -Z build-std --target x86_64-unknown-linux-gnu -p avocet-rt --test rt_atomic_promote_stress_tests
+          cargo test -Z build-std --target x86_64-unknown-linux-gnu -p avocet-rt --test rt_task_scope_tests
+          cargo test -Z build-std --target x86_64-unknown-linux-gnu -p avocet-rt --test rt_header_and_alloc_tests

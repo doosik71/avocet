@@ -151,6 +151,14 @@ fn promote_non_escaping_in_body(
                 MirInst::Eval { rvalue, .. } => {
                     check_rvalue_escapes(rvalue, callee_ownership, &mut escaped);
                 }
+                MirInst::PromoteAtomic { place, .. } => {
+                    // Objects crossing a `task.scope` / `s.spawn` thread boundary MUST stay on
+                    // the heap with their 8-byte Perceus `ObjHeader` so `00 -> 01` atomic RC
+                    // promotion is sound.
+                    if let Some(k) = root_key(place) {
+                        escaped.insert(k);
+                    }
+                }
                 _ => {}
             }
         }

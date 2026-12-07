@@ -12,9 +12,11 @@
 
 pub mod alloc;
 pub mod aot;
+pub mod arena;
 pub mod collections;
 pub mod deferred;
 pub mod header;
+pub mod promote;
 pub mod task;
 
 pub use alloc::{
@@ -27,6 +29,10 @@ pub use alloc::{
 pub use aot::{
     avocet_aot_has_trap, avocet_aot_print_bool, avocet_aot_print_f64, avocet_aot_print_i64,
     avocet_aot_print_str, avocet_aot_set_call_site, avocet_aot_trap, force_link,
+};
+pub use arena::{
+    Id, Pool, avocet_arena_clear, avocet_arena_contains, avocet_arena_drop, avocet_arena_get,
+    avocet_arena_insert, avocet_arena_len, avocet_arena_new, avocet_arena_remove, avocet_arena_set,
 };
 pub use collections::{
     avocet_list_drop, avocet_list_get, avocet_list_len, avocet_list_new, avocet_list_push,
@@ -43,6 +49,11 @@ pub use deferred::{
 pub use header::{
     DropAction, FLAG_DEBUG_INVARIANT, FLAG_PINNED, FLAGS_MASK, FLAGS_SHIFT, HeaderKind, KIND_MASK,
     KIND_SHIFT, ObjHeader, RC_MASK, RC_MAX,
+};
+pub use promote::{
+    PromoteScanFn, PromoteStats, avocet_promote_enqueue_child, avocet_promote_list,
+    avocet_promote_list_shallow, avocet_promote_str, avocet_promote_tagged, avocet_promote_tree,
+    promote_stats, reset_promote_stats,
 };
 pub use task::{
     CancelToken, Coroutine, Poll, ScopedHandle, TaskContext, TaskError, TaskScope,

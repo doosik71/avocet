@@ -210,6 +210,9 @@ impl ObjHeader {
             HeaderKind::ThreadLocal => (word & RC_MASK) == 0,
             HeaderKind::SharedAtomic => {
                 if (word & RC_MASK) == 0 {
+                    // Acquire load on the header word creates a direct Release->Acquire
+                    // synchronizes-with edge visible to ThreadSanitizer (TSAN) and hardware.
+                    let _ = self.as_atomic().load(Ordering::Acquire);
                     fence(Ordering::Acquire);
                     true
                 } else {
@@ -232,6 +235,9 @@ impl ObjHeader {
             HeaderKind::ThreadLocal => (word & RC_MASK) == 0,
             HeaderKind::SharedAtomic => {
                 if (word & RC_MASK) == 0 {
+                    // Acquire load on the header word creates a direct Release->Acquire
+                    // synchronizes-with edge visible to ThreadSanitizer (TSAN) and hardware.
+                    let _ = self.as_atomic().load(Ordering::Acquire);
                     fence(Ordering::Acquire);
                     true
                 } else {
@@ -323,6 +329,7 @@ impl ObjHeader {
                         return DropAction::Alive;
                     }
                     if (cur & RC_MASK) == 0 {
+                        let _ = atomic.load(Ordering::Acquire);
                         fence(Ordering::Acquire);
                         return DropAction::Free;
                     }
@@ -344,15 +351,21 @@ impl ObjHeader {
 
     /// Promotes a `ThreadLocal` (`00`) object to `SharedAtomic` (`01`) when crossing a thread boundary.
     ///
-    /// Preserves `ref_count` and `flags`. No-op for `SharedAtomic` and `StaticConst`.
+    /// Preserves `ref_count` and `flags`. Returns `true` if this call transitioned the header
+    /// from `ThreadLocal` (`00`) to `SharedAtomic` (`01`), or `false` if it was already
+    /// `SharedAtomic` or `StaticConst` (enabling O(1) short-circuiting during tree promotion).
     #[inline]
-    pub fn promote_to_atomic(&self) {
-        let word = self.load_raw();
-        if HeaderKind::from_bits(word) == HeaderKind::ThreadLocal {
-            let promoted = (word & !KIND_MASK) | HeaderKind::SharedAtomic.to_bits();
-            // SAFETY: Promotion occurs on the owning thread before sharing across a thread boundary.
-            unsafe {
-                *self.raw.get() = promoted;
+    pub fn promote_to_atomic(&self) -> bool {
+        let atomic = self.as_atomic();
+        let mut cur = atomic.load(Ordering::Relaxed);
+        loop {
+            if HeaderKind::from_bits(cur) != HeaderKind::ThreadLocal {
+                return false;
+            }
+            let promoted = (cur & !KIND_MASK) | HeaderKind::SharedAtomic.to_bits();
+            match atomic.compare_exchange_weak(cur, promoted, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
             }
         }
     }
@@ -417,10 +430,9 @@ impl ObjHeader {
     /// Resets a uniquely-owned, non-pinned header for Perceus FBIP in-place reuse.
     #[inline]
     pub fn reset_for_reuse(&self) {
-        // SAFETY: Caller has verified unique ownership (`rc == 0`, not pinned, not static).
-        unsafe {
-            *self.raw.get() = 0;
-        }
+        // Store atomically (Relaxed) so ThreadSanitizer never flags a mixed atomic/non-atomic
+        // write when a previously `SharedAtomic` object becomes uniquely owned and is reused.
+        self.as_atomic().store(0, Ordering::Relaxed);
     }
 }
 

@@ -13,10 +13,11 @@ use avocet_mir::{
 use avocet_parser::{AssignOp, BinaryOp, ContractKind, UnaryOp};
 use avocet_rt::{
     avocet_alloc, avocet_alloc_at, avocet_drop, avocet_drop_reuse, avocet_dup, avocet_list_get,
-    avocet_list_len, avocet_list_new, avocet_list_push, avocet_list_set, avocet_str_concat,
-    avocet_str_contains, avocet_str_eq, avocet_str_from_bool, avocet_str_from_f64,
-    avocet_str_from_i64, avocet_str_len, avocet_str_new, avocet_str_starts_with,
-    avocet_tagged_alloc, avocet_tagged_field, avocet_tagged_new1, avocet_tagged_tag,
+    avocet_list_len, avocet_list_new, avocet_list_push, avocet_list_set, avocet_promote_atomic,
+    avocet_str_concat, avocet_str_contains, avocet_str_eq, avocet_str_from_bool,
+    avocet_str_from_f64, avocet_str_from_i64, avocet_str_len, avocet_str_new,
+    avocet_str_starts_with, avocet_tagged_alloc, avocet_tagged_field, avocet_tagged_new1,
+    avocet_tagged_tag,
 };
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
@@ -49,6 +50,7 @@ pub(crate) struct RtFuncs {
     drop: FuncId,
     drop_reuse: FuncId,
     alloc_at: FuncId,
+    promote_atomic: FuncId,
     str_new: FuncId,
     str_len: FuncId,
     str_eq: FuncId,
@@ -83,6 +85,7 @@ struct LocalRtRefs {
     drop: FuncRef,
     drop_reuse: FuncRef,
     alloc_at: FuncRef,
+    promote_atomic: FuncRef,
     str_new: FuncRef,
     str_len: FuncRef,
     str_eq: FuncRef,
@@ -130,6 +133,7 @@ impl RtFuncs {
             drop: module.declare_func_in_func(self.drop, func),
             drop_reuse: module.declare_func_in_func(self.drop_reuse, func),
             alloc_at: module.declare_func_in_func(self.alloc_at, func),
+            promote_atomic: module.declare_func_in_func(self.promote_atomic, func),
             str_new: module.declare_func_in_func(self.str_new, func),
             str_len: module.declare_func_in_func(self.str_len, func),
             str_eq: module.declare_func_in_func(self.str_eq, func),
@@ -622,6 +626,7 @@ fn register_runtime_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol("avocet_drop", avocet_drop as *const u8);
     jit_builder.symbol("avocet_drop_reuse", avocet_drop_reuse as *const u8);
     jit_builder.symbol("avocet_alloc_at", avocet_alloc_at as *const u8);
+    jit_builder.symbol("avocet_promote_atomic", avocet_promote_atomic as *const u8);
 
     // Perceus `avocet-rt` strings, lists, and tagged unions
     jit_builder.symbol("avocet_str_new", avocet_str_new as *const u8);
@@ -727,6 +732,7 @@ pub(crate) fn declare_runtime_funcs<M: Module>(
         drop: declare_import(module, "avocet_drop", &[i64t, i64t, i64t], Some(types::I8))?,
         drop_reuse: declare_import(module, "avocet_drop_reuse", &[i64t], Some(i64t))?,
         alloc_at: declare_import(module, "avocet_alloc_at", &[i64t, i64t, i64t], Some(i64t))?,
+        promote_atomic: declare_import(module, "avocet_promote_atomic", &[i64t], None)?,
         str_new: declare_import(module, "avocet_str_new", &[i64t, i64t], Some(i64t))?,
         str_len: declare_import(module, "avocet_str_len", &[i64t], Some(i64t))?,
         str_eq: declare_import(module, "avocet_str_eq", &[i64t, i64t], Some(i64t))?,
@@ -913,6 +919,10 @@ pub(crate) fn compile_fbip_cfg_fn<M: Module>(
                         let sz_v = builder.ins().iconst(types::I64, size);
                         let al_v = builder.ins().iconst(types::I64, 8);
                         builder.ins().call(rt.drop, &[val, sz_v, al_v]);
+                    }
+                    MirInst::PromoteAtomic { place, .. } => {
+                        let (val, _) = eval_place(&mut builder, place, &local_vars, &temp_vars)?;
+                        builder.ins().call(rt.promote_atomic, &[val]);
                     }
                     MirInst::Assign { place, rvalue, .. } => {
                         let val = match rvalue {

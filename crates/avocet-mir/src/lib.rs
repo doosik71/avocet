@@ -11,6 +11,7 @@ pub mod incremental;
 pub mod mir;
 mod mvs;
 pub mod perceus;
+pub mod promote;
 
 use avocet_diag::{AiJsonReport, Diagnostic, Severity, SourceFile};
 use avocet_hir::HirProgram;
@@ -30,6 +31,10 @@ pub use incremental::{
 };
 pub use mir::*;
 pub use perceus::{needs_rc, run_perceus_pass};
+pub use promote::{
+    PromoteFieldStep, PromoteFnSpec, PromoteTypeKind, PromoteVariantStep, PromotedCapture,
+    SpawnBoundaryPromotion, promote_fn_name_for_ty, run_atomic_promotion_pass,
+};
 
 /// Output of lowering typed HIR into MIR and verifying MVS memory safety rules.
 #[derive(Clone, Debug)]
@@ -58,6 +63,7 @@ pub fn lower_and_check(source: &SourceFile, hir: &HirProgram) -> MirResult {
     async_lower::run_async_and_task_scope_pass(source, &mut program, &mut builder.diagnostics);
     perceus::run_perceus_pass(&mut program);
     fbip::run_fbip_and_elision_pass(&mut program);
+    promote::run_atomic_promotion_pass(&mut program);
     escape::run_escape_analysis_pass(&mut program);
     MirResult {
         program,

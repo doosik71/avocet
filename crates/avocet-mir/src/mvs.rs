@@ -121,6 +121,8 @@ impl<'a> MirBuilder<'a> {
             impls,
             functions,
             tests,
+            promote_fns: Vec::new(),
+            spawn_promotions: Vec::new(),
         }
     }
 

@@ -1104,6 +1104,24 @@ impl<'a> Lowerer<'a> {
                         err: Box::new(err),
                     };
                 }
+                if (full_name == "std.arena.Pool"
+                    || (full_name == "Pool" && !self.struct_map.contains_key("Pool")))
+                    && args.len() == 1
+                {
+                    return Ty::Named {
+                        name: "std.arena.Pool".to_string(),
+                        args,
+                    };
+                }
+                if (full_name == "std.arena.Id"
+                    || (full_name == "Id" && !self.struct_map.contains_key("Id")))
+                    && args.len() == 1
+                {
+                    return Ty::Named {
+                        name: "std.arena.Id".to_string(),
+                        args,
+                    };
+                }
                 Ty::Named {
                     name: full_name,
                     args,
@@ -2219,6 +2237,21 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         );
                         Ty::Error
                     }
+                } else if name == "std.arena.Id" {
+                    match field.name.as_str() {
+                        "index" | "generation" => Ty::U32,
+                        _ => {
+                            self.lowerer.emit_error(
+                                ErrorCode::E4008,
+                                format!("Unknown field '{}' on 'std.arena.Id'.", field.name),
+                                field.span,
+                                "'std.arena.Id' has fields 'index' and 'generation'",
+                            );
+                            Ty::Error
+                        }
+                    }
+                } else if name == "std.arena.Pool" && field.name == "len" {
+                    Ty::I64
                 } else {
                     Ty::Error
                 }
@@ -2871,6 +2904,33 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         }
     }
 
+    /// Returns `true` if `expr` refers to the built-in `std.arena.Pool` type
+    /// (`Pool`, `arena.Pool`, or `std.arena.Pool`) and is not shadowed locally.
+    fn is_arena_pool_type_expr(&self, expr: &ast::Expr) -> bool {
+        match &expr.kind {
+            ast::ExprKind::Ident(id) => {
+                id.name == "Pool"
+                    && self.lookup_local("Pool").is_none()
+                    && !self.lowerer.struct_map.contains_key("Pool")
+            }
+            ast::ExprKind::Field { base, field } if field.name == "Pool" => match &base.kind {
+                ast::ExprKind::Ident(alias) if self.lookup_local(&alias.name).is_none() => self
+                    .lowerer
+                    .import_aliases
+                    .get(&alias.name)
+                    .is_some_and(|(m, _)| m == "std.arena"),
+                ast::ExprKind::Field {
+                    base: root,
+                    field: mod_name,
+                } if mod_name.name == "arena" => {
+                    matches!(&root.kind, ast::ExprKind::Ident(s) if s.name == "std" && self.lookup_local("std").is_none())
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     fn check_call(
         &mut self,
         callee: &ast::Expr,
@@ -2948,6 +3008,69 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         span,
                     };
                 }
+            }
+
+            // 1a-arena. Built-in `std.arena.Pool` static constructors:
+            // `std.arena.Pool.new<T>()`, `arena.Pool.new<T>()`, `Pool.new<T>()`, `Pool.with_capacity<T>(n)`
+            if self.is_arena_pool_type_expr(base)
+                && matches!(field.name.as_str(), "new" | "with_capacity")
+            {
+                let elem_ty = resolved_generic_args
+                    .first()
+                    .cloned()
+                    .or_else(|| match expect_ty {
+                        Some(Ty::Named { name, args })
+                            if name == "std.arena.Pool" && args.len() == 1 =>
+                        {
+                            Some(args[0].clone())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or(Ty::Error);
+                let mut lowered_args = Vec::with_capacity(args.len());
+                let expected_argc = if field.name == "with_capacity" { 1 } else { 0 };
+                if args.len() != expected_argc {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4003,
+                        format!(
+                            "'std.arena.Pool.{}' expects {} argument(s), found {}.",
+                            field.name,
+                            expected_argc,
+                            args.len()
+                        ),
+                        span,
+                        format!("expected {expected_argc} argument(s)"),
+                    );
+                }
+                for (i, arg) in args.iter().enumerate() {
+                    if i == 0 && field.name == "with_capacity" {
+                        let cap_expr = self.check_expr(arg, Some(&Ty::I64));
+                        self.expect_assignable(
+                            &Ty::I64,
+                            &cap_expr.ty,
+                            cap_expr.span,
+                            "pool initial capacity",
+                        );
+                        lowered_args.push(cap_expr);
+                    } else {
+                        lowered_args.push(self.check_expr(arg, None));
+                    }
+                }
+                return HirExpr {
+                    kind: HirExprKind::Call {
+                        callee: HirCallee::ImportedFunction {
+                            module: "std.arena".to_string(),
+                            name: format!("Pool.{}", field.name),
+                            param_muts: vec![false; lowered_args.len()],
+                        },
+                        args: lowered_args,
+                    },
+                    ty: Ty::Named {
+                        name: "std.arena.Pool".to_string(),
+                        args: vec![elem_ty],
+                    },
+                    span,
+                };
             }
 
             // 1a-builtin. Built-in structured concurrency namespace: `task.scope`, `task.timeout`,
@@ -3126,6 +3249,96 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 let checked_base = self.check_expr(base, None);
                 // Built-in combinator methods on `Result<T, E>`, `Option<T>` (`T?`), and `TaskScope`
                 match &checked_base.ty {
+                    Ty::Named {
+                        name,
+                        args: pool_args,
+                    } if name == "std.arena.Pool"
+                        && pool_args.len() == 1
+                        && self.lowerer.lookup_struct_info(name).is_none() =>
+                    {
+                        let elem_ty = pool_args[0].clone();
+                        let id_ty = Ty::Named {
+                            name: "std.arena.Id".to_string(),
+                            args: vec![elem_ty.clone()],
+                        };
+                        let (expected_params, ret_ty, is_mut_self): (Vec<Ty>, Ty, bool) =
+                            match field.name.as_str() {
+                                "insert" => (vec![elem_ty], id_ty, true),
+                                "get" => (vec![id_ty], Ty::Optional(Box::new(elem_ty)), false),
+                                "set" => (vec![id_ty, elem_ty], Ty::Bool, true),
+                                "remove" => (vec![id_ty], Ty::Optional(Box::new(elem_ty)), true),
+                                "contains" => (vec![id_ty], Ty::Bool, false),
+                                "len" => (Vec::new(), Ty::I64, false),
+                                "is_empty" => (Vec::new(), Ty::Bool, false),
+                                "clear" => (Vec::new(), Ty::Unit, true),
+                                _ => {
+                                    self.lowerer.emit_error(
+                                        ErrorCode::E4008,
+                                        format!(
+                                            "Unknown method '{}' on 'std.arena.Pool<{}>'.",
+                                            field.name, elem_ty
+                                        ),
+                                        field.span,
+                                        "available methods: insert, get, set, remove, contains, len, is_empty, clear",
+                                    );
+                                    let lowered_args =
+                                        args.iter().map(|a| self.check_expr(a, None)).collect();
+                                    return HirExpr {
+                                        kind: HirExprKind::Call {
+                                            callee: HirCallee::Method {
+                                                receiver: Box::new(checked_base),
+                                                method: field.name.clone(),
+                                                is_mut_self: false,
+                                                param_muts: vec![false; args.len()],
+                                            },
+                                            args: lowered_args,
+                                        },
+                                        ty: Ty::Error,
+                                        span,
+                                    };
+                                }
+                            };
+                        if args.len() != expected_params.len() {
+                            self.lowerer.emit_error(
+                                ErrorCode::E4003,
+                                format!(
+                                    "Method 'std.arena.Pool.{}' expects {} argument(s), found {}.",
+                                    field.name,
+                                    expected_params.len(),
+                                    args.len()
+                                ),
+                                span,
+                                format!("expected {} argument(s)", expected_params.len()),
+                            );
+                        }
+                        let mut lowered_args = Vec::with_capacity(args.len());
+                        for (i, arg) in args.iter().enumerate() {
+                            let hint = expected_params.get(i);
+                            let checked = self.check_expr(arg, hint);
+                            if let Some(exp) = hint {
+                                self.expect_assignable(
+                                    exp,
+                                    &checked.ty,
+                                    checked.span,
+                                    "arena pool method argument",
+                                );
+                            }
+                            lowered_args.push(checked);
+                        }
+                        return HirExpr {
+                            kind: HirExprKind::Call {
+                                callee: HirCallee::Method {
+                                    receiver: Box::new(checked_base),
+                                    method: field.name.clone(),
+                                    is_mut_self,
+                                    param_muts: vec![false; lowered_args.len()],
+                                },
+                                args: lowered_args,
+                            },
+                            ty: ret_ty,
+                            span,
+                        };
+                    }
                     Ty::Named { name, .. } if name == "TaskScope" && field.name == "spawn" => {
                         let fn_hint = Ty::Fn {
                             params: Vec::new(),

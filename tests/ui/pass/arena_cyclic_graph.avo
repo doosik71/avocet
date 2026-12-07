@@ -1,0 +1,23 @@
+use std.arena
+
+pub struct GraphNode {
+    pub name: str
+    pub weight: i64
+    pub next: Id<GraphNode>?
+}
+
+pub fn build_cycle_weight() -> i64 {
+    let mut pool: Pool<GraphNode> = std.arena.Pool.new<GraphNode>()
+    let a = pool.insert(GraphNode { name: "A", weight: 10, next: none })
+    let b = pool.insert(GraphNode { name: "B", weight: 20, next: Some(a) })
+    let _updated = pool.set(a, GraphNode { name: "A", weight: 10, next: Some(b) })
+    let first = match pool.get(a) {
+        Some(n) => n.weight
+        none => 0
+    }
+    let second = match pool.get(b) {
+        Some(n) => n.weight
+        none => 0
+    }
+    return first + second + pool.len()
+}

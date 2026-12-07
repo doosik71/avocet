@@ -456,7 +456,9 @@ fn inst_is_safe_for_rc_elision(
         | MirInst::StorageDead { .. }
         | MirInst::ContractCheck { .. }
         | MirInst::DeferCleanup { .. } => true,
-        MirInst::Dup { place, .. } | MirInst::Drop { place, .. } => !touches_tracked(place),
+        MirInst::Dup { place, .. }
+        | MirInst::Drop { place, .. }
+        | MirInst::PromoteAtomic { place, .. } => !touches_tracked(place),
         MirInst::CompoundAssign { place, .. } => !touches_tracked(place),
         MirInst::Assign { place, rvalue, .. } => {
             if touches_tracked(place) {

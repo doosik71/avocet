@@ -11,6 +11,10 @@ use crate::alloc::{
     avocet_alloc, avocet_alloc_at, avocet_drop, avocet_drop_reuse, avocet_dup, avocet_free,
     avocet_pin, avocet_promote_atomic, avocet_unpin,
 };
+use crate::arena::{
+    avocet_arena_clear, avocet_arena_contains, avocet_arena_drop, avocet_arena_get,
+    avocet_arena_insert, avocet_arena_len, avocet_arena_new, avocet_arena_remove, avocet_arena_set,
+};
 use crate::collections::{
     avocet_list_drop, avocet_list_get, avocet_list_len, avocet_list_new, avocet_list_push,
     avocet_list_set, avocet_str_bytes, avocet_str_concat, avocet_str_contains, avocet_str_drop,
@@ -21,6 +25,10 @@ use crate::collections::{
 use crate::deferred::{
     avocet_deferred_pending, avocet_drain_deferred, avocet_drain_deferred_all,
     avocet_drop_deferred, avocet_drop_deferred_budget, avocet_enqueue_deferred_child,
+};
+use crate::promote::{
+    avocet_promote_enqueue_child, avocet_promote_list, avocet_promote_list_shallow,
+    avocet_promote_str, avocet_promote_tagged, avocet_promote_tree,
 };
 use crate::task::{
     avocet_task_is_cancelled, avocet_task_scope_cancel, avocet_task_scope_enter,
@@ -125,7 +133,7 @@ pub fn force_link() {
         avocet_drop_deferred as *const u8,
         avocet_enqueue_deferred_child as *const u8,
     ];
-    let aot_syms: [*const u8; 13] = [
+    let aot_syms: [*const u8; 28] = [
         avocet_aot_set_call_site as *const u8,
         avocet_aot_trap as *const u8,
         avocet_aot_has_trap as *const u8,
@@ -139,6 +147,21 @@ pub fn force_link() {
         avocet_task_is_cancelled as *const u8,
         avocet_task_sleep_ms as *const u8,
         avocet_task_scope_exit as *const u8,
+        avocet_promote_enqueue_child as *const u8,
+        avocet_promote_tree as *const u8,
+        avocet_promote_str as *const u8,
+        avocet_promote_list_shallow as *const u8,
+        avocet_promote_list as *const u8,
+        avocet_promote_tagged as *const u8,
+        avocet_arena_new as *const u8,
+        avocet_arena_insert as *const u8,
+        avocet_arena_contains as *const u8,
+        avocet_arena_get as *const u8,
+        avocet_arena_set as *const u8,
+        avocet_arena_remove as *const u8,
+        avocet_arena_len as *const u8,
+        avocet_arena_clear as *const u8,
+        avocet_arena_drop as *const u8,
     ];
     black_box((syms, aot_syms));
 }

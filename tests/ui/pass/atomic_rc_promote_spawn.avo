@@ -1,0 +1,14 @@
+pub struct Payload {
+    pub title: str
+    pub weight: i64
+    pub tags: [str]
+}
+
+pub async fn fan_out_payload(p: Payload, factor: i64) -> (i64, i64) {
+    let local = Payload { title: "child", weight: factor, tags: ["a", "b"] }
+    return await task.scope(|s| async {
+        let t1 = s.spawn(|| p.weight * factor)
+        let t2 = s.spawn(|| local.weight + p.tags.len)
+        return (await t1, await t2)
+    })
+}
