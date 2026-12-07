@@ -1,3 +1,5 @@
+mod pkg;
+
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -34,11 +36,72 @@ enum McpTransport {
 }
 
 #[derive(Subcommand, Debug)]
+enum PkgCommands {
+    /// Initialize a new Avocet package (`Avocet.toml` + `src/main.avo` or `src/lib.avo`).
+    Init {
+        /// Target directory to initialize (defaults to current directory).
+        dir: Option<PathBuf>,
+        /// Explicit package name (defaults to directory name).
+        #[arg(long)]
+        name: Option<String>,
+        /// Initialize a library package (`src/lib.avo`) instead of a binary (`src/main.avo`).
+        #[arg(long)]
+        lib: bool,
+    },
+    /// Add or update a local (`--path`) or Git (`--git`) dependency in `Avocet.toml` and update `Avocet.lock`.
+    Add {
+        /// Dependency package name.
+        name: String,
+        /// Relative or absolute filesystem path to the dependency package.
+        #[arg(long)]
+        path: Option<String>,
+        /// Git repository URL or local Git path.
+        #[arg(long)]
+        git: Option<String>,
+        /// Git branch to check out (requires `--git`).
+        #[arg(long)]
+        branch: Option<String>,
+        /// Git tag to check out (requires `--git`).
+        #[arg(long)]
+        tag: Option<String>,
+        /// Git commit revision to check out (requires `--git`).
+        #[arg(long)]
+        rev: Option<String>,
+        /// Optional path to `Avocet.toml` (auto-discovered if omitted).
+        #[arg(long)]
+        manifest_path: Option<PathBuf>,
+    },
+    /// Resolve all local/Git dependencies and generate or verify deterministic `Avocet.lock`.
+    Lock {
+        /// Optional path to `Avocet.toml` (auto-discovered if omitted).
+        #[arg(long)]
+        manifest_path: Option<PathBuf>,
+        /// Verify that existing `Avocet.lock` is up to date without rewriting it.
+        #[arg(long)]
+        check: bool,
+    },
+    /// Display the resolved dependency tree for the current package or workspace.
+    Tree {
+        /// Optional path to `Avocet.toml` (auto-discovered if omitted).
+        #[arg(long)]
+        manifest_path: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 enum Commands {
-    /// Lex, parse, type-check (HIR), and verify MVS safety (MIR) for an Avocet source file.
+    /// Manage Avocet packages, `Avocet.toml` manifests, and `Avocet.lock` lockfiles.
+    Pkg {
+        #[command(subcommand)]
+        command: PkgCommands,
+    },
+    /// Lex, parse, type-check (HIR), and verify MVS safety (MIR) for a `.avo` file or workspace.
     Check {
-        /// Path to the `.avo` file to check.
-        file: PathBuf,
+        /// Path to a `.avo` file, project directory, or `Avocet.toml` (defaults to current workspace).
+        file: Option<PathBuf>,
+        /// Explicit path to `Avocet.toml`.
+        #[arg(long)]
+        manifest_path: Option<PathBuf>,
         /// Diagnostic output format.
         #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
         error_format: ErrorFormat,
@@ -46,10 +109,16 @@ enum Commands {
         #[arg(long)]
         dump_mir: bool,
     },
-    /// Compile via Cranelift JIT and execute inline `test` blocks with runtime contract checks.
+    /// Compile via Cranelift JIT and execute inline `test` blocks for a `.avo` file or workspace.
     Test {
-        /// Path to the `.avo` file containing inline tests.
-        file: PathBuf,
+        /// Path to a `.avo` file, project directory, or `Avocet.toml` (defaults to current workspace).
+        file: Option<PathBuf>,
+        /// Explicit path to `Avocet.toml`.
+        #[arg(long)]
+        manifest_path: Option<PathBuf>,
+        /// Run tests only for a specific workspace package.
+        #[arg(short, long)]
+        package: Option<String>,
         /// Optional substring filter for test names.
         #[arg(long)]
         filter: Option<String>,
@@ -57,12 +126,18 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
         error_format: ErrorFormat,
     },
-    /// Compile an Avocet (`.avo`) program into a standalone native binary
+    /// Compile a `.avo` program or multi-package workspace into a standalone native binary
     /// (Debug: Cranelift AOT; `--release`: MLIR → `noalias` LLVM IR → `-O3` Release pipeline).
     Build {
-        /// Path to the `.avo` entry source file.
-        file: PathBuf,
-        /// Output binary (or object) path. Defaults to `<stem>` (`.exe` on Windows) or `<stem>.o`/`.obj`.
+        /// Path to a `.avo` entry file, project directory, or `Avocet.toml` (defaults to current workspace).
+        file: Option<PathBuf>,
+        /// Explicit path to `Avocet.toml`.
+        #[arg(long)]
+        manifest_path: Option<PathBuf>,
+        /// Entry package to build in a multi-package workspace.
+        #[arg(short, long)]
+        package: Option<String>,
+        /// Output binary (or object) path.
         #[arg(short, long)]
         output: Option<PathBuf>,
         /// Build in optimized Release mode (MLIR contract BCE + MVS `noalias` + LLVM `-O3` pipeline).
@@ -78,10 +153,16 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
         error_format: ErrorFormat,
     },
-    /// Build a standalone native binary and execute it immediately.
+    /// Build a standalone native binary (single `.avo` or workspace) and execute it immediately.
     Run {
-        /// Path to the `.avo` entry source file.
-        file: PathBuf,
+        /// Path to a `.avo` entry file, project directory, or `Avocet.toml` (defaults to current workspace).
+        file: Option<PathBuf>,
+        /// Explicit path to `Avocet.toml`.
+        #[arg(long)]
+        manifest_path: Option<PathBuf>,
+        /// Entry package to run in a multi-package workspace.
+        #[arg(short, long)]
+        package: Option<String>,
         /// Build and run using the Release optimization pipeline.
         #[arg(long)]
         release: bool,
@@ -146,25 +227,44 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Pkg { command } => run_pkg(command),
         Commands::Check {
             file,
+            manifest_path,
             error_format,
             dump_mir,
-        } => run_check(&file, error_format, dump_mir),
+        } => run_check_dispatch(
+            file.as_deref(),
+            manifest_path.as_deref(),
+            error_format,
+            dump_mir,
+        ),
         Commands::Test {
             file,
+            manifest_path,
+            package,
             filter,
             error_format,
-        } => run_test(&file, filter.as_deref(), error_format),
+        } => run_test_dispatch(
+            file.as_deref(),
+            manifest_path.as_deref(),
+            package.as_deref(),
+            filter.as_deref(),
+            error_format,
+        ),
         Commands::Build {
             file,
+            manifest_path,
+            package,
             output,
             release,
             emit_obj,
             emit_llvm_ir,
             error_format,
-        } => run_build(
-            &file,
+        } => run_build_dispatch(
+            file.as_deref(),
+            manifest_path.as_deref(),
+            package.as_deref(),
             output.as_deref(),
             release,
             emit_obj,
@@ -173,10 +273,19 @@ fn main() -> ExitCode {
         ),
         Commands::Run {
             file,
+            manifest_path,
+            package,
             release,
             error_format,
             args,
-        } => run_aot(&file, release, error_format, &args),
+        } => run_aot_dispatch(
+            file.as_deref(),
+            manifest_path.as_deref(),
+            package.as_deref(),
+            release,
+            error_format,
+            &args,
+        ),
         Commands::Fmt {
             paths,
             check,
@@ -206,6 +315,583 @@ fn main() -> ExitCode {
     }
 }
 
+fn run_pkg(command: PkgCommands) -> ExitCode {
+    match command {
+        PkgCommands::Init { dir, name, lib } => {
+            let target_dir = dir.unwrap_or_else(|| PathBuf::from("."));
+            match pkg::init_package(&target_dir, name.as_deref(), lib) {
+                Ok(manifest_path) => {
+                    println!(
+                        "Initialized Avocet {} package at {}",
+                        if lib { "library" } else { "binary" },
+                        manifest_path.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        PkgCommands::Add {
+            name,
+            path,
+            git,
+            branch,
+            tag,
+            rev,
+            manifest_path,
+        } => {
+            let start = manifest_path.unwrap_or_else(|| PathBuf::from("."));
+            let manifest = match pkg::discover_manifest(&start) {
+                Ok(m) => m,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let spec = pkg::DependencySpec {
+                version: None,
+                path,
+                git,
+                branch,
+                tag,
+                rev,
+            };
+            match pkg::add_dependency(&manifest, &name, spec) {
+                Ok(resolved) => {
+                    println!(
+                        "Added dependency '{name}' to {} (locked {} package(s))",
+                        manifest.display(),
+                        resolved.packages.len()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        PkgCommands::Lock {
+            manifest_path,
+            check,
+        } => {
+            let start = manifest_path.unwrap_or_else(|| PathBuf::from("."));
+            let manifest = match pkg::discover_manifest(&start) {
+                Ok(m) => m,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let resolved = match pkg::resolve_workspace(&manifest) {
+                Ok(r) => r,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let expected_lock = resolved.to_lockfile();
+            let expected_text = expected_lock.to_toml_string();
+            let lock_path = resolved.root_dir.join(pkg::LOCKFILE_NAME);
+            if check {
+                match fs::read_to_string(&lock_path) {
+                    Ok(existing) => match pkg::Lockfile::parse(&existing) {
+                        Ok(parsed) if parsed == expected_lock && existing == expected_text => {
+                            println!(
+                                "Lockfile {} is up to date ({} package(s))",
+                                lock_path.display(),
+                                resolved.packages.len()
+                            );
+                            ExitCode::SUCCESS
+                        }
+                        Ok(_) => {
+                            eprintln!(
+                                "error: `{}` is out of date; run `avocet pkg lock` to update",
+                                lock_path.display()
+                            );
+                            ExitCode::from(1)
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "error: `{}` is malformed ({err}); run `avocet pkg lock` to regenerate",
+                                lock_path.display()
+                            );
+                            ExitCode::from(1)
+                        }
+                    },
+                    Err(err) => {
+                        eprintln!("error: failed to read `{}`: {err}", lock_path.display());
+                        ExitCode::from(1)
+                    }
+                }
+            } else {
+                match resolved.write_lockfile() {
+                    Ok(path) => {
+                        println!(
+                            "Locked {} package(s) -> {}",
+                            resolved.packages.len(),
+                            path.display()
+                        );
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        ExitCode::from(2)
+                    }
+                }
+            }
+        }
+        PkgCommands::Tree { manifest_path } => {
+            let start = manifest_path.unwrap_or_else(|| PathBuf::from("."));
+            let manifest = match pkg::discover_manifest(&start) {
+                Ok(m) => m,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            match pkg::resolve_workspace(&manifest) {
+                Ok(resolved) => {
+                    print!("{}", resolved.format_tree());
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+    }
+}
+
+enum TargetInput {
+    SingleFile(PathBuf),
+    Workspace(PathBuf),
+}
+
+fn resolve_target_input(
+    file: Option<&Path>,
+    manifest_path: Option<&Path>,
+) -> Result<TargetInput, ExitCode> {
+    if let Some(mp) = manifest_path {
+        return match pkg::discover_manifest(mp) {
+            Ok(m) => Ok(TargetInput::Workspace(m)),
+            Err(err) => {
+                eprintln!("error: {err}");
+                Err(ExitCode::from(2))
+            }
+        };
+    }
+
+    if let Some(path) = file {
+        if path.extension().and_then(|s| s.to_str()) == Some("avo") {
+            return Ok(TargetInput::SingleFile(path.to_path_buf()));
+        }
+        return match pkg::discover_manifest(path) {
+            Ok(m) => Ok(TargetInput::Workspace(m)),
+            Err(err) => {
+                eprintln!("error: {err}");
+                Err(ExitCode::from(2))
+            }
+        };
+    }
+
+    match pkg::discover_manifest(Path::new(".")) {
+        Ok(m) => Ok(TargetInput::Workspace(m)),
+        Err(err) => {
+            eprintln!("error: {err} (or pass a `.avo` file path)");
+            Err(ExitCode::from(2))
+        }
+    }
+}
+
+struct CompiledModule {
+    pkg: pkg::ResolvedPackage,
+    source: SourceFile,
+    mir: avocet_mir::MirProgram,
+}
+
+struct CompiledWorkspace {
+    workspace: pkg::ResolvedWorkspace,
+    modules: Vec<CompiledModule>,
+}
+
+fn compile_workspace_to_mir(
+    manifest_path: &Path,
+    error_format: ErrorFormat,
+) -> Result<CompiledWorkspace, ExitCode> {
+    let workspace = match pkg::resolve_workspace(manifest_path) {
+        Ok(w) => w,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return Err(ExitCode::from(2));
+        }
+    };
+
+    // Keep Avocet.lock synchronized automatically when building/testing a workspace.
+    if let Err(err) = workspace.write_lockfile() {
+        eprintln!("error: {err}");
+        return Err(ExitCode::from(2));
+    }
+
+    let mut sources = Vec::with_capacity(workspace.packages.len());
+    let mut parsed_programs = Vec::with_capacity(workspace.packages.len());
+    let mut diagnostics = Vec::new();
+
+    for pkg in &workspace.packages {
+        let src = load_source(&pkg.entry_file)?;
+        let parsed = avocet_parser::parse(&src);
+        diagnostics.extend(parsed.diagnostics);
+        sources.push(src);
+        parsed_programs.push(parsed.program);
+    }
+
+    if !diagnostics.is_empty() {
+        return Err(emit_report(
+            &AiJsonReport::from_diagnostics(diagnostics),
+            error_format,
+        ));
+    }
+
+    let project_inputs: Vec<(String, &SourceFile, &avocet_parser::Program)> = workspace
+        .packages
+        .iter()
+        .zip(sources.iter())
+        .zip(parsed_programs.iter())
+        .map(|((pkg, src), prog)| (pkg.module_name.clone(), src, prog))
+        .collect();
+
+    let hir_project = avocet_hir::lower_project(&project_inputs);
+    diagnostics.extend(hir_project.diagnostics);
+
+    let mut mir_programs = Vec::with_capacity(workspace.packages.len());
+    for (pkg, src) in workspace.packages.iter().zip(sources.iter()) {
+        let Some(hir_mod) = hir_project.modules.get(&pkg.module_name) else {
+            eprintln!(
+                "error: internal compiler error: missing HIR for module '{}'",
+                pkg.module_name
+            );
+            return Err(ExitCode::from(2));
+        };
+        let mir_res = avocet_mir::lower_and_check(src, hir_mod);
+        diagnostics.extend(mir_res.diagnostics);
+        mir_programs.push(mir_res.program);
+    }
+
+    if !diagnostics.is_empty() {
+        return Err(emit_report(
+            &AiJsonReport::from_diagnostics(diagnostics),
+            error_format,
+        ));
+    }
+
+    let modules = workspace
+        .packages
+        .iter()
+        .cloned()
+        .zip(sources)
+        .zip(mir_programs)
+        .map(|((pkg, source), mir)| CompiledModule { pkg, source, mir })
+        .collect();
+
+    Ok(CompiledWorkspace { workspace, modules })
+}
+
+fn run_check_dispatch(
+    file: Option<&Path>,
+    manifest_path: Option<&Path>,
+    error_format: ErrorFormat,
+    dump_mir: bool,
+) -> ExitCode {
+    match resolve_target_input(file, manifest_path) {
+        Ok(TargetInput::SingleFile(p)) => run_check(&p, error_format, dump_mir),
+        Ok(TargetInput::Workspace(mp)) => {
+            let compiled = match compile_workspace_to_mir(&mp, error_format) {
+                Ok(c) => c,
+                Err(code) => return code,
+            };
+            if dump_mir {
+                for m in &compiled.modules {
+                    println!("=== module {} ===\n{}", m.pkg.name, m.mir.dump_cfg());
+                }
+                return ExitCode::SUCCESS;
+            }
+            let report = AiJsonReport::from_diagnostics(Vec::new());
+            emit_report(&report, error_format)
+        }
+        Err(code) => code,
+    }
+}
+
+fn run_test_dispatch(
+    file: Option<&Path>,
+    manifest_path: Option<&Path>,
+    package: Option<&str>,
+    filter: Option<&str>,
+    error_format: ErrorFormat,
+) -> ExitCode {
+    match resolve_target_input(file, manifest_path) {
+        Ok(TargetInput::SingleFile(p)) => run_test(&p, filter, error_format),
+        Ok(TargetInput::Workspace(mp)) => {
+            let mut compiled = match compile_workspace_to_mir(&mp, error_format) {
+                Ok(c) => c,
+                Err(code) => return code,
+            };
+            if let Some(pkg_name) = package
+                && !compiled.modules.iter().any(|m| m.pkg.name == pkg_name)
+            {
+                eprintln!(
+                    "error: package '{pkg_name}' not found in workspace '{}'",
+                    compiled.workspace.manifest_path.display()
+                );
+                return ExitCode::from(2);
+            }
+            // By default, run tests from workspace members (not external transitive deps),
+            // or only the explicitly requested `--package`.
+            for m in &mut compiled.modules {
+                let run_this = match package {
+                    Some(p) => m.pkg.name == p,
+                    None => m.pkg.is_workspace_member,
+                };
+                if !run_this {
+                    m.mir.tests.clear();
+                }
+            }
+            let jit_inputs: Vec<(String, &SourceFile, &avocet_mir::MirProgram)> = compiled
+                .modules
+                .iter()
+                .map(|m| (m.pkg.module_name.clone(), &m.source, &m.mir))
+                .collect();
+            match avocet_codegen_cranelift::run_project_tests(&jit_inputs, filter) {
+                Ok(test_report) => match error_format {
+                    ErrorFormat::AiJson => {
+                        emit_report(&test_report.to_ai_json_report(), error_format)
+                    }
+                    ErrorFormat::Human => {
+                        println!("{}", test_report.format_human());
+                        if test_report.all_passed() {
+                            ExitCode::SUCCESS
+                        } else {
+                            ExitCode::from(1)
+                        }
+                    }
+                },
+                Err(err) => {
+                    eprintln!("error: Cranelift JIT failed: {err}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Err(code) => code,
+    }
+}
+
+fn default_workspace_output(
+    root_dir: &Path,
+    pkg_name: &str,
+    release: bool,
+    emit_obj: bool,
+) -> PathBuf {
+    let profile = if release { "release" } else { "debug" };
+    let ext = if emit_obj {
+        if cfg!(windows) { ".obj" } else { ".o" }
+    } else if cfg!(windows) {
+        ".exe"
+    } else {
+        ""
+    };
+    root_dir
+        .join("target")
+        .join(profile)
+        .join(format!("{pkg_name}{ext}"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_build_dispatch(
+    file: Option<&Path>,
+    manifest_path: Option<&Path>,
+    package: Option<&str>,
+    output: Option<&Path>,
+    release: bool,
+    emit_obj: bool,
+    emit_llvm_ir: Option<&Path>,
+    error_format: ErrorFormat,
+) -> ExitCode {
+    match resolve_target_input(file, manifest_path) {
+        Ok(TargetInput::SingleFile(p)) => {
+            run_build(&p, output, release, emit_obj, emit_llvm_ir, error_format)
+        }
+        Ok(TargetInput::Workspace(mp)) => {
+            let compiled = match compile_workspace_to_mir(&mp, error_format) {
+                Ok(c) => c,
+                Err(code) => return code,
+            };
+            let entry_pkg = match compiled.workspace.select_entry_package(package) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let output_path = output.map(Path::to_path_buf).unwrap_or_else(|| {
+                default_workspace_output(
+                    &compiled.workspace.root_dir,
+                    &entry_pkg.name,
+                    release,
+                    emit_obj,
+                )
+            });
+
+            let mut release_note = String::new();
+            if release {
+                let entry_mod = compiled
+                    .modules
+                    .iter()
+                    .find(|m| m.pkg.name == entry_pkg.name)
+                    .expect("entry package present");
+                match run_mlir_release_checks(
+                    &entry_mod.pkg.entry_file,
+                    &entry_mod.mir,
+                    emit_llvm_ir,
+                ) {
+                    Ok(summary) => release_note = summary,
+                    Err(err) => {
+                        eprintln!("error: MLIR Release optimization/LLVM lowering failed: {err}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+
+            let project_mirs: Vec<(String, &avocet_mir::MirProgram)> = compiled
+                .modules
+                .iter()
+                .map(|m| (m.pkg.module_name.clone(), &m.mir))
+                .collect();
+            let opts = BuildOptions {
+                output_path,
+                emit_object_only: emit_obj,
+            };
+            match avocet_codegen_cranelift::build_project_executable(
+                &project_mirs,
+                &entry_pkg.module_name,
+                &opts,
+            ) {
+                Ok(report) => {
+                    match error_format {
+                        ErrorFormat::AiJson => {
+                            let ok = AiJsonReport::from_diagnostics(Vec::new());
+                            let _ = emit_report(&ok, error_format);
+                        }
+                        ErrorFormat::Human => {
+                            let profile = if release { "release" } else { "debug" };
+                            println!(
+                                "Built [{profile}] {} ({} package(s), {} bytes obj, compile {:.2} ms, link {:.2} ms, total {:.2} ms via {}){}",
+                                report.output_path.display(),
+                                compiled.modules.len(),
+                                report.object_bytes,
+                                report.compile_ms,
+                                report.link_ms,
+                                report.total_ms,
+                                report.linker_used,
+                                release_note,
+                            );
+                        }
+                    }
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: workspace AOT build failed: {err}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Err(code) => code,
+    }
+}
+
+fn run_aot_dispatch(
+    file: Option<&Path>,
+    manifest_path: Option<&Path>,
+    package: Option<&str>,
+    release: bool,
+    error_format: ErrorFormat,
+    args: &[String],
+) -> ExitCode {
+    match resolve_target_input(file, manifest_path) {
+        Ok(TargetInput::SingleFile(p)) => run_aot(&p, release, error_format, args),
+        Ok(TargetInput::Workspace(mp)) => {
+            let compiled = match compile_workspace_to_mir(&mp, error_format) {
+                Ok(c) => c,
+                Err(code) => return code,
+            };
+            let entry_pkg = match compiled.workspace.select_entry_package(package) {
+                Ok(p) => p,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            if release {
+                let entry_mod = compiled
+                    .modules
+                    .iter()
+                    .find(|m| m.pkg.name == entry_pkg.name)
+                    .expect("entry package present");
+                if let Err(err) =
+                    run_mlir_release_checks(&entry_mod.pkg.entry_file, &entry_mod.mir, None)
+                {
+                    eprintln!("error: MLIR Release optimization/LLVM lowering failed: {err}");
+                    return ExitCode::from(2);
+                }
+            }
+
+            let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+            let pid = std::process::id();
+            let ext = if cfg!(windows) { ".exe" } else { "" };
+            let tmp_exe = std::env::temp_dir().join(format!("avocet_ws_run_{pid}_{seq}{ext}"));
+            let project_mirs: Vec<(String, &avocet_mir::MirProgram)> = compiled
+                .modules
+                .iter()
+                .map(|m| (m.pkg.module_name.clone(), &m.mir))
+                .collect();
+            let opts = BuildOptions {
+                output_path: tmp_exe.clone(),
+                emit_object_only: false,
+            };
+            if let Err(err) = avocet_codegen_cranelift::build_project_executable(
+                &project_mirs,
+                &entry_pkg.module_name,
+                &opts,
+            ) {
+                eprintln!("error: workspace AOT build failed: {err}");
+                return ExitCode::from(2);
+            }
+
+            let status = Command::new(&tmp_exe).args(args).status();
+            let _ = fs::remove_file(&tmp_exe);
+
+            match status {
+                Ok(st) => {
+                    if st.success() {
+                        ExitCode::SUCCESS
+                    } else {
+                        let code = st.code().unwrap_or(1).clamp(1, 255) as u8;
+                        ExitCode::from(code)
+                    }
+                }
+                Err(err) => {
+                    eprintln!("error: failed to execute built binary: {err}");
+                    ExitCode::from(2)
+                }
+            }
+        }
+        Err(code) => code,
+    }
+}
+
 fn run_mcp(transport: McpTransport) -> ExitCode {
     match transport {
         McpTransport::Stdio => {
@@ -221,7 +907,7 @@ fn run_mcp(transport: McpTransport) -> ExitCode {
     }
 }
 
-fn load_source(path: &PathBuf) -> Result<SourceFile, ExitCode> {
+fn load_source(path: &Path) -> Result<SourceFile, ExitCode> {
     let content = match fs::read_to_string(path) {
         Ok(c) => c,
         Err(err) => {
@@ -254,7 +940,7 @@ fn emit_report(report: &AiJsonReport, error_format: ErrorFormat) -> ExitCode {
     }
 }
 
-fn run_check(path: &PathBuf, error_format: ErrorFormat, dump_mir: bool) -> ExitCode {
+fn run_check(path: &Path, error_format: ErrorFormat, dump_mir: bool) -> ExitCode {
     let source = match load_source(path) {
         Ok(s) => s,
         Err(code) => return code,
@@ -284,7 +970,7 @@ fn run_check(path: &PathBuf, error_format: ErrorFormat, dump_mir: bool) -> ExitC
     emit_report(&report, error_format)
 }
 
-fn run_test(path: &PathBuf, filter: Option<&str>, error_format: ErrorFormat) -> ExitCode {
+fn run_test(path: &Path, filter: Option<&str>, error_format: ErrorFormat) -> ExitCode {
     let source = match load_source(path) {
         Ok(s) => s,
         Err(code) => return code,
@@ -344,7 +1030,7 @@ fn default_build_output(file: &Path, emit_obj: bool) -> PathBuf {
 }
 
 fn compile_to_mir_or_emit(
-    path: &PathBuf,
+    path: &Path,
     error_format: ErrorFormat,
 ) -> Result<avocet_mir::MirProgram, ExitCode> {
     let source = load_source(path)?;
@@ -370,7 +1056,7 @@ fn compile_to_mir_or_emit(
 }
 
 fn run_build(
-    path: &PathBuf,
+    path: &Path,
     output: Option<&Path>,
     release: bool,
     emit_obj: bool,
@@ -473,7 +1159,7 @@ fn run_mlir_release_checks(
     )
 }
 
-fn run_aot(path: &PathBuf, release: bool, error_format: ErrorFormat, args: &[String]) -> ExitCode {
+fn run_aot(path: &Path, release: bool, error_format: ErrorFormat, args: &[String]) -> ExitCode {
     let mir = match compile_to_mir_or_emit(path, error_format) {
         Ok(m) => m,
         Err(code) => return code,
@@ -608,7 +1294,7 @@ fn run_fmt(paths: &[PathBuf], check: bool, stdout: bool, error_format: ErrorForm
 #[cfg(feature = "mlir")]
 #[allow(clippy::too_many_arguments)]
 fn run_emit_mlir(
-    path: &PathBuf,
+    path: &Path,
     output: Option<&Path>,
     pretty: bool,
     lower_scf: bool,
@@ -717,7 +1403,7 @@ fn run_emit_mlir(
 #[cfg(not(feature = "mlir"))]
 #[allow(clippy::too_many_arguments)]
 fn run_emit_mlir(
-    _path: &PathBuf,
+    _path: &Path,
     _output: Option<&Path>,
     _pretty: bool,
     _lower_scf: bool,

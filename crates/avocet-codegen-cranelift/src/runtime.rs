@@ -75,13 +75,21 @@ pub(crate) enum TrapEntry {
 #[derive(Default)]
 pub(crate) struct TrapTable {
     traps: Vec<TrapEntry>,
+    trap_modules: Vec<usize>,
     call_sites: Vec<ByteSpan>,
+    call_site_modules: Vec<usize>,
+    current_module: usize,
 }
 
 impl TrapTable {
+    pub(crate) fn set_current_module(&mut self, module_idx: usize) {
+        self.current_module = module_idx;
+    }
+
     pub(crate) fn register_call_site(&mut self, span: ByteSpan) -> u32 {
         let id = self.call_sites.len() as u32;
         self.call_sites.push(span);
+        self.call_site_modules.push(self.current_module);
         id
     }
 
@@ -99,6 +107,7 @@ impl TrapTable {
             contract_span,
             callee_symbol,
         });
+        self.trap_modules.push(self.current_module);
         id
     }
 
@@ -118,6 +127,7 @@ impl TrapTable {
             fn_span,
             fn_symbol,
         });
+        self.trap_modules.push(self.current_module);
         id
     }
 
@@ -133,6 +143,7 @@ impl TrapTable {
             assert_span,
             message,
         });
+        self.trap_modules.push(self.current_module);
         id
     }
 
@@ -180,5 +191,27 @@ impl TrapTable {
                 message,
             } => build_assertion_violation(source, test_name, *assert_span, message.as_deref()),
         }
+    }
+
+    pub(crate) fn to_diagnostic_multi(
+        &self,
+        sources: &[&SourceFile],
+        trap_id: u32,
+        call_site_id: Option<u32>,
+    ) -> Diagnostic {
+        let trap_mod = self
+            .trap_modules
+            .get(trap_id as usize)
+            .copied()
+            .unwrap_or(0);
+        let source = sources[trap_mod.min(sources.len().saturating_sub(1))];
+        let same_mod_call_site = call_site_id.filter(|&id| {
+            self.call_site_modules
+                .get(id as usize)
+                .copied()
+                .unwrap_or(usize::MAX)
+                == trap_mod
+        });
+        self.to_diagnostic(source, trap_id, same_mod_call_site)
     }
 }

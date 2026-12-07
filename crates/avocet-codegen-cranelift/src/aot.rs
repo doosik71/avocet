@@ -270,6 +270,267 @@ pub(crate) fn compile_to_object(
     })
 }
 
+fn safe_symbol_segment(name: &str) -> String {
+    name.replace(['.', '-'], "_")
+}
+
+/// Compiles one module of a multi-package/multi-module project into a native `.o`/`.obj` file.
+///
+/// Exports every concrete function under `avocet_mod_<mod>_fn_<name>`, imports cross-module
+/// calls (`MirCallee::ImportedFunction`) under the matching symbol convention, and emits
+/// `avocet_user_main` (plus optional C `main`) only when `is_entry` is `true`.
+pub(crate) fn compile_module_object(
+    module_name: &str,
+    raw_mir: &MirProgram,
+    is_entry: bool,
+    opts: &ObjectOptions,
+) -> Result<AotObjectArtifact, String> {
+    let start = Instant::now();
+    let mir = monomorphize_program(raw_mir);
+
+    let mut flag_builder = settings::builder();
+    flag_builder
+        .set("use_colocated_libcalls", "false")
+        .map_err(|e| format!("cranelift flag error: {e}"))?;
+    flag_builder
+        .set("is_pic", "true")
+        .map_err(|e| format!("cranelift flag error: {e}"))?;
+    flag_builder
+        .set("opt_level", "speed")
+        .map_err(|e| format!("cranelift flag error: {e}"))?;
+
+    let isa_builder =
+        cranelift_native::builder().map_err(|e| format!("host ISA unavailable: {e}"))?;
+    let isa = isa_builder
+        .finish(settings::Flags::new(flag_builder))
+        .map_err(|e| format!("failed to build host ISA: {e}"))?;
+
+    let safe_mod = safe_symbol_segment(module_name);
+    let obj_builder = ObjectBuilder::new(
+        isa,
+        format!("{}_{safe_mod}", opts.module_name),
+        cranelift_module::default_libcall_names(),
+    )
+    .map_err(|e| format!("failed to create Cranelift ObjectBuilder: {e}"))?;
+
+    let mut module = ObjectModule::new(obj_builder);
+    let ptr_ty = module.target_config().pointer_type();
+    let rt_funcs = declare_runtime_funcs(&mut module, true)?;
+    let const_values = eval_consts(&mir)?;
+    let string_data_ids = emit_rodata_strings(&mut module, &mir, &const_values)?;
+
+    let mut struct_by_name = HashMap::new();
+    for (i, s) in mir.structs.iter().enumerate() {
+        struct_by_name.insert(s.name.clone(), i);
+    }
+    let mut enum_by_name = HashMap::new();
+    for (i, e) in mir.enums.iter().enumerate() {
+        enum_by_name.insert(e.name.clone(), i);
+    }
+
+    // Export all concrete functions so sibling/dependent modules can link against them.
+    let mut fn_ids: Vec<Option<FuncId>> = Vec::with_capacity(mir.functions.len());
+    let mut main_fn_entry: Option<(FuncId, &MirFn)> = None;
+    let mut self_exported: HashMap<String, FuncId> = HashMap::new();
+    for f in &mir.functions {
+        if !f.sig.generic_params.is_empty() {
+            fn_ids.push(None);
+            continue;
+        }
+        let mut sig = module.make_signature();
+        for p in &f.sig.params {
+            let param_ty = if p.is_mut { ptr_ty } else { clif_val_ty(&p.ty) };
+            sig.params.push(AbiParam::new(param_ty));
+        }
+        sig.returns
+            .push(AbiParam::new(clif_val_ty(&f.sig.return_type)));
+        let symbol = format!("avocet_mod_{safe_mod}_fn_{}", f.sig.name);
+        let id = module
+            .declare_function(&symbol, Linkage::Export, &sig)
+            .map_err(|e| {
+                format!(
+                    "failed to declare AOT module fn '{module_name}.{}': {e}",
+                    f.sig.name
+                )
+            })?;
+        self_exported.insert(f.sig.name.clone(), id);
+        if is_entry && f.sig.name == "main" {
+            if !f.sig.params.is_empty() {
+                return Err("'fn main()' must not take parameters in AOT build".to_string());
+            }
+            main_fn_entry = Some((id, f));
+        }
+        fn_ids.push(Some(id));
+    }
+
+    if is_entry && opts.require_main && main_fn_entry.is_none() {
+        return Err(format!(
+            "cannot build executable for package '{module_name}': no 'fn main()' entry point found"
+        ));
+    }
+
+    // Declare all concrete impl methods locally with module-scoped symbols.
+    let mut methods: HashMap<(String, String), (FuncId, Ty, bool)> = HashMap::new();
+    let mut method_entries: Vec<(FuncId, &MirFn)> = Vec::new();
+    for (imp_idx, imp) in mir.impls.iter().enumerate() {
+        let tname = target_type_name(&imp.target_type);
+        for (m_idx, m) in imp.methods.iter().enumerate() {
+            if !m.sig.generic_params.is_empty() {
+                continue;
+            }
+            let mut sig = module.make_signature();
+            for p in &m.sig.params {
+                let param_ty = if p.is_mut { ptr_ty } else { clif_val_ty(&p.ty) };
+                sig.params.push(AbiParam::new(param_ty));
+            }
+            sig.returns
+                .push(AbiParam::new(clif_val_ty(&m.sig.return_type)));
+            let symbol = format!(
+                "avocet_mod_{safe_mod}_impl_{imp_idx}_{m_idx}_{}_{}",
+                safe_symbol_segment(&tname),
+                m.sig.name
+            );
+            let id = module
+                .declare_function(&symbol, Linkage::Local, &sig)
+                .map_err(|e| {
+                    format!(
+                        "failed to declare AOT method '{module_name}::{tname}.{}': {e}",
+                        m.sig.name
+                    )
+                })?;
+            let is_mut_self = m.sig.params.first().is_some_and(|p| p.is_self && p.is_mut);
+            methods.insert(
+                (tname.clone(), m.sig.name.clone()),
+                (id, m.sig.return_type.clone(), is_mut_self),
+            );
+            method_entries.push((id, m));
+        }
+    }
+
+    // Collect and import all cross-module calls across all functions and impl methods.
+    let mut imported_sigs: ImportedFnSigs = HashMap::new();
+    for f in &mir.functions {
+        if f.sig.generic_params.is_empty() {
+            collect_imported_calls_in_block(&f.body, &mut imported_sigs);
+        }
+    }
+    for (_, m) in &method_entries {
+        collect_imported_calls_in_block(&m.body, &mut imported_sigs);
+    }
+
+    let mut imported_fns: HashMap<(String, String), FuncId> = HashMap::new();
+    for ((dep_mod, dep_fn), (params, ret_ty)) in imported_sigs {
+        if dep_mod == module_name
+            && let Some(&fid) = self_exported.get(&dep_fn)
+        {
+            imported_fns.insert((dep_mod, dep_fn), fid);
+            continue;
+        }
+        let mut sig = module.make_signature();
+        for (pty, is_mut) in params {
+            let ct = if is_mut { ptr_ty } else { clif_val_ty(&pty) };
+            sig.params.push(AbiParam::new(ct));
+        }
+        sig.returns.push(AbiParam::new(clif_val_ty(&ret_ty)));
+        let sym = format!("avocet_mod_{}_fn_{dep_fn}", safe_symbol_segment(&dep_mod));
+        let fid = module
+            .declare_function(&sym, Linkage::Import, &sig)
+            .map_err(|e| format!("failed to import cross-module fn '{dep_mod}.{dep_fn}': {e}"))?;
+        imported_fns.insert((dep_mod, dep_fn), fid);
+    }
+
+    let meta = ProgramMeta {
+        structs: &mir.structs,
+        struct_by_name,
+        enums: &mir.enums,
+        enum_by_name,
+        methods,
+        imported_fns,
+        fn_ids,
+    };
+
+    let mut traps = TrapTable::default();
+    let mut builder_ctx = FunctionBuilderContext::new();
+    let mut ctx = module.make_context();
+
+    for (idx, f) in mir.functions.iter().enumerate() {
+        let Some(func_id) = meta.fn_ids[idx] else {
+            continue;
+        };
+        let mut fn_imports = HashMap::new();
+        collect_imported_calls_in_block(&f.body, &mut fn_imports);
+        if f.cfg.rc_stats().reuse_sites > 0 && f.contracts.is_empty() && fn_imports.is_empty() {
+            compile_fbip_cfg_fn(
+                &mut module,
+                &mut ctx,
+                &mut builder_ctx,
+                func_id,
+                f,
+                &meta,
+                &rt_funcs,
+                StringSource::Aot(&string_data_ids),
+                ptr_ty,
+            )?;
+        } else {
+            compile_user_fn(
+                &mut module,
+                &mut ctx,
+                &mut builder_ctx,
+                func_id,
+                f,
+                &meta,
+                &rt_funcs,
+                &const_values,
+                &mut traps,
+                StringSource::Aot(&string_data_ids),
+                ptr_ty,
+            )?;
+        }
+    }
+
+    for (func_id, m) in method_entries {
+        compile_user_fn(
+            &mut module,
+            &mut ctx,
+            &mut builder_ctx,
+            func_id,
+            m,
+            &meta,
+            &rt_funcs,
+            &const_values,
+            &mut traps,
+            StringSource::Aot(&string_data_ids),
+            ptr_ty,
+        )?;
+    }
+
+    let has_main = main_fn_entry.is_some();
+    if let Some((main_fid, main_fn)) = main_fn_entry {
+        let user_main_id = emit_user_main_wrapper(
+            &mut module,
+            &mut ctx,
+            &mut builder_ctx,
+            main_fid,
+            &main_fn.sig.return_type,
+        )?;
+        if opts.emit_c_main {
+            emit_c_main_wrapper(&mut module, &mut ctx, &mut builder_ctx, user_main_id)?;
+        }
+    }
+
+    let product = module.finish();
+    let bytes = product
+        .emit()
+        .map_err(|e| format!("failed to emit native object for '{module_name}': {e}"))?;
+
+    let compile_ms = start.elapsed().as_secs_f64() * 1000.0;
+    Ok(AotObjectArtifact {
+        bytes,
+        has_main,
+        compile_ms,
+    })
+}
+
 /// Compiles a **single** concrete function or `impl` method from `raw_mir` into a standalone
 /// relocatable native `.o`/`.obj` unit (declaring sibling module functions as `Linkage::Import`).
 ///

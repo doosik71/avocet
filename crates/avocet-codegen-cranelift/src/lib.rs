@@ -104,6 +104,15 @@ pub fn run_tests(
     jit::compile_and_run_tests(source, mir, filter)
 }
 
+/// Compiles a multi-module/multi-package Avocet project in a single Cranelift JIT module
+/// and executes all matching inline `test` blocks with cross-module calls resolved.
+pub fn run_project_tests(
+    modules: &[(String, &SourceFile, &MirProgram)],
+    filter: Option<&str>,
+) -> Result<TestRunReport, String> {
+    jit::compile_and_run_project_tests(modules, filter)
+}
+
 /// Compiles `mir` via `cranelift-object` into a native relocatable `.o` / `.obj` artifact.
 pub fn compile_object(mir: &MirProgram, opts: &ObjectOptions) -> Result<AotObjectArtifact, String> {
     aot::compile_to_object(mir, opts)
@@ -113,6 +122,16 @@ pub fn compile_object(mir: &MirProgram, opts: &ObjectOptions) -> Result<AotObjec
 /// standalone native executable (or writes `.o`/`.obj` when `opts.emit_object_only == true`).
 pub fn build_executable(mir: &MirProgram, opts: &BuildOptions) -> Result<BuildReport, String> {
     linker::build_native(mir, opts)
+}
+
+/// Compiles a multi-module/multi-package project into per-module `.o`/`.obj` artifacts and
+/// statically links all of them with `avocet-rt` into a standalone native executable.
+pub fn build_project_executable(
+    modules: &[(String, &MirProgram)],
+    entry_module: &str,
+    opts: &BuildOptions,
+) -> Result<BuildReport, String> {
+    linker::build_project_native(modules, entry_module, opts)
 }
 
 #[cfg(test)]

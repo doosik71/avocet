@@ -612,6 +612,292 @@ pub(crate) fn compile_and_run_tests(
     })
 }
 
+/// Compiles a multi-module/multi-package Avocet project in a single Cranelift `JITModule`
+/// and runs all matching inline `test` blocks across all modules with cross-module calls resolved.
+pub(crate) fn compile_and_run_project_tests(
+    modules: &[(String, &SourceFile, &MirProgram)],
+    filter: Option<&str>,
+) -> Result<TestRunReport, String> {
+    if modules.len() == 1 {
+        let (_, src, mir) = &modules[0];
+        return compile_and_run_tests(src, mir, filter);
+    }
+
+    let total_start = Instant::now();
+    let mono_mirs: Vec<MirProgram> = modules
+        .iter()
+        .map(|(_, _, raw)| monomorphize_program(raw))
+        .collect();
+
+    let mut flag_builder = settings::builder();
+    flag_builder
+        .set("use_colocated_libcalls", "false")
+        .map_err(|e| format!("cranelift flag error: {e}"))?;
+    flag_builder
+        .set("is_pic", "false")
+        .map_err(|e| format!("cranelift flag error: {e}"))?;
+    flag_builder
+        .set("opt_level", "speed")
+        .map_err(|e| format!("cranelift flag error: {e}"))?;
+
+    let isa_builder =
+        cranelift_native::builder().map_err(|e| format!("host ISA unavailable: {e}"))?;
+    let isa = isa_builder
+        .finish(settings::Flags::new(flag_builder))
+        .map_err(|e| format!("failed to build host ISA: {e}"))?;
+
+    let mut jit_builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+    register_runtime_symbols(&mut jit_builder);
+
+    let mut jit_mod = JITModule::new(jit_builder);
+    let ptr_ty = jit_mod.target_config().pointer_type();
+    let rt_funcs = declare_runtime_funcs(&mut jit_mod, false)?;
+
+    struct DeclaredModule<'a> {
+        mod_name: &'a str,
+        const_values: HashMap<String, ConstVal>,
+        struct_by_name: HashMap<String, usize>,
+        enum_by_name: HashMap<String, usize>,
+        fn_ids: Vec<Option<FuncId>>,
+        methods: HashMap<(String, String), (FuncId, Ty, bool)>,
+        method_entries: Vec<(FuncId, &'a MirFn)>,
+        selected_tests: Vec<(String, FuncId, &'a MirTest)>,
+    }
+
+    let mut all_exported_fns: HashMap<(String, String), FuncId> = HashMap::new();
+    let mut declared_modules: Vec<DeclaredModule<'_>> = Vec::with_capacity(modules.len());
+
+    // Pass 1: Declare all functions, impl methods, and tests across every module.
+    for (m_idx, ((mod_name, _, _), mir)) in modules.iter().zip(mono_mirs.iter()).enumerate() {
+        let safe_mod = mod_name.replace(['.', '-'], "_");
+        let const_values = eval_consts(mir)?;
+
+        let mut struct_by_name = HashMap::new();
+        for (i, s) in mir.structs.iter().enumerate() {
+            struct_by_name.insert(s.name.clone(), i);
+        }
+        let mut enum_by_name = HashMap::new();
+        for (i, e) in mir.enums.iter().enumerate() {
+            enum_by_name.insert(e.name.clone(), i);
+        }
+
+        let mut fn_ids: Vec<Option<FuncId>> = Vec::with_capacity(mir.functions.len());
+        for f in &mir.functions {
+            if !f.sig.generic_params.is_empty() {
+                fn_ids.push(None);
+                continue;
+            }
+            let mut sig = jit_mod.make_signature();
+            for p in &f.sig.params {
+                let param_ty = if p.is_mut { ptr_ty } else { clif_val_ty(&p.ty) };
+                sig.params.push(AbiParam::new(param_ty));
+            }
+            sig.returns
+                .push(AbiParam::new(clif_val_ty(&f.sig.return_type)));
+            let symbol = format!("avocet_jit_m{m_idx}_{safe_mod}_fn_{}", f.sig.name);
+            let id = jit_mod
+                .declare_function(&symbol, Linkage::Local, &sig)
+                .map_err(|e| {
+                    format!(
+                        "failed to declare project function '{mod_name}.{}': {e}",
+                        f.sig.name
+                    )
+                })?;
+            all_exported_fns.insert((mod_name.clone(), f.sig.name.clone()), id);
+            fn_ids.push(Some(id));
+        }
+
+        let mut methods: HashMap<(String, String), (FuncId, Ty, bool)> = HashMap::new();
+        let mut method_entries: Vec<(FuncId, &MirFn)> = Vec::new();
+        for (imp_idx, imp) in mir.impls.iter().enumerate() {
+            let tname = target_type_name(&imp.target_type);
+            for (meth_idx, m) in imp.methods.iter().enumerate() {
+                if !m.sig.generic_params.is_empty() {
+                    continue;
+                }
+                let mut sig = jit_mod.make_signature();
+                for p in &m.sig.params {
+                    let param_ty = if p.is_mut { ptr_ty } else { clif_val_ty(&p.ty) };
+                    sig.params.push(AbiParam::new(param_ty));
+                }
+                sig.returns
+                    .push(AbiParam::new(clif_val_ty(&m.sig.return_type)));
+                let symbol = format!(
+                    "avocet_jit_m{m_idx}_{safe_mod}_impl_{imp_idx}_{meth_idx}_{}_{}",
+                    tname.replace(['.', '-'], "_"),
+                    m.sig.name
+                );
+                let id = jit_mod
+                    .declare_function(&symbol, Linkage::Local, &sig)
+                    .map_err(|e| {
+                        format!(
+                            "failed to declare project method '{mod_name}::{tname}.{}': {e}",
+                            m.sig.name
+                        )
+                    })?;
+                let is_mut_self = m.sig.params.first().is_some_and(|p| p.is_self && p.is_mut);
+                methods.insert(
+                    (tname.clone(), m.sig.name.clone()),
+                    (id, m.sig.return_type.clone(), is_mut_self),
+                );
+                method_entries.push((id, m));
+            }
+        }
+
+        let mut selected_tests: Vec<(String, FuncId, &MirTest)> = Vec::new();
+        for (t_idx, test) in mir.tests.iter().enumerate() {
+            let display_name = format!("{mod_name}::{}", test.name);
+            if filter.is_some_and(|f| !display_name.contains(f) && !test.name.contains(f)) {
+                continue;
+            }
+            let mut sig = jit_mod.make_signature();
+            sig.returns.push(AbiParam::new(types::I64));
+            let symbol = format!("avocet_jit_m{m_idx}_test_{t_idx}");
+            let id = jit_mod
+                .declare_function(&symbol, Linkage::Local, &sig)
+                .map_err(|e| format!("failed to declare test '{display_name}': {e}"))?;
+            selected_tests.push((display_name, id, test));
+        }
+
+        declared_modules.push(DeclaredModule {
+            mod_name: mod_name.as_str(),
+            const_values,
+            struct_by_name,
+            enum_by_name,
+            fn_ids,
+            methods,
+            method_entries,
+            selected_tests,
+        });
+    }
+
+    let mut traps = TrapTable::default();
+    let mut string_pool = StringPool::default();
+    let mut builder_ctx = FunctionBuilderContext::new();
+    let mut ctx = jit_mod.make_context();
+    let mut test_func_ids: Vec<(String, FuncId)> = Vec::new();
+
+    // Pass 2: Compile every module's functions, impl methods, and selected tests.
+    for (m_idx, (decl, mir)) in declared_modules
+        .into_iter()
+        .zip(mono_mirs.iter())
+        .enumerate()
+    {
+        let _ = decl.mod_name;
+        traps.set_current_module(m_idx);
+        let meta = ProgramMeta {
+            structs: &mir.structs,
+            struct_by_name: decl.struct_by_name,
+            enums: &mir.enums,
+            enum_by_name: decl.enum_by_name,
+            methods: decl.methods,
+            imported_fns: all_exported_fns.clone(),
+            fn_ids: decl.fn_ids,
+        };
+
+        for (idx, f) in mir.functions.iter().enumerate() {
+            let Some(func_id) = meta.fn_ids[idx] else {
+                continue;
+            };
+            compile_user_fn(
+                &mut jit_mod,
+                &mut ctx,
+                &mut builder_ctx,
+                func_id,
+                f,
+                &meta,
+                &rt_funcs,
+                &decl.const_values,
+                &mut traps,
+                StringSource::Jit(&mut string_pool),
+                ptr_ty,
+            )?;
+        }
+
+        for (func_id, m) in decl.method_entries {
+            compile_user_fn(
+                &mut jit_mod,
+                &mut ctx,
+                &mut builder_ctx,
+                func_id,
+                m,
+                &meta,
+                &rt_funcs,
+                &decl.const_values,
+                &mut traps,
+                StringSource::Jit(&mut string_pool),
+                ptr_ty,
+            )?;
+        }
+
+        for (display_name, func_id, test) in decl.selected_tests {
+            compile_test_fn(
+                &mut jit_mod,
+                &mut ctx,
+                &mut builder_ctx,
+                func_id,
+                test,
+                &meta,
+                &rt_funcs,
+                &decl.const_values,
+                &mut traps,
+                &mut string_pool,
+                ptr_ty,
+            )?;
+            test_func_ids.push((display_name, func_id));
+        }
+    }
+
+    jit_mod
+        .finalize_definitions()
+        .map_err(|e| format!("failed to finalize multi-module JIT definitions: {e}"))?;
+
+    let compile_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+    let sources: Vec<&SourceFile> = modules.iter().map(|(_, s, _)| *s).collect();
+
+    let mut outcomes = Vec::with_capacity(test_func_ids.len());
+    for (name, func_id) in test_func_ids {
+        let code_ptr = jit_mod.get_finalized_function(func_id);
+        #[allow(unsafe_code)]
+        let test_fn: extern "C" fn() -> i64 = unsafe {
+            // SAFETY: `func_id` was declared with signature `() -> I64` and finalized by `jit_mod`.
+            std::mem::transmute(code_ptr)
+        };
+
+        clear_trap_state();
+        let jit_scope = avocet_rt::JitAllocScope::enter();
+        let run_start = Instant::now();
+        let _ = test_fn();
+        let duration_ms = run_start.elapsed().as_secs_f64() * 1000.0;
+        let audit = jit_scope.reclaim_and_finish();
+        if audit.double_free_attempts > 0 || audit.layout_mismatches > 0 {
+            return Err(format!(
+                "avocet-rt memory audit failed in test '{name}': double_free={}, layout_mismatch={}",
+                audit.double_free_attempts, audit.layout_mismatches
+            ));
+        }
+
+        let diagnostic =
+            take_trap().map(|(trap_id, cs)| traps.to_diagnostic_multi(&sources, trap_id, cs));
+        let passed = diagnostic.is_none();
+        outcomes.push(TestOutcome {
+            name,
+            passed,
+            duration_ms,
+            diagnostic,
+        });
+    }
+
+    drop(string_pool);
+
+    let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
+    Ok(TestRunReport {
+        outcomes,
+        compile_ms,
+        total_ms,
+    })
+}
+
 fn register_runtime_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol(
         "avocet_rt_set_call_site",

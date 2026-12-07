@@ -11,7 +11,7 @@ use std::time::{Instant, SystemTime};
 
 use avocet_mir::MirProgram;
 
-use crate::aot::{ObjectOptions, compile_to_object};
+use crate::aot::{ObjectOptions, compile_module_object, compile_to_object};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -118,11 +118,13 @@ pub(crate) fn build_native(mir: &MirProgram, opts: &BuildOptions) -> Result<Buil
     })?;
 
     let link_start = Instant::now();
+    let obj_paths = [tmp_obj.clone()];
     let link_result = if prefer_direct_cc {
         let staticlib = rt.staticlib.as_ref().expect("checked is_some above");
-        link_with_cc(&tmp_obj, staticlib, &opts.output_path).map(|()| "cc (staticlib)".to_string())
+        link_with_cc(&obj_paths, staticlib, &opts.output_path)
+            .map(|()| "cc (staticlib)".to_string())
     } else if let Some(rlib) = &rt.rlib {
-        link_with_rustc(&tmp_obj, rlib, rt.deps_dir.as_deref(), &opts.output_path)
+        link_with_rustc(&obj_paths, rlib, rt.deps_dir.as_deref(), &opts.output_path)
             .map(|()| "rustc (native linker + avocet-rt)".to_string())
     } else {
         Err(
@@ -144,6 +146,127 @@ pub(crate) fn build_native(mir: &MirProgram, opts: &BuildOptions) -> Result<Buil
     })
 }
 
+/// Compiles a multi-module/multi-package project into per-module relocatable `.o`/`.obj` files
+/// and statically links all of them together with `avocet-rt` into a single native executable.
+pub(crate) fn build_project_native(
+    modules: &[(String, &MirProgram)],
+    entry_module: &str,
+    opts: &BuildOptions,
+) -> Result<BuildReport, String> {
+    let total_start = Instant::now();
+
+    if let Some(parent) = opts.output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create output directory '{}': {e}",
+                parent.display()
+            )
+        })?;
+    }
+
+    if !modules.iter().any(|(name, _)| name == entry_module) {
+        return Err(format!(
+            "entry module '{entry_module}' not found in project build graph"
+        ));
+    }
+
+    let rt = find_rt_artifacts()?;
+    let prefer_direct_cc = cfg!(unix) && rt.staticlib.is_some() && has_cc_linker();
+    let base_name = opts
+        .output_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("avocet_pkg")
+        .to_string();
+
+    let pid = std::process::id();
+    let obj_ext = if cfg!(windows) { "obj" } else { "o" };
+    let mut tmp_objs: Vec<PathBuf> = Vec::with_capacity(modules.len());
+    let mut total_obj_bytes = 0usize;
+    let mut total_compile_ms = 0.0f64;
+
+    for (mod_name, mir) in modules {
+        let is_entry = mod_name == entry_module;
+        let obj = compile_module_object(
+            mod_name,
+            mir,
+            is_entry,
+            &ObjectOptions {
+                module_name: base_name.clone(),
+                require_main: is_entry && !opts.emit_object_only,
+                emit_c_main: is_entry && prefer_direct_cc,
+            },
+        )?;
+        total_obj_bytes += obj.bytes.len();
+        total_compile_ms += obj.compile_ms;
+
+        if opts.emit_object_only {
+            if is_entry {
+                fs::write(&opts.output_path, &obj.bytes).map_err(|e| {
+                    format!(
+                        "failed to write object file '{}': {e}",
+                        opts.output_path.display()
+                    )
+                })?;
+            }
+            continue;
+        }
+
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let safe_mod = mod_name.replace(['.', '-'], "_");
+        let tmp_obj =
+            std::env::temp_dir().join(format!("avocet_pkg_{safe_mod}_{pid}_{seq}.{obj_ext}"));
+        fs::write(&tmp_obj, &obj.bytes).map_err(|e| {
+            format!(
+                "failed to write temporary object '{}': {e}",
+                tmp_obj.display()
+            )
+        })?;
+        tmp_objs.push(tmp_obj);
+    }
+
+    if opts.emit_object_only {
+        return Ok(BuildReport {
+            output_path: opts.output_path.clone(),
+            object_bytes: total_obj_bytes,
+            compile_ms: total_compile_ms,
+            link_ms: 0.0,
+            total_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+            linker_used: "none (--emit-obj)".to_string(),
+        });
+    }
+
+    let link_start = Instant::now();
+    let link_result = if prefer_direct_cc {
+        let staticlib = rt.staticlib.as_ref().expect("checked is_some above");
+        link_with_cc(&tmp_objs, staticlib, &opts.output_path).map(|()| "cc (staticlib)".to_string())
+    } else if let Some(rlib) = &rt.rlib {
+        link_with_rustc(&tmp_objs, rlib, rt.deps_dir.as_deref(), &opts.output_path)
+            .map(|()| "rustc (native linker + avocet-rt)".to_string())
+    } else {
+        Err(
+            "could not locate `libavocet_rt.rlib` or `libavocet_rt.a`; build `avocet-rt` first (`cargo build -p avocet-rt`) or set AVOCET_RT_DIR"
+                .to_string(),
+        )
+    };
+    for obj in &tmp_objs {
+        let _ = fs::remove_file(obj);
+    }
+    let linker_used = link_result?;
+    let link_ms = link_start.elapsed().as_secs_f64() * 1000.0;
+
+    Ok(BuildReport {
+        output_path: opts.output_path.clone(),
+        object_bytes: total_obj_bytes,
+        compile_ms: total_compile_ms,
+        link_ms,
+        total_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+        linker_used,
+    })
+}
+
 fn has_cc_linker() -> bool {
     Command::new("cc")
         .arg("--version")
@@ -151,9 +274,12 @@ fn has_cc_linker() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-fn link_with_cc(obj_path: &Path, staticlib: &Path, output_path: &Path) -> Result<(), String> {
+fn link_with_cc(obj_paths: &[PathBuf], staticlib: &Path, output_path: &Path) -> Result<(), String> {
     let mut cmd = Command::new("cc");
-    cmd.arg(obj_path).arg(staticlib).arg("-o").arg(output_path);
+    for obj in obj_paths {
+        cmd.arg(obj);
+    }
+    cmd.arg(staticlib).arg("-o").arg(output_path);
     if cfg!(target_os = "macos") {
         cmd.args(["-lpthread", "-lm", "-liconv"]);
     } else {
@@ -170,7 +296,7 @@ fn link_with_cc(obj_path: &Path, staticlib: &Path, output_path: &Path) -> Result
 }
 
 fn link_with_rustc(
-    obj_path: &Path,
+    obj_paths: &[PathBuf],
     rlib_path: &Path,
     deps_dir: Option<&Path>,
     output_path: &Path,
@@ -205,9 +331,10 @@ fn main() {
         .arg("-C")
         .arg("debuginfo=0")
         .arg("--extern")
-        .arg(format!("avocet_rt={}", rlib_path.display()))
-        .arg("-C")
-        .arg(format!("link-arg={}", obj_path.display()));
+        .arg(format!("avocet_rt={}", rlib_path.display()));
+    for obj in obj_paths {
+        cmd.arg("-C").arg(format!("link-arg={}", obj.display()));
+    }
     if let Some(deps) = deps_dir {
         cmd.arg("-L").arg(format!("dependency={}", deps.display()));
     }
