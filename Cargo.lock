@@ -106,6 +106,7 @@ dependencies = [
  "avocet-codegen-mlir",
  "avocet-diag",
  "avocet-hir",
+ "avocet-lsp",
  "avocet-mcp",
  "avocet-mir",
  "avocet-parser",
@@ -173,6 +174,21 @@ version = "0.1.0-beta.1"
 dependencies = [
  "avocet-diag",
  "serde",
+]
+
+[[package]]
+name = "avocet-lsp"
+version = "0.1.0-beta.1"
+dependencies = [
+ "avocet-codegen-cranelift",
+ "avocet-diag",
+ "avocet-hir",
+ "avocet-mcp",
+ "avocet-mir",
+ "avocet-parser",
+ "salsa",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

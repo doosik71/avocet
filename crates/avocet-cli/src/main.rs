@@ -201,6 +201,12 @@ enum Commands {
         #[arg(long)]
         workspace: Option<PathBuf>,
     },
+    /// Start the built-in Language Server Protocol (LSP 3.17) server over stdio for IDEs.
+    Lsp {
+        /// Optional workspace directory to pre-index `.avo` files on startup.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+    },
     /// Lower an Avocet (`.avo`) source file into the `avocet` MLIR dialect textual IR
     /// (requires building `avocet-cli` with `--features mlir`).
     EmitMlir {
@@ -304,6 +310,7 @@ fn main() -> ExitCode {
             bind,
             workspace,
         } => run_mcp(transport, &bind, workspace.as_deref()),
+        Commands::Lsp { workspace } => run_lsp(workspace.as_deref()),
         Commands::EmitMlir {
             file,
             output,
@@ -931,6 +938,23 @@ fn run_mcp(transport: McpTransport, bind: &str, workspace: Option<&Path>) -> Exi
             ExitCode::SUCCESS
         }
     }
+}
+
+fn run_lsp(workspace: Option<&Path>) -> ExitCode {
+    let mut server = avocet_lsp::LspServer::new();
+    if let Some(ws) = workspace
+        && let Err(err) = server.load_workspace_dir(ws)
+    {
+        eprintln!("error: failed to index workspace '{}': {err}", ws.display());
+        return ExitCode::from(2);
+    }
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    if let Err(err) = server.serve_stdio(stdin.lock(), stdout.lock()) {
+        eprintln!("error: LSP stdio server exited with error: {err}");
+        return ExitCode::from(2);
+    }
+    ExitCode::SUCCESS
 }
 
 fn load_source(path: &Path) -> Result<SourceFile, ExitCode> {

@@ -18,6 +18,7 @@ avocet-codegen-cranelift.workspace = true
 avocet-codegen-mlir = { workspace = true, optional = true }
 avocet-diag.workspace = true
 avocet-hir.workspace = true
+avocet-lsp.workspace = true
 avocet-mcp.workspace = true
 avocet-mir.workspace = true
 avocet-parser.workspace = true

@@ -137,17 +137,28 @@ pub fn module_name_from_path(path: &str) -> String {
         .filter(|s| !s.is_empty() && *s != ".")
         .collect();
 
-    // Strip common leading roots (`src`, `stdlib`, `virtual`, `tests`, `ui`, `pass`, `modules`)
-    while parts.len() > 1
-        && matches!(
-            parts[0],
-            "src" | "stdlib" | "virtual" | "lib" | "packages" | "crates"
-        )
+    // If an absolute or workspace path contains a standard source root (`src` / `stdlib` /
+    // `virtual` / `modules`), strip everything up to and including the last such root so
+    // `D:/proj/src/bank/account.avo` and `/workspace/src/domain.avo` resolve to
+    // `bank.account` and `domain`.
+    if let Some(root_pos) = parts
+        .iter()
+        .rposition(|&p| matches!(p, "src" | "stdlib" | "virtual" | "lib"))
+        && root_pos + 1 < parts.len()
     {
-        parts.remove(0);
+        parts = parts[root_pos + 1..].to_vec();
+    } else if norm.starts_with('/') || parts.first().is_some_and(|p| p.ends_with(':')) {
+        // Absolute path without a `src/` root (e.g. temp file `C:/Temp/demo.avo`): use file stem.
+        if let Some(last) = parts.last().copied() {
+            parts = vec![last];
+        }
+    } else {
+        while parts.len() > 1 && matches!(parts[0], "packages" | "crates") {
+            parts.remove(0);
+        }
     }
 
-    // Drop trailing `/mod` or `/lib` when nested under a named directory
+    // Drop trailing `/mod`, `/lib`, or `/main` when nested under a named directory
     if parts.len() > 1 && matches!(parts.last(), Some(&"mod" | &"lib" | &"main")) {
         parts.pop();
     }
