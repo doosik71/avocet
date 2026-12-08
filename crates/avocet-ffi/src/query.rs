@@ -8,6 +8,7 @@
 use serde::Serialize;
 
 use crate::cheader::{CHeader, CType};
+use crate::pystub::{PyParamKind, PyStubSet, PySymbol, PyType};
 use crate::resource::{ResourceRole, classify_resource_fn};
 
 /// Avocet type the HIR projects for a C type (`T*` returns are nullable `ffi.Ptr<T>?`).
@@ -218,6 +219,154 @@ pub fn describe_c_symbol(
     None
 }
 
+/// One parameter of a Python stub signature with its Avocet projection.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PyParamInfo {
+    pub name: String,
+    pub annotation: Option<String>,
+    pub avocet_type: String,
+    pub has_default: bool,
+    /// Keyword-only parameters (after `*`) cannot be passed from Avocet's positional calls.
+    pub keyword_only: bool,
+}
+
+/// Result of a `py:` symbol query.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PySymbolInfo {
+    Function {
+        name: String,
+        /// Every `@overload` as written in the stub.
+        stub_signatures: Vec<String>,
+        avocet_signature: String,
+        params: Vec<PyParamInfo>,
+        /// `Result<T, PyError>` with the stub-projected `T`.
+        returns: String,
+        /// `true` when `T` is `py.Object`: annotate the binding (`let m: f64 = ...?`) to convert.
+        contextual_return: bool,
+        usage: String,
+    },
+    Constant {
+        name: String,
+        annotation: String,
+        returns: String,
+        usage: String,
+    },
+    Class {
+        name: String,
+        usage: String,
+    },
+    Module {
+        name: String,
+        public_names: usize,
+        sample_names: Vec<String>,
+    },
+}
+
+fn py_result_str(t: &PyType) -> String {
+    format!("Result<{}, PyError>", t.avocet_name())
+}
+
+/// Looks `symbol` (dotted paths allowed: `linalg.norm`) up in the stubs of `module`, or
+/// summarizes the module when `symbol` is `None`. `alias` names the import in usage examples.
+pub fn describe_py_symbol(
+    stubs: &mut PyStubSet,
+    module: &str,
+    symbol: Option<&str>,
+    alias: &str,
+) -> Option<PySymbolInfo> {
+    let Some(name) = symbol else {
+        let names = stubs.file(module)?.public_names();
+        return Some(PySymbolInfo::Module {
+            name: module.to_string(),
+            public_names: names.len(),
+            sample_names: names.into_iter().take(16).collect(),
+        });
+    };
+    match stubs.lookup(module, name)? {
+        PySymbol::Function(f) => {
+            let first = f.overloads.first()?;
+            let mut params: Vec<PyParamInfo> = Vec::new();
+            let mut positional_idx = 0;
+            for p in &first.params {
+                if p.kind == PyParamKind::VarKwargs {
+                    continue;
+                }
+                // Positional slots use the projection every overload agrees on.
+                let ty = if p.kind == PyParamKind::Positional {
+                    let agreed = f.param_ty(positional_idx);
+                    positional_idx += 1;
+                    agreed.unwrap_or_else(|| PyType::Object("Any".to_string()))
+                } else {
+                    p.ty.clone()
+                };
+                params.push(PyParamInfo {
+                    name: p.name.clone(),
+                    annotation: p.annotation.clone(),
+                    avocet_type: ty.avocet_name(),
+                    has_default: p.has_default,
+                    keyword_only: p.kind == PyParamKind::KeywordOnly,
+                });
+            }
+            let ret = f.ret();
+            let contextual_return = matches!(ret, PyType::Object(_));
+            let required: Vec<&PyParamInfo> = params
+                .iter()
+                .filter(|p| !p.has_default && !p.keyword_only)
+                .collect();
+            let rendered: Vec<String> = params
+                .iter()
+                .filter(|p| !p.keyword_only)
+                .map(|p| format!("{}: {}", p.name, p.avocet_type))
+                .collect();
+            let call_args: Vec<&str> = required.iter().map(|p| p.name.as_str()).collect();
+            let binding = if contextual_return {
+                "let r: f64".to_string()
+            } else if ret == PyType::NoneType {
+                String::new()
+            } else {
+                "let r".to_string()
+            };
+            let call = format!("{alias}.{name}({})?", call_args.join(", "));
+            Some(PySymbolInfo::Function {
+                name: name.to_string(),
+                stub_signatures: f.overloads.iter().map(|o| o.to_py_string()).collect(),
+                avocet_signature: format!(
+                    "fn {name}({}) -> {}",
+                    rendered.join(", "),
+                    py_result_str(&ret)
+                ),
+                params,
+                returns: py_result_str(&ret),
+                contextual_return,
+                usage: if binding.is_empty() {
+                    call
+                } else {
+                    format!("{binding} = {call}")
+                },
+            })
+        }
+        PySymbol::Constant { annotation, ty } => Some(PySymbolInfo::Constant {
+            name: name.to_string(),
+            annotation,
+            returns: py_result_str(&ty),
+            usage: format!("let v = {alias}.{name}?"),
+        }),
+        PySymbol::Class(c) => Some(PySymbolInfo::Class {
+            usage: format!("let obj: py.Object = {alias}.{name}(...)?"),
+            name: c,
+        }),
+        PySymbol::Module(m) => {
+            let names = stubs.file(&m).map(|f| f.public_names()).unwrap_or_default();
+            Some(PySymbolInfo::Module {
+                name: m,
+                public_names: names.len(),
+                sample_names: names.into_iter().take(16).collect(),
+            })
+        }
+    }
+}
+
 fn example_arg(ty: &CType, name: Option<&str>, idx: usize) -> String {
     let n = name.map_or_else(|| format!("arg{idx}"), str::to_string);
     match ty {
@@ -311,5 +460,64 @@ int sqlite3_close(sqlite3*);
             Some(CSymbolInfo::Header { functions: 3, .. })
         ));
         assert_eq!(describe_c_symbol(&h, Some("nope"), "sqlite"), None);
+    }
+
+    #[test]
+    fn describes_python_stub_symbols() {
+        let dir = std::env::temp_dir().join(format!("avocet_pyquery_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("geo.pyi"),
+            "pi: float
+class Point: ...
+def dist(a: float, b: float = 0.0, *, unit: str = \"m\") -> float: ...
+def load(path: str) -> object: ...
+",
+        )
+        .unwrap();
+        let mut stubs = PyStubSet::with_dirs_only(vec![dir.clone()]);
+        let Some(PySymbolInfo::Function {
+            avocet_signature,
+            returns,
+            contextual_return,
+            usage,
+            params,
+            ..
+        }) = describe_py_symbol(&mut stubs, "geo", Some("dist"), "geo")
+        else {
+            panic!("expected a function");
+        };
+        assert_eq!(
+            avocet_signature,
+            "fn dist(a: f64, b: f64) -> Result<f64, PyError>"
+        );
+        assert_eq!(returns, "Result<f64, PyError>");
+        assert!(!contextual_return);
+        assert_eq!(usage, "let r = geo.dist(a)?");
+        assert!(params[2].keyword_only);
+        assert!(matches!(
+            describe_py_symbol(&mut stubs, "geo", Some("load"), "geo"),
+            Some(PySymbolInfo::Function { contextual_return: true, ref usage, .. }) if usage == "let r: f64 = geo.load(path)?"
+        ));
+        assert!(matches!(
+            describe_py_symbol(&mut stubs, "geo", Some("pi"), "geo"),
+            Some(PySymbolInfo::Constant { ref returns, .. }) if returns == "Result<f64, PyError>"
+        ));
+        assert!(matches!(
+            describe_py_symbol(&mut stubs, "geo", Some("Point"), "geo"),
+            Some(PySymbolInfo::Class { .. })
+        ));
+        assert!(matches!(
+            describe_py_symbol(&mut stubs, "geo", None, "geo"),
+            Some(PySymbolInfo::Module {
+                public_names: 4,
+                ..
+            })
+        ));
+        assert_eq!(
+            describe_py_symbol(&mut stubs, "geo", Some("nope"), "geo"),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

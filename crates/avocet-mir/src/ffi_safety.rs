@@ -408,7 +408,8 @@ impl<'a, 'p> FnChecker<'a, 'p> {
                 });
                 return;
             }
-            if !avocet_ffi::is_foreign_module(module) {
+            // Python objects are garbage collected: resource pairing applies to C imports only.
+            if !module.starts_with(avocet_ffi::C_MODULE_PREFIX) {
                 return;
             }
             if let Some(ResourceRole::Creator { suggested_release }) =
@@ -491,7 +492,7 @@ impl<'a, 'p> FnChecker<'a, 'p> {
                     }
                     // W6030 bookkeeping: releasers and guard releases.
                     MirCallee::ImportedFunction { module, name }
-                        if avocet_ffi::is_foreign_module(module) =>
+                        if module.starts_with(avocet_ffi::C_MODULE_PREFIX) =>
                     {
                         if matches!(
                             avocet_ffi::classify_resource_fn(name),

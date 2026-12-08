@@ -1,6 +1,6 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.4.2-ko
+spec_version: 0.4.3-ko
 language: avocet
 file_extension: .avo
 cli: avocet
@@ -202,6 +202,10 @@ CPython을 프로세스 내 C-API로 직접 호출하며, 모든 Python 예외�
 - **CPU 제로 카피:** `[f32]`/`[u8]`을 `py.as_buffer(data)?`(PEP 3118 Buffer Protocol)로 NumPy에 복사 없이 전달한다.
 - **GPU 제로 카피:** `std.tensor.Tensor<T>`는 `to_dlpack()` / `from_dlpack<T>()`로 PyTorch·JAX와 공유한다.
 - **스레드 격리:** `py.Object`는 `task.scope`의 `spawn` 경계를 직접 넘길 수 없으며, 순수 Avocet 값 타입으로 변환하거나 `py.Shared<T>`를 사용한다.
+- **스텁 타입 검사 (Week 43):** `use py "m"`은 모듈의 `.pyi` 스텁을 읽는다. 검색 순서는 소스 파일 옆, `-I` 디렉터리, `AVOCET_PY_STUB_PATH`, 호스트 인터프리터의 `sys.path`이며, 스텁을 함께 배포하는 패키지(NumPy)는 설치만 하면 된다. 오버로드, PEP 695 제네릭, 재노출(`from numpy._core.fromnumeric import mean`)을 따라간다. 모든 호출과 속성 읽기(`math.pi?`)는 `Result<T, PyError>`를 반환한다. `T`는 스텁에서 정해지고(`float` → `f64`, `int` → `i64`, `bool`, `str`, `None` → `()`, `list[float]` → `[f64]`), 스텁이 하나의 타입을 주지 않으면 문맥이 정하며(`let m: f32 = np.mean(a)?`), 그 밖에는 `py.Object`이다. 진단: `E4002`(스텁에 없는 이름), `E4003`(위치 인자 개수), `E4001`(인자 타입 불일치 또는 변환 불가). 스텁이 없는 모듈은 동적으로 호출한다.
+- **값 변환:** 인자는 정적 Avocet 타입에 따라 변환된다. 숫자, `bool`, `str`, 이들의 리스트(Python 리스트로 복사), `py.Object`를 전달할 수 있다. `py.Object` 메서드: `attr(name)`, `to_f64()`, `to_f32()`, `to_i64()`, `to_bool()`, `to_str()`, `to_f64_list()`, `to_i64_list()`, `len()`이며 모두 `Result<_, PyError>`를 반환한다. `PyError`는 `type_name()`, `message()`를 제공한다. 내장 함수: `py.as_buffer(xs)`, `py.eval(src)`, `py.available()`, `py.free_threaded()`, `py.version()`.
+- **런타임:** CPython은 링크하지 않고 프로그램 실행 시 로드한다. 경로는 `AVOCET_PYTHON_LIB`로 지정하거나, `AVOCET_PYTHON` / `python3` / `python`에 질의해 찾는다(가상 환경의 site-packages는 `sys.path`에 추가된다). 모든 호출은 GIL을 잡고(`PyGILState_Ensure`) 실행되며, Free-Threaded 3.13+ 빌드를 감지한다. `py.as_buffer`는 리스트 자체 메모리를 가리키는 읽기 전용 `memoryview`를 반환한다(64비트보다 좁은 원소 타입은 8바이트 stride). Python 뷰가 열려 있는 동안 리스트는 Pinning된다. 키워드 인자, `py.Object`의 메서드 호출, 프로그램 종료 전 `py.Object` 핸들 해제는 아직 지원하지 않는다.
+- **MCP:** `avocet_query_symbol("py:numpy:mean")`은 스텁 오버로드와 투영된 Avocet 호출 시그니처를 반환한다.
 
 ---
 

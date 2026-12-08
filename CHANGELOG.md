@@ -38,11 +38,35 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
   - MCP `avocet_query_symbol("c:sqlite3.h:sqlite3_open")` returns the C prototype, the projected Avocet signature, nullability, the paired release, and a usage example. Unknown symbols return suggestions.
   - Example `docs/examples/ffi/sqlite_query.avo` (version + table create/insert/select through `prepare_v2`/`step`/`column_*`). It runs under `avocet test` (JIT), `avocet run`, and `avocet run --release` against the system `winsqlite3` with no wrapper. Tests: `crates/avocet-codegen-cranelift/tests/ffi_c_tests.rs` and `tests/ui/pass/jit_ffi_libc.avo`.
   - Spec bumped to `0.4.2`. The Week 41 bump to `0.4.1` had not been applied.
+- **Python FFI: `use py` & PEP 3118 zero-copy buffers (Week 43: `avocet-ffi`, `avocet-hir`, `avocet-mir`, `avocet-codegen-cranelift`, `avocet-mcp`, `runtime/avocet-rt`)**:
+  - `.pyi` stub projector (`avocet_ffi::pystub`):
+    - Reads top-level `def` / `async def` (including `@overload` sets, PEP 695 generics, `/` and `*` markers, `*args` / `**kwargs`, defaults), annotated constants, and classes, including those nested in `if sys.version_info` blocks.
+    - Follows re-exports and star imports across stub files lazily, as NumPy's `__init__.pyi` requires, and resolves submodules (`np.linalg.norm`).
+    - Search order: the source directory, `-I` dirs, `AVOCET_PY_STUB_PATH`, then the host interpreter's `sys.path` (`AVOCET_PYTHON`, else `python3` / `python`).
+  - HIR:
+    - Python calls and module attribute reads (`math.pi?`) are typed `Result<T, PyError>`.
+    - `T` comes from the stub (`float` → `f64`, `int` → `i64`, `bool`, `str`, `None` → `()`, `list[float]` → `[f64]`, NumPy scalar aliases). When the overloads disagree or the stub is missing, the context picks `T` (`let mean: f32 = np.mean(arr)?`); otherwise it is `py.Object`.
+    - Diagnostics: `E4002` for names missing from the stub, `E4003` for positional arity, and `E4001` for argument types or values that cannot be converted to Python.
+    - Built-ins: `py.as_buffer`, `py.eval`, `py.available`, `py.free_threaded`, `py.version`. New types `py.Object` (methods `attr`, `to_f64` / `to_f32` / `to_i64` / `to_bool` / `to_str`, `to_f64_list` / `to_i64_list`, `len`) and `PyError` (`type_name`, `message`).
+  - MIR: `py.Object` / `PyError` are not Perceus-managed. `W6030` resource pairing is limited to C imports, since Python objects are garbage-collected.
+  - Runtime (`avocet-rt::python`):
+    - CPython is loaded at run time with `LoadLibraryExW` / `dlopen(RTLD_GLOBAL)`, using `AVOCET_PYTHON_LIB` or an interpreter probe that also adds virtual-env `sys.path` entries. Nothing links against Python.
+    - Automatic GIL scope (`PyGILState_Ensure` / `Release`) on every entry point, `PyObject_Vectorcall` on 3.12+ (`PyObject_Call` otherwise), and free-threaded 3.13+ detection.
+    - Python exceptions become `PyError` values.
+    - PEP 3118 exporter `avocet.Buffer` (`bf_getbuffer` / `bf_releasebuffer`) exposes the list's own slots read-only: contiguous for 64-bit elements, 8-byte stride for narrower ones. The list is pinned while a Python view is open (RFC-0004 rules 1 and 2), and `py.as_buffer` hands Python a `memoryview`.
+  - Cranelift JIT and AOT: arguments are converted per static type (`avocet_py_arg`), called through `avocet_py_call`, and the `Result` box is built by the runtime. No library loading or linking is needed for Python.
+  - MCP `avocet_query_symbol("py:numpy:mean")` (also `py:math.sqrt`, `py:numpy:linalg.norm`, `py:numpy`) returns the stub overloads, the projected Avocet signature, and a usage example. Unknown names return suggestions.
+  - Example `docs/examples/ffi/numpy_normalize.avo` (`normalize_with_python`, `np.shares_memory` aliasing check, NumPy `ValueError` → `PyError`). It runs under `avocet test`, `avocet run`, and `avocet run --release` against NumPy 2.5 / CPython 3.12. Tests:
+    - `crates/avocet-codegen-cranelift/tests/ffi_py_tests.rs`, including a check that `ndarray.ctypes.data` equals the Avocet list's data pointer.
+    - `tests/ui/pass/jit_ffi_python.avo` with the `tests/ui/include/math.pyi` stub.
+    - Runtime unit tests for conversions, exceptions, and buffers.
+  - Spec bumped to `0.4.3`.
 
 ### Known limitations
 - The Cranelift JIT inline fast paths for `list.set`/`push` do not consult the pin table yet. Rule 2 CoW is enforced in the runtime primitives (`avocet_list_set` / `avocet_list_push`) and in `avocet_drop_reuse`.
-- C FFI codegen does not yet support variadic C functions, structs passed by value, or passing Avocet lists (`[u8]`) to C pointers. Lists store boxed 8-byte elements, so a zero-copy byte view needs a typed buffer (planned with PEP 3118 `AvocetPyBuffer`, Week 43). Embedded array and struct fields are not readable through `p.field`.
+- C FFI codegen does not yet support variadic C functions, structs passed by value, or passing Avocet lists (`[u8]`) to C pointers. Lists store boxed 8-byte elements, so a zero-copy byte view needs a typed buffer (PEP 3118 exports to Python landed in Week 43; C pointers still cannot borrow list memory). Embedded array and struct fields are not readable through `p.field`.
 - Header projection uses the built-in scanner rather than `libclang`: no libclang is available in this environment to build or test against. Conditional compilation is not evaluated, and function-like macros are ignored.
+- The Python FFI passes positional arguments only (no keyword arguments) and cannot yet call methods on a `py.Object` (`arr.reshape(...)`). Use module functions or `py.eval`. `py.Object` / `PyError` handles are not released by Perceus, because the tree-MIR code generator emits no drops yet, so they live until process exit. Lists passed by value are copied into Python lists; use `py.as_buffer` to share them.
 
 ## [0.1.0-beta.2] - 2026-12-08
 

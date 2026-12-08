@@ -781,8 +781,14 @@ impl McpServer {
             .map_err(|e| format!("Invalid avocet_query_symbol arguments: {e}"))?;
 
         let start = Instant::now();
-        if let Some(rest) = args.query.strip_prefix(avocet_ffi::C_MODULE_PREFIX) {
-            let mut value = self.query_c_symbol(&args.query, rest)?;
+        let foreign = if let Some(rest) = args.query.strip_prefix(avocet_ffi::C_MODULE_PREFIX) {
+            Some(self.query_c_symbol(&args.query, rest)?)
+        } else if let Some(rest) = args.query.strip_prefix(avocet_ffi::PY_MODULE_PREFIX) {
+            Some(self.query_py_symbol(&args.query, rest)?)
+        } else {
+            None
+        };
+        if let Some(mut value) = foreign {
             if let Some(obj) = value.as_object_mut() {
                 obj.insert(
                     "latency_ms".to_string(),
@@ -859,6 +865,69 @@ impl McpServer {
                     "header": header_name,
                     "resolved_path": resolved,
                     "message": format!("'{sym}' is not declared in '{header_name}'"),
+                    "suggestions": suggestions,
+                }))
+            }
+        }
+    }
+
+    /// RFC-0004 §4 `avocet_query_symbol("py:<module>:<symbol>")` (also `py:numpy.mean`,
+    /// `py:numpy:linalg.norm`, or `py:numpy` for a module summary): reads the module's `.pyi`
+    /// stubs (next to open files, in the working directory, on `AVOCET_PY_STUB_PATH`, or on the
+    /// host interpreter's `sys.path`) and returns the projected Avocet call signature.
+    fn query_py_symbol(&self, query: &str, rest: &str) -> Result<Value, String> {
+        let (module, symbol) = match rest.split_once(':') {
+            Some((m, s)) => (m, Some(s)),
+            None => match rest.split_once('.') {
+                Some((m, s)) => (m, Some(s)),
+                None => (rest, None),
+            },
+        };
+        let symbol = symbol.filter(|s| !s.is_empty());
+        let mut dirs: Vec<std::path::PathBuf> = self
+            .files
+            .keys()
+            .filter_map(|k| Path::new(k).parent().map(Path::to_path_buf))
+            .collect();
+        if let Ok(cwd) = std::env::current_dir() {
+            dirs.push(cwd);
+        }
+        let mut stubs = avocet_ffi::PyStubSet::new(dirs);
+        let resolved = stubs
+            .file(module)
+            .map(|f| f.path.to_string_lossy().replace('\\', "/"))
+            .ok_or_else(|| {
+                format!(
+                    "No .pyi stub for Python module '{module}' next to open files, in the working directory, on AVOCET_PY_STUB_PATH, or on the host interpreter's sys.path (AVOCET_PYTHON)"
+                )
+            })?;
+        let alias = avocet_parser::foreign_default_alias(avocet_parser::ForeignLang::Py, module);
+        match avocet_ffi::describe_py_symbol(&mut stubs, module, symbol, &alias) {
+            Some(info) => Ok(json!({
+                "query": query,
+                "found": true,
+                "module": module,
+                "resolved_path": resolved,
+                "import": format!("use py \"{module}\" as {alias}"),
+                "symbol": info,
+            })),
+            None => {
+                let sym = symbol.unwrap_or_default();
+                let prefix: String = sym.chars().take(4).collect();
+                let suggestions: Vec<String> = stubs
+                    .file(module)
+                    .map(|f| f.public_names())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|n| n.starts_with(&prefix))
+                    .take(8)
+                    .collect();
+                Ok(json!({
+                    "query": query,
+                    "found": false,
+                    "module": module,
+                    "resolved_path": resolved,
+                    "message": format!("'{sym}' is not declared in the '{module}' stubs"),
                     "suggestions": suggestions,
                 }))
             }
@@ -1015,7 +1084,7 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "avocet_query_symbol",
-                "description": "Query exact signatures, requires/ensures contracts, struct invariants, fields/variants/methods, and usage examples for project or standard library symbols (e.g. 'std.http.get_json', 'bank.withdraw', 'Temperature'), and C header symbols projected to Avocet types ('c:sqlite3.h:sqlite3_open', 'c:sqlite3.h:SQLITE_ROW').",
+                "description": "Query exact signatures, requires/ensures contracts, struct invariants, fields/variants/methods, and usage examples for project or standard library symbols (e.g. 'std.http.get_json', 'bank.withdraw', 'Temperature'), and C header / Python stub symbols projected to Avocet types ('c:sqlite3.h:sqlite3_open', 'c:sqlite3.h:SQLITE_ROW', 'py:numpy:mean', 'py:math:sqrt').",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

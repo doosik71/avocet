@@ -1,0 +1,78 @@
+// Wrapper-free Python FFI (RFC-0004 §3, Week 43): `use py "numpy"` with no binding file.
+//
+// NumPy reads the Avocet list through a zero-copy PEP 3118 buffer (`py.as_buffer`), computes the
+// statistics, and the element-wise pass runs natively in Avocet. Calls are typed by NumPy's own
+// `.pyi` stubs, found on the `sys.path` of the host interpreter.
+//
+//   AVOCET_PYTHON=/path/to/venv/python avocet run docs/examples/ffi/numpy_normalize.avo
+use py "numpy" as np
+
+/// Z-score normalization: `(x - mean) / std`, with the statistics computed by NumPy.
+pub fn normalize_with_python(data: [f32]) -> Result<[f32], PyError>
+    requires data.len > 0
+{
+    // 1. Zero-copy NumPy view of `data` (pinned while Python holds it).
+    let arr = py.as_buffer(data)?
+
+    // 2. NumPy calls; a Python exception propagates as `PyError` through `?`.
+    let mean: f32 = np.mean(arr)?
+    let sd: f32 = np.std(arr)?
+
+    // 3. The element-wise loop stays native.
+    if sd == 0.0 {
+        return Ok(data)
+    }
+    let mut out: [f32] = []
+    for x in data {
+        out.push((x - mean) / sd)
+    }
+    return Ok(out)
+}
+
+/// `True` when two separately exported views alias the same Avocet memory (no copies made).
+pub fn shares_memory(data: [f64]) -> Result<bool, PyError> {
+    let a = py.as_buffer(data)?
+    let b = py.as_buffer(data)?
+    return np.shares_memory(a, b)
+}
+
+/// A NumPy exception (`ValueError`) surfaces as a `PyError`.
+pub fn reshape_error(data: [f64]) -> str {
+    return match np.reshape(data, 7) {
+        Ok(_) => "reshaped"
+        Err(e) => e.type_name()
+    }
+}
+
+fn first(xs: Result<[f32], PyError>) -> f32 {
+    return match xs {
+        Ok(v) => v[0]
+        Err(_) => 99.0
+    }
+}
+
+pub fn main() {
+    match normalize_with_python([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]) {
+        Ok(z) => {
+            print("python {py.version()}")
+            print("z[0] = {z[0]}")
+            print("z[7] = {z[7]}")
+        }
+        Err(e) => print("python error: {e.type_name()}: {e.message()}")
+    }
+}
+
+test "normalize_with_python uses NumPy statistics over a zero-copy view" {
+    let z = first(normalize_with_python([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]))
+    assert(z == -1.5)
+    assert(first(normalize_with_python([3.0, 3.0])) == 3.0)
+}
+
+test "buffers alias Avocet memory and NumPy errors become PyError" {
+    let shared = match shares_memory([1.0, 2.0, 3.0]) {
+        Ok(b) => b
+        Err(_) => false
+    }
+    assert(shared)
+    assert(reshape_error([1.0, 2.0, 3.0]) == "ValueError")
+}

@@ -19,3 +19,6 @@
 - Week 42 래퍼 없는 C 호출 케이스 (`crates/avocet-codegen-cranelift/tests/ffi_c_tests.rs`):
   - `pass/jit_ffi_libc.avo`: C 런타임 함수(`strlen`, `abs`, `getenv`, `localeconv`, `malloc`/`free`), 헤더 상수, `c_layout` 필드 읽기를 Cranelift JIT로 실행 (모든 OS에서 추가 라이브러리 없이 동작)
   - `docs/examples/ffi/sqlite_query.avo`: 시스템 SQLite가 있으면 JIT와 AOT 네이티브 바이너리 모두로 실행합니다. Windows SDK의 `winsqlite3`를 사용하며, 다른 OS에서는 `AVOCET_TEST_SQLITE_INCLUDE`/`AVOCET_TEST_SQLITE_LIB`로 지정합니다.
+- Week 43 Python 호출 케이스 (`crates/avocet-codegen-cranelift/tests/ffi_py_tests.rs`, Python 런타임이 없으면 건너뜀):
+  - `pass/jit_ffi_python.avo`: `include/math.pyi` 스텁으로 타입을 검사한 `math` 호출, 스텁 없는 `statistics` 동적 호출, Python 예외 → `PyError`, 모듈 속성(`math.pi?`), `py.Object` 변환, `py.as_buffer` 버퍼 공유
+  - `docs/examples/ffi/numpy_normalize.avo`: NumPy 자체 스텁으로 타입 검사, JIT와 AOT 네이티브 바이너리로 실행, `ndarray.ctypes.data`가 Avocet 리스트 메모리 주소와 같은지 확인

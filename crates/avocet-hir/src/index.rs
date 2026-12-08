@@ -1480,7 +1480,7 @@ impl ProjectSymbolIndex {
         let q = query.trim();
         let depth = depth.clamp(1, 4);
 
-        // Handle RFC-0004 C/Python FFI namespace queries cleanly before Phase 3B lands.
+        // RFC-0004 C/Python FFI queries need header / stub files: answered by the MCP server.
         if q.starts_with("c:") || q.starts_with("py:") {
             return SymbolQueryResponse {
                 query: q.to_string(),
@@ -1489,7 +1489,7 @@ impl ProjectSymbolIndex {
                 matches: Vec::new(),
                 related_symbols: Vec::new(),
                 hint: Some(
-                    "C/Python FFI header & .pyi stub projection (`avocet-ffi`) is scheduled for Phase 3B (Weeks 42-43)."
+                    "C header and Python .pyi stub symbols are resolved by the MCP server: avocet_query_symbol(\"c:sqlite3.h:sqlite3_open\") / (\"py:numpy:mean\")."
                         .to_string(),
                 ),
             };

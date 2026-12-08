@@ -55,6 +55,17 @@ avocet run docs/examples/ffi/sqlite_query.avo -I <sqlite3.h 디렉터리> -l sql
 
 Windows에서는 Windows SDK의 `um/winsqlite/winsqlite3.h`를 `sqlite3.h`라는 이름으로 복사해 그 디렉터리를 `-I`에 지정하고 `-l winsqlite3`를 사용합니다. `run`은 `sqlite <버전>`, `total score = 100`, `best player = grace`를 출력합니다.
 
+## Python 직접 호출 (NumPy)
+
+[numpy_normalize.avo](ffi/numpy_normalize.avo)는 바인딩 파일 없이 `use py "numpy"`로 NumPy를 호출합니다. `py.as_buffer`로 Avocet 리스트를 복사 없이 NumPy에 넘겨 평균과 표준편차를 구하고, 원소별 정규화는 Avocet에서 실행합니다. 호출의 타입은 NumPy가 함께 배포하는 `.pyi` 스텁으로 검사합니다.
+
+```sh
+AVOCET_PYTHON=<NumPy가 설치된 python 경로> avocet test docs/examples/ffi/numpy_normalize.avo
+AVOCET_PYTHON=<NumPy가 설치된 python 경로> avocet run docs/examples/ffi/numpy_normalize.avo
+```
+
+`run`은 Python 버전, `z[0] = -1.5`, `z[7] = 2`를 출력합니다. CPython은 링크하지 않고 실행 시 로드하므로, 가상 환경의 python을 `AVOCET_PYTHON`에 지정하면 그 환경의 패키지를 사용합니다.
+
 ## 로컬 패키지 실습
 
 두 패키지의 매니페스트가 준비되어 있습니다. `checkout`은 `../pricing`의 공개 함수 `quote`를 사용합니다. 아래 명령으로 잠금 파일을 생성하고 라이브러리와 호출 프로그램을 확인합니다.

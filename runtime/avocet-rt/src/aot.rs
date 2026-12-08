@@ -34,6 +34,11 @@ use crate::promote::{
     avocet_promote_enqueue_child, avocet_promote_list, avocet_promote_list_shallow,
     avocet_promote_str, avocet_promote_tagged, avocet_promote_tree,
 };
+use crate::python::{
+    avocet_py_arg, avocet_py_as_buffer, avocet_py_available, avocet_py_call, avocet_py_convert,
+    avocet_py_err_message, avocet_py_err_type, avocet_py_free_threaded, avocet_py_getattr,
+    avocet_py_len, avocet_py_version,
+};
 use crate::simd::{
     avocet_par_dot_f64, avocet_par_map_affine_f64, avocet_par_reduce_sum_f32,
     avocet_par_reduce_sum_f64, avocet_par_reduce_sum_i64, avocet_par_scale_add_f32,
@@ -194,5 +199,19 @@ pub fn force_link() {
         avocet_pin_guard_acquire as *const u8,
         avocet_pin_guard_release as *const u8,
     ];
-    black_box((syms, aot_syms, simd_syms, ffi_syms));
+    // RFC-0004 §3 Python FFI (Week 43): CPython is loaded at run time, never linked.
+    let py_syms: [*const u8; 11] = [
+        avocet_py_arg as *const u8,
+        avocet_py_call as *const u8,
+        avocet_py_getattr as *const u8,
+        avocet_py_convert as *const u8,
+        avocet_py_len as *const u8,
+        avocet_py_as_buffer as *const u8,
+        avocet_py_available as *const u8,
+        avocet_py_free_threaded as *const u8,
+        avocet_py_version as *const u8,
+        avocet_py_err_message as *const u8,
+        avocet_py_err_type as *const u8,
+    ];
+    black_box((syms, aot_syms, simd_syms, ffi_syms, py_syms));
 }

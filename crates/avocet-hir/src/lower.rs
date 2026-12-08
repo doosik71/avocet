@@ -17,6 +17,7 @@ use crate::modules::ModuleRegistry;
 use crate::ty::Ty;
 
 mod ffi;
+mod py;
 
 #[derive(Clone, Debug)]
 struct ConstSymbol {
@@ -103,6 +104,8 @@ pub(crate) struct Lowerer<'a> {
     c_include_dirs: Vec<std::path::PathBuf>,
     /// C prototypes referenced by calls, per foreign module (Week 42 codegen imports).
     foreign_used: HashMap<String, std::collections::BTreeMap<String, avocet_ffi::CFnSig>>,
+    /// `.pyi` stubs for `use py` imports (created on the first Python import).
+    py_stubs: Option<avocet_ffi::PyStubSet>,
     pub(crate) diagnostics: Vec<Diagnostic>,
 }
 
@@ -128,6 +131,7 @@ impl<'a> Lowerer<'a> {
             foreign_headers: HashMap::new(),
             c_include_dirs: Vec::new(),
             foreign_used: HashMap::new(),
+            py_stubs: None,
             diagnostics: Vec::new(),
         }
     }
@@ -1852,7 +1856,9 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 generic_args,
                 args,
             } => self.check_call(callee, generic_args, args, expect_ty, expr.span),
-            ast::ExprKind::Field { base, field } => self.check_field_access(base, field, expr.span),
+            ast::ExprKind::Field { base, field } => {
+                self.check_field_access(base, field, expect_ty, expr.span)
+            }
             ast::ExprKind::Index { base, index } => {
                 let checked_base = self.check_expr(base, None);
                 let (index_expect, elem_ty) = match &checked_base.ty {
@@ -1874,7 +1880,14 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 }
             }
             ast::ExprKind::Try(inner) => {
-                let checked = self.check_expr(inner, None);
+                // RFC-0004 §3: `let m: f32 = np.mean(a)?` picks the Python result conversion.
+                let hint = expect_ty
+                    .filter(|_| self.is_contextual_py_expr(inner))
+                    .map(|t| Ty::Result {
+                        ok: Box::new(t.clone()),
+                        err: Box::new(py::py_error_ty()),
+                    });
+                let checked = self.check_expr(inner, hint.as_ref());
                 self.check_try_checked(checked, expr.span)
             }
             ast::ExprKind::Old { inner, raw_text } => {
@@ -2057,6 +2070,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         &mut self,
         base: &ast::Expr,
         field: &ast::Ident,
+        expect_ty: Option<&Ty>,
         span: ByteSpan,
     ) -> HirExpr {
         // Case A: Imported module enum variant access (`alias.Enum.Variant`)
@@ -2137,6 +2151,9 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             && let Some((mod_path, _)) = self.lowerer.import_aliases.get(&base_id.name).cloned()
         {
             if let Some(e) = self.try_check_foreign_member(&mod_path, field, span) {
+                return e;
+            }
+            if let Some(e) = self.try_check_py_member(&mod_path, field, expect_ty, span) {
                 return e;
             }
             if let Some(export) = self.lowerer.registry.and_then(|r| r.get(&mod_path)) {
@@ -3006,7 +3023,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         // Case 1: Qualified module call (`alias.func<T>(args)`) or method call (`recv.method<T>(args)`)
         if let ast::ExprKind::Field { base, field } = &callee.kind {
             // 0. RFC-0004 built-in `ffi.*` namespace and `use c` / `use py` foreign calls.
-            if let Some(ffi_call) = self.try_check_ffi_call(base, field, args, span) {
+            if let Some(ffi_call) = self.try_check_ffi_call(base, field, args, expect_ty, span) {
                 return ffi_call;
             }
 

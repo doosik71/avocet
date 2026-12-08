@@ -401,3 +401,70 @@ pub fn version_len() -> i64 {
     assert_eq!(summary["symbol"]["kind"], "header");
     assert!(summary["symbol"]["functions"].as_u64().unwrap() >= 4);
 }
+
+#[test]
+fn mcp_query_symbol_projects_python_stub_symbols() {
+    let include_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/ui/include")
+        .canonicalize()
+        .unwrap();
+    let main_path = include_dir.join("py_query_probe.avo");
+    let src = r#"
+use py "math" as math
+
+pub fn root(x: f64) -> Result<f64, PyError> {
+    return math.sqrt(x)
+}
+"#;
+    let mut server = McpServer::new();
+    let check = server
+        .tool_check(json!({
+            "files": [{ "path": main_path.to_string_lossy(), "content": src }],
+            "include_patches": true
+        }))
+        .unwrap();
+    assert_eq!(check["status"], "ok", "unexpected errors: {check}");
+
+    let sqrt = server
+        .tool_query_symbol(json!({ "query": "py:math:sqrt" }))
+        .unwrap();
+    assert_eq!(sqrt["found"], true, "{sqrt}");
+    assert_eq!(sqrt["import"], "use py \"math\" as math");
+    let sym = &sqrt["symbol"];
+    assert_eq!(sym["kind"], "function");
+    assert_eq!(sym["stub_signatures"][0], "def sqrt(x: float) -> float");
+    assert_eq!(
+        sym["avocet_signature"],
+        "fn sqrt(x: f64) -> Result<f64, PyError>"
+    );
+    assert_eq!(sym["usage"], "let r = math.sqrt(x)?");
+
+    // Dotted form, keyword-only parameters and module constants.
+    let isclose = server
+        .tool_query_symbol(json!({ "query": "py:math.isclose" }))
+        .unwrap();
+    assert_eq!(isclose["symbol"]["returns"], "Result<bool, PyError>");
+    assert_eq!(isclose["symbol"]["params"][2]["keyword_only"], true);
+    let pi = server
+        .tool_query_symbol(json!({ "query": "py:math:pi" }))
+        .unwrap();
+    assert_eq!(pi["symbol"]["kind"], "constant");
+    let module = server
+        .tool_query_symbol(json!({ "query": "py:math" }))
+        .unwrap();
+    assert_eq!(module["symbol"]["kind"], "module");
+
+    // Unknown names return suggestions.
+    let miss = server
+        .tool_query_symbol(json!({ "query": "py:math:sqr" }))
+        .unwrap();
+    assert_eq!(miss["found"], false);
+    assert!(
+        miss["suggestions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "sqrt"),
+        "{miss}"
+    );
+}

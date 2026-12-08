@@ -461,7 +461,7 @@ impl FnTranslator<'_, '_, '_> {
         if module == FFI_BUILTIN_MODULE {
             return self.translate_ffi_builtin(name, args, ret_ty).map(Some);
         }
-        if !avocet_ffi::is_foreign_module(module) {
+        if !module.starts_with(avocet_ffi::C_MODULE_PREFIX) {
             return Ok(None);
         }
         let Some((func_ref, sig)) = self

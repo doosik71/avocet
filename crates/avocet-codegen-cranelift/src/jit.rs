@@ -33,6 +33,8 @@ use cranelift_module::{DataId, FuncId, Linkage, Module};
 
 #[path = "jit_ffi.rs"]
 pub mod jit_ffi;
+#[path = "jit_py.rs"]
+mod jit_py;
 pub(crate) use jit_ffi::{
     FfiLinkOptions, ForeignFnTable, declare_foreign_fns, load_foreign_symbols,
 };
@@ -89,6 +91,18 @@ pub(crate) struct RtFuncs {
     // RFC-0004 C FFI runtime (Week 42)
     str_from_c: FuncId,
     c_strlen: FuncId,
+    // RFC-0004 §3 Python FFI (Week 43).
+    py_arg: FuncId,
+    py_call: FuncId,
+    py_getattr: FuncId,
+    py_convert: FuncId,
+    py_len: FuncId,
+    py_as_buffer: FuncId,
+    py_available: FuncId,
+    py_free_threaded: FuncId,
+    py_version: FuncId,
+    py_err_message: FuncId,
+    py_err_type: FuncId,
     pin_enter: FuncId,
     pin_exit: FuncId,
 }
@@ -138,6 +152,17 @@ struct LocalRtRefs {
     par_dot_f64: FuncRef,
     str_from_c: FuncRef,
     c_strlen: FuncRef,
+    py_arg: FuncRef,
+    py_call: FuncRef,
+    py_getattr: FuncRef,
+    py_convert: FuncRef,
+    py_len: FuncRef,
+    py_as_buffer: FuncRef,
+    py_available: FuncRef,
+    py_free_threaded: FuncRef,
+    py_version: FuncRef,
+    py_err_message: FuncRef,
+    py_err_type: FuncRef,
     pin_enter: FuncRef,
     pin_exit: FuncRef,
 }
@@ -199,6 +224,17 @@ impl RtFuncs {
             par_dot_f64: module.declare_func_in_func(self.par_dot_f64, func),
             str_from_c: module.declare_func_in_func(self.str_from_c, func),
             c_strlen: module.declare_func_in_func(self.c_strlen, func),
+            py_arg: module.declare_func_in_func(self.py_arg, func),
+            py_call: module.declare_func_in_func(self.py_call, func),
+            py_getattr: module.declare_func_in_func(self.py_getattr, func),
+            py_convert: module.declare_func_in_func(self.py_convert, func),
+            py_len: module.declare_func_in_func(self.py_len, func),
+            py_as_buffer: module.declare_func_in_func(self.py_as_buffer, func),
+            py_available: module.declare_func_in_func(self.py_available, func),
+            py_free_threaded: module.declare_func_in_func(self.py_free_threaded, func),
+            py_version: module.declare_func_in_func(self.py_version, func),
+            py_err_message: module.declare_func_in_func(self.py_err_message, func),
+            py_err_type: module.declare_func_in_func(self.py_err_type, func),
             pin_enter: module.declare_func_in_func(self.pin_enter, func),
             pin_exit: module.declare_func_in_func(self.pin_exit, func),
         }
@@ -1082,6 +1118,41 @@ fn register_runtime_symbols(jit_builder: &mut JITBuilder) {
         avocet_rt::avocet_str_from_c as *const u8,
     );
     jit_builder.symbol("avocet_c_strlen", avocet_rt::avocet_c_strlen as *const u8);
+    jit_builder.symbol("avocet_py_arg", avocet_rt::avocet_py_arg as *const u8);
+    jit_builder.symbol("avocet_py_call", avocet_rt::avocet_py_call as *const u8);
+    jit_builder.symbol(
+        "avocet_py_getattr",
+        avocet_rt::avocet_py_getattr as *const u8,
+    );
+    jit_builder.symbol(
+        "avocet_py_convert",
+        avocet_rt::avocet_py_convert as *const u8,
+    );
+    jit_builder.symbol("avocet_py_len", avocet_rt::avocet_py_len as *const u8);
+    jit_builder.symbol(
+        "avocet_py_as_buffer",
+        avocet_rt::avocet_py_as_buffer as *const u8,
+    );
+    jit_builder.symbol(
+        "avocet_py_available",
+        avocet_rt::avocet_py_available as *const u8,
+    );
+    jit_builder.symbol(
+        "avocet_py_free_threaded",
+        avocet_rt::avocet_py_free_threaded as *const u8,
+    );
+    jit_builder.symbol(
+        "avocet_py_version",
+        avocet_rt::avocet_py_version as *const u8,
+    );
+    jit_builder.symbol(
+        "avocet_py_err_message",
+        avocet_rt::avocet_py_err_message as *const u8,
+    );
+    jit_builder.symbol(
+        "avocet_py_err_type",
+        avocet_rt::avocet_py_err_type as *const u8,
+    );
     jit_builder.symbol("avocet_pin_enter", avocet_rt::avocet_pin_enter as *const u8);
     jit_builder.symbol("avocet_pin_exit", avocet_rt::avocet_pin_exit as *const u8);
 }
@@ -1241,6 +1312,22 @@ pub(crate) fn declare_runtime_funcs<M: Module>(
         )?,
         str_from_c: declare_import(module, "avocet_str_from_c", &[i64t], Some(i64t))?,
         c_strlen: declare_import(module, "avocet_c_strlen", &[i64t], Some(i64t))?,
+        py_arg: declare_import(module, "avocet_py_arg", &[i64t, i64t], Some(i64t))?,
+        py_call: declare_import(
+            module,
+            "avocet_py_call",
+            &[i64t, i64t, i64t, i64t, i64t],
+            Some(i64t),
+        )?,
+        py_getattr: declare_import(module, "avocet_py_getattr", &[i64t, i64t], Some(i64t))?,
+        py_convert: declare_import(module, "avocet_py_convert", &[i64t, i64t], Some(i64t))?,
+        py_len: declare_import(module, "avocet_py_len", &[i64t], Some(i64t))?,
+        py_as_buffer: declare_import(module, "avocet_py_as_buffer", &[i64t, i64t], Some(i64t))?,
+        py_available: declare_import(module, "avocet_py_available", &[], Some(types::I8))?,
+        py_free_threaded: declare_import(module, "avocet_py_free_threaded", &[], Some(types::I8))?,
+        py_version: declare_import(module, "avocet_py_version", &[], Some(i64t))?,
+        py_err_message: declare_import(module, "avocet_py_err_message", &[i64t], Some(i64t))?,
+        py_err_type: declare_import(module, "avocet_py_err_type", &[i64t], Some(i64t))?,
         pin_enter: declare_import(module, "avocet_pin_enter", &[i64t], None)?,
         pin_exit: declare_import(module, "avocet_pin_exit", &[i64t], Some(types::I8))?,
     })
@@ -4660,6 +4747,9 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 method,
                 is_mut_self,
             } => {
+                if let Some(v) = self.try_translate_py_method(receiver, method, args)? {
+                    return Ok(v);
+                }
                 // 0. RFC-0004 FFI methods (`as_c_str`, `View.to_owned`, `PinGuard.release`)
                 if let Some(v) = self.try_translate_ffi_method(receiver, method)? {
                     return Ok(v);
@@ -4911,6 +5001,9 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
             }
             MirCallee::ImportedFunction { module, name } => {
                 if let Some(v) = self.try_translate_ffi_call(module, name, args, _ret_ty)? {
+                    return Ok(v);
+                }
+                if let Some(v) = self.try_translate_py_call(module, name, args, _ret_ty)? {
                     return Ok(v);
                 }
                 if module == "std.par" && matches!(name.as_str(), "map" | "zip_map" | "reduce") {

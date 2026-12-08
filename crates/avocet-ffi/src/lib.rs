@@ -4,6 +4,8 @@
 //!   function prototypes, `typedef` chains, integer `#define`s and enumerators, and `c_layout`
 //!   struct layouts per target data model ([`CTarget`]). The HIR type checker, the MIR FFI safety
 //!   pass (`E6022`) and the Cranelift C ABI code generator are all built on it.
+//! - [`pystub`]: `.pyi` stub projector for `use py "module"` (Week 43): overloads, PEP 695
+//!   generics and re-exports across stub files, resolved on the host interpreter's `sys.path`.
 //! - [`query`]: MCP `avocet_query_symbol("c:<header>:<symbol>")` descriptions, which pair each C
 //!   declaration with its projected Avocet type.
 //! - [`resource`]: RFC-0004 §4 resource-pairing table (`*_open` → `*_close`, `malloc` → `free`, …)
@@ -12,6 +14,7 @@
 //!   `ffi.PinGuard<T>`, `ffi.CStr`).
 
 pub mod cheader;
+pub mod pystub;
 pub mod query;
 pub mod resource;
 
@@ -19,7 +22,14 @@ pub use cheader::{
     CField, CFnSig, CHeader, CParam, CStruct, CTarget, CType, default_link_library, parse_c_header,
     parse_c_header_for, resolve_header,
 };
-pub use query::{CFieldInfo, CParamInfo, CSymbolInfo, avocet_surface_type, describe_c_symbol};
+pub use pystub::{
+    PyFnSig, PyFunction, PyParam, PyParamKind, PyStubFile, PyStubSet, PySymbol, PyType,
+    host_python_candidates, host_python_sys_path, parse_py_stub,
+};
+pub use query::{
+    CFieldInfo, CParamInfo, CSymbolInfo, PyParamInfo, PySymbolInfo, avocet_surface_type,
+    describe_c_symbol, describe_py_symbol,
+};
 pub use resource::{ResourceRole, classify_resource_fn, is_matching_release};
 
 /// `ffi.Ptr<T>`: raw non-owning C pointer. C `T*` returns project to `ffi.Ptr<T>?` (nullable).
@@ -30,6 +40,13 @@ pub const FFI_VIEW: &str = "ffi.View";
 pub const FFI_PIN_GUARD: &str = "ffi.PinGuard";
 /// `ffi.CStr`: NUL-terminated C string borrowed from an Avocet `str` (`s.as_c_str()`).
 pub const FFI_CSTR: &str = "ffi.CStr";
+
+/// `py.Object`: dynamic handle to a CPython object (owned reference held by the runtime).
+pub const PY_OBJECT: &str = "py.Object";
+/// `PyError`: a Python exception converted at the call boundary (`Result<T, PyError>`).
+pub const PY_ERROR: &str = "PyError";
+/// Module name recorded on HIR/MIR calls to the built-in `py.*` namespace (`py.as_buffer`, …).
+pub const PY_BUILTIN_MODULE: &str = "py";
 
 /// Module path prefix recorded for `use c "header.h"` imports (`c:header.h`).
 pub const C_MODULE_PREFIX: &str = "c:";

@@ -1086,6 +1086,16 @@ fn collect_expr_strings(expr: &MirExpr, out: &mut BTreeSet<String>) {
             match callee {
                 MirCallee::Method { receiver, .. } => collect_expr_strings(receiver, out),
                 MirCallee::Dynamic(inner) => collect_expr_strings(inner, out),
+                // RFC-0004 §3: Python calls pass the module and attribute path as strings.
+                MirCallee::ImportedFunction { module, name } => {
+                    if let Some(py_module) = module.strip_prefix(avocet_ffi::PY_MODULE_PREFIX) {
+                        out.insert(py_module.to_string());
+                        out.insert(name.trim_start_matches('.').to_string());
+                    } else if module == avocet_ffi::PY_BUILTIN_MODULE && name == "eval" {
+                        out.insert("builtins".to_string());
+                        out.insert("eval".to_string());
+                    }
+                }
                 _ => {}
             }
             for a in args {

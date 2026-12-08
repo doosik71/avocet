@@ -1,6 +1,6 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.4.2
+spec_version: 0.4.3
 language: avocet
 file_extension: .avo
 cli: avocet
@@ -214,6 +214,10 @@ Calls CPython in-process via C-API. All Python exceptions map to `Result<T, PyEr
 - **CPU Zero-Copy:** Pass `[f32]`/`[u8]` to NumPy via `py.as_buffer(data)?` (PEP 3118 Buffer Protocol; auto-pinned until Python releases the buffer).
 - **GPU Zero-Copy:** Exchange `std.tensor.Tensor<T>` with PyTorch/JAX via `to_dlpack()` / `from_dlpack<T>()`.
 - **Thread Isolation:** Never send raw `py.Object` directly across `task.scope` `spawn` boundaries; convert to Avocet value types or wrap with `py.Shared<T>`.
+- **Stub typing (Week 43):** `use py "m"` reads the module's `.pyi` stubs: next to the file, `-I` dirs, `AVOCET_PY_STUB_PATH`, then the host interpreter's `sys.path`, so packages that ship stubs (NumPy) work as installed. Overloads, PEP 695 generics and re-exports (`from numpy._core.fromnumeric import mean`) are followed. Every call and attribute read (`math.pi?`) returns `Result<T, PyError>`. `T` comes from the stub (`float` → `f64`, `int` → `i64`, `bool`, `str`, `None` → `()`, `list[float]` → `[f64]`); when the stub gives no single type, the context picks it (`let m: f32 = np.mean(a)?`); otherwise it is `py.Object`. Diagnostics: `E4002` (name not in the stub), `E4003` (positional arity), `E4001` (argument type or not convertible). Modules without stubs are called dynamically.
+- **Values:** arguments convert from their static Avocet types: numbers, `bool`, `str`, lists of those (copied into Python lists), and `py.Object`. `py.Object` methods: `attr(name)`, `to_f64()`, `to_f32()`, `to_i64()`, `to_bool()`, `to_str()`, `to_f64_list()`, `to_i64_list()`, `len()`, each returning `Result<_, PyError>`. `PyError` has `type_name()` and `message()`. Built-ins: `py.as_buffer(xs)`, `py.eval(src)`, `py.available()`, `py.free_threaded()`, `py.version()`.
+- **Runtime:** CPython is loaded when the program runs, never linked: `AVOCET_PYTHON_LIB`, or found by asking `AVOCET_PYTHON` / `python3` / `python` (virtual-env site-packages are added to `sys.path`). Every call holds the GIL (`PyGILState_Ensure`); free-threaded 3.13+ builds are detected. `py.as_buffer` returns a read-only `memoryview` over the list's own memory (8-byte stride for element types narrower than 64 bits); the list stays pinned while a Python view is open. Not yet supported: keyword arguments, calling methods on a `py.Object`, and releasing `py.Object` handles before the program exits.
+- **MCP:** `avocet_query_symbol("py:numpy:mean")` returns the stub overloads and the projected Avocet call signature.
 
 ```avocet
 use py "numpy" as np
@@ -224,9 +228,9 @@ pub fn z_score(data: [f32]) -> Result<[f32], PyError>
 {
     let arr = py.as_buffer(data)?
     let mean: f32 = np.mean(arr)?
-    let std: f32 = np.std(arr)?
-    if std == 0.0 { return Ok(data) }
-    return Ok(std.par.map(data, |x| (x - mean) / std))
+    let sd: f32 = np.std(arr)?
+    if sd == 0.0 { return Ok(data) }
+    return Ok(std.par.map(data, |x| (x - mean) / sd))
 }
 
 pub fn torch_gelu(t: std.tensor.Tensor<f32>) -> Result<std.tensor.Tensor<f32>, PyError> {

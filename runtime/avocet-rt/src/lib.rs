@@ -20,6 +20,7 @@ pub mod deferred;
 pub mod header;
 pub mod pin;
 pub mod promote;
+pub mod python;
 pub mod simd;
 pub mod task;
 
@@ -63,6 +64,14 @@ pub use promote::{
     PromoteScanFn, PromoteStats, avocet_promote_enqueue_child, avocet_promote_list,
     avocet_promote_list_shallow, avocet_promote_str, avocet_promote_tagged, avocet_promote_tree,
     promote_stats, reset_promote_stats,
+};
+pub use python::{
+    PY_KIND_BOOL, PY_KIND_F32, PY_KIND_F64, PY_KIND_I8, PY_KIND_I16, PY_KIND_I32, PY_KIND_I64,
+    PY_KIND_LIST, PY_KIND_OBJECT, PY_KIND_STR, PY_KIND_STRINGIFY, PY_KIND_U8, PY_KIND_U16,
+    PY_KIND_U32, PY_KIND_U64, PY_KIND_UNIT, PyBufferStats, PyErrorData, avocet_py_arg,
+    avocet_py_as_buffer, avocet_py_available, avocet_py_call, avocet_py_convert,
+    avocet_py_err_message, avocet_py_err_type, avocet_py_free_threaded, avocet_py_getattr,
+    avocet_py_len, avocet_py_version, py_buffer_stats,
 };
 pub use simd::{
     avocet_par_dot_f64, avocet_par_map_affine_f64, avocet_par_reduce_sum_f32,

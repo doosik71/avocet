@@ -11,7 +11,7 @@ use std::path::Path;
 use avocet_diag::{ByteSpan, ErrorCode};
 use avocet_ffi::{
     C_MODULE_PREFIX, CHeader, CType, FFI_BUILTIN_MODULE, FFI_CSTR, FFI_PIN_GUARD, FFI_PTR,
-    FFI_VIEW, PY_MODULE_PREFIX,
+    FFI_VIEW, PY_ERROR, PY_MODULE_PREFIX, PY_OBJECT,
 };
 use avocet_parser as ast;
 
@@ -163,6 +163,20 @@ impl Lowerer<'_> {
                 resolved_path = Some(path.to_string_lossy().replace('\\', "/"));
                 self.foreign_headers.insert(module.clone(), header);
             }
+        } else {
+            let mut dirs: Vec<std::path::PathBuf> = Path::new(self.source.name())
+                .parent()
+                .map(Path::to_path_buf)
+                .into_iter()
+                .collect();
+            dirs.extend(self.c_include_dirs.iter().cloned());
+            let stubs = self
+                .py_stubs
+                .get_or_insert_with(|| avocet_ffi::PyStubSet::new(dirs));
+            if let Some(file) = stubs.file(&foreign.source) {
+                projected_fns = file.functions.len();
+                resolved_path = Some(file.path.to_string_lossy().replace('\\', "/"));
+            }
         }
 
         self.imports.push(HirUse {
@@ -203,6 +217,19 @@ impl Lowerer<'_> {
         args: &[Ty],
         span: ByteSpan,
     ) -> Option<Ty> {
+        if (full_name == PY_ERROR && !self.struct_map.contains_key(PY_ERROR))
+            || full_name == PY_OBJECT
+        {
+            if !args.is_empty() {
+                self.emit_error(
+                    ErrorCode::E4003,
+                    format!("'{full_name}' takes no type arguments."),
+                    span,
+                    format!("write '{full_name}'"),
+                );
+            }
+            return Some(ffi_ty(full_name, Vec::new()));
+        }
         let name = full_name.strip_prefix("ffi.")?;
         let resolved = match name {
             "Ptr" | "View" | "PinGuard" => {
@@ -289,19 +316,26 @@ impl BodyChecker<'_, '_> {
         base: &ast::Expr,
         field: &ast::Ident,
         args: &[ast::Expr],
+        expect_ty: Option<&Ty>,
         span: ByteSpan,
     ) -> Option<HirExpr> {
-        let ast::ExprKind::Ident(head) = &base.kind else {
-            return None;
-        };
+        let (head, mut segments) = super::py::flatten_field_path(base)?;
         if self.lookup_local(&head.name).is_some() {
             return None;
         }
-        if head.name == "ffi" {
+        if segments.is_empty() && head.name == "ffi" {
             return Some(self.check_ffi_builtin_call(field, args, span));
         }
+        if segments.is_empty() && self.is_py_builtin_head(head) {
+            return Some(self.check_py_builtin_call(field, args, expect_ty, span));
+        }
         let (module, _) = self.lowerer.import_aliases.get(&head.name).cloned()?;
-        if !avocet_ffi::is_foreign_module(&module) {
+        if module.starts_with(PY_MODULE_PREFIX) {
+            segments.push(field.name.clone());
+            let path = segments.join(".");
+            return Some(self.check_py_call(&module, &path, field.span, args, expect_ty, span));
+        }
+        if !segments.is_empty() || !avocet_ffi::is_foreign_module(&module) {
             return None;
         }
         Some(self.check_foreign_call(&module, field, args, span))
@@ -501,6 +535,9 @@ impl BodyChecker<'_, '_> {
     /// Built-in FFI methods: `str.as_c_str()`, `ffi.View<T>.to_owned()` / `.len()`,
     /// and `ffi.PinGuard<T>.release()`. Returns `(params, ret, is_mut_self)`.
     pub(super) fn ffi_method_sig(recv: &Ty, method: &str) -> Option<(Vec<Ty>, Ty, bool)> {
+        if let Some(sig) = super::py::py_method_sig(recv, method) {
+            return Some(sig);
+        }
         match (recv, method) {
             (Ty::Str, "as_c_str") => Some((Vec::new(), ffi_ty(FFI_CSTR, Vec::new()), false)),
             (Ty::Named { name, args }, "to_owned") if name == FFI_VIEW && args.len() == 1 => {
