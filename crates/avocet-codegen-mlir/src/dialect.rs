@@ -311,6 +311,10 @@ pub struct ParKernelRegion {
     pub body_ops: Vec<MlirOp>,
     /// Yielded scalar result of the kernel body.
     pub yield_val: Option<(MlirValue, MlirType)>,
+    /// Constructs used by the source lambda that have no scalar MLIR lowering yet (`if`, calls,
+    /// casts, ...). Non-empty kernels keep their CPU lowering and are not outlined to the GPU.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsupported: Vec<String>,
 }
 
 /// A single SSA operation inside an [`MlirBlock`].
@@ -826,7 +830,7 @@ fn print_func(out: &mut String, func: &MlirFunc, mode: MlirPrintMode) {
     out.push_str("  }\n");
 }
 
-fn print_op(out: &mut String, op: &MlirOp, mode: MlirPrintMode, indent: usize) {
+pub(crate) fn print_op(out: &mut String, op: &MlirOp, mode: MlirPrintMode, indent: usize) {
     for _ in 0..indent {
         out.push(' ');
     }

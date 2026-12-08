@@ -9,6 +9,9 @@
 
 pub mod contract_opt;
 pub mod dialect;
+pub mod gpu_nvptx;
+pub mod gpu_outline;
+pub mod gpu_spirv;
 pub mod hot_opt;
 pub mod linalg_vector_lower;
 pub mod llvm_lower;
@@ -27,6 +30,18 @@ pub use dialect::{
     ArithFloatBinOp, ArithIntBinOp, CmpFPred, CmpIPred, DialectOpCounts, MlirAttr, MlirBlock,
     MlirFunc, MlirModule, MlirOp, MlirParam, MlirPrintMode, MlirTerminator, MlirType, MlirValue,
     ParKernelRegion, VectorReductionKind, format_mlir_sym,
+};
+pub use gpu_nvptx::{
+    PTX_TARGET, PTX_VERSION, assemble_cubin_with_ptxas, compile_nvvm_with_llc, emit_nvvm_ir,
+    emit_ptx,
+};
+pub use gpu_outline::{
+    GPU_BLOCK_SIZE, GPU_MODULE_NAME, GpuKernel, GpuKernelSafetyError, GpuModule, GpuOutlineStats,
+    GpuParam, GpuScalar, GpuSkip, outline_gpu_kernels, print_gpu_container,
+};
+pub use gpu_spirv::{
+    SPIRV_VERSION, SpirvKernelBinary, SpirvSummary, emit_msl, emit_spirv, emit_spirv_kernel,
+    push_constant_layout, validate_spirv,
 };
 pub use hot_opt::{
     HotLoopOptStats, MLIR_ALWAYSINLINE_MAX_OPS, MLIR_INLINEHINT_MAX_OPS, run_hot_loop_opt_pass,
@@ -341,5 +356,61 @@ pub fn emit_llvm_release(
         scf_memref,
         hot_opt,
         llvm,
+    })
+}
+
+/// End-to-end summary of the Week 44 GPU pipeline: one hardware-independent `std.par` source
+/// lowered to a `gpu.module` and then to NVIDIA (NVVM IR + PTX) and cross-vendor (SPIR-V + MSL)
+/// device code.
+#[derive(Clone, Debug)]
+pub struct GpuPipelineReport {
+    /// Host module after outlining (`avocet.gpu.launch` in place of each outlined `par_map`).
+    pub module: MlirModule,
+    pub gpu: GpuModule,
+    pub contract_opt: ContractOptStats,
+    pub outline: GpuOutlineStats,
+    /// Host + device MLIR (`module attributes {gpu.container_module} { gpu.module ... }`).
+    pub mlir: String,
+    pub nvvm_ir: String,
+    pub ptx: String,
+    pub spirv: Vec<SpirvKernelBinary>,
+    pub msl: String,
+    /// Kernels without a Metal translation, with the reason (e.g. `f64`).
+    pub msl_skipped: Vec<(String, String)>,
+}
+
+/// Full Week 44 GPU pipeline:
+/// MIR → `avocet` MLIR → `contract_opt` → kernel outlining (`gpu.module`, dialect-level
+/// `E5010` check) → `nvvm` / PTX and `spirv` / MSL.
+pub fn emit_gpu_kernels(
+    program: &MirProgram,
+    options: &MlirLowerOptions,
+    mode: MlirPrintMode,
+) -> Result<GpuPipelineReport, String> {
+    let mut module = lower_mir_to_mlir(program, options);
+    verify_mlir_module(&module)?;
+    let contract_opt = run_contract_range_opt_pass(&mut module);
+    verify_mlir_module(&module)?;
+    let (gpu, outline) = outline_gpu_kernels(&mut module).map_err(|e| e.to_string())?;
+    verify_mlir_module(&module)?;
+    let mlir = print_gpu_container(&module, &gpu, mode);
+    let nvvm_ir = emit_nvvm_ir(&gpu)?;
+    let ptx = emit_ptx(&gpu)?;
+    let spirv = emit_spirv(&gpu)?;
+    for bin in &spirv {
+        validate_spirv(&bin.words).map_err(|e| format!("{}: invalid SPIR-V: {e}", bin.kernel))?;
+    }
+    let (msl, msl_skipped) = emit_msl(&gpu);
+    Ok(GpuPipelineReport {
+        module,
+        gpu,
+        contract_opt,
+        outline,
+        mlir,
+        nvvm_ir,
+        ptx,
+        spirv,
+        msl,
+        msl_skipped,
     })
 }

@@ -1,6 +1,6 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.4.3-ko
+spec_version: 0.4.4-ko
 language: avocet
 file_extension: .avo
 cli: avocet
@@ -166,6 +166,15 @@ pub async fn fetch_pair(url_a: str, url_b: str) -> Result<(str, str), HttpError>
 계산 커널에는 `std.par` (`map`, `zip_map`, `reduce`)를 사용한다. MLIR 백엔드가 이를 CPU SIMD(AVX/NEON) 또는 GPU 커널로 하강한다.
 
 - **GPU 커널 안전 규칙 (`E5010: dynamic_rc_in_kernel`):** `std.par.*` 클로저 내부에서는 동적 힙 할당·RC 연산·문자열 생성을 금지하고 순수 스칼라 연산만 허용한다.
+  - **허용:** 수치 리스트 원소, 캡처된 스칼라, 스칼라 연산, 같은 규칙을 지키는 함수 호출.
+  - **거부:** 문자열, 리스트·맵·구조체·튜플·클로저·`Some`·`Ok` 생성, 힙 값 캡처, `print`, C·Python 호출, 클로저 호출, 중첩 `std.par`.
+  - **힙 값 캡처 해결:** 스칼라를 호스트에서 먼저 읽는다(`let g_scale = g.scale`). `E5010` 패치가 이를 자동으로 적용한다.
+- **GPU 아웃라이닝:** `avocet emit-mlir --gpu`는 원소별 커널을 `gpu.module`로 분리하고 다음 코드를 생성한다.
+  - NVIDIA PTX (`--emit-ptx`, `--emit-nvvm`)
+  - Vulkan·WebGPU용 SPIR-V (`--emit-spirv`)
+  - Metal (`--emit-msl`, `f64` 제외)
+
+  FMA 융합을 하지 않으므로 결과가 CPU와 비트 단위로 같다. GPU 하강이 없는 커널(리덕션, `if`, 형 변환)은 CPU SIMD로 실행한다.
 - **`requires`와 조합:** 배열 길이 일치 사전 조건을 선언하면 MLIR이 내부 루프 경계 검사를 제거한다.
 
 ```avocet

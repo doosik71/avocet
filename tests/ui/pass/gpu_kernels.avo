@@ -1,0 +1,56 @@
+// Week 44 — device-safe `std.par` kernels (E5010-clean) used by the GPU outlining tests.
+
+pub struct Gain {
+    scale: f32,
+    bias: f32,
+}
+
+// f32 SAXPY: the canonical PTX / SPIR-V / MSL kernel.
+pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
+    requires a.len == b.len
+{
+    return std.par.zip_map(a, b, |x, y| alpha * x + y)
+}
+
+// f64 kernel: PTX and SPIR-V (Float64 capability); Metal has no f64, so no MSL.
+pub fn axpy64(xs: [f64], ys: [f64], a: f64) -> [f64]
+    requires xs.len == ys.len
+{
+    return std.par.zip_map(xs, ys, |x, y| a * x - y / 2.0)
+}
+
+// Integer kernel with two captured scalars.
+pub fn affine_i32(xs: [i32], m: i32, c: i32) -> [i32] {
+    return std.par.map(xs, |x| x * m + c - (x % 7))
+}
+
+// Captured struct fields hoisted into scalars (the E5010 auto-patch shape).
+pub fn apply_gain(xs: [f32], g: Gain) -> [f32] {
+    let g_scale = g.scale
+    let g_bias = g.bias
+    return std.par.map(xs, |x| -x * g_scale + g_bias)
+}
+
+// Reductions stay on the CPU SIMD path this week.
+pub fn total(xs: [f64]) -> f64 {
+    return std.par.reduce(xs, 0.0, |acc, x| acc + x)
+}
+
+// Device-safe but not yet lowerable to GPU code (branching kernel): falls back to the CPU.
+pub fn relu(xs: [f32]) -> [f32] {
+    return std.par.map(xs, |x| if x > 0.0 { x } else { 0.0 })
+}
+
+test "gpu kernels compute on the CPU fallback" {
+    let c = scale_add([1.0, 2.0], [0.5, 0.25], 2.0)
+    assert c[1] == 4.25
+    let d = affine_i32([1, 8], 3, 2)
+    assert d[0] == 4
+    assert d[1] == 25
+    let g = apply_gain([2.0], Gain { scale: 3.0, bias: 1.0 })
+    assert g[0] == -5.0
+    assert total([1.0, 2.0, 3.5]) == 6.5
+    let r = relu([-1.0, 2.0])
+    assert r[0] == 0.0
+    assert r[1] == 2.0
+}

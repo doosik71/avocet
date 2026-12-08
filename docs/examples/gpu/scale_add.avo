@@ -1,0 +1,30 @@
+// Week 44 — one hardware-independent kernel, three device targets.
+//
+// `avocet emit-mlir --gpu` outlines the `std.par.zip_map` closure into a `gpu.module` kernel and
+// lowers it twice from the same source:
+//   * NVIDIA:      gpu -> nvvm -> PTX            (`--emit-ptx scale_add.ptx`)
+//   * cross-vendor: gpu -> spirv -> SPIR-V binary (`--emit-spirv scale_add.spv`, Vulkan/WebGPU)
+//                   plus Metal Shading Language   (`--emit-msl scale_add.metal`)
+// The kernel stays inside the device-safe subset checked by E5010: scalar arithmetic over the
+// list elements and the captured scalar `alpha` (no heap RC, no strings, no host calls).
+
+pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
+    requires a.len == b.len
+{
+    return std.par.zip_map(a, b, |x, y| alpha * x + y)
+}
+
+pub fn main() {
+    let a: [f32] = [1.0, 2.0, 3.0, 4.0]
+    let b: [f32] = [0.5, 0.5, 0.5, 0.5]
+    let c = scale_add(a, b, 2.0)
+    print("c[0] = {c[0]}")
+    print("c[3] = {c[3]}")
+}
+
+test "scale_add computes alpha * a + b element-wise" {
+    let c = scale_add([1.0, 2.0, 3.0], [10.0, 20.0, 30.0], 0.5)
+    assert c.len == 3
+    assert c[0] == 10.5
+    assert c[2] == 31.5
+}

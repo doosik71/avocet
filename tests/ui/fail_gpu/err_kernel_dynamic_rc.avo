@@ -1,0 +1,54 @@
+// Week 44 — E5010 dynamic_rc_in_kernel: every `std.par` closure below leaves the device-safe
+// subset (scalar arithmetic over numeric elements and captured scalars).
+
+pub struct Gain {
+    scale: f32,
+    bias: f32,
+}
+
+fn describe(x: f32) -> str {
+    return "{x}"
+}
+
+fn boxed_square(x: f32) -> f32 {
+    let parts = [x, x]
+    return parts[0] * parts[1]
+}
+
+// String formatting inside a kernel.
+pub fn labels(xs: [f32]) -> [str] {
+    return std.par.map(xs, |x| "{x}")
+}
+
+// Scalar reads through a captured struct: hoisted by a safe auto-patch.
+pub fn apply_gain(xs: [f32], g: Gain) -> [f32] {
+    return std.par.map(xs, |x| x * g.scale + g.bias)
+}
+
+// Captured heap list used as a whole.
+pub fn add_table(xs: [i64], table: [i64]) -> [i64] {
+    return std.par.map(xs, |x| x + table[0])
+}
+
+// Host system call.
+pub fn noisy_sum(xs: [f64]) -> f64 {
+    return std.par.reduce(xs, 0.0, |acc, x| {
+        print("adding")
+        acc + x
+    })
+}
+
+// Transitive check through a user function that allocates.
+pub fn squares(xs: [f32]) -> [f32] {
+    return std.par.map(xs, |x| boxed_square(x))
+}
+
+// Non-numeric elements.
+pub fn shout(words: [str]) -> [str] {
+    return std.par.map(words, |w| w)
+}
+
+// A called function that returns a heap string.
+pub fn texts(xs: [f32]) -> [str] {
+    return std.par.map(xs, |x| describe(x))
+}

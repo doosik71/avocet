@@ -1,0 +1,64 @@
+---
+source: crates/avocet-codegen-mlir/tests/gpu_kernel_tests.rs
+expression: rep.mlir
+---
+module @scale_add attributes {gpu.container_module} {
+  gpu.module @avocet_kernels {
+    gpu.func @scale_add_kernel_0(%in0: memref<?xf32>, %in1: memref<?xf32>, %out: memref<?xf32>, %n: index, %cap0: f32) kernel attributes {avocet.host_func = "scale_add", avocet.source = "std.par.zip_map", gpu.known_block_size = array<i32: 256, 1, 1>} {
+      %bid = gpu.block_id x
+      %bdim = gpu.block_dim x
+      %tid = gpu.thread_id x
+      %base = arith.muli %bid, %bdim : index
+      %gid = arith.addi %base, %tid : index
+      %inb = arith.cmpi ult, %gid, %n : index
+      scf.if %inb {
+        %x_4 = memref.load %in0[%gid] : memref<?xf32>
+        %y_5 = memref.load %in1[%gid] : memref<?xf32>
+        %6 = arith.mulf %cap0, %x_4 : f32
+        %7 = arith.addf %6, %y_5 : f32
+        memref.store %7, %out[%gid] : memref<?xf32>
+      }
+      gpu.return
+    }
+  }
+
+  func.func @scale_add(%arg0: tensor<?xf32> {avocet.name = "a", avocet.ownership = "borrowed"}, %arg1: tensor<?xf32> {avocet.name = "b", avocet.ownership = "borrowed"}, %arg2: f32 {avocet.name = "alpha", avocet.ownership = "borrowed"}) -> tensor<?xf32> attributes {avocet.dialect_version = "0.1", avocet.proven_eq_lens = ["a=b"]} {
+    %0 = "avocet.len"(%arg0) {base = "a"} : (tensor<?xf32>) -> i64
+    %1 = "avocet.len"(%arg1) {base = "b"} : (tensor<?xf32>) -> i64
+    %2 = arith.cmpi eq, %0, %1 : i64
+    "avocet.assume"(%2) {contract = "requires", expr = "a.len == b.len"} : (i1) -> ()
+    %8 = "avocet.gpu.launch"(%arg0, %arg1, %arg2) {kernel = "avocet_kernels::scale_add_kernel_0", block_size = "256", source = "std.par.zip_map"} : (tensor<?xf32>, tensor<?xf32>, f32) -> tensor<?xf32>
+    func.return %8 : tensor<?xf32>
+  }
+
+  func.func @main() attributes {avocet.dialect_version = "0.1", avocet.bounds_checks_eliminated = 0 : i64, avocet.bounds_checks_retained = 2 : i64} {
+    %0 = arith.constant 1.0 : f64
+    %1 = arith.constant 2.0 : f64
+    %2 = arith.constant 3.0 : f64
+    %3 = arith.constant 4.0 : f64
+    %4 = "avocet.stack_list"(%0, %1, %2, %3) {stack_promoted = true} : (f64, f64, f64, f64) -> tensor<?xf32>
+    %5 = arith.constant 0.5 : f64
+    %6 = arith.constant 0.5 : f64
+    %7 = arith.constant 0.5 : f64
+    %8 = arith.constant 0.5 : f64
+    %9 = "avocet.stack_list"(%5, %6, %7, %8) {stack_promoted = true} : (f64, f64, f64, f64) -> tensor<?xf32>
+    %10 = arith.constant 2.0 : f64
+    %11 = func.call @scale_add(%4, %9, %10) : (tensor<?xf32>, tensor<?xf32>, f64) -> tensor<?xf32>
+    %12 = "avocet.const_str"() {value = "c[0] = "} : () -> !avocet.str
+    %13 = arith.constant 0 : i64
+    "avocet.bounds_check"(%11, %13) {base = "c", index = "0"} : (tensor<?xf32>, i64) -> ()
+    %14 = "avocet.index_get"(%11, %13) {base = "c"} : (tensor<?xf32>, i64) -> f32
+    %15 = "avocet.str_interp"(%12, %14) : (!avocet.str, f32) -> !avocet.str
+    %16 = "avocet.call_builtin"(%15) {callee = "print"} : (!avocet.str) -> !avocet.obj
+    "avocet.drop"(%15) {ty = "str"} : (!avocet.str) -> ()
+    %17 = "avocet.const_str"() {value = "c[3] = "} : () -> !avocet.str
+    %18 = arith.constant 3 : i64
+    "avocet.bounds_check"(%11, %18) {base = "c", index = "3"} : (tensor<?xf32>, i64) -> ()
+    %19 = "avocet.index_get"(%11, %18) {base = "c"} : (tensor<?xf32>, i64) -> f32
+    %20 = "avocet.str_interp"(%17, %19) : (!avocet.str, f32) -> !avocet.str
+    "avocet.drop"(%11) {ty = "[f32]"} : (tensor<?xf32>) -> ()
+    %21 = "avocet.call_builtin"(%20) {callee = "print"} : (!avocet.str) -> !avocet.obj
+    "avocet.drop"(%20) {ty = "str"} : (!avocet.str) -> ()
+    func.return
+  }
+}

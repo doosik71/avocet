@@ -61,12 +61,48 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
     - `tests/ui/pass/jit_ffi_python.avo` with the `tests/ui/include/math.pyi` stub.
     - Runtime unit tests for conversions, exceptions, and buffers.
   - Spec bumped to `0.4.3`.
+- **GPU kernel outlining & device-safe subset (Week 44: `avocet-mir`, `avocet-diag`, `avocet-codegen-mlir`, `avocet-cli`)**:
+  - New `E5010` (`dynamic_rc_in_kernel`) MIR pass checks every closure passed to `std.par.map` / `zip_map` / `reduce`. A kernel may use numeric list elements, captured scalars, and scalar arithmetic. It rejects:
+    - string literals and interpolation;
+    - list, map, struct, tuple, closure, and `Some` / `Ok` / `Err` construction;
+    - captured heap values;
+    - `print`, C or Python calls, closure calls, and nested `std.par` launches;
+    - non-numeric element types.
+
+    User functions called from a kernel are checked transitively, with a secondary span at the offending construct.
+  - `E5010` patches: a scalar read through a captured heap value (`g.scale`, `xs.len`) gets a `safe_auto_apply` patch that hoists it into a `let` before the statement. Other cases get a hint-only patch.
+  - MLIR kernel outlining (`outline_gpu_kernels`) moves each device-safe `avocet.par_map` into `gpu.module @avocet_kernels`:
+    - Each becomes a `gpu.func ... kernel` with one thread per element, guarded by `gid < n`, using `memref` loads and stores and `gpu.known_block_size` 256.
+    - The host op becomes `avocet.gpu.launch`, and the dead `avocet.closure` and its `avocet.drop` are removed.
+    - A dialect-level `E5010` check rejects Perceus ops left in a kernel body.
+    - Kernels with constructs that have no GPU lowering yet (`if`, casts, calls) and reductions stay on the CPU path, and the reason is reported.
+  - Two device backends generated from the same outlined kernel:
+    - NVIDIA: NVVM LLVM IR (`nvptx64-nvidia-cuda`, `ptx_kernel`) and directly emitted PTX 7.0 / `sm_52`. Optional `llc` (NVVM → PTX) and `ptxas` (PTX → CUBIN) hooks.
+    - Cross-vendor: SPIR-V 1.3 `GLCompute` binaries for Vulkan and WebGPU. Inputs and outputs are storage buffers in descriptor set 0, and `n` and the captures go in push constants. The `Int64` / `Float64` capabilities are added on demand. A structural validator is included.
+    - Metal Shading Language source. `f64` kernels are reported as having no Metal source.
+  - Floating-point arithmetic cannot be fused into FMA (PTX `.rn`, SPIR-V `NoContraction`), so device results stay bit-identical to the CPU path.
+  - CLI: `avocet emit-mlir --gpu`, `--emit-ptx`, `--emit-nvvm`, `--emit-spirv`, and `--emit-msl`. Outlined kernels and CPU fallbacks are reported on stderr.
+  - Fix: `avocet.field_get` now carries the struct field's real type. It was always `i64`, which mistyped every scalar read from a struct in MLIR.
+  - Example `docs/examples/gpu/scale_add.avo` produces PTX, SPIR-V, and MSL from one source. Tests:
+    - `crates/avocet-mir/tests/kernel_safety_tests.rs`: the `E5010` AI-JSON snapshot of `tests/ui/fail_gpu/err_kernel_dynamic_rc.avo`, and a self-healing loop over the hoist patches.
+    - `crates/avocet-codegen-mlir/tests/gpu_kernel_tests.rs`: MLIR, PTX, NVVM, and MSL snapshots, and naga validation of every SPIR-V kernel.
+    - When an NVIDIA driver is present, the CUDA driver JIT-compiles the PTX and runs four kernels (f32, f64, i32, hoisted struct captures) at a size that is not a multiple of the block size. The results are compared bit-for-bit with the CPU.
+  - Spec bumped to `0.4.4`.
 
 ### Known limitations
 - The Cranelift JIT inline fast paths for `list.set`/`push` do not consult the pin table yet. Rule 2 CoW is enforced in the runtime primitives (`avocet_list_set` / `avocet_list_push`) and in `avocet_drop_reuse`.
 - C FFI codegen does not yet support variadic C functions, structs passed by value, or passing Avocet lists (`[u8]`) to C pointers. Lists store boxed 8-byte elements, so a zero-copy byte view needs a typed buffer (PEP 3118 exports to Python landed in Week 43; C pointers still cannot borrow list memory). Embedded array and struct fields are not readable through `p.field`.
 - Header projection uses the built-in scanner rather than `libclang`: no libclang is available in this environment to build or test against. Conditional compilation is not evaluated, and function-like macros are ignored.
 - The Python FFI passes positional arguments only (no keyword arguments) and cannot yet call methods on a `py.Object` (`arr.reshape(...)`). Use module functions or `py.eval`. `py.Object` / `PyError` handles are not released by Perceus, because the tree-MIR code generator emits no drops yet, so they live until process exit. Lists passed by value are copied into Python lists; use `py.as_buffer` to share them.
+- GPU outlining covers element-wise `std.par.map` / `zip_map` over `i32` / `i64` / `f32` / `f64`, with arithmetic, negation, literals, and captured scalars.
+  - Reductions, branching kernels, casts, and calls to scalar helpers still run on the CPU SIMD path.
+  - Producer-consumer fusion is applied to the CPU `linalg` path only; each GPU kernel is outlined separately.
+  - Launching kernels from a built program, and packaging them, is Week 45 (`avocet-hal`). Until then `avocet.gpu.launch` exists only in emitted MLIR, and `avocet build` / `run` keep executing `std.par` on the CPU.
+  - Verification on this machine:
+    - SPIR-V: naga validation only; it was not run on a Vulkan driver.
+    - MSL: not compiled, since no Metal compiler is available here.
+    - CUBIN: not produced, since `ptxas` is not installed.
+  - Integer division by zero inside a GPU kernel is undefined on the device, whereas it traps on the CPU.
 
 ## [0.1.0-beta.2] - 2026-12-08
 

@@ -61,23 +61,55 @@ pub fn lower_mir_to_mlir(program: &MirProgram, options: &MlirLowerOptions) -> Ml
         }
     }
 
+    // Struct field types, so `avocet.field_get` results carry the real scalar type.
+    let struct_fields: StructFieldTys = program
+        .structs
+        .iter()
+        .map(|s| {
+            let fields = s
+                .fields
+                .iter()
+                .map(|f| (f.name.clone(), f.ty.clone()))
+                .collect();
+            (s.name.clone(), fields)
+        })
+        .collect();
+
     let mut functions = Vec::new();
 
     for f in &program.functions {
         // Skip uninstantiated generic templates? Keep them lowered with concrete placeholder
         // `!avocet.obj` so generic MLIR inspection also works cleanly.
-        functions.push(lower_cfg_body(&f.cfg, Some(&f.body), &fn_ret_tys, false));
+        functions.push(lower_cfg_body(
+            &f.cfg,
+            Some(&f.body),
+            &fn_ret_tys,
+            &struct_fields,
+            false,
+        ));
     }
 
     for imp in &program.impls {
         for m in &imp.methods {
-            functions.push(lower_cfg_body(&m.cfg, Some(&m.body), &fn_ret_tys, false));
+            functions.push(lower_cfg_body(
+                &m.cfg,
+                Some(&m.body),
+                &fn_ret_tys,
+                &struct_fields,
+                false,
+            ));
         }
     }
 
     if options.include_tests {
         for t in &program.tests {
-            functions.push(lower_cfg_body(&t.cfg, Some(&t.body), &fn_ret_tys, true));
+            functions.push(lower_cfg_body(
+                &t.cfg,
+                Some(&t.body),
+                &fn_ret_tys,
+                &struct_fields,
+                true,
+            ));
         }
     }
 
@@ -125,6 +157,9 @@ fn ty_to_mlir_ret(ty: &Ty) -> Option<MlirType> {
     }
 }
 
+/// Struct name -> field name -> field type.
+type StructFieldTys = HashMap<String, HashMap<String, Ty>>;
+
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 enum SlotKey {
     Local(usize),
@@ -134,6 +169,9 @@ enum SlotKey {
 
 struct FnLowerer<'a> {
     fn_ret_tys: &'a HashMap<String, Option<MlirType>>,
+    struct_fields: &'a StructFieldTys,
+    /// Avocet-level types of locals and temps (for struct field projections).
+    avo_tys: HashMap<SlotKey, Ty>,
     next_ssa: usize,
     /// Value types for locals and temps.
     local_tys: HashMap<usize, MlirType>,
@@ -149,6 +187,8 @@ struct FnLowerer<'a> {
     par_lambdas: HashMap<String, VecDeque<(Vec<HirLambdaParam>, MirExpr)>>,
     /// Extra dispatch blocks synthesized for multi-arm `SwitchMatch`.
     extra_blocks: Vec<MlirBlock>,
+    /// Kernel constructs of the current `std.par` lambda that have no scalar MLIR lowering yet.
+    par_unsupported: Vec<String>,
 }
 
 impl<'a> FnLowerer<'a> {
@@ -156,19 +196,24 @@ impl<'a> FnLowerer<'a> {
         cfg: &'a MirCfgBody,
         body: Option<&MirBlock>,
         fn_ret_tys: &'a HashMap<String, Option<MlirType>>,
+        struct_fields: &'a StructFieldTys,
     ) -> Self {
         let mut local_tys = HashMap::new();
+        let mut avo_tys = HashMap::new();
         let mut name_to_local = HashMap::new();
         for p in &cfg.params {
+            avo_tys.insert(SlotKey::Local(p.local.0), p.ty.clone());
             local_tys.insert(p.local.0, ty_to_mlir(&p.ty));
             name_to_local.insert(p.name.clone(), p.local.0);
         }
         for l in &cfg.locals {
+            avo_tys.insert(SlotKey::Local(l.id.0), l.ty.clone());
             local_tys.insert(l.id.0, ty_to_mlir(&l.ty));
             name_to_local.insert(l.name.clone(), l.id.0);
         }
         let mut temp_tys = HashMap::new();
         for t in &cfg.temps {
+            avo_tys.insert(SlotKey::Temp(t.id.0), t.ty.clone());
             temp_tys.insert(t.id.0, ty_to_mlir(&t.ty));
         }
 
@@ -283,6 +328,8 @@ impl<'a> FnLowerer<'a> {
         let return_ty = ty_to_mlir_ret(&cfg.return_type);
         let mut lowerer = Self {
             fn_ret_tys,
+            struct_fields,
+            avo_tys,
             next_ssa: 0,
             local_tys,
             temp_tys,
@@ -292,6 +339,7 @@ impl<'a> FnLowerer<'a> {
             name_to_local,
             par_lambdas,
             extra_blocks: Vec::new(),
+            par_unsupported: Vec::new(),
         };
 
         // Pre-reserve slot keys (actual `avocet.alloca` ops are emitted in `bb0` prologue).
@@ -351,6 +399,23 @@ impl<'a> FnLowerer<'a> {
         res
     }
 
+    /// Avocet type of a place (`local`, `local.field`, `list[i]`), when statically known.
+    fn place_avo_ty(&self, place: &MirPlace) -> Option<Ty> {
+        match place {
+            MirPlace::Local { id, .. } => self.avo_tys.get(&SlotKey::Local(id.0)).cloned(),
+            MirPlace::Temp(t) => self.avo_tys.get(&SlotKey::Temp(t.0)).cloned(),
+            MirPlace::ReturnSlot => None,
+            MirPlace::Field { base, field } => match self.place_avo_ty(base)? {
+                Ty::Named { name, .. } => self.struct_fields.get(&name)?.get(field).cloned(),
+                _ => None,
+            },
+            MirPlace::Index { base, .. } => match self.place_avo_ty(base)? {
+                Ty::List(inner) => Some(*inner),
+                _ => None,
+            },
+        }
+    }
+
     fn lower_place_read(
         &mut self,
         place: &MirPlace,
@@ -380,7 +445,9 @@ impl<'a> FnLowerer<'a> {
                     });
                     return (res, MlirType::I64);
                 }
-                let field_ty = MlirType::I64;
+                let field_ty = self
+                    .place_avo_ty(place)
+                    .map_or(MlirType::I64, |t| ty_to_mlir(&t));
                 ops.push(MlirOp::AvocetGeneric {
                     op_name: "avocet.field_get".to_string(),
                     result: Some((res.clone(), field_ty.clone())),
@@ -1272,6 +1339,7 @@ impl<'a> FnLowerer<'a> {
             params.push((pval, mty));
         }
 
+        self.par_unsupported.clear();
         let mut body_ops = Vec::new();
         let mut captures: Vec<(MlirValue, MlirType)> = Vec::new();
         let mut captured_map: HashMap<usize, (MlirValue, MlirType)> = HashMap::new();
@@ -1289,6 +1357,7 @@ impl<'a> FnLowerer<'a> {
             captures,
             body_ops,
             yield_val: Some((yield_v, yield_ty)),
+            unsupported: std::mem::take(&mut self.par_unsupported),
         }
     }
 
@@ -1416,7 +1485,11 @@ impl<'a> FnLowerer<'a> {
                         BinaryOp::Sub => ArithFloatBinOp::SubF,
                         BinaryOp::Mul => ArithFloatBinOp::MulF,
                         BinaryOp::Div => ArithFloatBinOp::DivF,
-                        _ => ArithFloatBinOp::AddF,
+                        _ => {
+                            self.par_unsupported
+                                .push(format!("float operator '{op:?}'"));
+                            ArithFloatBinOp::AddF
+                        }
                     };
                     body_ops.push(MlirOp::ArithFloatBin {
                         result: res.clone(),
@@ -1433,7 +1506,11 @@ impl<'a> FnLowerer<'a> {
                         BinaryOp::Mul => ArithIntBinOp::MulI,
                         BinaryOp::Div => ArithIntBinOp::DivSI,
                         BinaryOp::Mod => ArithIntBinOp::RemSI,
-                        _ => ArithIntBinOp::AddI,
+                        _ => {
+                            self.par_unsupported
+                                .push(format!("integer operator '{op:?}'"));
+                            ArithIntBinOp::AddI
+                        }
                     };
                     body_ops.push(MlirOp::ArithIntBin {
                         result: res.clone(),
@@ -1460,16 +1537,25 @@ impl<'a> FnLowerer<'a> {
                     });
                     return (res, target_mlir);
                 }
-                self.lower_par_kernel_expr(
+                let (v, vty) = self.lower_par_kernel_expr(
                     &args[0].expr,
                     param_map,
                     captured_map,
                     captures,
                     outer_ops,
                     body_ops,
-                )
+                );
+                if vty != target_mlir {
+                    self.par_unsupported
+                        .push(format!("numeric cast from '{vty}' to '{target_mlir}'"));
+                }
+                (v, vty)
             }
             MirExprKind::Block(blk) => {
+                if !blk.stmts.is_empty() {
+                    self.par_unsupported
+                        .push("statements in a kernel block".to_string());
+                }
                 if let Some(tail) = &blk.tail_expr {
                     self.lower_par_kernel_expr(
                         tail,
@@ -1485,6 +1571,8 @@ impl<'a> FnLowerer<'a> {
                 }
             }
             _ => {
+                self.par_unsupported
+                    .push(kernel_expr_kind(&expr.kind).to_string());
                 let z = self.emit_default_value(&mty, body_ops);
                 (z, mty)
             }
@@ -1610,9 +1698,10 @@ fn lower_cfg_body(
     cfg: &MirCfgBody,
     body: Option<&MirBlock>,
     fn_ret_tys: &HashMap<String, Option<MlirType>>,
+    struct_fields: &StructFieldTys,
     is_private: bool,
 ) -> MlirFunc {
-    let mut lowerer = FnLowerer::new(cfg, body, fn_ret_tys);
+    let mut lowerer = FnLowerer::new(cfg, body, fn_ret_tys, struct_fields);
 
     // Build MLIR function parameters carrying MVS ownership & `noalias` attributes.
     let mut params = Vec::with_capacity(cfg.params.len());
@@ -2294,5 +2383,20 @@ fn collect_rvalue_slot_uses(
             }
         }
         MirRvalue::Lambda { .. } | MirRvalue::OldSnapshot(_) | MirRvalue::AsyncSpawn(_) => {}
+    }
+}
+
+/// Short description of a kernel expression kind with no scalar MLIR lowering yet.
+fn kernel_expr_kind(kind: &MirExprKind) -> &'static str {
+    match kind {
+        MirExprKind::If { .. } => "'if' expression",
+        MirExprKind::Match { .. } => "'match' expression",
+        MirExprKind::Call { .. } => "function call",
+        MirExprKind::Field { .. } => "field access",
+        MirExprKind::Index { .. } => "indexing",
+        MirExprKind::BoolLit(_) => "bool literal",
+        MirExprKind::Unary { .. } => "logical 'not'",
+        MirExprKind::ConstRef { .. } => "constant reference",
+        _ => "unsupported expression",
     }
 }

@@ -1,0 +1,355 @@
+---
+source: crates/avocet-mir/tests/kernel_safety_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 8,
+    "warnings": 0,
+    "auto_fixable": 2
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E5010",
+      "severity": "error",
+      "category": "dynamic_rc_in_kernel",
+      "message": "Parallel kernel allocates a heap string (string interpolation); 'std.par' closures must stay allocation-free.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+          "line": 20,
+          "col_start": 32,
+          "col_end": 37,
+          "snippet": "return std.par.map(xs, |x| \"{x}\")",
+          "label": "heap string allocated inside the kernel"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+          "line": 20,
+          "col_start": 28,
+          "col_end": 37,
+          "label": "parallel kernel outlined to GPU / SIMD code"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Move string formatting out of the parallel kernel",
+          "strategy": "move_formatting_out_of_kernel",
+          "confidence": 0.8,
+          "safe_auto_apply": false,
+          "hint": "Compute the numeric results with 'std.par.*', then format them sequentially: 'for v in results { lines.push(\"{v}\") }'."
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E5010",
+      "severity": "error",
+      "category": "dynamic_rc_in_kernel",
+      "message": "Parallel kernel reads 'g.scale' through captured heap value 'g' of type 'Gain'; kernels may capture scalars only.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+          "line": 25,
+          "col_start": 36,
+          "col_end": 43,
+          "snippet": "return std.par.map(xs, |x| x * g.scale + g.bias)",
+          "label": "'g' ('Gain') would need reference counting on the device"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+          "line": 25,
+          "col_start": 28,
+          "col_end": 52,
+          "label": "parallel kernel outlined to GPU / SIMD code"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Hoist 'g.scale' into a scalar 'let g_scale' before the parallel call",
+          "strategy": "hoist_scalar_capture",
+          "confidence": 0.95,
+          "safe_auto_apply": true,
+          "hint": "Kernels may capture scalars only: reading the value once on the host keeps the heap object (and its reference count) out of the device code.",
+          "edits": [
+            {
+              "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+              "line_start": 25,
+              "col_start": 5,
+              "line_end": 25,
+              "col_end": 5,
+              "replacement": "let g_scale = g.scale\n    "
+            },
+            {
+              "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+              "line_start": 25,
+              "col_start": 36,
+              "line_end": 25,
+              "col_end": 43,
+              "replacement": "g_scale"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E5010",
+      "severity": "error",
+      "category": "dynamic_rc_in_kernel",
+      "message": "Parallel kernel reads 'g.bias' through captured heap value 'g' of type 'Gain'; kernels may capture scalars only.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+          "line": 25,
+          "col_start": 46,
+          "col_end": 52,
+          "snippet": "return std.par.map(xs, |x| x * g.scale + g.bias)",
+          "label": "'g' ('Gain') would need reference counting on the device"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+          "line": 25,
+          "col_start": 28,
+          "col_end": 52,
+          "label": "parallel kernel outlined to GPU / SIMD code"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Hoist 'g.bias' into a scalar 'let g_bias' before the parallel call",
+          "strategy": "hoist_scalar_capture",
+          "confidence": 0.95,
+          "safe_auto_apply": true,
+          "hint": "Kernels may capture scalars only: reading the value once on the host keeps the heap object (and its reference count) out of the device code.",
+          "edits": [
+            {
+              "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+              "line_start": 25,
+              "col_start": 5,
+              "line_end": 25,
+              "col_end": 5,
+              "replacement": "let g_bias = g.bias\n    "
+            },
+            {
+              "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+              "line_start": 25,
+              "col_start": 46,
+              "line_end": 25,
+              "col_end": 52,
+              "replacement": "g_bias"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_04",
+      "code": "E5010",
+      "severity": "error",
+      "category": "dynamic_rc_in_kernel",
+      "message": "Parallel kernel captures heap value 'table' of type '[i64]'; kernels may capture scalars only.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+          "line": 30,
+          "col_start": 36,
+          "col_end": 41,
+          "snippet": "return std.par.map(xs, |x| x + table[0])",
+          "label": "'table' ('[i64]') would need reference counting on the device"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+          "line": 30,
+          "col_start": 28,
+          "col_end": 44,
+          "label": "parallel kernel outlined to GPU / SIMD code"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Capture only scalar values in the kernel",
+          "strategy": "capture_scalars_only",
+          "confidence": 0.8,
+          "safe_auto_apply": false,
+          "hint": "Read the scalar fields you need into 'let' bindings before the 'std.par' call; heap values (lists, strings, structs) stay on the host."
+        }
+      ]
+    },
+    {
+      "id": "diag_05",
+      "code": "E5010",
+      "severity": "error",
+      "category": "dynamic_rc_in_kernel",
+      "message": "Parallel kernel calls 'print'; GPU threads cannot perform host I/O.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+          "line": 36,
+          "col_start": 9,
+          "col_end": 24,
+          "snippet": "print(\"adding\")",
+          "label": "host system call inside the kernel"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+          "line": 35,
+          "col_start": 36,
+          "col_end": 46,
+          "label": "parallel kernel outlined to GPU / SIMD code"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Remove host calls from the kernel",
+          "strategy": "remove_host_call",
+          "confidence": 0.8,
+          "safe_auto_apply": false,
+          "hint": "GPU threads cannot call the host ('print', C, or Python); collect the results and perform the side effect after the parallel call."
+        }
+      ]
+    },
+    {
+      "id": "diag_06",
+      "code": "E5010",
+      "severity": "error",
+      "category": "dynamic_rc_in_kernel",
+      "message": "Parallel kernel calls 'boxed_square', which is not device-safe: '[f32]' allocated on the heap inside the kernel.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+          "line": 43,
+          "col_start": 32,
+          "col_end": 47,
+          "snippet": "return std.par.map(xs, |x| boxed_square(x))",
+          "label": "'boxed_square' cannot run on the device"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+          "line": 43,
+          "col_start": 28,
+          "col_end": 47,
+          "label": "parallel kernel outlined to GPU / SIMD code"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+          "line": 14,
+          "col_start": 17,
+          "col_end": 23,
+          "label": "'[f32]' allocated on the heap inside the kernel"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Make the called function scalar-only, or inline its arithmetic",
+          "strategy": "make_callee_device_safe",
+          "confidence": 0.8,
+          "safe_auto_apply": false,
+          "hint": "Functions called from a kernel follow the same device-safe subset: scalar parameters, scalar results, and no heap allocation."
+        }
+      ]
+    },
+    {
+      "id": "diag_07",
+      "code": "E5010",
+      "severity": "error",
+      "category": "dynamic_rc_in_kernel",
+      "message": "Parallel kernel parameter 'w' has non-numeric type 'str'; 'std.par' kernels operate on numeric list elements.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+          "line": 48,
+          "col_start": 32,
+          "col_end": 33,
+          "snippet": "return std.par.map(words, |w| w)",
+          "label": "'str' would be a heap reference on the device"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+          "line": 48,
+          "col_start": 31,
+          "col_end": 36,
+          "label": "parallel kernel outlined to GPU / SIMD code"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Use a sequential loop for non-numeric lists",
+          "strategy": "use_sequential_loop",
+          "confidence": 0.8,
+          "safe_auto_apply": false,
+          "hint": "'std.par.*' runs on numeric lists ('[f32]', '[f64]', '[i32]', '[i64]', ...); process lists of strings or structs with a 'for' loop or 'task.scope'."
+        }
+      ]
+    },
+    {
+      "id": "diag_08",
+      "code": "E5010",
+      "severity": "error",
+      "category": "dynamic_rc_in_kernel",
+      "message": "Parallel kernel calls 'describe', which is not device-safe: it returns heap type 'str'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+          "line": 53,
+          "col_start": 32,
+          "col_end": 43,
+          "snippet": "return std.par.map(xs, |x| describe(x))",
+          "label": "'describe' cannot run on the device"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+          "line": 53,
+          "col_start": 28,
+          "col_end": 43,
+          "label": "parallel kernel outlined to GPU / SIMD code"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_gpu/err_kernel_dynamic_rc.avo",
+          "line": 9,
+          "col_start": 4,
+          "col_end": 12,
+          "label": "it returns heap type 'str'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Make the called function scalar-only, or inline its arithmetic",
+          "strategy": "make_callee_device_safe",
+          "confidence": 0.8,
+          "safe_auto_apply": false,
+          "hint": "Functions called from a kernel follow the same device-safe subset: scalar parameters, scalar results, and no heap allocation."
+        }
+      ]
+    }
+  ]
+}

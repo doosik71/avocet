@@ -3,6 +3,7 @@
 pub mod ai_json;
 pub mod code;
 pub mod ffi_patches;
+pub mod kernel_patches;
 pub mod patches;
 pub mod span;
 
@@ -15,6 +16,7 @@ pub use ffi_patches::{
     NullGuardFallback, NullGuardSite, build_ffi_missing_defer, build_ffi_null_unchecked,
     build_ffi_view_escape,
 };
+pub use kernel_patches::{KernelFix, build_dynamic_rc_in_kernel};
 pub use patches::{
     ImmutableBindingPatchSite, MissingMatchArm, TypeMismatchFix, build_aliasing_violation,
     build_assertion_violation, build_contract_weakened_warning, build_immutability_violation,

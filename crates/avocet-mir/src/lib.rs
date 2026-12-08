@@ -10,6 +10,7 @@ pub mod fbip;
 pub mod ffi_safety;
 pub mod incremental;
 pub mod inline;
+pub mod kernel_safety;
 pub mod mir;
 mod mvs;
 pub mod perceus;
@@ -36,6 +37,7 @@ pub use incremental::{
     reset_mir_incremental_stats,
 };
 pub use inline::{InliningStats, MAX_INLINE_EXPR_NODES, MAX_INLINE_STMTS, run_hot_inlining_pass};
+pub use kernel_safety::{is_device_scalar, run_kernel_safety_pass};
 pub use mir::*;
 pub use perceus::{needs_rc, run_perceus_pass};
 pub use promote::{
@@ -70,6 +72,7 @@ pub fn lower_and_check(source: &SourceFile, hir: &HirProgram) -> MirResult {
     inline::run_hot_inlining_pass(source, &mut program, true);
     async_lower::run_async_and_task_scope_pass(source, &mut program, &mut builder.diagnostics);
     ffi_safety::run_ffi_safety_pass(source, &program, &mut builder.diagnostics);
+    kernel_safety::run_kernel_safety_pass(source, &program, &mut builder.diagnostics);
     perceus::run_perceus_pass(&mut program);
     fbip::run_fbip_and_elision_pass(&mut program);
     promote::run_atomic_promotion_pass(&mut program);

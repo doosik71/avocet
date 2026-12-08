@@ -283,6 +283,22 @@ enum Commands {
         /// Lower all the way to textual LLVM IR (`.ll`) with MVS `noalias` and `@llvm.assume`.
         #[arg(long)]
         emit_llvm: bool,
+        /// Outline `std.par` kernels into a `gpu.module` (E5010-checked) and print host + device MLIR.
+        #[arg(long)]
+        gpu: bool,
+        /// Write NVIDIA PTX for the outlined GPU kernels (implies `--gpu`).
+        #[arg(long, value_name = "PATH")]
+        emit_ptx: Option<PathBuf>,
+        /// Write the NVVM LLVM IR (`nvptx64-nvidia-cuda`) of the outlined kernels (implies `--gpu`).
+        #[arg(long, value_name = "PATH")]
+        emit_nvvm: Option<PathBuf>,
+        /// Write SPIR-V (Vulkan / WebGPU) binaries, one per kernel; with several kernels each is
+        /// written to `<stem>.<kernel>.spv` (implies `--gpu`).
+        #[arg(long, value_name = "PATH")]
+        emit_spirv: Option<PathBuf>,
+        /// Write Metal Shading Language source for the outlined kernels (implies `--gpu`).
+        #[arg(long, value_name = "PATH")]
+        emit_msl: Option<PathBuf>,
         /// Also verify emitted MLIR using external `mlir-opt --allow-unregistered-dialect` if installed.
         #[arg(long)]
         verify: bool,
@@ -390,6 +406,11 @@ fn main() -> ExitCode {
             emit_wit,
             emit_llvm_dialect,
             emit_llvm,
+            gpu,
+            emit_ptx,
+            emit_nvvm,
+            emit_spirv,
+            emit_msl,
             verify,
             error_format,
         } => run_emit_mlir(
@@ -404,6 +425,13 @@ fn main() -> ExitCode {
             emit_wit,
             emit_llvm_dialect,
             emit_llvm,
+            &GpuEmitOptions {
+                gpu,
+                ptx: emit_ptx,
+                nvvm: emit_nvvm,
+                spirv: emit_spirv,
+                msl: emit_msl,
+            },
             verify,
             error_format,
         ),
@@ -1711,6 +1739,7 @@ fn run_emit_mlir(
     emit_wit: bool,
     emit_llvm_dialect: bool,
     emit_llvm: bool,
+    gpu: &GpuEmitOptions,
     verify_opt: bool,
     error_format: ErrorFormat,
 ) -> ExitCode {
@@ -1759,7 +1788,12 @@ fn run_emit_mlir(
         None => None,
     };
 
-    let text = if emit_wit {
+    let text = if gpu.enabled() {
+        match run_gpu_pipeline(&mir.program, &opts, mode, gpu, path) {
+            Ok(t) => t,
+            Err(code) => return code,
+        }
+    } else if emit_wit {
         match avocet_codegen_mlir::generate_wit(
             &mir.program,
             &avocet_codegen_mlir::WitOptions::for_module(&opts.module_name),
@@ -1920,6 +1954,7 @@ fn run_emit_mlir(
     _emit_wit: bool,
     _emit_llvm_dialect: bool,
     _emit_llvm: bool,
+    _gpu: &GpuEmitOptions,
     _verify_opt: bool,
     _error_format: ErrorFormat,
 ) -> ExitCode {
@@ -1927,4 +1962,91 @@ fn run_emit_mlir(
         "error: MLIR backend is disabled in this build; rebuild with `cargo build -p avocet-cli --features mlir`."
     );
     ExitCode::from(2)
+}
+
+/// `avocet emit-mlir` GPU outputs (Week 44).
+struct GpuEmitOptions {
+    gpu: bool,
+    ptx: Option<PathBuf>,
+    nvvm: Option<PathBuf>,
+    spirv: Option<PathBuf>,
+    msl: Option<PathBuf>,
+}
+
+impl GpuEmitOptions {
+    #[cfg_attr(not(feature = "mlir"), allow(dead_code))]
+    fn enabled(&self) -> bool {
+        self.gpu
+            || self.ptx.is_some()
+            || self.nvvm.is_some()
+            || self.spirv.is_some()
+            || self.msl.is_some()
+    }
+}
+
+/// Runs the GPU outlining pipeline, writes the requested device files, reports outlining
+/// decisions on stderr, and returns the host + device MLIR text.
+#[cfg(feature = "mlir")]
+fn run_gpu_pipeline(
+    program: &avocet_mir::MirProgram,
+    opts: &avocet_codegen_mlir::MlirLowerOptions,
+    mode: avocet_codegen_mlir::MlirPrintMode,
+    gpu: &GpuEmitOptions,
+    source_path: &Path,
+) -> Result<String, ExitCode> {
+    let rep = avocet_codegen_mlir::emit_gpu_kernels(program, opts, mode).map_err(|err| {
+        eprintln!("error: GPU kernel outlining failed: {err}");
+        ExitCode::from(1)
+    })?;
+    let write = |p: &Path, bytes: &[u8]| {
+        fs::write(p, bytes).map_err(|err| {
+            eprintln!("error: failed to write '{}': {err}", p.display());
+            ExitCode::from(2)
+        })
+    };
+    if let Some(p) = &gpu.ptx {
+        write(p, rep.ptx.as_bytes())?;
+    }
+    if let Some(p) = &gpu.nvvm {
+        write(p, rep.nvvm_ir.as_bytes())?;
+    }
+    if let Some(p) = &gpu.msl {
+        write(p, rep.msl.as_bytes())?;
+    }
+    if let Some(p) = &gpu.spirv {
+        if rep.spirv.len() == 1 {
+            write(p, &rep.spirv[0].to_bytes())?;
+        } else {
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("kernels")
+                .to_string();
+            for bin in &rep.spirv {
+                write(
+                    &p.with_file_name(format!("{stem}.{}.spv", bin.kernel)),
+                    &bin.to_bytes(),
+                )?;
+            }
+        }
+    }
+    eprintln!(
+        "gpu: {} kernel(s) outlined from {} into gpu.module @{}",
+        rep.outline.outlined,
+        source_path.display(),
+        avocet_codegen_mlir::GPU_MODULE_NAME
+    );
+    for k in &rep.gpu.kernels {
+        eprintln!("  {} <- {} in '{}'", k.name, k.source, k.host_func);
+    }
+    for s in &rep.outline.skipped {
+        eprintln!(
+            "  cpu fallback: {} in '{}': {}",
+            s.source, s.host_func, s.reason
+        );
+    }
+    for (k, reason) in &rep.msl_skipped {
+        eprintln!("  no Metal source for {k}: {reason}");
+    }
+    Ok(rep.mlir)
 }

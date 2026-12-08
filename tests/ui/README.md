@@ -22,3 +22,7 @@
 - Week 43 Python 호출 케이스 (`crates/avocet-codegen-cranelift/tests/ffi_py_tests.rs`, Python 런타임이 없으면 건너뜀):
   - `pass/jit_ffi_python.avo`: `include/math.pyi` 스텁으로 타입을 검사한 `math` 호출, 스텁 없는 `statistics` 동적 호출, Python 예외 → `PyError`, 모듈 속성(`math.pi?`), `py.Object` 변환, `py.as_buffer` 버퍼 공유
   - `docs/examples/ffi/numpy_normalize.avo`: NumPy 자체 스텁으로 타입 검사, JIT와 AOT 네이티브 바이너리로 실행, `ndarray.ctypes.data`가 Avocet 리스트 메모리 주소와 같은지 확인
+- Week 44 GPU 커널 케이스:
+  - `fail_gpu/err_kernel_dynamic_rc.avo`: `E5010` ×8 — 문자열 보간, 구조체 필드 캡처 2건(`let` 끌어올리기 자동 패치), 힙 리스트 캡처, `print`, 힙을 할당하는 함수 호출과 문자열을 반환하는 함수 호출(호출 대상 내부를 보조 스팬으로 표시), `[str]` 원소. 스냅샷 `mir_err_kernel_dynamic_rc`와 자가 치유 루프는 `crates/avocet-mir/tests/kernel_safety_tests.rs`에서 검증합니다.
+  - `pass/gpu_kernels.avo`: `E5010` 진단 0건. f32·f64·i32 커널과 필드를 끌어올린 캡처는 `gpu.module`로 아웃라이닝되고, 리덕션과 `if` 커널은 CPU에서 실행됩니다. `crates/avocet-codegen-mlir/tests/gpu_kernel_tests.rs`가 PTX·SPIR-V·MSL을 생성해 SPIR-V를 naga로 검증합니다. NVIDIA 드라이버가 있으면 PTX를 GPU에서 실행해 결과가 CPU와 비트 단위로 같은지 확인합니다.
+  - `snapshots/gpu_scale_add_{mlir,ptx,nvvm,msl}.snap`: `docs/examples/gpu/scale_add.avo` 하나에서 생성한 장치 코드

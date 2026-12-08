@@ -22,6 +22,9 @@ serde.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
+libloading.workspace = true
+# SPIR-V validation of the Week 44 GPU backend (the wgpu project's shader validator).
+naga = { version = "28", default-features = false, features = ["spv-in"] }
 
 [lints]
 workspace = true

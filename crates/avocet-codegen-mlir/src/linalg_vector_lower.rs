@@ -609,6 +609,8 @@ fn compose_map_into_map(
 
     let mut captures = prod_kernel.captures.clone();
     captures.extend(cons_kernel.captures.iter().cloned());
+    let mut unsupported = prod_kernel.unsupported.clone();
+    unsupported.extend(cons_kernel.unsupported.iter().cloned());
 
     (
         new_inputs,
@@ -617,6 +619,7 @@ fn compose_map_into_map(
             captures,
             body_ops,
             yield_val,
+            unsupported,
         },
     )
 }

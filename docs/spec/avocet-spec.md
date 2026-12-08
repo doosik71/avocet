@@ -1,6 +1,6 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.4.3
+spec_version: 0.4.4
 language: avocet
 file_extension: .avo
 cli: avocet
@@ -164,6 +164,15 @@ pub async fn fetch_pair(u1: str, u2: str) -> Result<(str, str), HttpError> {
 Use `std.par` (`map`, `zip_map`, `reduce`) for compute kernels. The MLIR backend lowers these to CPU SIMD (AVX/NEON) or GPU kernels.
 
 - **GPU Kernel Safety Rule (`E5010: dynamic_rc_in_kernel`):** Closures passed to `std.par.*` must remain pure and allocation-free (no dynamic heap RC or string formatting).
+  - **Allowed:** numeric list elements, captured scalars, scalar arithmetic, and calls to functions that follow the same rules.
+  - **Rejected:** strings, list/map/struct/tuple/closure/`Some`/`Ok` construction, captured heap values, `print`, C/Python calls, closure calls, and nested `std.par`.
+  - **Fix for captured heap reads:** read the scalar on the host first (`let g_scale = g.scale`); the `E5010` patch does this automatically.
+- **GPU Outlining:** `avocet emit-mlir --gpu` moves element-wise kernels into a `gpu.module` and emits:
+  - NVIDIA PTX (`--emit-ptx`, `--emit-nvvm`);
+  - SPIR-V for Vulkan/WebGPU (`--emit-spirv`);
+  - Metal (`--emit-msl`; no `f64`).
+
+  Results are bit-identical to the CPU (no FMA fusion). Kernels without a GPU lowering (reductions, `if`, casts) stay on CPU SIMD.
 - **Pair with `requires`:** Add length-equality preconditions so MLIR eliminates inner loop bounds checks.
 
 ```avocet
