@@ -70,8 +70,9 @@ pub use python::{
     PY_KIND_LIST, PY_KIND_OBJECT, PY_KIND_STR, PY_KIND_STRINGIFY, PY_KIND_U8, PY_KIND_U16,
     PY_KIND_U32, PY_KIND_U64, PY_KIND_UNIT, PyBufferStats, PyErrorData, avocet_py_arg,
     avocet_py_as_buffer, avocet_py_available, avocet_py_call, avocet_py_convert,
-    avocet_py_err_message, avocet_py_err_type, avocet_py_free_threaded, avocet_py_getattr,
-    avocet_py_len, avocet_py_version, py_buffer_stats,
+    avocet_py_dlpack_to_list, avocet_py_err_message, avocet_py_err_type, avocet_py_free_threaded,
+    avocet_py_from_dlpack, avocet_py_getattr, avocet_py_len, avocet_py_to_dlpack,
+    avocet_py_version, py_buffer_stats,
 };
 pub use simd::{
     avocet_par_dot_f64, avocet_par_map_affine_f64, avocet_par_reduce_sum_f32,

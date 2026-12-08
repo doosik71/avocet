@@ -237,6 +237,7 @@ dependencies = [
  "avocet-codegen-cranelift",
  "avocet-diag",
  "avocet-ffi",
+ "avocet-hal",
  "avocet-hir",
  "avocet-mir",
  "avocet-parser",
@@ -277,6 +278,7 @@ dependencies = [
 name = "avocet-rt"
 version = "0.1.0-beta.2"
 dependencies = [
+ "avocet-ffi",
  "avocet-hal",
 ]
 

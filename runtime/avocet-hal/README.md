@@ -21,6 +21,13 @@ Avocet HAL(Hardware Abstraction Layer)은 실행 파일에 내장된 GPU 커널�
 
 매니페스트의 모듈 항목은 모듈별 PTX·MSL 범위를 담습니다. 커널 항목은 인자 순서, 블록 크기, 원소당 부동소수점 연산 수와 메모리 바이트 수, SPIR-V 범위를 담습니다. 오프셋은 각 섹션의 시작점을 기준으로 계산합니다. 생성된 코드가 없는 섹션은 생략합니다.
 
+## DLPack과 실행 추적
+
+`py.to_dlpack`은 CUDA의 기본 컨텍스트에서 할당을 유지하는 일회용 DLPack 객체를 제공합니다. CPU를 선택하면 독립된 호스트 버퍼를 준비합니다. `py.from_dlpack`은 원래 포인터와 deleter를 유지합니다. `py.dlpack_to_list`를 호출하면 지원되는 1차원 텐서를 호스트 리스트에 복사합니다. 이 브리지의 장치 범위는 CUDA와 CPU입니다.
+
+`AVOCET_HAL_TRACE=1`은 HAL 디스패치와 DLPack 전송을 stderr에 JSON 줄 단위로 기록합니다. `h2d_bytes`와 `d2h_bytes`는 완료된 디바이스 전송량이며 공유 메모리에 직접 쓰는 경우 0입니다. `elapsed_us`는 HAL 시도에 걸린 시간입니다. 이후 실행되는 CPU 폴백의 시간은 별도로 측정할 수 있습니다. 프로세스 ID와 리스트 ID로 같은 리스트의 GPU 읽기·재업로드를 찾을 수 있습니다.
+
 ## 관련 문서
 
 - [RFC-0005: Avocet HAL 이기종 런타임 및 Fat Binary 아키텍처](../../docs/rfcs/0005-avocet-hal-runtime.md)
+- [DLPack Python 캡슐과 스트림 명세](https://dmlc.github.io/dlpack/latest/python_spec.html)

@@ -216,6 +216,24 @@ pub(crate) struct AvocetList {
     pub(crate) len: usize,
     pub(crate) cap: usize,
     pub(crate) data: *mut i64,
+    trace_id: std::sync::atomic::AtomicU64,
+}
+
+/// A process-unique diagnostic ID independent of allocator address reuse.
+pub(crate) unsafe fn list_trace_id(list: *const u8) -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    if list.is_null() {
+        return 0;
+    }
+    let id = unsafe { &(*list.cast::<AvocetList>()).trace_id };
+    let current = id.load(Relaxed);
+    if current != 0 {
+        return current;
+    }
+    let next = NEXT.fetch_add(1, Relaxed);
+    id.compare_exchange(0, next, Relaxed, Relaxed)
+        .map_or_else(|other| other, |_| next)
 }
 
 /// Returns a raw slice view of the 64-bit elements stored inside an `AvocetList`.
@@ -257,6 +275,7 @@ pub extern "C" fn avocet_par_alloc_list(len: usize) -> *mut u8 {
                 len,
                 cap: len,
                 data,
+                trace_id: Default::default(),
             },
         );
     }
@@ -279,7 +298,15 @@ pub extern "C" fn avocet_list_new(cap: usize) -> *mut u8 {
         ptr::null_mut()
     };
     unsafe {
-        ptr::write(payload as *mut AvocetList, AvocetList { len: 0, cap, data });
+        ptr::write(
+            payload as *mut AvocetList,
+            AvocetList {
+                len: 0,
+                cap,
+                data,
+                trace_id: Default::default(),
+            },
+        );
     }
     crate::alloc::register_alloc_dtor(payload, drop_list_buffer);
     payload

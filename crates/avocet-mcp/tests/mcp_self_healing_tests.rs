@@ -85,7 +85,8 @@ fn mcp_stdio_handshake_lists_tools_and_serves_embedded_compact_spec() {
             "avocet_apply_patch",
             "avocet_query_symbol",
             "avocet_run_tests",
-            "avocet_slice_context"
+            "avocet_slice_context",
+            "avocet_profile_hal",
         ]
     );
 

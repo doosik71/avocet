@@ -100,6 +100,10 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
   - Runtime buffers track host, device, synced, and unified residency. Dispatch pools power-of-two allocations and can reuse an unpinned, uniquely owned first input's device allocation for equal-type output.
   - `avocet run --fat` builds and runs a fat binary. `--strict-gpu` enables GPU dispatch and reports failure with exit code `102`.
   - Spec bumped to `0.4.6`.
+- **DLPack and HAL profiling (Week 47)**
+  - `py.to_dlpack`, `py.from_dlpack`, and `py.dlpack_to_list` provide managed CUDA and CPU tensor exchange. Python providers preserve the original pointer and DLPack deleter, with an explicit host readback.
+  - `AVOCET_HAL_TRACE=1` emits JSON lines to stderr. MCP `avocet_profile_hal` aggregates transfer and fallback statistics and reports correlated readback/re-upload as `W5011` with a reviewable patch hint.
+  - Spec bumped to `0.4.7`.
 
 ### Known limitations
 - The Cranelift JIT inline fast paths for `list.set`/`push` do not consult the pin table yet. Rule 2 CoW is enforced in the runtime primitives (`avocet_list_set` / `avocet_list_push`) and in `avocet_drop_reuse`.
@@ -111,7 +115,7 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
   - Producer-consumer fusion is applied to the CPU `linalg` path only; each GPU kernel is outlined separately.
   - Native lists are materialized on the host after each GPU call. Integer division, remainder, and 32-bit integer outputs use CPU lowering to preserve existing integer behavior.
   - Verification on this machine:
-    - SPIR-V: naga validation only; it was not run on a Vulkan driver.
+    - SPIR-V: naga validation and execution on a Vulkan driver.
     - MSL: not compiled, since no Metal compiler is available here.
     - CUBIN: not produced, since `ptxas` is not installed.
   - Integer division by zero inside a GPU kernel is undefined on the device, whereas it traps on the CPU.

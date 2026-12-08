@@ -36,6 +36,7 @@ struct Kernel {
     spirv_push_constant_size: u32,
     spirv_bindings: u32,
     metal: bool,
+    source_span: Option<[usize; 2]>,
 }
 
 /// Packs each compiler module's PTX and MSL separately so duplicate kernel names in
@@ -113,6 +114,7 @@ pub fn emit_fat_binary(
                         .any(|(name, _)| name == &kernel.name),
                     name: kernel.name,
                     host_function: kernel.host_func,
+                    source_span: site.map(|span| [span.start, span.end]),
                 }
             })
             .collect();

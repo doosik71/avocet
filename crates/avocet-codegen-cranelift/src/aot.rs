@@ -1332,6 +1332,8 @@ fn collect_imported_calls_in_expr(expr: &MirExpr, out: &mut ImportedFnSigs) {
         MirExprKind::Call { callee, args } => {
             if let MirCallee::ImportedFunction { module, name } = callee
                 && kernel_arg_index(module, name).is_none()
+                && module != avocet_ffi::PY_BUILTIN_MODULE
+                && !module.starts_with(avocet_ffi::PY_MODULE_PREFIX)
             {
                 let params: Vec<(Ty, bool)> = args
                     .iter()

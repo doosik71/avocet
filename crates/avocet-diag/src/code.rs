@@ -68,6 +68,8 @@ pub enum ErrorCode {
 
     // E5xxx: GPU / Parallel
     E5010,
+    /// Repeated GPU readback and upload of the same buffer.
+    W5011,
 
     // E6xxx / W6xxx: FFI
     E6010,
@@ -128,13 +130,14 @@ impl ErrorCode {
             Self::E6010 => "E6010",
             Self::E6022 => "E6022",
             Self::W6030 => "W6030",
+            Self::W5011 => "W5011",
             Self::W9001 => "W9001",
         }
     }
 
     pub const fn severity(self) -> Severity {
         match self {
-            Self::W4013 | Self::W6030 | Self::W9001 => Severity::Warning,
+            Self::W4013 | Self::W5011 | Self::W6030 | Self::W9001 => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -185,6 +188,7 @@ impl ErrorCode {
             Self::E6010 => "ffi_view_escape",
             Self::E6022 => "ffi_unchecked_null",
             Self::W6030 => "ffi_missing_defer",
+            Self::W5011 => "hal_transfer_ping_pong",
             Self::W9001 => "contract_weakened",
         }
     }

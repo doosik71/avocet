@@ -73,6 +73,10 @@ fn is_buffer_elem(ty: &Ty) -> bool {
     ty.is_numeric() || *ty == Ty::Bool
 }
 
+fn is_dlpack_list(ty: &Ty) -> bool {
+    matches!(ty, Ty::List(inner) if matches!(inner.as_ref(), Ty::F32 | Ty::F64 | Ty::I32 | Ty::I64))
+}
+
 /// Whether a stub parameter annotation accepts an Avocet argument of type `ty`.
 fn py_param_accepts(param: &PyType, ty: &Ty) -> bool {
     if ty.is_error() || is_py_object(ty) {
@@ -398,6 +402,45 @@ impl BodyChecker<'_, '_> {
                 }
                 py_result(py_object_ty())
             }
+            "to_dlpack" | "from_dlpack" | "dlpack_to_list" => {
+                arity(self, 1);
+                let name = field.name.as_str();
+                for arg in args {
+                    let checked = self.check_expr(arg, None);
+                    let valid = if name == "to_dlpack" {
+                        is_dlpack_list(&checked.ty)
+                    } else {
+                        is_py_object(&checked.ty)
+                    };
+                    if !valid && !checked.ty.is_error() {
+                        self.lowerer.emit_error(
+                            ErrorCode::E4001,
+                            format!("'py.{name}' cannot accept '{}'.", checked.ty),
+                            checked.span,
+                            if name == "to_dlpack" {
+                                "expected [f32], [f64], [i32], or [i64]"
+                            } else {
+                                "expected py.Object"
+                            },
+                        );
+                    }
+                    lowered.push(checked);
+                }
+                if name == "dlpack_to_list" {
+                    let list = wanted_ok(expect_ty).unwrap_or_else(|| Ty::List(Box::new(Ty::F32)));
+                    if !is_dlpack_list(&list) {
+                        self.lowerer.emit_error(
+                            ErrorCode::E4001,
+                            "Unsupported DLPack output type.",
+                            span,
+                            "expected Result with [f32], [f64], [i32], or [i64]",
+                        );
+                    }
+                    py_result(list)
+                } else {
+                    py_result(py_object_ty())
+                }
+            }
             // `py.eval(src)`: evaluates a Python expression (result typed by context).
             "eval" => {
                 arity(self, 1);
@@ -426,7 +469,7 @@ impl BodyChecker<'_, '_> {
                     ErrorCode::E4008,
                     format!("Unknown function 'py.{other}' in the built-in 'py' namespace."),
                     field.span,
-                    "available: py.as_buffer, py.eval, py.available, py.free_threaded, py.version",
+                    "available: py.as_buffer, py.to_dlpack, py.from_dlpack, py.dlpack_to_list, py.eval, py.available, py.free_threaded, py.version",
                 );
                 for a in args {
                     lowered.push(self.check_expr(a, None));

@@ -334,7 +334,18 @@ py_api! {
     PyType_GetSlot: fn(Obj, c_int) -> *mut c_void;
     PyMemoryView_FromObject: fn(Obj) -> Obj;
     PyDict_New: fn() -> Obj;
+    PyDict_GetItemString: fn(Obj, *const c_char) -> Obj;
+    PyDict_SetItemString: fn(Obj, *const c_char, Obj) -> c_int;
+    PyRun_StringFlags: fn(*const c_char, c_int, Obj, Obj, *mut c_void) -> Obj;
+    PyCapsule_New: fn(*mut c_void, *const c_char, Option<unsafe extern "C" fn(Obj)>) -> Obj;
+    PyCapsule_IsValid: fn(Obj, *const c_char) -> c_int;
+    PyCapsule_GetPointer: fn(Obj, *const c_char) -> *mut c_void;
+    PyCapsule_SetName: fn(Obj, *const c_char) -> c_int;
 }
+
+#[path = "python_dlpack.rs"]
+mod dlpack_bridge;
+pub use dlpack_bridge::{avocet_py_dlpack_to_list, avocet_py_from_dlpack, avocet_py_to_dlpack};
 
 /// Interpreter facts reported by the probe script.
 struct ProbeInfo {

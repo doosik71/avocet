@@ -9,6 +9,17 @@ pub enum Backend {
     Vulkan,
 }
 
+impl Backend {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Cpu => "cpu",
+            Self::Cuda => "cuda",
+            Self::Metal => "metal",
+            Self::Vulkan => "vulkan",
+        }
+    }
+}
+
 /// A zero capability denotes a value the probe did not report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]

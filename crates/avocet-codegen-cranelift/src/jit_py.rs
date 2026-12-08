@@ -130,20 +130,28 @@ impl FnTranslator<'_, '_, '_> {
         ret_ty: &Ty,
     ) -> Result<Value, String> {
         match name {
-            "as_buffer" => {
+            "as_buffer" | "to_dlpack" | "from_dlpack" | "dlpack_to_list" => {
                 let arg = args
                     .first()
-                    .ok_or_else(|| "'py.as_buffer' expects a list".to_string())?;
+                    .ok_or_else(|| format!("'py.{name}' expects one argument"))?;
                 let list = self.translate_expr(&arg.expr)?;
                 if self.terminated {
                     return Ok(Value::from_u32(0));
                 }
-                let elem = match &arg.expr.ty {
+                if name == "from_dlpack" {
+                    return Ok(self.call1(self.rt.py_from_dlpack, &[list]));
+                }
+                let (func, ty) = match name {
+                    "as_buffer" => (self.rt.py_as_buffer, &arg.expr.ty),
+                    "to_dlpack" => (self.rt.py_to_dlpack, &arg.expr.ty),
+                    _ => (self.rt.py_dlpack_to_list, result_ok(ret_ty)),
+                };
+                let elem = match ty {
                     Ty::List(inner) => py_kind(inner),
                     _ => PY_KIND_OBJECT,
                 };
                 let k = self.builder.ins().iconst(types::I64, elem);
-                Ok(self.call1(self.rt.py_as_buffer, &[list, k]))
+                Ok(self.call1(func, &[list, k]))
             }
             "eval" => self.translate_py_module_call("builtins", "eval", args, ret_ty),
             "available" | "free_threaded" => {

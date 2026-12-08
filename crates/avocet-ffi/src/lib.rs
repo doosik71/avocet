@@ -94,3 +94,4 @@ mod tests {
         assert!(!is_foreign_module("ffi"));
     }
 }
+pub mod dlpack;

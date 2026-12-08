@@ -66,6 +66,20 @@ AVOCET_PYTHON=<NumPy가 설치된 python 경로> avocet run docs/examples/ffi/nu
 
 `run`은 Python 버전, `z[0] = -1.5`, `z[7] = 2`를 출력합니다. CPython은 링크하지 않고 실행 시 로드하므로, 가상 환경의 python을 `AVOCET_PYTHON`에 지정하면 그 환경의 패키지를 사용합니다.
 
+## PyTorch와 DLPack
+
+[torch_dlpack.avo](ffi/torch_dlpack.avo)는 CUDA에서 GELU를 실행하고 결과를 DLPack으로 되가져옵니다. 최초 리스트 업로드와 마지막 `py.dlpack_to_list`에서 전송이 발생합니다. 인라인 테스트는 PyTorch에서 받은 CUDA 텐서를 다시 돌려보내도 데이터 포인터가 같음을 확인합니다.
+
+```powershell
+$env:AVOCET_PYTHON = "<PyTorch가 설치된 환경의 python.exe>"
+$env:AVOCET_BACKEND = "cuda"
+$env:AVOCET_HAL_TRACE = "1"
+avocet run docs/examples/ffi/torch_dlpack.avo 2> hal-trace.jsonl
+avocet test docs/examples/ffi/torch_dlpack.avo
+```
+
+MCP의 `avocet_profile_hal`에 `hal-trace.jsonl` 내용을 `trace` 인자로 전달하면 백엔드별 전송량과 폴백 사유를 확인할 수 있습니다.
+
 ## GPU 커널 (PTX · SPIR-V · Metal)
 
 [scale_add.avo](gpu/scale_add.avo)의 `std.par.zip_map` 커널 하나에서 NVIDIA PTX, Vulkan·WebGPU용 SPIR-V, Metal 소스를 생성합니다.
@@ -76,7 +90,7 @@ avocet emit-mlir docs/examples/gpu/scale_add.avo --emit-ptx scale_add.ptx --emit
 
 `avocet build --fat docs/examples/gpu/scale_add.avo`를 실행하면 같은 커널을 네이티브 실행 파일에 내장합니다. 생성된 실행 파일은 GPU 드라이버가 없는 환경에서도 CPU 경로로 `c[0] = 2.5`와 `c[3] = 8.5`를 출력합니다.
 
-stderr에 `scale_add_kernel_0 <- std.par.zip_map in 'scale_add'`가 출력되고, stdout에는 `gpu.module @avocet_kernels`가 포함된 MLIR이 출력됩니다. 커널을 실행하고 바이너리에 포함하는 기능은 Week 45(`avocet-hal`)에서 추가됩니다. 그 전까지 `avocet test`와 `avocet run`은 같은 코드를 CPU에서 실행하며, `run`은 `c[0] = 2.5`, `c[3] = 8.5`를 출력합니다.
+`emit-mlir`은 커널 이름을 stderr에, `gpu.module @avocet_kernels`가 포함된 MLIR을 stdout에 출력합니다. CUDA 또는 Vulkan을 지정하고 `avocet run --strict-gpu docs/examples/gpu/scale_add.avo`를 실행하면 작은 예제도 GPU로 보냅니다.
 
 ## 로컬 패키지 실습
 

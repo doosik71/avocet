@@ -6,15 +6,19 @@ mod buffer;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod cuda;
 mod dispatch;
+pub mod interop;
 #[cfg(target_os = "macos")]
 mod metal;
 mod probe;
+pub mod trace;
 mod vtable;
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 mod vulkan;
 
 pub use buffer::{HalBuffer, Residency};
-pub use dispatch::{HalError, dispatch, kernel_layout, strict_gpu};
+pub use dispatch::{
+    HalError, dispatch, dispatch_traced, kernel_layout, strict_gpu, trace_dispatch,
+};
 pub use probe::{Backend, DeviceCaps, device};
 pub use vtable::{CPU_BACKEND, CopyKind, CpuKernel, CpuModule, HalBackendVTable, HalStatus};
 

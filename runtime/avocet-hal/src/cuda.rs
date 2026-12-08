@@ -48,6 +48,10 @@ pub(crate) struct Cuda {
 
 impl Cuda {
     pub(crate) fn open() -> Result<Self, HalError> {
+        Self::open_on(0)
+    }
+
+    pub(crate) fn open_on(ordinal: i32) -> Result<Self, HalError> {
         let name = if cfg!(windows) {
             "nvcuda.dll"
         } else {
@@ -82,7 +86,7 @@ impl Cuda {
             };
             check(init(0))?;
             let mut device = 0;
-            check(get_device(&mut device, 0))?;
+            check(get_device(&mut device, ordinal))?;
             let mut context = null_mut();
             check((api.retain)(&mut context, device))?;
             Ok(Self {
@@ -99,6 +103,11 @@ impl Cuda {
     fn current(&self) -> Result<Current, HalError> {
         unsafe { check((self.api.push)(self.context as Raw))? };
         Ok(Current(self.api.pop))
+    }
+
+    pub(crate) fn synchronize(&self) -> Result<(), HalError> {
+        let _current = self.current()?;
+        unsafe { check((self.api.sync)()) }
     }
 
     fn function(&mut self, kernel: &Kernel) -> Result<Raw, HalError> {

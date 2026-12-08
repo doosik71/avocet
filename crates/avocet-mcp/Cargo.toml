@@ -9,6 +9,7 @@ license.workspace = true
 avocet-codegen-cranelift.workspace = true
 avocet-diag.workspace = true
 avocet-ffi.workspace = true
+avocet-hal.workspace = true
 avocet-hir.workspace = true
 avocet-mir.workspace = true
 avocet-parser.workspace = true

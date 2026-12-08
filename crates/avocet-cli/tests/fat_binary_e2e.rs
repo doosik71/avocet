@@ -162,6 +162,7 @@ pub fn main() {
             .args(flags)
             .arg(&input)
             .env("AVOCET_BACKEND", backend)
+            .env("AVOCET_HAL_TRACE", "1")
             .output()
             .unwrap()
     };
@@ -172,6 +173,8 @@ pub fn main() {
         String::from_utf8_lossy(&cpu.stderr)
     );
     assert_eq!(String::from_utf8_lossy(&cpu.stdout).trim(), "7");
+    let cpu_trace = String::from_utf8_lossy(&cpu.stderr);
+    assert!(cpu_trace.contains("no_selected_gpu"));
     let unavailable = run(&["--strict-gpu"], "cpu");
     assert_eq!(unavailable.status.code(), Some(102));
     assert!(String::from_utf8_lossy(&unavailable.stderr).contains("avocet GPU error"));
@@ -184,6 +187,23 @@ pub fn main() {
                 String::from_utf8_lossy(&gpu.stderr)
             );
             assert_eq!(gpu.stdout, cpu.stdout, "{backend}");
+            let mut server = avocet_mcp::McpServer::new();
+            let response = server.handle_request(&serde_json::json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"avocet_profile_hal","arguments":{"trace":String::from_utf8_lossy(&gpu.stderr)}}
+            })).unwrap();
+            assert_eq!(response["result"]["isError"], false, "{response}");
+            let profile: Value =
+                serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            // Metal may map shared allocations with no DMA in either direction.
+            if backend != "metal" {
+                assert_eq!(profile["report"]["diagnostics"][0]["code"], "W5011");
+                assert_eq!(
+                    profile["report"]["diagnostics"][0]["patches"][0]["safe_auto_apply"],
+                    false
+                );
+            }
         }
     }
     fs::remove_file(input).unwrap();

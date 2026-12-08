@@ -537,6 +537,7 @@ impl McpServer {
             "avocet_apply_patch" => self.tool_apply_patch(args),
             "avocet_query_symbol" => self.tool_query_symbol(args),
             "avocet_run_tests" => self.tool_run_tests(args),
+            "avocet_profile_hal" => crate::hal_profile::profile(args),
             "avocet_slice_context" => self.tool_slice_context(args),
             _ => Err(format!("Unknown tool: '{name}'")),
         };
@@ -1120,6 +1121,15 @@ fn tool_definitions() -> Value {
                         "max_tokens": { "type": "integer", "minimum": 64, "default": 2000 }
                     },
                     "required": ["file", "symbol_name"]
+                }
+            },
+            {
+                "name": "avocet_profile_hal",
+                "description": "Analyze JSON lines captured from stderr with AVOCET_HAL_TRACE=1. Summarizes transfer bytes, elapsed time, fallback reasons and identifies repeated GPU readback followed by upload of the same list.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {"trace": {"type": "string"}},
+                    "required": ["trace"]
                 }
             }
         ]

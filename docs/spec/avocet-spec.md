@@ -1,6 +1,6 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.4.6
+spec_version: 0.4.7
 language: avocet
 file_extension: .avo
 cli: avocet
@@ -223,7 +223,7 @@ pub fn sqlite_ver(path: str) -> Result<str, DbError> {
 Calls CPython in-process via C-API. All Python exceptions map to `Result<T, PyError>` (propagate with `?`).
 
 - **CPU Zero-Copy:** Pass `[f32]`/`[u8]` to NumPy via `py.as_buffer(data)?` (PEP 3118 Buffer Protocol; auto-pinned until Python releases the buffer).
-- **GPU Zero-Copy:** Exchange `std.tensor.Tensor<T>` with PyTorch/JAX via `to_dlpack()` / `from_dlpack<T>()`.
+- **DLPack tensors.** `py.to_dlpack(data)?` prepares an owned tensor from a numeric list on CUDA or CPU. `py.from_dlpack(value)?` takes a Python DLPack capsule or provider and returns a one-shot provider over the original allocation. Both APIs return `Result<py.Object, PyError>`. `py.dlpack_to_list(value)?` explicitly materializes a dense one-dimensional tensor with matching `f32`, `f64`, `i32`, or `i64` elements. It defaults to `[f32]` when the result type is unconstrained.
 - **Thread Isolation:** Never send raw `py.Object` directly across `task.scope` `spawn` boundaries; convert to Avocet value types or wrap with `py.Shared<T>`.
 - **Stub typing (Week 43):** `use py "m"` reads the module's `.pyi` stubs: next to the file, `-I` dirs, `AVOCET_PY_STUB_PATH`, then the host interpreter's `sys.path`, so packages that ship stubs (NumPy) work as installed. Overloads, PEP 695 generics and re-exports (`from numpy._core.fromnumeric import mean`) are followed. Every call and attribute read (`math.pi?`) returns `Result<T, PyError>`. `T` comes from the stub (`float` → `f64`, `int` → `i64`, `bool`, `str`, `None` → `()`, `list[float]` → `[f64]`); when the stub gives no single type, the context picks it (`let m: f32 = np.mean(a)?`); otherwise it is `py.Object`. Diagnostics: `E4002` (name not in the stub), `E4003` (positional arity), `E4001` (argument type or not convertible). Modules without stubs are called dynamically.
 - **Values:** arguments convert from their static Avocet types: numbers, `bool`, `str`, lists of those (copied into Python lists), and `py.Object`. `py.Object` methods: `attr(name)`, `to_f64()`, `to_f32()`, `to_i64()`, `to_bool()`, `to_str()`, `to_f64_list()`, `to_i64_list()`, `len()`, each returning `Result<_, PyError>`. `PyError` has `type_name()` and `message()`. Built-ins: `py.as_buffer(xs)`, `py.eval(src)`, `py.available()`, `py.free_threaded()`, `py.version()`.
@@ -244,10 +244,11 @@ pub fn z_score(data: [f32]) -> Result<[f32], PyError>
     return Ok(std.par.map(data, |x| (x - mean) / sd))
 }
 
-pub fn torch_gelu(t: std.tensor.Tensor<f32>) -> Result<std.tensor.Tensor<f32>, PyError> {
-    let py_t = torch.from_dlpack(t.to_dlpack())?
-    let out  = torch.nn.functional.gelu(py_t)?
-    return std.tensor.from_dlpack<f32>(out)
+pub fn torch_gelu(data: [f32]) -> Result<py.Object, PyError> {
+    let input = py.to_dlpack(data)?
+    let tensor: py.Object = torch.from_dlpack(input)?
+    let output: py.Object = torch.nn.functional.gelu(tensor)?
+    return py.from_dlpack(output)
 }
 ```
 

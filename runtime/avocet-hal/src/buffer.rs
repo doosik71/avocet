@@ -26,6 +26,11 @@ pub struct HalBuffer {
 }
 
 impl HalBuffer {
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn take_allocation(&mut self) {
+        self.allocation.take();
+    }
+
     pub fn from_host(host: Vec<u8>) -> Self {
         Self {
             len: host.len(),

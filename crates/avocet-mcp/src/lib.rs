@@ -3,6 +3,7 @@
 
 pub mod db;
 pub mod guardrails;
+mod hal_profile;
 pub mod http;
 pub mod patch;
 pub mod server;

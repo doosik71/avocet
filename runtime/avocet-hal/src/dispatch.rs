@@ -1,4 +1,5 @@
 use crate::buffer::{Allocation, HalBuffer, SlabPool};
+use crate::trace::Invocation;
 use crate::{Backend, BlobRange, DeviceCaps, embedded_sections};
 use serde::Deserialize;
 use std::fmt;
@@ -59,6 +60,8 @@ pub struct KernelLayout {
 
 pub(crate) struct Kernel {
     pub name: String,
+    module: String,
+    source_span: Option<[usize; 2]>,
     pub layout: KernelLayout,
     pub block_size: u32,
     bytes_per_element: usize,
@@ -139,14 +142,19 @@ impl Session {
         n: u32,
         captures: &[u64],
         reuse_first: bool,
+        mut trace: Option<&mut Invocation>,
     ) -> Result<Vec<u8>, HalError> {
         let mut output = HalBuffer::output(n as usize * kernel.layout.output.bytes());
         let driver = self.driver.as_mut();
         let result = (|| {
-            let device_inputs = inputs
-                .iter_mut()
-                .map(|input| input.upload(driver, &mut self.pool))
-                .collect::<Result<Vec<_>, _>>()?;
+            let mut device_inputs = Vec::with_capacity(inputs.len());
+            for (input, elem) in inputs.iter_mut().zip(&kernel.layout.inputs) {
+                let uploaded = input.upload(driver, &mut self.pool)?;
+                if let Some(trace) = trace.as_deref_mut().filter(|_| !uploaded.shared) {
+                    trace.transfer(n as usize * elem.bytes(), 0);
+                }
+                device_inputs.push(uploaded);
+            }
             let destination =
                 if reuse_first && kernel.layout.inputs.first() == Some(&kernel.layout.output) {
                     device_inputs[0]
@@ -155,7 +163,11 @@ impl Session {
                 };
             driver.launch(kernel, &device_inputs, destination, n, captures)?;
             output.device_wrote(destination);
-            output.download(driver, destination)
+            output.download(driver, destination)?;
+            if let Some(trace) = trace.filter(|_| !destination.shared) {
+                trace.transfer(0, n as usize * kernel.layout.output.bytes());
+            }
+            Ok(())
         })();
         // A failed launch or transfer may invalidate device allocations. Never
         // return them to the pool, and leave the caller's input lists untouched.
@@ -177,6 +189,7 @@ struct Manifest {
 
 #[derive(Deserialize)]
 struct Module {
+    name: String,
     ptx: BlobRange,
     msl: Option<BlobRange>,
     kernels: Vec<Entry>,
@@ -191,6 +204,8 @@ struct Entry {
     spirv: BlobRange,
     spirv_push_constant_size: usize,
     metal: bool,
+    #[serde(default)]
+    source_span: Option<[usize; 2]>,
 }
 
 struct EmbeddedProgram {
@@ -245,6 +260,8 @@ fn parse_manifest([manifest, ptx, spirv, msl]: crate::EmbeddedSections) -> Optio
                 .collect::<Option<Vec<_>>>()?;
             output.push(Kernel {
                 name: entry.name,
+                module: module.name.clone(),
+                source_span: entry.source_span,
                 layout: KernelLayout {
                     inputs,
                     output: elem,
@@ -273,6 +290,14 @@ pub fn strict_gpu() -> bool {
     program().is_some_and(|program| program.strict_gpu)
 }
 
+pub fn trace_dispatch(id: usize) -> Option<Invocation> {
+    if !crate::trace::enabled() {
+        return None;
+    }
+    let kernel = program()?.kernels.get(id)?;
+    Invocation::new("dispatch", &kernel.module, &kernel.name, kernel.source_span)
+}
+
 /// Returns `Ok(None)` when the policy selects the CPU. A caller may fall back
 /// on errors because dispatch never mutates the original host lists.
 pub fn dispatch(
@@ -282,14 +307,38 @@ pub fn dispatch(
     reuse_first: bool,
     pack_inputs: impl FnOnce(&KernelLayout) -> Vec<HalBuffer>,
 ) -> Result<Option<Vec<u8>>, HalError> {
+    dispatch_traced(id, n, captures, reuse_first, None, pack_inputs)
+}
+
+pub fn dispatch_traced(
+    id: usize,
+    n: usize,
+    captures: &[u64],
+    reuse_first: bool,
+    mut trace: Option<&mut Invocation>,
+    pack_inputs: impl FnOnce(&KernelLayout) -> Vec<HalBuffer>,
+) -> Result<Option<Vec<u8>>, HalError> {
     if n == 0 {
+        if let Some(trace) = trace {
+            trace.cpu("empty_input");
+        }
         return Ok(None);
     }
     let kernel = program()
         .and_then(|program| program.kernels.get(id))
         .ok_or(HalError::InvalidKernel)?;
     let caps = crate::device();
+    if let Some(trace) = trace.as_deref_mut() {
+        trace.describe(caps.backend, n);
+    }
     if !strict_gpu() && (caps.backend == Backend::Cpu || !profitable(caps, kernel, n)) {
+        if let Some(trace) = trace {
+            trace.cpu(if caps.backend == Backend::Cpu {
+                "no_selected_gpu"
+            } else {
+                "below_transfer_threshold"
+            });
+        }
         return Ok(None);
     }
     let n = u32::try_from(n).map_err(|_| HalError::InvalidKernel)?;
@@ -317,6 +366,9 @@ pub fn dispatch(
         return Err(HalError::Unavailable);
     }
     if !strict_gpu() && !profitable(&actual_caps, kernel, n as usize) {
+        if let Some(trace) = trace {
+            trace.cpu("below_transfer_threshold");
+        }
         return Ok(None);
     }
     let inputs = pack_inputs(&kernel.layout);
@@ -328,7 +380,7 @@ pub fn dispatch(
     {
         return Err(HalError::InvalidKernel);
     }
-    let result = active.execute(kernel, inputs, n, captures, reuse_first);
+    let result = active.execute(kernel, inputs, n, captures, reuse_first, trace);
     if matches!(result, Err(HalError::Driver(_))) {
         *session = None;
     }
@@ -426,6 +478,8 @@ mod tests {
     fn kernel() -> Kernel {
         Kernel {
             name: "double".into(),
+            module: "test".into(),
+            source_span: None,
             layout: KernelLayout {
                 inputs: vec![Scalar::F32],
                 output: Scalar::F32,
@@ -469,13 +523,15 @@ mod tests {
         let original = vec![21, 0, 0, 0];
         let inputs = || vec![HalBuffer::from_host(original.clone())];
         assert_eq!(
-            session.execute(&kernel(), inputs(), 1, &[], false),
+            session.execute(&kernel(), inputs(), 1, &[], false, None),
             Err(HalError::OutOfMemory)
         );
         assert_eq!(counters.freed.load(Ordering::Relaxed), 1);
         for _ in 0..2 {
             assert_eq!(
-                session.execute(&kernel(), inputs(), 1, &[], true).unwrap(),
+                session
+                    .execute(&kernel(), inputs(), 1, &[], true, None)
+                    .unwrap(),
                 [42, 0, 0, 0]
             );
         }

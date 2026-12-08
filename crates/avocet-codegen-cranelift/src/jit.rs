@@ -102,6 +102,9 @@ pub(crate) struct RtFuncs {
     py_convert: FuncId,
     py_len: FuncId,
     py_as_buffer: FuncId,
+    py_to_dlpack: FuncId,
+    py_from_dlpack: FuncId,
+    py_dlpack_to_list: FuncId,
     py_available: FuncId,
     py_free_threaded: FuncId,
     py_version: FuncId,
@@ -166,6 +169,9 @@ struct LocalRtRefs {
     py_convert: FuncRef,
     py_len: FuncRef,
     py_as_buffer: FuncRef,
+    py_to_dlpack: FuncRef,
+    py_from_dlpack: FuncRef,
+    py_dlpack_to_list: FuncRef,
     py_available: FuncRef,
     py_free_threaded: FuncRef,
     py_version: FuncRef,
@@ -250,6 +256,9 @@ impl RtFuncs {
             py_convert: module.declare_func_in_func(self.py_convert, func),
             py_len: module.declare_func_in_func(self.py_len, func),
             py_as_buffer: module.declare_func_in_func(self.py_as_buffer, func),
+            py_to_dlpack: module.declare_func_in_func(self.py_to_dlpack, func),
+            py_from_dlpack: module.declare_func_in_func(self.py_from_dlpack, func),
+            py_dlpack_to_list: module.declare_func_in_func(self.py_dlpack_to_list, func),
             py_available: module.declare_func_in_func(self.py_available, func),
             py_free_threaded: module.declare_func_in_func(self.py_free_threaded, func),
             py_version: module.declare_func_in_func(self.py_version, func),
@@ -1157,6 +1166,18 @@ fn register_runtime_symbols(jit_builder: &mut JITBuilder) {
         avocet_rt::avocet_py_as_buffer as *const u8,
     );
     jit_builder.symbol(
+        "avocet_py_to_dlpack",
+        avocet_rt::avocet_py_to_dlpack as *const u8,
+    );
+    jit_builder.symbol(
+        "avocet_py_from_dlpack",
+        avocet_rt::avocet_py_from_dlpack as *const u8,
+    );
+    jit_builder.symbol(
+        "avocet_py_dlpack_to_list",
+        avocet_rt::avocet_py_dlpack_to_list as *const u8,
+    );
+    jit_builder.symbol(
         "avocet_py_available",
         avocet_rt::avocet_py_available as *const u8,
     );
@@ -1387,6 +1408,14 @@ pub(crate) fn declare_runtime_funcs<M: Module>(
         py_convert: declare_import(module, "avocet_py_convert", &[i64t, i64t], Some(i64t))?,
         py_len: declare_import(module, "avocet_py_len", &[i64t], Some(i64t))?,
         py_as_buffer: declare_import(module, "avocet_py_as_buffer", &[i64t, i64t], Some(i64t))?,
+        py_to_dlpack: declare_import(module, "avocet_py_to_dlpack", &[i64t, i64t], Some(i64t))?,
+        py_from_dlpack: declare_import(module, "avocet_py_from_dlpack", &[i64t], Some(i64t))?,
+        py_dlpack_to_list: declare_import(
+            module,
+            "avocet_py_dlpack_to_list",
+            &[i64t, i64t],
+            Some(i64t),
+        )?,
         py_available: declare_import(module, "avocet_py_available", &[], Some(types::I8))?,
         py_free_threaded: declare_import(module, "avocet_py_free_threaded", &[], Some(types::I8))?,
         py_version: declare_import(module, "avocet_py_version", &[], Some(i64t))?,

@@ -1,0 +1,50 @@
+use py "torch" as torch
+use py "torch.nn.functional" as nn
+
+pub fn run_torch_layer(data: [f32]) -> Result<py.Object, PyError> {
+    let input = py.to_dlpack(data)?
+    let tensor: py.Object = torch.from_dlpack(input)?
+    let activated: py.Object = nn.gelu(tensor)?
+    return py.from_dlpack(activated)
+}
+
+pub fn verify_round_trip() -> Result<bool, PyError> {
+    let data: [f32] = [0.0, 1.0]
+    let exported = run_torch_layer(data)?
+    let values: [f32] = py.dlpack_to_list(exported)?
+    return Ok(values.len == 2 and values[0] == 0.0 and values[1] > 0.84 and values[1] < 0.85)
+}
+
+pub fn verify_shared_pointer() -> Result<bool, PyError> {
+    let data: [f32] = [3.0, 4.0]
+    let capsule = py.to_dlpack(data)?
+    let tensor: py.Object = torch.from_dlpack(capsule)?
+    let before: i64 = torch.Tensor.data_ptr(tensor)?
+    let transferred = py.from_dlpack(tensor)?
+    let tensor_again: py.Object = torch.from_dlpack(transferred)?
+    let after: i64 = torch.Tensor.data_ptr(tensor_again)?
+    return Ok(before == after)
+}
+
+test "PyTorch keeps the device allocation across DLPack handoffs" {
+    match verify_shared_pointer() {
+        Ok(shared) => { assert shared }
+        Err(error) => {
+            print(error.message())
+            assert false
+        }
+    }
+}
+
+pub fn main() {
+    match verify_round_trip() {
+        Ok(valid) => {
+            assert valid
+            print("DLPack GELU round-trip passed")
+        }
+        Err(error) => {
+            print(error.message())
+            assert false
+        }
+    }
+}
