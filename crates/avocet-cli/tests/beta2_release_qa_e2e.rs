@@ -128,7 +128,8 @@ fn beta2_version_handshakes_and_release_artifacts_are_synced() {
     let spec_txt = mcp_lines[1]["result"]["contents"][0]["text"]
         .as_str()
         .unwrap();
-    assert!(spec_txt.contains("spec_version: 0.4.0"));
+    // The compact spec keeps its 0.4.x line through the beta.3 cycle (0.4.2 adds RFC-0004 FFI).
+    assert!(spec_txt.contains("spec_version: 0.4."));
     assert!(spec_txt.contains("phase3a_release: v0.1.0-beta.2"));
 
     // 3. LSP stdio `initialize`

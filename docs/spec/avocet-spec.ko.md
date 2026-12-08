@@ -1,6 +1,6 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.4.0-ko
+spec_version: 0.4.2-ko
 language: avocet
 file_extension: .avo
 cli: avocet
@@ -191,6 +191,9 @@ pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
 - **비동기·장기 포인터:** 호출 경계를 넘어 포인터가 유지될 때는 `let guard = ffi.pin(buf)` (`ffi.PinGuard<T>`)를 사용한다. 해제는 `defer guard.release()`로 한다 (누락 시 `W6030`).
 - **Pinning 4대 규칙 (RFC-0004):** (1) 외부 호출 인자는 호출 동안 Pinning되며 `drop`은 호출 이후로 지연된다; (2) Pinning된 객체는 FBIP 재사용·제자리 해제가 금지되며, 재진입 변경 시 먼저 복사(CoW)하고 기존 버퍼는 마지막 unpin 시 해제한다; (3) `ffi.View<T>`는 2급 시민이다 (구조체 필드·반환·`Ok`/`Some` 페이로드 불가); (4) `ffi.pin` 가드는 `release()` 전까지 호출 경계를 넘어 유지된다.
 - **발산 `return` 식:** 값이 필요한 위치에 `return [expr]`을 쓸 수 있다. 예: `let p = ffi { c.getenv(k.as_c_str()) } ?? return none` — `E6022` 자동 패치가 정확히 이 가드를 삽입한다.
+- **헤더 투영 (Week 42):** `use c`는 함수 원형, `typedef` 체인, 정수 `#define`·열거자, `c_layout` 구조체를 읽는다. `sqlite.SQLITE_ROW` 같은 상수는 `i32` 리터럴로 치환된다. `p.field`는 `ffi.Ptr<S>`를 통해 스칼라·포인터 필드를 읽으며, 포인터 필드의 타입은 `ffi.Ptr<T>?`이다. `long`·`size_t`의 크기는 타깃 데이터 모델(LP64·LLP64·ILP32)을 따른다. 생략 가능한 C 포인터 인자에는 `none`(`NULL`)을 전달한다.
+- **코드 생성·링크:** 생성되는 래퍼 없이 플랫폼 C ABI로 직접 호출한다. `ffi.Ptr<T>?`는 원시 포인터로 표현되고 `0`이 `none`이다. 문자열은 NUL로 끝나므로 `s.as_c_str()`는 복사 없이 동작하며, 리터럴은 정적 데이터를 직접 가리킨다. 기본으로 링크하는 라이브러리는 헤더 파일 이름에서 정해지며(`sqlite3.h` → `-lsqlite3`), `avocet build|run|test -l <lib> -L <dir>`로 바꿀 수 있다. 헤더 경로는 `-I <dir>` 또는 `AVOCET_C_INCLUDE_PATH`로 추가한다. 가변 인자 함수, 구조체 값 전달, Avocet 리스트를 C에 전달하는 기능은 코드 생성에서 아직 지원하지 않는다.
+- **MCP:** `avocet_query_symbol("c:sqlite3.h:sqlite3_open")`은 C 원형, 투영된 Avocet 시그니처, null 가능 여부, 짝을 이루는 `defer` 해제 함수를 반환한다.
 
 ### 7.2. Python FFI (`use py`)
 

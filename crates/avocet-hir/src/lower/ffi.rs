@@ -68,7 +68,8 @@ pub(crate) fn strip_ffi_views(ty: &Ty) -> Ty {
 fn is_c_pointer_compatible(ty: &Ty) -> bool {
     match ty {
         Ty::Error | Ty::List(_) => true,
-        Ty::Optional(inner) => is_ffi_ptr(inner),
+        // `none` passes C `NULL` (optional out-params such as `sqlite3_prepare_v2`'s `pzTail`).
+        Ty::Optional(inner) => is_ffi_ptr(inner) || inner.is_error(),
         Ty::Named { name, .. } => {
             name == FFI_PTR || name == FFI_CSTR || name == FFI_VIEW || name == FFI_PIN_GUARD
         }
@@ -116,7 +117,7 @@ fn project_c_type(module: &str, ct: &CType, is_return: bool) -> Ty {
             name: format!("{module}.{n}"),
             args: Vec::new(),
         },
-        CType::Unknown(_) => Ty::Error,
+        CType::Array { .. } | CType::Unknown(_) => Ty::Error,
     }
 }
 
@@ -174,8 +175,24 @@ impl Lowerer<'_> {
                 module,
                 resolved_path,
                 projected_fns,
+                link: (foreign.lang == ast::ForeignLang::C)
+                    .then(|| avocet_ffi::default_link_library(&foreign.source))
+                    .flatten(),
+                functions: Vec::new(),
             }),
         });
+    }
+
+    /// Copies the C prototypes referenced by calls into their `use c` imports so code
+    /// generators declare exactly the symbols the program uses.
+    pub(super) fn attach_foreign_functions(&mut self) {
+        for import in &mut self.imports {
+            if let Some(foreign) = &mut import.foreign
+                && let Some(used) = self.foreign_used.get(&foreign.module)
+            {
+                foreign.functions = used.values().cloned().collect();
+            }
+        }
     }
 
     /// Resolves the built-in `ffi.*` type namespace (`ffi.Ptr<T>`, `ffi.View<T>`,
@@ -381,6 +398,11 @@ impl BodyChecker<'_, '_> {
         let mut lowered = Vec::with_capacity(args.len());
         let ret = match sig {
             Some(sig) => {
+                self.lowerer
+                    .foreign_used
+                    .entry(module.to_string())
+                    .or_default()
+                    .insert(sig.name.clone(), sig.clone());
                 let arity_ok = if sig.variadic {
                     args.len() >= sig.params.len()
                 } else {
@@ -536,5 +558,153 @@ impl BodyChecker<'_, '_> {
             ty: ret,
             span,
         }
+    }
+}
+
+impl BodyChecker<'_, '_> {
+    fn ffi_error_expr(span: ByteSpan) -> HirExpr {
+        HirExpr {
+            kind: HirExprKind::Error,
+            ty: Ty::Error,
+            span,
+        }
+    }
+
+    /// `alias.CONSTANT` on a `use c` import: an object-like `#define` or enumerator from the
+    /// header becomes an integer literal (`sqlite.SQLITE_ROW` → `100`). Returns `None` for
+    /// non-C modules.
+    pub(super) fn try_check_foreign_member(
+        &mut self,
+        module: &str,
+        field: &ast::Ident,
+        span: ByteSpan,
+    ) -> Option<HirExpr> {
+        if !module.starts_with(C_MODULE_PREFIX) {
+            return None;
+        }
+        let header = self.lowerer.foreign_headers.get(module);
+        let Some(value) = header.and_then(|h| h.constant(&field.name)) else {
+            if header.is_some() {
+                let header_name = module.trim_start_matches(C_MODULE_PREFIX);
+                self.lowerer.emit_error(
+                    ErrorCode::E4002,
+                    format!(
+                        "Undefined C constant '{}' in header '{header_name}'.",
+                        field.name
+                    ),
+                    field.span,
+                    format!(
+                        "'{header_name}' has no integer '#define' or enumerator '{}'",
+                        field.name
+                    ),
+                );
+            }
+            return Some(Self::ffi_error_expr(span));
+        };
+        let ty = if i32::try_from(value).is_ok() {
+            Ty::I32
+        } else {
+            Ty::I64
+        };
+        Some(HirExpr {
+            kind: HirExprKind::IntLit(value.to_string()),
+            ty,
+            span,
+        })
+    }
+
+    /// `p.field` where `p: ffi.Ptr<c:header.h.S>` and `S` has a known `c_layout`: lowers to the
+    /// internal `ffi.read_field(p, offset)` load. Returns the base back (`Err`) when the
+    /// receiver is not a C struct pointer.
+    pub(super) fn ffi_struct_field(
+        &mut self,
+        base: HirExpr,
+        field: &ast::Ident,
+        span: ByteSpan,
+    ) -> Result<HirExpr, Box<HirExpr>> {
+        if is_nullable_ffi_ptr(&base.ty) {
+            self.lowerer.emit_error(
+                ErrorCode::E4001,
+                format!(
+                    "Cannot read field '{}' through nullable C pointer '{}'.",
+                    field.name, base.ty
+                ),
+                base.span,
+                "unwrap it first: 'let p = ptr ?? return ...'",
+            );
+            return Ok(Self::ffi_error_expr(span));
+        }
+        let target = match &base.ty {
+            Ty::Named { name, args } if name == FFI_PTR && args.len() == 1 => match &args[0] {
+                Ty::Named { name, .. } => name.clone(),
+                _ => return Err(Box::new(base)),
+            },
+            _ => return Err(Box::new(base)),
+        };
+        let Some((module, sname)) = target.rsplit_once('.') else {
+            return Err(Box::new(base));
+        };
+        if !module.starts_with(C_MODULE_PREFIX) {
+            return Err(Box::new(base));
+        }
+        let Some(header) = self.lowerer.foreign_headers.get(module) else {
+            return Err(Box::new(base));
+        };
+        let header_name = module.trim_start_matches(C_MODULE_PREFIX).to_string();
+        let Some(layout) = header.struct_layout(sname).cloned() else {
+            self.lowerer.emit_error(
+                ErrorCode::E4008,
+                format!(
+                    "C type '{sname}' from '{header_name}' is opaque; its fields cannot be read."
+                ),
+                field.span,
+                "only structs with a complete c_layout (no bitfields/unions) expose fields",
+            );
+            return Ok(Self::ffi_error_expr(span));
+        };
+        let Some(cfield) = layout.field(&field.name).cloned() else {
+            let names: Vec<&str> = layout.fields.iter().map(|f| f.name.as_str()).collect();
+            self.lowerer.emit_error(
+                ErrorCode::E4008,
+                format!("Unknown field '{}' on C struct '{sname}'.", field.name),
+                field.span,
+                format!("fields: {}", names.join(", ")),
+            );
+            return Ok(Self::ffi_error_expr(span));
+        };
+        let ty = match &cfield.ty {
+            CType::Array { .. } | CType::Named(_) | CType::Unknown(_) | CType::Void => {
+                self.lowerer.emit_error(
+                    ErrorCode::E4001,
+                    format!(
+                        "Field '{}' of C struct '{sname}' has aggregate type '{}', which cannot be read by value yet.",
+                        field.name,
+                        cfield.ty.to_c_string()
+                    ),
+                    field.span,
+                    "read scalar or pointer fields; embedded arrays/structs are not projected",
+                );
+                return Ok(Self::ffi_error_expr(span));
+            }
+            // Pointer fields may hold NULL: project like C returns (`ffi.Ptr<T>?`).
+            other => project_c_type(module, other, true),
+        };
+        let offset = HirExpr {
+            kind: HirExprKind::IntLit(cfield.offset.to_string()),
+            ty: Ty::I64,
+            span: field.span,
+        };
+        Ok(HirExpr {
+            kind: HirExprKind::Call {
+                callee: HirCallee::ImportedFunction {
+                    module: FFI_BUILTIN_MODULE.to_string(),
+                    name: "read_field".to_string(),
+                    param_muts: vec![false, false],
+                },
+                args: vec![base, offset],
+            },
+            ty,
+            span,
+        })
     }
 }

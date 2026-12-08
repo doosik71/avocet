@@ -31,6 +31,12 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataId, FuncId, Linkage, Module};
 
+#[path = "jit_ffi.rs"]
+pub mod jit_ffi;
+pub(crate) use jit_ffi::{
+    FfiLinkOptions, ForeignFnTable, declare_foreign_fns, load_foreign_symbols,
+};
+
 use crate::TestOutcome;
 use crate::TestRunReport;
 use crate::monomorph::monomorphize_program;
@@ -80,6 +86,11 @@ pub(crate) struct RtFuncs {
     par_reduce_sum_f32: FuncId,
     par_reduce_sum_i64: FuncId,
     par_dot_f64: FuncId,
+    // RFC-0004 C FFI runtime (Week 42)
+    str_from_c: FuncId,
+    c_strlen: FuncId,
+    pin_enter: FuncId,
+    pin_exit: FuncId,
 }
 
 #[derive(Copy, Clone)]
@@ -125,6 +136,10 @@ struct LocalRtRefs {
     par_reduce_sum_f32: FuncRef,
     par_reduce_sum_i64: FuncRef,
     par_dot_f64: FuncRef,
+    str_from_c: FuncRef,
+    c_strlen: FuncRef,
+    pin_enter: FuncRef,
+    pin_exit: FuncRef,
 }
 
 impl RtFuncs {
@@ -182,6 +197,10 @@ impl RtFuncs {
             par_reduce_sum_f32: module.declare_func_in_func(self.par_reduce_sum_f32, func),
             par_reduce_sum_i64: module.declare_func_in_func(self.par_reduce_sum_i64, func),
             par_dot_f64: module.declare_func_in_func(self.par_dot_f64, func),
+            str_from_c: module.declare_func_in_func(self.str_from_c, func),
+            c_strlen: module.declare_func_in_func(self.c_strlen, func),
+            pin_enter: module.declare_func_in_func(self.pin_enter, func),
+            pin_exit: module.declare_func_in_func(self.pin_exit, func),
         }
     }
 }
@@ -194,9 +213,13 @@ pub(crate) struct StringPool {
 
 impl StringPool {
     fn intern(&mut self, s: &str) -> (*const u8, usize) {
-        let boxed = s.as_bytes().to_vec().into_boxed_slice();
+        // Trailing NUL (not counted in `len`): `"lit".as_c_str()` points straight at it.
+        let mut bytes = Vec::with_capacity(s.len() + 1);
+        bytes.extend_from_slice(s.as_bytes());
+        bytes.push(0);
+        let boxed = bytes.into_boxed_slice();
         let ptr = boxed.as_ptr();
-        let len = boxed.len();
+        let len = s.len();
         self.buffers.push(boxed);
         (ptr, len)
     }
@@ -290,6 +313,8 @@ pub(crate) struct ProgramMeta<'a> {
     pub(crate) fn_ids: Vec<Option<FuncId>>,
     /// Zero-branch leaf `$unique` specializations for single-site FBIP updaters (`fn_idx -> FuncId`).
     pub(crate) unique_fbip_fns: HashMap<usize, FuncId>,
+    /// C functions imported through `use c` (Week 42).
+    pub(crate) foreign_fns: ForeignFnTable,
 }
 
 impl<'a> ProgramMeta<'a> {
@@ -434,6 +459,7 @@ pub(crate) fn compile_and_run_tests(
     source: &SourceFile,
     raw_mir: &MirProgram,
     filter: Option<&str>,
+    ffi: &FfiLinkOptions,
 ) -> Result<TestRunReport, String> {
     let total_start = Instant::now();
 
@@ -459,10 +485,13 @@ pub(crate) fn compile_and_run_tests(
 
     let mut jit_builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     register_runtime_symbols(&mut jit_builder);
+    // Kept alive until the tests below have run: JIT code calls into these libraries.
+    let _ffi_libs = load_foreign_symbols(&mut jit_builder, &mir, ffi)?;
 
     let mut module = JITModule::new(jit_builder);
     let ptr_ty = module.target_config().pointer_type();
     let rt_funcs = declare_runtime_funcs(&mut module, false)?;
+    let foreign_fns = declare_foreign_fns(&mut module, &mir, ptr_ty)?;
 
     // Evaluate top-level compile-time constants
     let const_values = eval_consts(&mir)?;
@@ -540,6 +569,7 @@ pub(crate) fn compile_and_run_tests(
         imported_fns: HashMap::new(),
         fn_ids,
         unique_fbip_fns: HashMap::new(),
+        foreign_fns,
     };
 
     // Select matching tests
@@ -689,10 +719,11 @@ pub(crate) fn compile_and_run_tests(
 pub(crate) fn compile_and_run_project_tests(
     modules: &[(String, &SourceFile, &MirProgram)],
     filter: Option<&str>,
+    ffi: &FfiLinkOptions,
 ) -> Result<TestRunReport, String> {
     if modules.len() == 1 {
         let (_, src, mir) = &modules[0];
-        return compile_and_run_tests(src, mir, filter);
+        return compile_and_run_tests(src, mir, filter, ffi);
     }
 
     let total_start = Instant::now();
@@ -720,6 +751,10 @@ pub(crate) fn compile_and_run_project_tests(
 
     let mut jit_builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     register_runtime_symbols(&mut jit_builder);
+    let mut _ffi_libs = Vec::with_capacity(modules.len());
+    for (_, _, m) in modules {
+        _ffi_libs.push(load_foreign_symbols(&mut jit_builder, m, ffi)?);
+    }
 
     let mut jit_mod = JITModule::new(jit_builder);
     let ptr_ty = jit_mod.target_config().pointer_type();
@@ -866,6 +901,7 @@ pub(crate) fn compile_and_run_project_tests(
             imported_fns: all_exported_fns.clone(),
             fn_ids: decl.fn_ids,
             unique_fbip_fns: HashMap::new(),
+            foreign_fns: declare_foreign_fns(&mut jit_mod, mir, ptr_ty)?,
         };
 
         for (idx, f) in mir.functions.iter().enumerate() {
@@ -1040,6 +1076,14 @@ fn register_runtime_symbols(jit_builder: &mut JITBuilder) {
         avocet_par_reduce_sum_i64 as *const u8,
     );
     jit_builder.symbol("avocet_par_dot_f64", avocet_par_dot_f64 as *const u8);
+    // RFC-0004 C FFI runtime (Week 42)
+    jit_builder.symbol(
+        "avocet_str_from_c",
+        avocet_rt::avocet_str_from_c as *const u8,
+    );
+    jit_builder.symbol("avocet_c_strlen", avocet_rt::avocet_c_strlen as *const u8);
+    jit_builder.symbol("avocet_pin_enter", avocet_rt::avocet_pin_enter as *const u8);
+    jit_builder.symbol("avocet_pin_exit", avocet_rt::avocet_pin_exit as *const u8);
 }
 
 fn declare_import<M: Module>(
@@ -1195,6 +1239,10 @@ pub(crate) fn declare_runtime_funcs<M: Module>(
             &[i64t, i64t, f64t],
             Some(f64t),
         )?,
+        str_from_c: declare_import(module, "avocet_str_from_c", &[i64t], Some(i64t))?,
+        c_strlen: declare_import(module, "avocet_c_strlen", &[i64t], Some(i64t))?,
+        pin_enter: declare_import(module, "avocet_pin_enter", &[i64t], None)?,
+        pin_exit: declare_import(module, "avocet_pin_exit", &[i64t], Some(types::I8))?,
     })
 }
 
@@ -2090,6 +2138,19 @@ pub(crate) fn compile_user_fn<M: Module>(
         .iter()
         .map(|(k, fid)| (k.clone(), module.declare_func_in_func(*fid, &mut ctx.func)))
         .collect();
+    let local_foreign_refs: HashMap<(String, String), (FuncRef, avocet_ffi::CFnSig)> = meta
+        .foreign_fns
+        .iter()
+        .map(|(k, (fid, sig))| {
+            (
+                k.clone(),
+                (
+                    module.declare_func_in_func(*fid, &mut ctx.func),
+                    sig.clone(),
+                ),
+            )
+        })
+        .collect();
     let local_unique_fbip_refs: HashMap<usize, FuncRef> = meta
         .unique_fbip_fns
         .iter()
@@ -2151,6 +2212,7 @@ pub(crate) fn compile_user_fn<M: Module>(
             unique_owned_locals,
             method_refs: local_method_refs,
             imported_fn_refs: local_imported_refs,
+            foreign_fn_refs: local_foreign_refs,
             meta,
             rt,
             const_values: const_values.clone(),
@@ -2303,6 +2365,19 @@ fn compile_test_fn(
         .iter()
         .map(|(k, fid)| (k.clone(), module.declare_func_in_func(*fid, &mut ctx.func)))
         .collect();
+    let local_foreign_refs: HashMap<(String, String), (FuncRef, avocet_ffi::CFnSig)> = meta
+        .foreign_fns
+        .iter()
+        .map(|(k, (fid, sig))| {
+            (
+                k.clone(),
+                (
+                    module.declare_func_in_func(*fid, &mut ctx.func),
+                    sig.clone(),
+                ),
+            )
+        })
+        .collect();
     let local_unique_fbip_refs: HashMap<usize, FuncRef> = meta
         .unique_fbip_fns
         .iter()
@@ -2338,6 +2413,7 @@ fn compile_test_fn(
             unique_owned_locals: HashSet::new(),
             method_refs: local_method_refs,
             imported_fn_refs: local_imported_refs,
+            foreign_fn_refs: local_foreign_refs,
             meta,
             rt,
             const_values: const_values.clone(),
@@ -2775,6 +2851,8 @@ struct FnTranslator<'a, 'b, 'c> {
     unique_owned_locals: HashSet<usize>,
     method_refs: HashMap<(String, String), (FuncRef, Ty, bool)>,
     imported_fn_refs: HashMap<(String, String), FuncRef>,
+    /// RFC-0004 `use c` functions: `(module, name) -> (FuncRef, C prototype)` (Week 42).
+    foreign_fn_refs: HashMap<(String, String), (FuncRef, avocet_ffi::CFnSig)>,
     meta: &'c ProgramMeta<'c>,
     rt: LocalRtRefs,
     const_values: HashMap<String, ConstVal>,
@@ -3885,6 +3963,9 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
 
                         self.builder.switch_to_block(ok_block);
                         self.terminated = false;
+                        if jit_ffi::is_niche_optional(&inner.ty) {
+                            return Ok(scr);
+                        }
                         let f0 = self.builder.ins().iconst(types::I64, 0);
                         let call = self.builder.ins().call(self.rt.tagged_field, &[scr, f0]);
                         let raw = self.builder.inst_results(call)[0];
@@ -4075,6 +4156,9 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     _ => Ty::I64,
                 };
                 let is_some = self.builder.ins().icmp(IntCC::NotEqual, val, zero);
+                if jit_ffi::is_niche_optional(ty) {
+                    return self.emit_niche_inner_match(is_some, val, inner_pat, &inner_ty);
+                }
                 self.emit_tagged_inner_match(is_some, val, 0, inner_pat, &inner_ty)
             }
             HirPatternKind::Ok(inner_pat) => {
@@ -4275,9 +4359,13 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
 
             self.builder.switch_to_block(ok_bb);
             self.terminated = false;
-            let f0 = self.builder.ins().iconst(types::I64, 0);
-            let fc = self.builder.ins().call(self.rt.tagged_field, &[lhs, f0]);
-            let unwrapped = self.unbox_from_i64(self.builder.inst_results(fc)[0], result_ty);
+            let unwrapped = if jit_ffi::is_niche_optional(&left.ty) {
+                lhs
+            } else {
+                let f0 = self.builder.ins().iconst(types::I64, 0);
+                let fc = self.builder.ins().call(self.rt.tagged_field, &[lhs, f0]);
+                self.unbox_from_i64(self.builder.inst_results(fc)[0], result_ty)
+            };
             self.builder.ins().jump(merge_bb, &[unwrapped]);
 
             self.builder.switch_to_block(fallback_bb);
@@ -4572,6 +4660,10 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 method,
                 is_mut_self,
             } => {
+                // 0. RFC-0004 FFI methods (`as_c_str`, `View.to_owned`, `PinGuard.release`)
+                if let Some(v) = self.try_translate_ffi_method(receiver, method)? {
+                    return Ok(v);
+                }
                 // 1. Built-in string & list methods
                 if receiver.ty == Ty::Str {
                     let recv_val = self.translate_expr(receiver)?;
@@ -4760,6 +4852,9 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 if self.terminated {
                     return Ok(Value::from_u32(0));
                 }
+                if jit_ffi::is_niche_optional(_ret_ty) {
+                    return Ok(v);
+                }
                 let boxed = self.box_to_i64(v, &args[0].expr.ty);
                 let tag = self.builder.ins().iconst(types::I64, 1);
                 let c = self.builder.ins().call(self.rt.tagged_new1, &[tag, boxed]);
@@ -4815,6 +4910,9 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 Err("indirect closure calls are not yet supported in Cranelift JIT".to_string())
             }
             MirCallee::ImportedFunction { module, name } => {
+                if let Some(v) = self.try_translate_ffi_call(module, name, args, _ret_ty)? {
+                    return Ok(v);
+                }
                 if module == "std.par" && matches!(name.as_str(), "map" | "zip_map" | "reduce") {
                     return self.translate_std_par_call(name, args, _ret_ty);
                 }

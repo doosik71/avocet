@@ -46,6 +46,7 @@ serde_json = "1.0"
 insta = { version = "1.42", features = ["json"] }
 proptest = "1.6"
 salsa = "0.18"
+libloading = "0.8"
 cranelift-codegen = { version = "0.116", features = ["x86", "arm64", "riscv64"] }
 cranelift-frontend = "0.116"
 cranelift-jit = "0.116"

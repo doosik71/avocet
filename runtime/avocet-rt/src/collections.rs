@@ -10,8 +10,65 @@ use std::slice;
 use crate::alloc::{avocet_alloc, avocet_drop, avocet_drop_with_dtor};
 
 // ============================================================================
-// 1. Heap Strings: `[ObjHeader (8B) | len: u64 (8B) | utf8 bytes (len B)]`
+// 1. Heap Strings: `[ObjHeader (8B) | len: u64 (8B) | utf8 bytes (len B) | NUL (1B)]`
+//
+// The trailing NUL is not part of `len`; it makes `s.as_c_str()` a zero-cost pointer to the
+// bytes for C FFI (RFC-0004 §2.1, Week 42).
 // ============================================================================
+
+/// Payload bytes of a heap string of `len` UTF-8 bytes: length word, bytes, trailing NUL.
+#[inline]
+fn str_payload_size(len: usize) -> usize {
+    size_of::<u64>() + len + 1
+}
+
+/// Returns the NUL-terminated byte pointer of an Avocet string (`s.as_c_str()`). Heap strings
+/// always carry a trailing NUL, so this is a pointer offset with no allocation. Interior NUL
+/// bytes truncate the string as seen by C.
+///
+/// # Safety
+/// `s` must be null or a valid payload pointer returned by [`avocet_str_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_str_as_c_str(s: *const u8) -> *const u8 {
+    if s.is_null() {
+        return c"".as_ptr().cast();
+    }
+    unsafe { s.add(size_of::<u64>()) }
+}
+
+/// Copies a NUL-terminated C string into a new owned Avocet string (`ffi.View<str>.to_owned()`).
+/// Invalid UTF-8 is replaced with U+FFFD; a null pointer yields the empty string.
+///
+/// # Safety
+/// `p` must be null or point to a NUL-terminated byte string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_str_from_c(p: *const u8) -> *mut u8 {
+    if p.is_null() {
+        return unsafe { avocet_str_new(ptr::null(), 0) };
+    }
+    let bytes = unsafe { std::ffi::CStr::from_ptr(p.cast()) }.to_bytes();
+    match std::str::from_utf8(bytes) {
+        Ok(s) => unsafe { avocet_str_new(s.as_ptr(), s.len()) },
+        Err(_) => {
+            let lossy = String::from_utf8_lossy(bytes);
+            unsafe { avocet_str_new(lossy.as_ptr(), lossy.len()) }
+        }
+    }
+}
+
+/// Byte length of a NUL-terminated C string (`ffi.View<str>.len()`); `0` for null.
+///
+/// # Safety
+/// `p` must be null or point to a NUL-terminated byte string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_c_strlen(p: *const u8) -> i64 {
+    if p.is_null() {
+        return 0;
+    }
+    unsafe { std::ffi::CStr::from_ptr(p.cast()) }
+        .to_bytes()
+        .len() as i64
+}
 
 /// Allocates a new Perceus heap string copying `len` UTF-8 bytes from `ptr`.
 ///
@@ -19,13 +76,14 @@ use crate::alloc::{avocet_alloc, avocet_drop, avocet_drop_with_dtor};
 /// If `len > 0`, `ptr` must be valid for reads of `len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn avocet_str_new(ptr: *const u8, len: usize) -> *mut u8 {
-    let payload_size = size_of::<u64>() + len;
+    let payload_size = str_payload_size(len);
     let payload = avocet_alloc(payload_size, align_of::<u64>());
     unsafe {
         *(payload as *mut u64) = len as u64;
         if len > 0 && !ptr.is_null() {
             ptr::copy_nonoverlapping(ptr, payload.add(size_of::<u64>()), len);
         }
+        *payload.add(size_of::<u64>() + len) = 0;
     }
     payload
 }
@@ -78,10 +136,11 @@ pub unsafe extern "C" fn avocet_str_concat(a: *const u8, b: *const u8) -> *mut u
     let ba = unsafe { avocet_str_bytes(a) };
     let bb = unsafe { avocet_str_bytes(b) };
     let total = ba.len() + bb.len();
-    let payload = avocet_alloc(size_of::<u64>() + total, align_of::<u64>());
+    let payload = avocet_alloc(str_payload_size(total), align_of::<u64>());
     unsafe {
         *(payload as *mut u64) = total as u64;
         let dst = payload.add(size_of::<u64>());
+        *dst.add(total) = 0;
         if !ba.is_empty() {
             ptr::copy_nonoverlapping(ba.as_ptr(), dst, ba.len());
         }
@@ -145,7 +204,7 @@ pub unsafe extern "C" fn avocet_str_drop(s: *mut u8) -> bool {
         return false;
     }
     let len = unsafe { *(s as *const u64) as usize };
-    unsafe { avocet_drop(s, size_of::<u64>() + len, align_of::<u64>()) }
+    unsafe { avocet_drop(s, str_payload_size(len), align_of::<u64>()) }
 }
 
 // ============================================================================
@@ -455,6 +514,32 @@ mod pin_cow_tests {
             avocet_list_set(list, 0, 2);
             assert_eq!((*(list as *const AvocetList)).data, before);
             avocet_list_drop(list);
+        }
+    }
+}
+
+#[cfg(test)]
+mod c_string_tests {
+    use super::*;
+
+    #[test]
+    fn heap_strings_are_nul_terminated_for_zero_cost_c_views() {
+        unsafe {
+            let s = avocet_str_new(b"sqlite".as_ptr(), 6);
+            let c = avocet_str_as_c_str(s);
+            assert_eq!(std::ffi::CStr::from_ptr(c.cast()).to_bytes(), b"sqlite");
+            let joined = avocet_str_concat(s, s);
+            assert_eq!(
+                std::ffi::CStr::from_ptr(avocet_str_as_c_str(joined).cast()).to_bytes(),
+                b"sqlitesqlite"
+            );
+            assert_eq!(avocet_c_strlen(avocet_str_as_c_str(joined)), 12);
+            let owned = avocet_str_from_c(c"3.45.1".as_ptr().cast());
+            assert_eq!(avocet_str_bytes(owned), b"3.45.1");
+            assert_eq!(avocet_str_len(avocet_str_from_c(ptr::null())), 0);
+            assert!(avocet_str_drop(owned));
+            assert!(avocet_str_drop(joined));
+            assert!(avocet_str_drop(s));
         }
     }
 }

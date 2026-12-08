@@ -1,0 +1,101 @@
+// Wrapper-free C FFI (RFC-0004, Week 42): `use c "sqlite3.h"` with no binding file.
+//
+// Build / run against the system SQLite:
+//   avocet run docs/examples/ffi/sqlite_query.avo -I <dir with sqlite3.h>
+//   (Windows SDK: copy um/winsqlite/winsqlite3.h as sqlite3.h and pass `-l winsqlite3`)
+use c "sqlite3.h" as sqlite
+
+pub enum DbError {
+    OpenFailed(i32)
+    Sql(str)
+}
+
+/// `const char *sqlite3_libversion(void)` → `ffi.Ptr<i8>?`; copied out of the C view.
+pub fn sqlite_version() -> str {
+    let raw = ffi { sqlite.sqlite3_libversion() } ?? return "unknown"
+    return ffi.c_str_view(raw).to_owned()
+}
+
+fn last_error(db: ffi.Ptr<sqlite.sqlite3>) -> str {
+    let msg = ffi { sqlite.sqlite3_errmsg(db) } ?? return "unknown error"
+    return ffi.c_str_view(msg).to_owned()
+}
+
+/// Runs SQL without result rows; `none` passes C `NULL` for the callback arguments.
+fn exec(db: ffi.Ptr<sqlite.sqlite3>, sql: str) -> Result<i32, DbError> {
+    let rc = ffi { sqlite.sqlite3_exec(db, sql.as_c_str(), none, none, none) }
+    if rc != sqlite.SQLITE_OK {
+        return Err(DbError.Sql(last_error(db)))
+    }
+    return Ok(rc)
+}
+
+/// Prepared statement loop: `prepare_v2` / `step` / `column_int` / `finalize`.
+fn total_score(db: ffi.Ptr<sqlite.sqlite3>) -> Result<i64, DbError> {
+    let mut stmt: ffi.Ptr<sqlite.sqlite3_stmt>? = none
+    let sql = "SELECT score FROM players ORDER BY id"
+    let rc = ffi { sqlite.sqlite3_prepare_v2(db, sql.as_c_str(), -1, ffi.addr_of(stmt), none) }
+    let handle = stmt ?? return Err(DbError.Sql(last_error(db)))
+    defer ffi { sqlite.sqlite3_finalize(handle) }
+    let mut total = 0
+    while ffi { sqlite.sqlite3_step(handle) } == sqlite.SQLITE_ROW {
+        total = total + i64(ffi { sqlite.sqlite3_column_int(handle, 0) })
+    }
+    return Ok(total + i64(rc))
+}
+
+/// Reads a text column: `const unsigned char *` → `ffi.Ptr<u8>?` → owned `str`.
+fn top_player(db: ffi.Ptr<sqlite.sqlite3>) -> Result<str, DbError> {
+    let mut stmt: ffi.Ptr<sqlite.sqlite3_stmt>? = none
+    let sql = "SELECT name FROM players ORDER BY score DESC LIMIT 1"
+    let rc = ffi { sqlite.sqlite3_prepare_v2(db, sql.as_c_str(), -1, ffi.addr_of(stmt), none) }
+    let handle = stmt ?? return Err(DbError.Sql(last_error(db)))
+    defer ffi { sqlite.sqlite3_finalize(handle) }
+    if ffi { sqlite.sqlite3_step(handle) } != sqlite.SQLITE_ROW {
+        return Err(DbError.Sql("no rows"))
+    }
+    let text = ffi { sqlite.sqlite3_column_text(handle, 0) } ?? return Err(DbError.Sql("NULL name"))
+    return Ok(ffi.c_str_view(text).to_owned())
+}
+
+fn with_players(db: ffi.Ptr<sqlite.sqlite3>) -> Result<i32, DbError> {
+    exec(db, "CREATE TABLE players(id INTEGER PRIMARY KEY, name TEXT, score INTEGER)")?
+    return exec(db, "INSERT INTO players(name, score) VALUES ('ada', 42), ('linus', 7), ('grace', 51)")
+}
+
+/// Opens an in-memory database, creates and fills a table, and sums a column.
+pub fn run_query() -> Result<i64, DbError> {
+    let mut db: ffi.Ptr<sqlite.sqlite3>? = none
+    let rc = ffi { sqlite.sqlite3_open(":memory:".as_c_str(), ffi.addr_of(db)) }
+    let handle = db ?? return Err(DbError.OpenFailed(rc))
+    defer ffi { sqlite.sqlite3_close(handle) }
+    with_players(handle)?
+    return total_score(handle)
+}
+
+pub fn best_player() -> Result<str, DbError> {
+    let mut db: ffi.Ptr<sqlite.sqlite3>? = none
+    let rc = ffi { sqlite.sqlite3_open(":memory:".as_c_str(), ffi.addr_of(db)) }
+    let handle = db ?? return Err(DbError.OpenFailed(rc))
+    defer ffi { sqlite.sqlite3_close(handle) }
+    with_players(handle)?
+    return top_player(handle)
+}
+
+pub fn main() {
+    let version = sqlite_version()
+    print("sqlite {version}")
+    let total = run_query() ?? -1
+    print("total score = {total}")
+    let best = best_player() ?? "?"
+    print("best player = {best}")
+}
+
+test "sqlite reports its version through a C string view" {
+    assert sqlite_version() != "unknown"
+}
+
+test "prepared statements run end to end without wrappers" {
+    assert (run_query() ?? -1) == 100
+    assert (best_player() ?? "?") == "grace"
+}

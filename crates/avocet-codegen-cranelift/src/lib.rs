@@ -10,6 +10,7 @@ mod runtime;
 
 pub use aot::{AotObjectArtifact, ObjectOptions};
 pub use incremental::{IncrementalBuildReport, IncrementalProject};
+pub use jit::jit_ffi::FfiLinkOptions;
 pub use linker::{BuildOptions, BuildReport};
 
 use std::fmt::Write;
@@ -101,7 +102,17 @@ pub fn run_tests(
     mir: &MirProgram,
     filter: Option<&str>,
 ) -> Result<TestRunReport, String> {
-    jit::compile_and_run_tests(source, mir, filter)
+    jit::compile_and_run_tests(source, mir, filter, &FfiLinkOptions::default())
+}
+
+/// [`run_tests`] with explicit native libraries for `use c` imports (RFC-0004, Week 42).
+pub fn run_tests_with_ffi(
+    source: &SourceFile,
+    mir: &MirProgram,
+    filter: Option<&str>,
+    ffi: &FfiLinkOptions,
+) -> Result<TestRunReport, String> {
+    jit::compile_and_run_tests(source, mir, filter, ffi)
 }
 
 /// Compiles a multi-module/multi-package Avocet project in a single Cranelift JIT module
@@ -110,7 +121,7 @@ pub fn run_project_tests(
     modules: &[(String, &SourceFile, &MirProgram)],
     filter: Option<&str>,
 ) -> Result<TestRunReport, String> {
-    jit::compile_and_run_project_tests(modules, filter)
+    jit::compile_and_run_project_tests(modules, filter, &FfiLinkOptions::default())
 }
 
 /// Compiles `mir` via `cranelift-object` into a native relocatable `.o` / `.obj` artifact.

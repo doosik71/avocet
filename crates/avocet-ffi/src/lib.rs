@@ -1,21 +1,25 @@
 //! Avocet zero-cost C / Python FFI binder (RFC-0004).
 //!
-//! Week 41 scope:
-//!
-//! - [`cheader`]: dependency-free C prototype scanner that projects `use c "header.h"` function
-//!   signatures (`T*` returns, `T**` out-params, scalar types) so the HIR type checker and the
-//!   MIR FFI safety pass can reason about nullable foreign pointers (`E6022`). Week 42 replaces
-//!   the scanner backend with `libclang` (struct layouts, macros, typedef chains) behind the same
-//!   [`CHeader`] API.
+//! - [`cheader`]: a C header projector with no external dependencies (Weeks 41–42). It reads
+//!   function prototypes, `typedef` chains, integer `#define`s and enumerators, and `c_layout`
+//!   struct layouts per target data model ([`CTarget`]). The HIR type checker, the MIR FFI safety
+//!   pass (`E6022`) and the Cranelift C ABI code generator are all built on it.
+//! - [`query`]: MCP `avocet_query_symbol("c:<header>:<symbol>")` descriptions, which pair each C
+//!   declaration with its projected Avocet type.
 //! - [`resource`]: RFC-0004 §4 resource-pairing table (`*_open` → `*_close`, `malloc` → `free`, …)
 //!   driving the `W6030 (missing_ffi_defer)` lint.
 //! - Shared names of the built-in `ffi.*` namespace types (`ffi.Ptr<T>`, `ffi.View<T>`,
 //!   `ffi.PinGuard<T>`, `ffi.CStr`).
 
 pub mod cheader;
+pub mod query;
 pub mod resource;
 
-pub use cheader::{CFnSig, CHeader, CParam, CType, parse_c_header, resolve_header};
+pub use cheader::{
+    CField, CFnSig, CHeader, CParam, CStruct, CTarget, CType, default_link_library, parse_c_header,
+    parse_c_header_for, resolve_header,
+};
+pub use query::{CFieldInfo, CParamInfo, CSymbolInfo, avocet_surface_type, describe_c_symbol};
 pub use resource::{ResourceRole, classify_resource_fn, is_matching_release};
 
 /// `ffi.Ptr<T>`: raw non-owning C pointer. C `T*` returns project to `ffi.Ptr<T>?` (nullable).

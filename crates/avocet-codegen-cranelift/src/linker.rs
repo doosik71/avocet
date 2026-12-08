@@ -12,6 +12,7 @@ use std::time::{Instant, SystemTime};
 use avocet_mir::MirProgram;
 
 use crate::aot::{ObjectOptions, compile_module_object, compile_to_object};
+use crate::jit::jit_ffi::FfiLinkOptions;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -25,6 +26,46 @@ pub struct BuildOptions {
     /// Optional explicit Cranelift target triple for cross-compilation (`aarch64-unknown-linux-gnu`,
     /// `riscv64gc-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, ...).
     pub target_triple: Option<String>,
+    /// Native libraries / search paths for `use c` imports (RFC-0004, Week 42).
+    pub ffi: FfiLinkOptions,
+}
+
+/// Resolved `-l` libraries and `-L` directories handed to the system linker.
+#[derive(Clone, Debug, Default)]
+struct NativeLibs {
+    libs: Vec<String>,
+    dirs: Vec<PathBuf>,
+}
+
+impl NativeLibs {
+    fn for_programs<'a>(
+        opts: &BuildOptions,
+        mirs: impl IntoIterator<Item = &'a MirProgram>,
+    ) -> Self {
+        let mut libs: Vec<String> = Vec::new();
+        for mir in mirs {
+            for lib in opts.ffi.libraries_for(mir) {
+                if !libs.contains(&lib) {
+                    libs.push(lib);
+                }
+            }
+        }
+        Self {
+            libs,
+            dirs: opts.ffi.lib_dirs.clone(),
+        }
+    }
+
+    /// `-L dir -l lib` arguments for a `cc`-style driver.
+    fn cc_args(&self) -> Vec<String> {
+        let mut args: Vec<String> = self
+            .dirs
+            .iter()
+            .map(|d| format!("-L{}", d.display()))
+            .collect();
+        args.extend(self.libs.iter().map(|l| format!("-l{l}")));
+        args
+    }
 }
 
 /// Summary of a completed AOT build.
@@ -99,6 +140,7 @@ pub(crate) fn build_native(mir: &MirProgram, opts: &BuildOptions) -> Result<Buil
         return build_cross_native(mir, triple, opts, total_start);
     }
 
+    let native = NativeLibs::for_programs(opts, [mir]);
     let rt = find_rt_artifacts()?;
     let prefer_direct_cc = cfg!(unix) && rt.staticlib.is_some() && has_cc_linker();
 
@@ -132,11 +174,17 @@ pub(crate) fn build_native(mir: &MirProgram, opts: &BuildOptions) -> Result<Buil
     let obj_paths = [tmp_obj.clone()];
     let link_result = if prefer_direct_cc {
         let staticlib = rt.staticlib.as_ref().expect("checked is_some above");
-        link_with_cc(&obj_paths, staticlib, &opts.output_path)
+        link_with_cc(&obj_paths, staticlib, &native, &opts.output_path)
             .map(|()| "cc (staticlib)".to_string())
     } else if let Some(rlib) = &rt.rlib {
-        link_with_rustc(&obj_paths, rlib, rt.deps_dir.as_deref(), &opts.output_path)
-            .map(|()| "rustc (native linker + avocet-rt)".to_string())
+        link_with_rustc(
+            &obj_paths,
+            rlib,
+            rt.deps_dir.as_deref(),
+            &native,
+            &opts.output_path,
+        )
+        .map(|()| "rustc (native linker + avocet-rt)".to_string())
     } else {
         Err(
             "could not locate `libavocet_rt.rlib` or `libavocet_rt.a`; build `avocet-rt` first (`cargo build -p avocet-rt`) or set AVOCET_RT_DIR"
@@ -183,6 +231,7 @@ pub(crate) fn build_project_native(
         ));
     }
 
+    let native = NativeLibs::for_programs(opts, modules.iter().map(|(_, m)| *m));
     let rt = find_rt_artifacts()?;
     let prefer_direct_cc = cfg!(unix) && rt.staticlib.is_some() && has_cc_linker();
     let base_name = opts
@@ -253,10 +302,17 @@ pub(crate) fn build_project_native(
     let link_start = Instant::now();
     let link_result = if prefer_direct_cc {
         let staticlib = rt.staticlib.as_ref().expect("checked is_some above");
-        link_with_cc(&tmp_objs, staticlib, &opts.output_path).map(|()| "cc (staticlib)".to_string())
+        link_with_cc(&tmp_objs, staticlib, &native, &opts.output_path)
+            .map(|()| "cc (staticlib)".to_string())
     } else if let Some(rlib) = &rt.rlib {
-        link_with_rustc(&tmp_objs, rlib, rt.deps_dir.as_deref(), &opts.output_path)
-            .map(|()| "rustc (native linker + avocet-rt)".to_string())
+        link_with_rustc(
+            &tmp_objs,
+            rlib,
+            rt.deps_dir.as_deref(),
+            &native,
+            &opts.output_path,
+        )
+        .map(|()| "rustc (native linker + avocet-rt)".to_string())
     } else {
         Err(
             "could not locate `libavocet_rt.rlib` or `libavocet_rt.a`; build `avocet-rt` first (`cargo build -p avocet-rt`) or set AVOCET_RT_DIR"
@@ -286,12 +342,18 @@ fn has_cc_linker() -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
-fn link_with_cc(obj_paths: &[PathBuf], staticlib: &Path, output_path: &Path) -> Result<(), String> {
+fn link_with_cc(
+    obj_paths: &[PathBuf],
+    staticlib: &Path,
+    native: &NativeLibs,
+    output_path: &Path,
+) -> Result<(), String> {
     let mut cmd = Command::new("cc");
     for obj in obj_paths {
         cmd.arg(obj);
     }
     cmd.arg(staticlib).arg("-o").arg(output_path);
+    cmd.args(native.cc_args());
     if cfg!(target_os = "macos") {
         cmd.args(["-lpthread", "-lm", "-liconv"]);
     } else {
@@ -311,6 +373,7 @@ fn link_with_rustc(
     obj_paths: &[PathBuf],
     rlib_path: &Path,
     deps_dir: Option<&Path>,
+    native: &NativeLibs,
     output_path: &Path,
 ) -> Result<(), String> {
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -349,6 +412,13 @@ fn main() {
     }
     if let Some(deps) = deps_dir {
         cmd.arg("-L").arg(format!("dependency={}", deps.display()));
+    }
+    // `use c` libraries (RFC-0004): `-l sqlite3` → `sqlite3.lib` (MSVC) / `-lsqlite3`.
+    for dir in &native.dirs {
+        cmd.arg("-L").arg(format!("native={}", dir.display()));
+    }
+    for lib in &native.libs {
+        cmd.arg("-l").arg(lib);
     }
     cmd.arg("-o").arg(output_path).arg(&shim_path);
 
@@ -517,6 +587,7 @@ fn build_cross_native(
         .arg(&rt_staticlib)
         .arg("-o")
         .arg(&opts.output_path)
+        .args(NativeLibs::for_programs(opts, [mir]).cc_args())
         .args(["-lpthread", "-ldl", "-lm"]);
     let out = cmd
         .output()

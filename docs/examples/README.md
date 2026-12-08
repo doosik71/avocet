@@ -44,6 +44,17 @@ avocet run docs/examples/tutorials/hello.avo
 avocet run docs/examples/recipes/06-dot-product.avo --release
 ```
 
+## C 라이브러리 직접 호출 (FFI)
+
+[sqlite_query.avo](ffi/sqlite_query.avo)는 바인딩 파일 없이 `use c "sqlite3.h"`로 SQLite를 호출합니다. 버전을 조회하고, 메모리 DB에 테이블을 만들어 행을 넣은 뒤 `prepare_v2`·`step`·`column_*`로 집계합니다. `-I`에 `sqlite3.h`가 있는 디렉터리를, `-l`에 링크할 라이브러리를 지정합니다.
+
+```sh
+avocet test docs/examples/ffi/sqlite_query.avo -I <sqlite3.h 디렉터리> -l sqlite3
+avocet run docs/examples/ffi/sqlite_query.avo -I <sqlite3.h 디렉터리> -l sqlite3
+```
+
+Windows에서는 Windows SDK의 `um/winsqlite/winsqlite3.h`를 `sqlite3.h`라는 이름으로 복사해 그 디렉터리를 `-I`에 지정하고 `-l winsqlite3`를 사용합니다. `run`은 `sqlite <버전>`, `total score = 100`, `best player = grace`를 출력합니다.
+
 ## 로컬 패키지 실습
 
 두 패키지의 매니페스트가 준비되어 있습니다. `checkout`은 `../pricing`의 공개 함수 `quote`를 사용합니다. 아래 명령으로 잠금 파일을 생성하고 라이브러리와 호출 프로그램을 확인합니다.

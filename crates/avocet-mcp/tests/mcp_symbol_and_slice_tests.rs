@@ -329,3 +329,75 @@ pub fn compute_24_00(x: i64, y: i64) -> i64
         "[MCP WEEK 33 BENCH] lines={total_lines} modules={NUM_MODULES} | query_symbol={query_ms:.2}ms | slice_context={slice_ms:.2}ms (tokens={est_tokens}/400) | post_edit_slice={inc_ms:.2}ms"
     );
 }
+
+/// Week 42 (RFC-0004 §5): `avocet_query_symbol("c:<header>:<symbol>")` projects C header
+/// declarations to the exact Avocet types an agent must write in `ffi { ... }` calls.
+#[test]
+fn mcp_query_symbol_projects_c_header_symbols() {
+    let include_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/ui/include")
+        .canonicalize()
+        .unwrap();
+    let main_path = include_dir.join("ffi_query_probe.avo");
+    let src = r#"
+use c "sqlite3.h" as sqlite
+
+pub fn version_len() -> i64 {
+    let raw = ffi { sqlite.sqlite3_libversion() } ?? return 0
+    return ffi.c_str_view(raw).len()
+}
+"#;
+    let mut server = McpServer::new();
+    let check = server
+        .tool_check(json!({
+            "files": [{ "path": main_path.to_string_lossy(), "content": src }],
+            "include_patches": true
+        }))
+        .unwrap();
+    assert_eq!(check["status"], "ok", "unexpected errors: {check}");
+
+    let open = server
+        .tool_query_symbol(json!({ "query": "c:sqlite3.h:sqlite3_open" }))
+        .unwrap();
+    assert_eq!(open["found"], true, "{open}");
+    assert_eq!(open["import"], "use c \"sqlite3.h\" as sqlite3");
+    let sym = &open["symbol"];
+    assert_eq!(sym["kind"], "function");
+    assert_eq!(
+        sym["c_signature"],
+        "int32_t sqlite3_open(const char* filename, sqlite3** ppDb)"
+    );
+    assert_eq!(
+        sym["avocet_signature"],
+        "fn sqlite3_open(filename: ffi.Ptr<i8>, ppDb: ffi.Ptr<ffi.Ptr<sqlite3>>) -> i32"
+    );
+    assert_eq!(sym["paired_release"], "sqlite3_close");
+
+    // Callee form and nullable pointer returns.
+    let ver = server
+        .tool_query_symbol(json!({ "query": "c:sqlite3.h.sqlite3_libversion" }))
+        .unwrap();
+    assert_eq!(ver["symbol"]["returns"], "ffi.Ptr<i8>?");
+    assert_eq!(ver["symbol"]["nullable_return"], true);
+
+    // Unknown symbols return suggestions instead of an error.
+    let miss = server
+        .tool_query_symbol(json!({ "query": "c:sqlite3.h:sqlite3_opn" }))
+        .unwrap();
+    assert_eq!(miss["found"], false);
+    assert!(
+        miss["suggestions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s == "sqlite3_open"),
+        "{miss}"
+    );
+
+    // Header summary.
+    let summary = server
+        .tool_query_symbol(json!({ "query": "c:sqlite3.h" }))
+        .unwrap();
+    assert_eq!(summary["symbol"]["kind"], "header");
+    assert!(summary["symbol"]["functions"].as_u64().unwrap() >= 4);
+}

@@ -1,6 +1,6 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.4.0
+spec_version: 0.4.2
 language: avocet
 file_extension: .avo
 cli: avocet
@@ -189,6 +189,9 @@ Import C headers directly—no manual `extern "C"` wrappers required.
 - **Async/long-lived C pointers:** Use `let guard = ffi.pin(buf)` (`ffi.PinGuard<T>`) when C retains a pointer past the call boundary. Release it with `defer guard.release()` (`W6030` otherwise).
 - **Pinning rules (RFC-0004):** (1) arguments of a foreign call are pinned for the call and their `drop` is delayed until after it; (2) a pinned object is never FBIP-reused or freed in place — a re-entrant mutation copies it first (CoW) and the old buffer is freed at the final unpin; (3) `ffi.View<T>` is second-class (no struct field, return, or `Ok`/`Some` payload); (4) `ffi.pin` guards outlive the call until `release()`.
 - **Diverging `return` expression:** `return [expr]` may appear where a value is expected, e.g. `let p = ffi { c.getenv(k.as_c_str()) } ?? return none` — the `E6022` auto-patch emits exactly this guard.
+- **Header projection (Week 42):** `use c` scans prototypes, `typedef` chains, integer `#define`s / enumerators (`sqlite.SQLITE_ROW` folds to an `i32` literal) and `c_layout` structs (`p.field` reads a scalar or pointer field through `ffi.Ptr<S>`; pointer fields are `ffi.Ptr<T>?`). `long` / `size_t` follow the target data model (LP64 / LLP64 / ILP32). Pass `none` for an optional C pointer argument (`NULL`).
+- **Codegen & linking:** calls use the platform C ABI with no generated wrapper. `ffi.Ptr<T>?` is a raw pointer (`0` = `none`); `s.as_c_str()` is zero-copy (strings are NUL-terminated; literals point into static data). The library defaults to the header stem (`sqlite3.h` → `-lsqlite3`). Override it with `avocet build|run|test -l <lib> -L <dir>`, and add header paths with `-I <dir>` or `AVOCET_C_INCLUDE_PATH`. Not yet supported in codegen: variadic functions, structs passed by value, and passing Avocet lists to C.
+- **MCP:** `avocet_query_symbol("c:sqlite3.h:sqlite3_open")` returns the C prototype, the projected Avocet signature, nullability, and the paired `defer` release.
 
 ```avocet
 use c "sqlite3.h" as sqlite

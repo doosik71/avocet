@@ -16,3 +16,6 @@
   - `fail_ffi/err_ffi_view_escape.avo`: `E6010` ×5 (`.to_owned()` 패치)
   - `fail_ffi/err_ffi_null_unchecked.avo`: `E6022` ×4 (`?? return ...` 가드 패치, 반환 타입별 안전성 판정)
   - `fail_ffi/warn_ffi_missing_defer.avo`: `W6030` ×3 (`defer ffi { ...release(h) }` / `defer guard.release()` 패치)
+- Week 42 래퍼 없는 C 호출 케이스 (`crates/avocet-codegen-cranelift/tests/ffi_c_tests.rs`):
+  - `pass/jit_ffi_libc.avo`: C 런타임 함수(`strlen`, `abs`, `getenv`, `localeconv`, `malloc`/`free`), 헤더 상수, `c_layout` 필드 읽기를 Cranelift JIT로 실행 (모든 OS에서 추가 라이브러리 없이 동작)
+  - `docs/examples/ffi/sqlite_query.avo`: 시스템 SQLite가 있으면 JIT와 AOT 네이티브 바이너리 모두로 실행합니다. Windows SDK의 `winsqlite3`를 사용하며, 다른 OS에서는 `AVOCET_TEST_SQLITE_INCLUDE`/`AVOCET_TEST_SQLITE_LIB`로 지정합니다.

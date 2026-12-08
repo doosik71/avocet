@@ -17,10 +17,32 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
     - `E6010` (`ffi.View` escape) → `.to_owned()`.
     - `E6022` (unchecked C null) → `?? return …`, with a fallback picked from the return type.
     - `W6030` (missing `defer` release) → `defer ffi { lib.close(h) }` / `defer guard.release()`.
-  - Snapshot suite `tests/ui/fail_ffi/` + `tests/ui/pass/ffi_sqlite_pinning.avo` (`crates/avocet-mir/tests/ffi_safety_tests.rs`), including a self-healing loop check. Spec bumped to `0.4.1`.
+  - Snapshot suite `tests/ui/fail_ffi/` + `tests/ui/pass/ffi_sqlite_pinning.avo` (`crates/avocet-mir/tests/ffi_safety_tests.rs`), including a self-healing loop check.
+- **Wrapper-free C FFI: `use c` header import & native calls (Week 42: `avocet-ffi`, `avocet-hir`, `avocet-codegen-cranelift`, `avocet-mcp`, `avocet-cli`, `runtime/avocet-rt`)**:
+  - Header projector:
+    - `typedef` chains, integer `#define` / enumerator constants (a small constant-expression evaluator), and `c_layout` struct layouts with C ABI offsets.
+    - Target data models: `CTarget` LP64 / LLP64 / ILP32, so `long` and `size_t` follow the target, not the host.
+    - Verified against the 14k-line Windows SDK `winsqlite3.h`.
+  - HIR:
+    - `alias.MACRO` folds to an integer literal.
+    - `p.field` reads a scalar or pointer field through `ffi.Ptr<S>`; opaque or unknown fields give `E4008`, and unknown constants give `E4002`.
+    - `none` passes C `NULL`.
+    - Every called prototype and the default library (`sqlite3.h` → `sqlite3`) are recorded on the import.
+  - Cranelift JIT and AOT:
+    - C ABI imports with integer narrowing and extension.
+    - `ffi.Ptr<T>?` is a nullable raw pointer (0 = `none`), so `ffi.addr_of` works as an out-parameter.
+    - `s.as_c_str()` costs nothing: heap strings and static literals are now NUL-terminated.
+    - The string behind each `.as_c_str()` argument is scope-pinned (`avocet_pin_enter`/`exit`).
+    - Builtins: `ffi.c_str_view`, `View.to_owned`/`len`, `ffi.pin` / `PinGuard.release`, `ffi.is_null`, and struct field loads.
+  - Linking: the JIT loads libraries with `libloading`; AOT passes `-l` / `-L` to `rustc` / `cc`. New global CLI flags `-I/--include-dir`, `-l/--link`, `-L/--lib-dir`.
+  - MCP `avocet_query_symbol("c:sqlite3.h:sqlite3_open")` returns the C prototype, the projected Avocet signature, nullability, the paired release, and a usage example. Unknown symbols return suggestions.
+  - Example `docs/examples/ffi/sqlite_query.avo` (version + table create/insert/select through `prepare_v2`/`step`/`column_*`). It runs under `avocet test` (JIT), `avocet run`, and `avocet run --release` against the system `winsqlite3` with no wrapper. Tests: `crates/avocet-codegen-cranelift/tests/ffi_c_tests.rs` and `tests/ui/pass/jit_ffi_libc.avo`.
+  - Spec bumped to `0.4.2`. The Week 41 bump to `0.4.1` had not been applied.
 
 ### Known limitations
-- The Cranelift JIT inline fast paths for `list.set`/`push` do not consult the pin table yet. Rule 2 CoW is enforced in the runtime primitives (`avocet_list_set`/`avocet_list_push`) and in `avocet_drop_reuse`. The MLIR backend emits `avocet.ffi_pin`/`ffi_unpin`; Cranelift does not lower them yet.
+- The Cranelift JIT inline fast paths for `list.set`/`push` do not consult the pin table yet. Rule 2 CoW is enforced in the runtime primitives (`avocet_list_set` / `avocet_list_push`) and in `avocet_drop_reuse`.
+- C FFI codegen does not yet support variadic C functions, structs passed by value, or passing Avocet lists (`[u8]`) to C pointers. Lists store boxed 8-byte elements, so a zero-copy byte view needs a typed buffer (planned with PEP 3118 `AvocetPyBuffer`, Week 43). Embedded array and struct fields are not readable through `p.field`.
+- Header projection uses the built-in scanner rather than `libclang`: no libclang is available in this environment to build or test against. Conditional compilation is not evaluated, and function-like macros are ignored.
 
 ## [0.1.0-beta.2] - 2026-12-08
 

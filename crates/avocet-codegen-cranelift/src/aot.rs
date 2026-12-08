@@ -225,6 +225,7 @@ pub(crate) fn compile_to_object(
         imported_fns: HashMap::new(),
         fn_ids,
         unique_fbip_fns: unique_fbip_fns.clone(),
+        foreign_fns: crate::jit::declare_foreign_fns(&mut module, &mir, ptr_ty)?,
     };
 
     let mut traps = TrapTable::default();
@@ -499,6 +500,7 @@ pub(crate) fn compile_module_object(
         imported_fns,
         fn_ids,
         unique_fbip_fns: HashMap::new(),
+        foreign_fns: crate::jit::declare_foreign_fns(&mut module, &mir, ptr_ty)?,
     };
 
     let mut traps = TrapTable::default();
@@ -774,6 +776,7 @@ pub(crate) fn compile_single_unit_object(
         imported_fns,
         fn_ids,
         unique_fbip_fns: HashMap::new(),
+        foreign_fns: crate::jit::declare_foreign_fns(&mut module, &mir, ptr_ty)?,
     };
 
     let mut traps = TrapTable::default();
@@ -843,11 +846,11 @@ fn emit_rodata_strings_for_fn(
             .declare_data(&sym, Linkage::Local, false, false)
             .map_err(|e| format!("failed to declare rodata string '{sym}': {e}"))?;
         let mut desc = DataDescription::new();
-        let bytes = if s.is_empty() {
-            vec![0u8].into_boxed_slice()
-        } else {
-            s.as_bytes().to_vec().into_boxed_slice()
-        };
+        // NUL-terminated so `"lit".as_c_str()` passes `.rodata` directly to C (RFC-0004 §2.1).
+        let mut bytes = Vec::with_capacity(s.len() + 1);
+        bytes.extend_from_slice(s.as_bytes());
+        bytes.push(0);
+        let bytes = bytes.into_boxed_slice();
         desc.define(bytes);
         module
             .define_data(data_id, &desc)
@@ -966,11 +969,11 @@ fn emit_rodata_strings(
             .map_err(|e| format!("failed to declare rodata string '{sym}': {e}"))?;
         let mut desc = DataDescription::new();
         // Ensure non-zero byte payload in section even for empty string `""`.
-        let bytes = if s.is_empty() {
-            vec![0u8].into_boxed_slice()
-        } else {
-            s.as_bytes().to_vec().into_boxed_slice()
-        };
+        // NUL-terminated so `"lit".as_c_str()` passes `.rodata` directly to C (RFC-0004 §2.1).
+        let mut bytes = Vec::with_capacity(s.len() + 1);
+        bytes.extend_from_slice(s.as_bytes());
+        bytes.push(0);
+        let bytes = bytes.into_boxed_slice();
         desc.define(bytes);
         module
             .define_data(data_id, &desc)

@@ -16,16 +16,19 @@ use crate::arena::{
     avocet_arena_insert, avocet_arena_len, avocet_arena_new, avocet_arena_remove, avocet_arena_set,
 };
 use crate::collections::{
-    avocet_list_drop, avocet_list_get, avocet_list_len, avocet_list_new, avocet_list_push,
-    avocet_list_set, avocet_par_alloc_list, avocet_str_bytes, avocet_str_concat,
-    avocet_str_contains, avocet_str_drop, avocet_str_eq, avocet_str_from_bool, avocet_str_from_f64,
-    avocet_str_from_i64, avocet_str_len, avocet_str_new, avocet_str_starts_with,
-    avocet_tagged_alloc, avocet_tagged_drop, avocet_tagged_field, avocet_tagged_new1,
-    avocet_tagged_tag,
+    avocet_c_strlen, avocet_list_drop, avocet_list_get, avocet_list_len, avocet_list_new,
+    avocet_list_push, avocet_list_set, avocet_par_alloc_list, avocet_str_as_c_str,
+    avocet_str_bytes, avocet_str_concat, avocet_str_contains, avocet_str_drop, avocet_str_eq,
+    avocet_str_from_bool, avocet_str_from_c, avocet_str_from_f64, avocet_str_from_i64,
+    avocet_str_len, avocet_str_new, avocet_str_starts_with, avocet_tagged_alloc,
+    avocet_tagged_drop, avocet_tagged_field, avocet_tagged_new1, avocet_tagged_tag,
 };
 use crate::deferred::{
     avocet_deferred_pending, avocet_drain_deferred, avocet_drain_deferred_all,
     avocet_drop_deferred, avocet_drop_deferred_budget, avocet_enqueue_deferred_child,
+};
+use crate::pin::{
+    avocet_pin_enter, avocet_pin_exit, avocet_pin_guard_acquire, avocet_pin_guard_release,
 };
 use crate::promote::{
     avocet_promote_enqueue_child, avocet_promote_list, avocet_promote_list_shallow,
@@ -181,5 +184,15 @@ pub fn force_link() {
         avocet_par_dot_f64 as *const u8,
         avocet_rt_target_arch as *const u8,
     ];
-    black_box((syms, aot_syms, simd_syms));
+    // RFC-0004 C FFI support (Week 42): C-string views and scope / guard pinning.
+    let ffi_syms: [*const u8; 7] = [
+        avocet_str_as_c_str as *const u8,
+        avocet_str_from_c as *const u8,
+        avocet_c_strlen as *const u8,
+        avocet_pin_enter as *const u8,
+        avocet_pin_exit as *const u8,
+        avocet_pin_guard_acquire as *const u8,
+        avocet_pin_guard_release as *const u8,
+    ];
+    black_box((syms, aot_syms, simd_syms, ffi_syms));
 }

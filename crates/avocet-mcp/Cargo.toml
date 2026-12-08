@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 avocet-codegen-cranelift.workspace = true
 avocet-diag.workspace = true
+avocet-ffi.workspace = true
 avocet-hir.workspace = true
 avocet-mir.workspace = true
 avocet-parser.workspace = true

@@ -781,6 +781,16 @@ impl McpServer {
             .map_err(|e| format!("Invalid avocet_query_symbol arguments: {e}"))?;
 
         let start = Instant::now();
+        if let Some(rest) = args.query.strip_prefix(avocet_ffi::C_MODULE_PREFIX) {
+            let mut value = self.query_c_symbol(&args.query, rest)?;
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert(
+                    "latency_ms".to_string(),
+                    json!(round2(start.elapsed().as_secs_f64() * 1000.0)),
+                );
+            }
+            return Ok(value);
+        }
         let index = self.project_index();
         let resp = index.query(&args.query, args.depth);
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -791,6 +801,68 @@ impl McpServer {
             obj.insert("latency_ms".to_string(), json!(round2(latency_ms)));
         }
         Ok(value)
+    }
+
+    /// RFC-0004 §5 `avocet_query_symbol("c:<header>:<symbol>")`: scans the C header (next to any
+    /// open `.avo` file, the working directory, or `AVOCET_C_INCLUDE_PATH`) and returns the C
+    /// declaration with its projected Avocet signature. Also accepts the callee form
+    /// `c:sqlite3.h.sqlite3_open` and a bare `c:sqlite3.h` header summary.
+    fn query_c_symbol(&self, query: &str, rest: &str) -> Result<Value, String> {
+        let (header_name, symbol) = match rest.split_once(':') {
+            Some((h, s)) => (h, Some(s)),
+            None => match rest.find(".h.") {
+                Some(i) => (&rest[..i + 2], Some(&rest[i + 3..])),
+                None => (rest, None),
+            },
+        };
+        let symbol = symbol.filter(|s| !s.is_empty());
+        let mut dirs: Vec<std::path::PathBuf> = self
+            .files
+            .keys()
+            .filter_map(|k| Path::new(k).parent().map(Path::to_path_buf))
+            .collect();
+        if let Ok(cwd) = std::env::current_dir() {
+            dirs.push(cwd);
+        }
+        let path = avocet_ffi::resolve_header(header_name, None, &dirs).ok_or_else(|| {
+            format!(
+                "C header '{header_name}' not found next to open files, in the working directory, or on AVOCET_C_INCLUDE_PATH"
+            )
+        })?;
+        let text = fs::read_to_string(&path)
+            .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+        let header = avocet_ffi::parse_c_header(&text);
+        let alias =
+            avocet_parser::foreign_default_alias(avocet_parser::ForeignLang::C, header_name);
+        let resolved = path.to_string_lossy().replace('\\', "/");
+        match avocet_ffi::describe_c_symbol(&header, symbol, &alias) {
+            Some(info) => Ok(json!({
+                "query": query,
+                "found": true,
+                "header": header_name,
+                "resolved_path": resolved,
+                "import": format!("use c \"{header_name}\" as {alias}"),
+                "symbol": info,
+            })),
+            None => {
+                let sym = symbol.unwrap_or_default();
+                let prefix: String = sym.chars().take(8).collect();
+                let suggestions: Vec<&String> = header
+                    .functions
+                    .keys()
+                    .filter(|n| n.starts_with(&prefix))
+                    .take(8)
+                    .collect();
+                Ok(json!({
+                    "query": query,
+                    "found": false,
+                    "header": header_name,
+                    "resolved_path": resolved,
+                    "message": format!("'{sym}' is not declared in '{header_name}'"),
+                    "suggestions": suggestions,
+                }))
+            }
+        }
     }
 
     /// Executes `avocet_slice_context` extracting a target symbol's full definition plus the
@@ -943,7 +1015,7 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "avocet_query_symbol",
-                "description": "Query exact signatures, requires/ensures contracts, struct invariants, fields/variants/methods, and usage examples for project or standard library symbols (e.g. 'std.http.get_json', 'bank.withdraw', 'Temperature').",
+                "description": "Query exact signatures, requires/ensures contracts, struct invariants, fields/variants/methods, and usage examples for project or standard library symbols (e.g. 'std.http.get_json', 'bank.withdraw', 'Temperature'), and C header symbols projected to Avocet types ('c:sqlite3.h:sqlite3_open', 'c:sqlite3.h:SQLITE_ROW').",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

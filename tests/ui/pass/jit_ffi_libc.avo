@@ -1,0 +1,64 @@
+// RFC-0004 Week 42: wrapper-free C calls executed natively by the Cranelift JIT / AOT backends.
+// Only C-runtime symbols are used, so this runs on every host without extra libraries.
+use c "avocet_demo_libc.h" as c
+
+/// `size_t strlen(const char*)`: string literals pass static NUL-terminated data, heap strings
+/// pass their payload bytes (scope-pinned for the call).
+pub fn c_len(s: str) -> u64 {
+    return ffi { c.strlen(s.as_c_str()) }
+}
+
+/// `int abs(int)`: i64 ↔ C int narrowing and sign extension at the call boundary.
+pub fn c_abs(x: i32) -> i32 {
+    return ffi { c.abs(x) }
+}
+
+/// `const char *getenv(const char*)` → `ffi.Ptr<i8>?` (nullable niche pointer).
+pub fn env_or(name: str, fallback: str) -> str {
+    let raw = ffi { c.getenv(name.as_c_str()) } ?? return fallback
+    return ffi.c_str_view(raw).to_owned()
+}
+
+/// `struct lconv *localeconv(void)`: `c_layout` field read through the returned pointer.
+pub fn decimal_point() -> str {
+    let lc = ffi { c.localeconv() } ?? return "?"
+    let dp = lc.decimal_point ?? return "?"
+    return ffi.c_str_view(dp).to_owned()
+}
+
+/// `malloc` / `free` paired with `defer` (W6030) and checked for NULL (E6022).
+pub fn scratch_is_live(n: u64) -> bool {
+    let buf = ffi { c.malloc(n) } ?? return false
+    defer ffi { c.free(buf) }
+    return not ffi.is_null(buf)
+}
+
+test "strlen sees static and heap C strings" {
+    assert c_len("sqlite") == 6
+    let prefix = "ab"
+    let name = "{prefix}cde"
+    assert c_len(name) == 5
+    assert c_len("") == 0
+}
+
+test "C int arguments narrow and results sign-extend" {
+    assert c_abs(-42) == 42
+    assert c_abs(7) == 7
+}
+
+test "header constants fold to integer literals" {
+    assert c.AVOCET_DEMO_ANSWER == 42
+    assert c.AVOCET_DEMO_FLAGS == 19
+}
+
+test "nullable C pointers use the null niche" {
+    assert env_or("AVOCET_SURELY_UNSET_VARIABLE_42", "none") == "none"
+}
+
+test "c_layout struct fields are readable through ffi.Ptr" {
+    assert decimal_point() == "."
+}
+
+test "malloc and free pair through defer" {
+    assert scratch_is_live(64)
+}

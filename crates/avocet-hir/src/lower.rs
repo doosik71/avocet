@@ -101,6 +101,8 @@ pub(crate) struct Lowerer<'a> {
     foreign_headers: HashMap<String, avocet_ffi::CHeader>,
     /// Extra C include directories for `use c "header.h"` resolution.
     c_include_dirs: Vec<std::path::PathBuf>,
+    /// C prototypes referenced by calls, per foreign module (Week 42 codegen imports).
+    foreign_used: HashMap<String, std::collections::BTreeMap<String, avocet_ffi::CFnSig>>,
     pub(crate) diagnostics: Vec<Diagnostic>,
 }
 
@@ -125,6 +127,7 @@ impl<'a> Lowerer<'a> {
             current_self_ty: None,
             foreign_headers: HashMap::new(),
             c_include_dirs: Vec::new(),
+            foreign_used: HashMap::new(),
             diagnostics: Vec::new(),
         }
     }
@@ -435,6 +438,7 @@ impl<'a> Lowerer<'a> {
             }
         }
 
+        self.attach_foreign_functions();
         HirProgram {
             imports: self.imports.clone(),
             consts,
@@ -2132,6 +2136,9 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             && self.lookup_local(&base_id.name).is_none()
             && let Some((mod_path, _)) = self.lowerer.import_aliases.get(&base_id.name).cloned()
         {
+            if let Some(e) = self.try_check_foreign_member(&mod_path, field, span) {
+                return e;
+            }
             if let Some(export) = self.lowerer.registry.and_then(|r| r.get(&mod_path)) {
                 if let Some((is_pub, ty, decl_span)) = export.consts.get(&field.name).cloned() {
                     if !is_pub {
@@ -2252,6 +2259,10 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         }
 
         let checked_base = self.check_expr(base, None);
+        let checked_base = match self.ffi_struct_field(checked_base, field, span) {
+            Ok(projected) => return projected,
+            Err(base) => *base,
+        };
         let field_ty = match &checked_base.ty {
             Ty::Named { name, args } => {
                 if let Some((generic_params, sfields)) = self.lowerer.lookup_struct_info(name) {

@@ -187,6 +187,7 @@ pub fn main() {
             output_path: exe_path.clone(),
             emit_object_only: false,
             target_triple: None,
+            ffi: Default::default(),
         },
     )
     .expect("AOT build_executable must succeed");
@@ -232,6 +233,7 @@ pub fn main() -> i64 {
             output_path: exe1.clone(),
             emit_object_only: false,
             target_triple: None,
+            ffi: Default::default(),
         },
     )
     .expect("build exit_code binary");
@@ -268,6 +270,7 @@ pub fn main() {
             output_path: exe2.clone(),
             emit_object_only: false,
             target_triple: None,
+            ffi: Default::default(),
         },
     )
     .expect("build contract_trap binary");

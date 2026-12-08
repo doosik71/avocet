@@ -21,6 +21,38 @@ static RUN_SEQ: AtomicU64 = AtomicU64::new(1);
 struct Cli {
     #[command(subcommand)]
     command: Commands,
+    /// C include directory for `use c "header.h"` (repeatable; also `AVOCET_C_INCLUDE_PATH`).
+    #[arg(short = 'I', long = "include-dir", global = true, value_name = "DIR")]
+    include_dirs: Vec<PathBuf>,
+    /// Native library to link for `use c` imports, replacing the header-derived defaults
+    /// (`sqlite3.h` → `sqlite3`); repeatable.
+    #[arg(short = 'l', long = "link", global = true, value_name = "LIB")]
+    link: Vec<String>,
+    /// Native library search directory for `use c` imports (repeatable).
+    #[arg(short = 'L', long = "lib-dir", global = true, value_name = "DIR")]
+    lib_dirs: Vec<PathBuf>,
+}
+
+/// RFC-0004 C FFI settings shared by `check` / `test` / `build` / `run` (Week 42).
+#[derive(Debug, Default)]
+struct FfiCliConfig {
+    include_dirs: Vec<PathBuf>,
+    link: avocet_codegen_cranelift::FfiLinkOptions,
+}
+
+static FFI_CONFIG: std::sync::OnceLock<FfiCliConfig> = std::sync::OnceLock::new();
+
+fn ffi_config() -> &'static FfiCliConfig {
+    FFI_CONFIG.get_or_init(FfiCliConfig::default)
+}
+
+/// HIR lowering with the `-I` C include directories applied.
+fn lower_hir(source: &SourceFile, program: &avocet_parser::Program) -> avocet_hir::HirResult {
+    avocet_hir::lower_and_check_with_c_includes(source, program, &ffi_config().include_dirs)
+}
+
+fn ffi_link_options() -> avocet_codegen_cranelift::FfiLinkOptions {
+    ffi_config().link.clone()
 }
 
 #[derive(Copy, Clone, Debug, ValueEnum)]
@@ -262,6 +294,13 @@ enum Commands {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let _ = FFI_CONFIG.set(FfiCliConfig {
+        include_dirs: cli.include_dirs.clone(),
+        link: avocet_codegen_cranelift::FfiLinkOptions {
+            libs: (!cli.link.is_empty()).then(|| cli.link.clone()),
+            lib_dirs: cli.lib_dirs.clone(),
+        },
+    });
 
     match cli.command {
         Commands::Pkg { command } => run_pkg(command),
@@ -881,6 +920,7 @@ fn run_build_dispatch(
                 output_path,
                 emit_object_only: emit_obj,
                 target_triple: cross_triple,
+                ffi: ffi_link_options(),
             };
             match avocet_codegen_cranelift::build_project_executable(
                 &project_mirs,
@@ -969,6 +1009,7 @@ fn run_aot_dispatch(
                 output_path: tmp_exe.clone(),
                 emit_object_only: false,
                 target_triple: None,
+                ffi: ffi_link_options(),
             };
             if let Err(err) = avocet_codegen_cranelift::build_project_executable(
                 &project_mirs,
@@ -1092,7 +1133,7 @@ fn run_check(path: &Path, error_format: ErrorFormat, dump_mir: bool) -> ExitCode
     let mut mir_dump = None;
 
     if diagnostics.is_empty() {
-        let hir = avocet_hir::lower_and_check(&source, &parsed.program);
+        let hir = lower_hir(&source, &parsed.program);
         diagnostics.extend(hir.diagnostics);
 
         let mir = avocet_mir::lower_and_check(&source, &hir.program);
@@ -1124,7 +1165,7 @@ fn run_test(path: &Path, filter: Option<&str>, error_format: ErrorFormat) -> Exi
         return emit_report(&AiJsonReport::from_diagnostics(diagnostics), error_format);
     }
 
-    let hir = avocet_hir::lower_and_check(&source, &parsed.program);
+    let hir = lower_hir(&source, &parsed.program);
     diagnostics.extend(hir.diagnostics);
     let mir = avocet_mir::lower_and_check(&source, &hir.program);
     diagnostics.extend(mir.diagnostics);
@@ -1133,7 +1174,12 @@ fn run_test(path: &Path, filter: Option<&str>, error_format: ErrorFormat) -> Exi
         return emit_report(&AiJsonReport::from_diagnostics(diagnostics), error_format);
     }
 
-    match avocet_codegen_cranelift::run_tests(&source, &mir.program, filter) {
+    match avocet_codegen_cranelift::run_tests_with_ffi(
+        &source,
+        &mir.program,
+        filter,
+        &ffi_link_options(),
+    ) {
         Ok(test_report) => match error_format {
             ErrorFormat::AiJson => emit_report(&test_report.to_ai_json_report(), error_format),
             ErrorFormat::Human => {
@@ -1183,7 +1229,7 @@ fn compile_to_mir_or_emit(
             error_format,
         ));
     }
-    let hir = avocet_hir::lower_and_check(&source, &parsed.program);
+    let hir = lower_hir(&source, &parsed.program);
     diagnostics.extend(hir.diagnostics);
     let mir = avocet_mir::lower_and_check(&source, &hir.program);
     diagnostics.extend(mir.diagnostics);
@@ -1433,6 +1479,7 @@ fn run_build(
         output_path,
         emit_object_only: emit_obj,
         target_triple: target_triple.map(str::to_string),
+        ffi: ffi_link_options(),
     };
 
     match avocet_codegen_cranelift::build_executable(&mir, &opts) {
@@ -1538,6 +1585,7 @@ fn run_aot(path: &Path, release: bool, error_format: ErrorFormat, args: &[String
         output_path: tmp_exe.clone(),
         emit_object_only: false,
         target_triple: None,
+        ffi: ffi_link_options(),
     };
 
     if let Err(err) = avocet_codegen_cranelift::build_executable(&mir, &opts) {
@@ -1676,7 +1724,7 @@ fn run_emit_mlir(
         let report = AiJsonReport::from_diagnostics(diagnostics);
         return emit_report(&report, error_format);
     }
-    let hir = avocet_hir::lower_and_check(&source, &parsed.program);
+    let hir = lower_hir(&source, &parsed.program);
     diagnostics.extend(hir.diagnostics);
     let mir = avocet_mir::lower_and_check(&source, &hir.program);
     diagnostics.extend(mir.diagnostics);

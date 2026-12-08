@@ -248,6 +248,14 @@ pub struct HirForeignImport {
     /// Number of C function prototypes projected from the resolved header.
     #[serde(default)]
     pub projected_fns: usize,
+    /// Native library linked for this import (`sqlite3.h` → `sqlite3`); `None` for C runtime
+    /// headers. Overridden by `avocet build --link` (Week 42).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    /// C prototypes this program actually calls, in name order: the code generators declare
+    /// exactly these symbols with the C ABI (Week 42).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<avocet_ffi::CFnSig>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
