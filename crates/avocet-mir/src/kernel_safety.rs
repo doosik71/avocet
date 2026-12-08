@@ -22,7 +22,7 @@ use crate::mir::{
 };
 
 /// `std.par` entry points whose closure argument becomes a device kernel, with its position.
-fn kernel_arg_index(module: &str, name: &str) -> Option<usize> {
+pub fn kernel_arg_index(module: &str, name: &str) -> Option<usize> {
     match (module, name) {
         ("std.par", "map") => Some(1),
         ("std.par", "zip_map" | "reduce") => Some(2),

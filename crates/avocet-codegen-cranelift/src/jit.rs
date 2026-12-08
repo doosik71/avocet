@@ -5006,7 +5006,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 if let Some(v) = self.try_translate_py_call(module, name, args, _ret_ty)? {
                     return Ok(v);
                 }
-                if module == "std.par" && matches!(name.as_str(), "map" | "zip_map" | "reduce") {
+                if avocet_mir::kernel_safety::kernel_arg_index(module, name).is_some() {
                     return self.translate_std_par_call(name, args, _ret_ty);
                 }
                 let Some(&func_ref) = self.imported_fn_refs.get(&(module.clone(), name.clone()))

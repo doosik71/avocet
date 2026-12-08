@@ -4,7 +4,7 @@
 //! `gpu.module @avocet_kernels` as a `gpu.func ... kernel`: one GPU thread per element
 //! (`gid = block_id.x * block_dim.x + thread_id.x`), guarded by `gid < n`, loading the input
 //! elements from `memref<?xT>` buffers, running the scalar `arith` body, and storing the result.
-//! The host op is replaced by `avocet.gpu.launch` (lowered to a HAL dispatch in Week 45), and
+//! The host op is replaced by `avocet.gpu.launch` for future HAL dispatch, and
 //! the now-dead `avocet.closure` object and its `avocet.drop` disappear from the host code.
 //!
 //! The dialect-level `E5010` check ([`GpuKernelSafetyError`]) is defense in depth behind the

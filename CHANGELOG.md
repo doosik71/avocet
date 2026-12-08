@@ -88,6 +88,13 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
     - `crates/avocet-codegen-mlir/tests/gpu_kernel_tests.rs`: MLIR, PTX, NVVM, and MSL snapshots, and naga validation of every SPIR-V kernel.
     - When an NVIDIA driver is present, the CUDA driver JIT-compiles the PTX and runs four kernels (f32, f64, i32, hoisted struct captures) at a size that is not a multiple of the block size. The results are compared bit-for-bit with the CPU.
   - Spec bumped to `0.4.4`.
+- **Native fat binary and HAL driver probing (Week 45)**
+  - `avocet build --fat` embeds a versioned manifest with kernel ABI and cost metadata plus PTX, per-kernel SPIR-V, and available MSL in native sections. The same option works with `--emit-obj`.
+  - `avocet-hal` discovers CUDA, Metal, and Vulkan devices through runtime driver loading. It provides a C ABI backend table with eight operations and a CPU implementation.
+  - The standalone host program runs its existing CPU path. The CLI tests inspect ELF, COFF, and Mach-O objects and run the linked fat binary with CPU and unavailable-driver selections.
+  - SIMD bufferization updates bounds-check operand types alongside the buffers, so `scale_add` also builds with `--release --fat`.
+  - Workspace AOT compilation uses the same CPU lowering for `std.par` intrinsics as single-file builds.
+  - Spec bumped to `0.4.5`.
 
 ### Known limitations
 - The Cranelift JIT inline fast paths for `list.set`/`push` do not consult the pin table yet. Rule 2 CoW is enforced in the runtime primitives (`avocet_list_set` / `avocet_list_push`) and in `avocet_drop_reuse`.
@@ -97,7 +104,7 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
 - GPU outlining covers element-wise `std.par.map` / `zip_map` over `i32` / `i64` / `f32` / `f64`, with arithmetic, negation, literals, and captured scalars.
   - Reductions, branching kernels, casts, and calls to scalar helpers still run on the CPU SIMD path.
   - Producer-consumer fusion is applied to the CPU `linalg` path only; each GPU kernel is outlined separately.
-  - Launching kernels from a built program, and packaging them, is Week 45 (`avocet-hal`). Until then `avocet.gpu.launch` exists only in emitted MLIR, and `avocet build` / `run` keep executing `std.par` on the CPU.
+  - Native fat binaries embed device kernels and probe drivers. Host lowering to GPU launch and device buffer routing remain pending.
   - Verification on this machine:
     - SPIR-V: naga validation only; it was not run on a Vulkan driver.
     - MSL: not compiled, since no Metal compiler is available here.

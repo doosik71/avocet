@@ -14,11 +14,13 @@ mlir = []
 mlir-sys = ["mlir"]
 
 [dependencies]
+avocet-hal.workspace = true
 avocet-diag.workspace = true
 avocet-hir.workspace = true
 avocet-mir.workspace = true
 avocet-parser.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 insta.workspace = true

@@ -336,6 +336,51 @@ test "app transitive workspace call" {
     );
     assert_eq!(String::from_utf8_lossy(&out_run.stdout).trim(), "55");
 
+    #[cfg(feature = "mlir")]
+    {
+        use object::{Object, ObjectSection};
+
+        let kernel =
+            "\npub fn scale(a: [f32]) -> [f32] {\n    return std.par.map(a, |x| x + x)\n}\n";
+        for file in ["packages/math/src/lib.avo", "packages/app/src/main.avo"] {
+            let path = root.join(file);
+            let mut source = fs::read_to_string(&path).unwrap();
+            source.push_str(kernel);
+            write_file(&path, &source);
+        }
+        let fat = Command::new(avocet_bin())
+            .args(["build", "--fat"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        assert!(
+            fat.status.success(),
+            "{}",
+            String::from_utf8_lossy(&fat.stderr)
+        );
+        let bytes = fs::read(&debug_bin).unwrap();
+        let binary = object::File::parse(bytes.as_slice()).unwrap();
+        let data = [
+            avocet_hal::ELF_SECTIONS[0],
+            avocet_hal::MACHO_SECTIONS[0],
+            avocet_hal::PE_SECTIONS[0],
+        ]
+        .iter()
+        .find_map(|name| binary.section_by_name(name))
+        .unwrap()
+        .data()
+        .unwrap();
+        let end = data.iter().rposition(|&byte| byte != 0).unwrap() + 1;
+        let manifest: serde_json::Value = serde_json::from_slice(&data[..end]).unwrap();
+        let modules = manifest["modules"].as_array().unwrap();
+        assert_eq!(modules.len(), 2);
+        assert_eq!(
+            modules[0]["kernels"][0]["name"],
+            modules[1]["kernels"][0]["name"]
+        );
+        assert_ne!(modules[0]["ptx"]["offset"], modules[1]["ptx"]["offset"]);
+    }
+
     let _ = fs::remove_dir_all(&root);
 }
 

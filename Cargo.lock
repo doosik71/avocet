@@ -111,12 +111,14 @@ dependencies = [
  "avocet-codegen-cranelift",
  "avocet-codegen-mlir",
  "avocet-diag",
+ "avocet-hal",
  "avocet-hir",
  "avocet-lsp",
  "avocet-mcp",
  "avocet-mir",
  "avocet-parser",
  "clap",
+ "object",
  "serde_json",
 ]
 
@@ -126,6 +128,7 @@ version = "0.1.0-beta.2"
 dependencies = [
  "avocet-diag",
  "avocet-ffi",
+ "avocet-hal",
  "avocet-hir",
  "avocet-mir",
  "avocet-parser",
@@ -148,6 +151,7 @@ name = "avocet-codegen-mlir"
 version = "0.1.0-beta.2"
 dependencies = [
  "avocet-diag",
+ "avocet-hal",
  "avocet-hir",
  "avocet-mir",
  "avocet-parser",
@@ -155,6 +159,7 @@ dependencies = [
  "libloading",
  "naga",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -170,6 +175,14 @@ dependencies = [
 name = "avocet-ffi"
 version = "0.1.0-beta.2"
 dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "avocet-hal"
+version = "0.1.0-beta.2"
+dependencies = [
+ "libloading",
  "serde",
 ]
 
@@ -255,6 +268,9 @@ dependencies = [
 [[package]]
 name = "avocet-rt"
 version = "0.1.0-beta.2"
+dependencies = [
+ "avocet-hal",
+]
 
 [[package]]
 name = "bit-set"

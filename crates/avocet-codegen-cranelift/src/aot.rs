@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 use avocet_hir::{HirExpr, HirExprKind, HirPattern, HirPatternKind, Ty};
+use avocet_mir::kernel_safety::kernel_arg_index;
 use avocet_mir::{
     MirBlock, MirCallee, MirExpr, MirExprKind, MirFn, MirInst, MirOperand, MirProgram, MirRvalue,
     MirStmt, MirStringPart, MirTerminator,
@@ -89,6 +90,7 @@ type ImportedFnSigs = HashMap<(String, String), (Vec<(Ty, bool)>, Ty)>;
 pub(crate) fn compile_to_object(
     raw_mir: &MirProgram,
     opts: &ObjectOptions,
+    fat: Option<&avocet_hal::FatBinary>,
 ) -> Result<AotObjectArtifact, String> {
     let start = Instant::now();
     let mir = monomorphize_program(raw_mir);
@@ -296,6 +298,7 @@ pub(crate) fn compile_to_object(
     }
 
     // Emit exported `avocet_user_main() -> i64` (and optional C `main() -> i32`) when `fn main` exists.
+    let hal_data = emit_hal_sections(&mut module, fat)?;
     let has_main = main_fn_entry.is_some();
     if let Some((main_fid, main_fn)) = main_fn_entry {
         let user_main_id = emit_user_main_wrapper(
@@ -304,6 +307,7 @@ pub(crate) fn compile_to_object(
             &mut builder_ctx,
             main_fid,
             &main_fn.sig.return_type,
+            hal_data,
         )?;
         if opts.emit_c_main {
             emit_c_main_wrapper(&mut module, &mut ctx, &mut builder_ctx, user_main_id)?;
@@ -337,6 +341,7 @@ pub(crate) fn compile_module_object(
     raw_mir: &MirProgram,
     is_entry: bool,
     opts: &ObjectOptions,
+    fat: Option<&avocet_hal::FatBinary>,
 ) -> Result<AotObjectArtifact, String> {
     let start = Instant::now();
     let mir = monomorphize_program(raw_mir);
@@ -558,6 +563,7 @@ pub(crate) fn compile_module_object(
         )?;
     }
 
+    let hal_data = emit_hal_sections(&mut module, fat)?;
     let has_main = main_fn_entry.is_some();
     if let Some((main_fid, main_fn)) = main_fn_entry {
         let user_main_id = emit_user_main_wrapper(
@@ -566,6 +572,7 @@ pub(crate) fn compile_module_object(
             &mut builder_ctx,
             main_fid,
             &main_fn.sig.return_type,
+            hal_data,
         )?;
         if opts.emit_c_main {
             emit_c_main_wrapper(&mut module, &mut ctx, &mut builder_ctx, user_main_id)?;
@@ -860,12 +867,51 @@ fn emit_rodata_strings_for_fn(
     Ok(out)
 }
 
+type HalSections = [Option<(DataId, usize)>; 4];
+
+fn emit_hal_sections(
+    module: &mut ObjectModule,
+    fat: Option<&avocet_hal::FatBinary>,
+) -> Result<Option<HalSections>, String> {
+    let Some(fat) = fat else { return Ok(None) };
+    let format = module.isa().triple().binary_format.to_string();
+    let (segment, names) = match format.as_str() {
+        "coff" => ("", avocet_hal::PE_SECTIONS),
+        "macho" => ("__TEXT", avocet_hal::MACHO_SECTIONS),
+        _ => ("", avocet_hal::ELF_SECTIONS),
+    };
+    let mut sections = [None; 4];
+    for (index, (name, bytes)) in names.into_iter().zip(fat.sections()).enumerate() {
+        if bytes.is_empty() {
+            continue;
+        }
+        let id = module
+            .declare_data(
+                &format!("avocet_hal_section_{index}"),
+                Linkage::Local,
+                false,
+                false,
+            )
+            .map_err(|err| format!("declare HAL section {name}: {err}"))?;
+        let mut desc = DataDescription::new();
+        desc.define(bytes.into());
+        desc.set_align(4);
+        desc.set_segment_section(segment, name);
+        module
+            .define_data(id, &desc)
+            .map_err(|err| format!("define HAL section {name}: {err}"))?;
+        sections[index] = Some((id, bytes.len()));
+    }
+    Ok(Some(sections))
+}
+
 fn emit_user_main_wrapper(
     module: &mut ObjectModule,
     ctx: &mut cranelift_codegen::Context,
     builder_ctx: &mut FunctionBuilderContext,
     user_main_fid: FuncId,
     ret_ty: &Ty,
+    hal_data: Option<HalSections>,
 ) -> Result<FuncId, String> {
     let mut sig = module.make_signature();
     sig.returns.push(AbiParam::new(types::I64));
@@ -880,6 +926,28 @@ fn emit_user_main_wrapper(
         let mut builder = FunctionBuilder::new(&mut ctx.func, builder_ctx);
         let entry = builder.create_block();
         builder.switch_to_block(entry);
+        if let Some(sections) = hal_data {
+            let ptr_ty = module.target_config().pointer_type();
+            let mut init_sig = module.make_signature();
+            init_sig.params.extend([AbiParam::new(ptr_ty); 8]);
+            let init = module
+                .declare_function("avocet_aot_hal_init", Linkage::Import, &init_sig)
+                .map_err(|err| format!("declare HAL initialization: {err}"))?;
+            let init = module.declare_func_in_func(init, builder.func);
+            let mut args = Vec::with_capacity(8);
+            for section in sections {
+                let (ptr, size) = match section {
+                    Some((id, size)) => {
+                        let data = module.declare_data_in_func(id, builder.func);
+                        (builder.ins().global_value(ptr_ty, data), size as i64)
+                    }
+                    None => (builder.ins().iconst(ptr_ty, 0), 0),
+                };
+                args.push(ptr);
+                args.push(builder.ins().iconst(ptr_ty, size));
+            }
+            builder.ins().call(init, &args);
+        }
         let call = builder.ins().call(target_ref, &[]);
         let exit_code = match ret_ty {
             Ty::I64 | Ty::I32 | Ty::I16 | Ty::I8 | Ty::U64 | Ty::U32 | Ty::U16 | Ty::U8 => {
@@ -1244,7 +1312,9 @@ fn collect_imported_calls_in_block(block: &MirBlock, out: &mut ImportedFnSigs) {
 fn collect_imported_calls_in_expr(expr: &MirExpr, out: &mut ImportedFnSigs) {
     match &expr.kind {
         MirExprKind::Call { callee, args } => {
-            if let MirCallee::ImportedFunction { module, name } = callee {
+            if let MirCallee::ImportedFunction { module, name } = callee
+                && kernel_arg_index(module, name).is_none()
+            {
                 let params: Vec<(Ty, bool)> = args
                     .iter()
                     .map(|a| (a.expr.ty.clone(), a.pass_by_mut))

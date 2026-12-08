@@ -126,13 +126,22 @@ pub fn run_project_tests(
 
 /// Compiles `mir` via `cranelift-object` into a native relocatable `.o` / `.obj` artifact.
 pub fn compile_object(mir: &MirProgram, opts: &ObjectOptions) -> Result<AotObjectArtifact, String> {
-    aot::compile_to_object(mir, opts)
+    aot::compile_to_object(mir, opts, None)
 }
 
 /// Compiles `mir` via `cranelift-object` and statically links it with `avocet-rt` into a
 /// standalone native executable (or writes `.o`/`.obj` when `opts.emit_object_only == true`).
 pub fn build_executable(mir: &MirProgram, opts: &BuildOptions) -> Result<BuildReport, String> {
-    linker::build_native(mir, opts)
+    linker::build_native(mir, opts, None)
+}
+
+/// Builds a native executable or object with embedded HAL sections.
+pub fn build_fat_executable(
+    mir: &MirProgram,
+    opts: &BuildOptions,
+    fat: &avocet_hal::FatBinary,
+) -> Result<BuildReport, String> {
+    linker::build_native(mir, opts, Some(fat))
 }
 
 /// Compiles a multi-module/multi-package project into per-module `.o`/`.obj` artifacts and
@@ -142,7 +151,17 @@ pub fn build_project_executable(
     entry_module: &str,
     opts: &BuildOptions,
 ) -> Result<BuildReport, String> {
-    linker::build_project_native(modules, entry_module, opts)
+    linker::build_project_native(modules, entry_module, opts, None)
+}
+
+/// Builds a multi-module native executable with a shared HAL package in the entry object.
+pub fn build_fat_project_executable(
+    modules: &[(String, &MirProgram)],
+    entry_module: &str,
+    opts: &BuildOptions,
+    fat: &avocet_hal::FatBinary,
+) -> Result<BuildReport, String> {
+    linker::build_project_native(modules, entry_module, opts, Some(fat))
 }
 
 #[cfg(test)]

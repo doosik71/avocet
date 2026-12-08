@@ -89,7 +89,11 @@ struct RtArtifacts {
 
 /// Compiles `mir` via `cranelift-object` and (unless `emit_object_only`) statically links it
 /// with `avocet-rt` into a standalone native executable.
-pub(crate) fn build_native(mir: &MirProgram, opts: &BuildOptions) -> Result<BuildReport, String> {
+pub(crate) fn build_native(
+    mir: &MirProgram,
+    opts: &BuildOptions,
+    fat: Option<&avocet_hal::FatBinary>,
+) -> Result<BuildReport, String> {
     let total_start = Instant::now();
 
     if let Some(parent) = opts.output_path.parent()
@@ -117,6 +121,7 @@ pub(crate) fn build_native(mir: &MirProgram, opts: &BuildOptions) -> Result<Buil
                 emit_c_main: false,
                 target_triple: opts.target_triple.clone(),
             },
+            fat,
         )?;
         fs::write(&opts.output_path, &obj.bytes).map_err(|e| {
             format!(
@@ -137,7 +142,7 @@ pub(crate) fn build_native(mir: &MirProgram, opts: &BuildOptions) -> Result<Buil
 
     // Cross-target linking path (e.g., `aarch64-unknown-linux-gnu`, `riscv64gc-unknown-linux-gnu`)
     if let Some(triple) = opts.target_triple.as_deref() {
-        return build_cross_native(mir, triple, opts, total_start);
+        return build_cross_native(mir, triple, opts, fat, total_start);
     }
 
     let native = NativeLibs::for_programs(opts, [mir]);
@@ -157,6 +162,7 @@ pub(crate) fn build_native(mir: &MirProgram, opts: &BuildOptions) -> Result<Buil
             emit_c_main: prefer_direct_cc,
             target_triple: None,
         },
+        fat,
     )?;
 
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -211,6 +217,7 @@ pub(crate) fn build_project_native(
     modules: &[(String, &MirProgram)],
     entry_module: &str,
     opts: &BuildOptions,
+    fat: Option<&avocet_hal::FatBinary>,
 ) -> Result<BuildReport, String> {
     let total_start = Instant::now();
 
@@ -259,6 +266,7 @@ pub(crate) fn build_project_native(
                 emit_c_main: is_entry && prefer_direct_cc,
                 target_triple: opts.target_triple.clone(),
             },
+            if is_entry { fat } else { None },
         )?;
         total_obj_bytes += obj.bytes.len();
         total_compile_ms += obj.compile_ms;
@@ -523,6 +531,7 @@ fn build_cross_native(
     mir: &MirProgram,
     triple: &str,
     opts: &BuildOptions,
+    fat: Option<&avocet_hal::FatBinary>,
     total_start: Instant,
 ) -> Result<BuildReport, String> {
     let cross_cc = if triple.starts_with("aarch64") && triple.contains("linux") {
@@ -548,6 +557,7 @@ fn build_cross_native(
             emit_c_main: true,
             target_triple: Some(triple.to_string()),
         },
+        fat,
     )?;
 
     let Some(cc_bin) = cross_cc.filter(|cc| {

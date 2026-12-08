@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+avocet-hal.workspace = true
 avocet-diag.workspace = true
 avocet-ffi.workspace = true
 avocet-hir.workspace = true

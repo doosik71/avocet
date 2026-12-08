@@ -13,9 +13,6 @@ members = [
     "crates/avocet-lsp",
     "crates/avocet-ffi",
     "runtime/avocet-rt",
-]
-# avocet-hal은 Week 45(Fat Binary)에서 활성화될 때까지 기본 빌드에서 제외
-exclude = [
     "runtime/avocet-hal",
 ]
 
@@ -38,6 +35,7 @@ avocet-lsp = { path = "crates/avocet-lsp" }
 avocet-mcp = { path = "crates/avocet-mcp" }
 avocet-ffi = { path = "crates/avocet-ffi" }
 avocet-rt = { path = "runtime/avocet-rt" }
+avocet-hal = { path = "runtime/avocet-hal" }
 
 # External crates
 clap = { version = "4.5", features = ["derive"] }

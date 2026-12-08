@@ -1,0 +1,15 @@
+[package]
+name = "avocet-hal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))'.dependencies]
+libloading.workspace = true
+
+[lints]
+workspace = true

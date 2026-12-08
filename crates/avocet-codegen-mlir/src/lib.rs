@@ -9,6 +9,7 @@
 
 pub mod contract_opt;
 pub mod dialect;
+mod fat_binary;
 pub mod gpu_nvptx;
 pub mod gpu_outline;
 pub mod gpu_spirv;
@@ -31,6 +32,7 @@ pub use dialect::{
     MlirFunc, MlirModule, MlirOp, MlirParam, MlirPrintMode, MlirTerminator, MlirType, MlirValue,
     ParKernelRegion, VectorReductionKind, format_mlir_sym,
 };
+pub use fat_binary::emit_fat_binary;
 pub use gpu_nvptx::{
     PTX_TARGET, PTX_VERSION, assemble_cubin_with_ptxas, compile_nvvm_with_llc, emit_nvvm_ir,
     emit_ptx,

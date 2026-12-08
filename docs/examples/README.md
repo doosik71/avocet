@@ -74,6 +74,8 @@ AVOCET_PYTHON=<NumPy가 설치된 python 경로> avocet run docs/examples/ffi/nu
 avocet emit-mlir docs/examples/gpu/scale_add.avo --emit-ptx scale_add.ptx --emit-spirv scale_add.spv --emit-msl scale_add.metal
 ```
 
+`avocet build --fat docs/examples/gpu/scale_add.avo`를 실행하면 같은 커널을 네이티브 실행 파일에 내장합니다. 생성된 실행 파일은 GPU 드라이버가 없는 환경에서도 CPU 경로로 `c[0] = 2.5`와 `c[3] = 8.5`를 출력합니다.
+
 stderr에 `scale_add_kernel_0 <- std.par.zip_map in 'scale_add'`가 출력되고, stdout에는 `gpu.module @avocet_kernels`가 포함된 MLIR이 출력됩니다. 커널을 실행하고 바이너리에 포함하는 기능은 Week 45(`avocet-hal`)에서 추가됩니다. 그 전까지 `avocet test`와 `avocet run`은 같은 코드를 CPU에서 실행하며, `run`은 `c[0] = 2.5`, `c[3] = 8.5`를 출력합니다.
 
 ## 로컬 패키지 실습

@@ -17,6 +17,7 @@ mlir = ["dep:avocet-codegen-mlir", "avocet-codegen-mlir/mlir"]
 avocet-codegen-cranelift.workspace = true
 avocet-codegen-mlir = { workspace = true, optional = true }
 avocet-diag.workspace = true
+avocet-hal.workspace = true
 avocet-hir.workspace = true
 avocet-lsp.workspace = true
 avocet-mcp.workspace = true
@@ -25,6 +26,7 @@ avocet-parser.workspace = true
 clap.workspace = true
 
 [dev-dependencies]
+object = { version = "0.36", default-features = false, features = ["read", "std"] }
 serde_json.workspace = true
 
 [lints]

@@ -106,6 +106,36 @@ pub extern "C" fn avocet_aot_print_bool(val: i64) {
     println!("{}", val != 0);
 }
 
+/// Initializes the HAL with the four read-only sections of an Avocet fat binary.
+///
+/// # Safety
+/// Each nonempty range must be mapped and immutable for the lifetime of the process.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_aot_hal_init(
+    manifest: *const u8,
+    manifest_len: usize,
+    ptx: *const u8,
+    ptx_len: usize,
+    spirv: *const u8,
+    spirv_len: usize,
+    msl: *const u8,
+    msl_len: usize,
+) {
+    let sections = [
+        (manifest, manifest_len),
+        (ptx, ptx_len),
+        (spirv, spirv_len),
+        (msl, msl_len),
+    ];
+    avocet_hal::initialize(sections.map(|(ptr, len)| {
+        if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        }
+    }));
+}
+
 /// Retains every C-ABI runtime symbol in the link unit so object files linked alongside
 /// `avocet-rt` (`rlib` or `staticlib`) resolve all `avocet_*` references reliably.
 #[inline(never)]

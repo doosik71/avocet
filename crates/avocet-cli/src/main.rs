@@ -182,6 +182,9 @@ enum Commands {
         /// Emit only the relocatable native `.o`/`.obj` object file without linking.
         #[arg(long)]
         emit_obj: bool,
+        /// Embed device kernels and the HAL manifest in the native output.
+        #[arg(long)]
+        fat: bool,
         /// Optional path to also dump the verified LLVM IR (`.ll`) generated in `--release` or WASM mode.
         #[arg(long)]
         emit_llvm_ir: Option<PathBuf>,
@@ -352,6 +355,7 @@ fn main() -> ExitCode {
             target,
             release,
             emit_obj,
+            fat,
             emit_llvm_ir,
             emit_wit,
             error_format,
@@ -363,6 +367,7 @@ fn main() -> ExitCode {
             target.as_deref(),
             release,
             emit_obj,
+            fat,
             emit_llvm_ir.as_deref(),
             emit_wit.as_deref(),
             error_format,
@@ -841,10 +846,15 @@ fn run_build_dispatch(
     target: Option<&str>,
     release: bool,
     emit_obj: bool,
+    fat: bool,
     emit_llvm_ir: Option<&Path>,
     emit_wit: Option<&Path>,
     error_format: ErrorFormat,
 ) -> ExitCode {
+    if fat && is_wasm_target(target) {
+        eprintln!("error: --fat requires a native target");
+        return ExitCode::from(2);
+    }
     match resolve_target_input(file, manifest_path) {
         Ok(TargetInput::SingleFile(p)) => {
             if is_wasm_target(target) {
@@ -863,6 +873,7 @@ fn run_build_dispatch(
                 cross_triple.as_deref(),
                 release,
                 emit_obj,
+                fat,
                 emit_llvm_ir,
                 error_format,
             )
@@ -950,11 +961,27 @@ fn run_build_dispatch(
                 target_triple: cross_triple,
                 ffi: ffi_link_options(),
             };
-            match avocet_codegen_cranelift::build_project_executable(
-                &project_mirs,
-                &entry_pkg.module_name,
-                &opts,
-            ) {
+            let build = if fat {
+                let programs: Vec<_> = project_mirs
+                    .iter()
+                    .map(|(name, mir)| (name.as_str(), *mir))
+                    .collect();
+                emit_fat_binary(&programs).and_then(|package| {
+                    avocet_codegen_cranelift::build_fat_project_executable(
+                        &project_mirs,
+                        &entry_pkg.module_name,
+                        &opts,
+                        &package,
+                    )
+                })
+            } else {
+                avocet_codegen_cranelift::build_project_executable(
+                    &project_mirs,
+                    &entry_pkg.module_name,
+                    &opts,
+                )
+            };
+            match build {
                 Ok(report) => {
                     match error_format {
                         ErrorFormat::AiJson => {
@@ -1480,6 +1507,7 @@ fn run_build(
     target_triple: Option<&str>,
     release: bool,
     emit_obj: bool,
+    fat: bool,
     emit_llvm_ir: Option<&Path>,
     error_format: ErrorFormat,
 ) -> ExitCode {
@@ -1510,7 +1538,18 @@ fn run_build(
         ffi: ffi_link_options(),
     };
 
-    match avocet_codegen_cranelift::build_executable(&mir, &opts) {
+    let build = if fat {
+        let name = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("avocet");
+        emit_fat_binary(&[(name, &mir)]).and_then(|package| {
+            avocet_codegen_cranelift::build_fat_executable(&mir, &opts, &package)
+        })
+    } else {
+        avocet_codegen_cranelift::build_executable(&mir, &opts)
+    };
+    match build {
         Ok(report) => {
             match error_format {
                 ErrorFormat::AiJson => {
@@ -1537,6 +1576,20 @@ fn run_build(
             eprintln!("error: AOT build failed: {err}");
             ExitCode::from(2)
         }
+    }
+}
+
+fn emit_fat_binary(
+    programs: &[(&str, &avocet_mir::MirProgram)],
+) -> Result<avocet_hal::FatBinary, String> {
+    #[cfg(feature = "mlir")]
+    {
+        avocet_codegen_mlir::emit_fat_binary(programs)
+    }
+    #[cfg(not(feature = "mlir"))]
+    {
+        let _ = programs;
+        Err("--fat requires the CLI's mlir feature".into())
     }
 }
 
