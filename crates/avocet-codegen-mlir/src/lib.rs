@@ -17,6 +17,9 @@ pub mod noalias;
 pub mod scf_memref_lower;
 pub mod sys_bridge;
 pub mod verifier;
+pub mod wasm_emit;
+pub mod wasm_lower;
+pub mod wit;
 
 pub use contract_opt::{ContractOptStats, RangeEnv, SymTerm, run_contract_range_opt_pass};
 pub use dialect::{
@@ -43,6 +46,9 @@ pub use verifier::{
     MlirOptStatus, MlirVerifyReport, find_mlir_opt, verify_mlir_module, verify_mlir_module_full,
     verify_with_mlir_opt,
 };
+pub use wasm_emit::{WasmBinaryOutput, emit_wasm_binaries, wrap_as_wasm_component};
+pub use wasm_lower::{WasmRcStats, emit_wasm32_llvm_ir, lower_wasm_single_thread_rc};
+pub use wit::{WitGenerationReport, WitOptions, generate_wit, to_wit_ident, ty_to_wit, verify_wit};
 
 use avocet_mir::MirProgram;
 
@@ -175,6 +181,48 @@ pub fn emit_simd_llvm_release(
         scf_memref,
         hot_opt,
         llvm,
+    })
+}
+
+/// End-to-end summary of the Week 38 WebAssembly (`wasm32-wasip2`) Component Model pipeline:
+/// `avocet` MIR → `avocet` MLIR → `contract_opt` → `scf`/`memref` → single-threaded non-atomic RC
+/// → `wasm32-wasip2` LLVM IR + WASI 0.2 WIT + Core `.wasm` + Component `.component.wasm`.
+#[derive(Clone, Debug)]
+pub struct WasmComponentReport {
+    pub module: MlirModule,
+    pub contract_opt: ContractOptStats,
+    pub scf_memref: ScfMemRefLowerStats,
+    pub wasm_rc: WasmRcStats,
+    pub wit: WitGenerationReport,
+    pub llvm_ir: String,
+    pub binary: WasmBinaryOutput,
+}
+
+/// Full Week 38 WebAssembly (`wasm32-wasip2`) lowering and binary emission pipeline.
+pub fn emit_wasm_component(
+    program: &MirProgram,
+    options: &MlirLowerOptions,
+) -> Result<WasmComponentReport, String> {
+    let wit = generate_wit(program, &WitOptions::for_module(&options.module_name))?;
+    let mut module = lower_mir_to_mlir(program, options);
+    verify_mlir_module(&module)?;
+    let contract_opt = run_contract_range_opt_pass(&mut module);
+    verify_mlir_module(&module)?;
+    let scf_memref = lower_avocet_to_scf_memref(&mut module);
+    verify_mlir_module(&module)?;
+    let wasm_rc = lower_wasm_single_thread_rc(&mut module);
+    verify_mlir_module(&module)?;
+    let _ = apply_mvs_noalias_attributes(&mut module);
+    let llvm_ir = emit_wasm32_llvm_ir(&module, &wit)?;
+    let binary = emit_wasm_binaries(&module, &wit)?;
+    Ok(WasmComponentReport {
+        module,
+        contract_opt,
+        scf_memref,
+        wasm_rc,
+        wit,
+        llvm_ir,
+        binary,
     })
 }
 

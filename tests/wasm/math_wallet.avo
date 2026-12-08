@@ -1,0 +1,63 @@
+// Week 38 WebAssembly (`wasm32-wasip2`) Component Model Demo Module
+// Exports `pub struct`, `pub enum`, and `pub fn` with contracts directly to
+// JS (Node.js) and Python (wasmtime) hosts with zero hand-written wrappers.
+
+pub struct Point2D {
+    pub x: i64
+    pub y: i64
+}
+
+pub enum Currency {
+    Usd
+    Eur
+    Krw
+}
+
+pub enum PaymentStatus {
+    Settled(i64)
+    Declined { code: i32, reason: str }
+    Pending
+}
+
+pub fn add_i64(a: i64, b: i64) -> i64 {
+    return a + b
+}
+
+pub fn weighted_score(a: f64, b: f64, alpha: f64) -> f64 {
+    return alpha * a + b
+}
+
+pub fn sum_upto(n: i64) -> i64
+    requires n >= 0
+{
+    let mut acc: i64 = 0
+    let mut i: i64 = 1
+    while i <= n {
+        acc += i
+        i += 1
+    }
+    return acc
+}
+
+pub fn fibonacci(n: i64) -> i64
+    requires n >= 0
+{
+    if n <= 1 {
+        return n
+    }
+    return fibonacci(n - 1) + fibonacci(n - 2)
+}
+
+pub fn safe_withdraw(balance: i64, amount: i64) -> i64
+    requires amount > 0
+    requires balance >= amount
+{
+    assert amount > 0
+    assert balance >= amount
+    return balance - amount
+}
+
+pub fn make_and_sum_point(x: i64, y: i64) -> i64 {
+    let p = Point2D { x: x, y: y }
+    return p.x * 10 + p.y
+}

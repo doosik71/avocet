@@ -141,15 +141,21 @@ enum Commands {
         /// Output binary (or object) path.
         #[arg(short, long)]
         output: Option<PathBuf>,
+        /// Build target triple (default: host native; supports `wasm32-wasip2`, `wasm32-wasi`, `wasm32`).
+        #[arg(long)]
+        target: Option<String>,
         /// Build in optimized Release mode (MLIR contract BCE + MVS `noalias` + LLVM `-O3` pipeline).
         #[arg(long)]
         release: bool,
         /// Emit only the relocatable native `.o`/`.obj` object file without linking.
         #[arg(long)]
         emit_obj: bool,
-        /// Optional path to also dump the verified LLVM IR (`.ll`) generated in `--release` mode.
+        /// Optional path to also dump the verified LLVM IR (`.ll`) generated in `--release` or WASM mode.
         #[arg(long)]
         emit_llvm_ir: Option<PathBuf>,
+        /// Optional path to emit WASI Component Model `.wit` interface definitions.
+        #[arg(long)]
+        emit_wit: Option<PathBuf>,
         /// Diagnostic output format.
         #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
         error_format: ErrorFormat,
@@ -228,6 +234,12 @@ enum Commands {
         /// targeting an ISA (`avx512`, `avx2`, `neon`, `rvv`, or `host`).
         #[arg(long, value_name = "TARGET")]
         simd: Option<String>,
+        /// Run single-threaded non-atomic RC lowering for WebAssembly (`wasm32-wasip2`).
+        #[arg(long)]
+        wasm: bool,
+        /// Emit the auto-generated WASI 0.2 Component Model WIT specification instead of MLIR.
+        #[arg(long)]
+        emit_wit: bool,
         /// Lower all the way to MLIR `llvm` dialect with MVS `noalias` attributes.
         #[arg(long)]
         emit_llvm_dialect: bool,
@@ -277,18 +289,22 @@ fn main() -> ExitCode {
             manifest_path,
             package,
             output,
+            target,
             release,
             emit_obj,
             emit_llvm_ir,
+            emit_wit,
             error_format,
         } => run_build_dispatch(
             file.as_deref(),
             manifest_path.as_deref(),
             package.as_deref(),
             output.as_deref(),
+            target.as_deref(),
             release,
             emit_obj,
             emit_llvm_ir.as_deref(),
+            emit_wit.as_deref(),
             error_format,
         ),
         Commands::Run {
@@ -325,6 +341,8 @@ fn main() -> ExitCode {
             lower_scf,
             lower_linalg,
             simd,
+            wasm,
+            emit_wit,
             emit_llvm_dialect,
             emit_llvm,
             verify,
@@ -336,6 +354,8 @@ fn main() -> ExitCode {
             lower_scf,
             lower_linalg,
             simd.as_deref(),
+            wasm,
+            emit_wit,
             emit_llvm_dialect,
             emit_llvm,
             verify,
@@ -744,13 +764,26 @@ fn run_build_dispatch(
     manifest_path: Option<&Path>,
     package: Option<&str>,
     output: Option<&Path>,
+    target: Option<&str>,
     release: bool,
     emit_obj: bool,
     emit_llvm_ir: Option<&Path>,
+    emit_wit: Option<&Path>,
     error_format: ErrorFormat,
 ) -> ExitCode {
     match resolve_target_input(file, manifest_path) {
         Ok(TargetInput::SingleFile(p)) => {
+            if is_wasm_target(target) {
+                return run_wasm_build(&p, output, emit_llvm_ir, emit_wit, error_format);
+            }
+            if let Some(t) = target
+                && !matches!(t, "native" | "host")
+            {
+                eprintln!(
+                    "error: unsupported target '{t}'; supported targets: native, wasm32-wasip2, wasm32-wasi, wasm32"
+                );
+                return ExitCode::from(2);
+            }
             run_build(&p, output, release, emit_obj, emit_llvm_ir, error_format)
         }
         Ok(TargetInput::Workspace(mp)) => {
@@ -765,6 +798,29 @@ fn run_build_dispatch(
                     return ExitCode::from(2);
                 }
             };
+            if is_wasm_target(target) {
+                let entry_mod = compiled
+                    .modules
+                    .iter()
+                    .find(|m| m.pkg.name == entry_pkg.name)
+                    .expect("entry package present");
+                let out_path = output.map(Path::to_path_buf).unwrap_or_else(|| {
+                    compiled
+                        .workspace
+                        .root_dir
+                        .join("target")
+                        .join("wasm32-wasip2")
+                        .join(format!("{}.wasm", entry_pkg.name))
+                });
+                return emit_wasm_artifacts(
+                    &entry_mod.pkg.entry_file,
+                    &entry_mod.mir,
+                    &out_path,
+                    emit_llvm_ir,
+                    emit_wit,
+                    error_format,
+                );
+            }
             let output_path = output.map(Path::to_path_buf).unwrap_or_else(|| {
                 default_workspace_output(
                     &compiled.workspace.root_dir,
@@ -1116,6 +1172,161 @@ fn compile_to_mir_or_emit(
     Ok(mir.program)
 }
 
+fn is_wasm_target(target: Option<&str>) -> bool {
+    matches!(
+        target.map(str::trim),
+        Some("wasm32-wasip2" | "wasm32-wasi" | "wasm32-unknown-unknown" | "wasm32" | "wasm")
+    )
+}
+
+fn default_wasm_output(file: &Path) -> PathBuf {
+    let stem = file
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("avocet_out");
+    let file_name = format!("{stem}.wasm");
+    file.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from(&file_name), |p| p.join(&file_name))
+}
+
+fn run_wasm_build(
+    path: &Path,
+    output: Option<&Path>,
+    emit_llvm_ir: Option<&Path>,
+    emit_wit: Option<&Path>,
+    error_format: ErrorFormat,
+) -> ExitCode {
+    let mir = match compile_to_mir_or_emit(path, error_format) {
+        Ok(m) => m,
+        Err(code) => return code,
+    };
+    let output_path = output
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| default_wasm_output(path));
+    emit_wasm_artifacts(
+        path,
+        &mir,
+        &output_path,
+        emit_llvm_ir,
+        emit_wit,
+        error_format,
+    )
+}
+
+#[cfg(feature = "mlir")]
+fn emit_wasm_artifacts(
+    path: &Path,
+    mir: &avocet_mir::MirProgram,
+    output_path: &Path,
+    emit_llvm_ir: Option<&Path>,
+    emit_wit: Option<&Path>,
+    error_format: ErrorFormat,
+) -> ExitCode {
+    let mod_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("avocet_module")
+        .to_string();
+    let opts = avocet_codegen_mlir::MlirLowerOptions {
+        module_name: mod_name,
+        include_tests: false,
+    };
+    let report = match avocet_codegen_mlir::emit_wasm_component(mir, &opts) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("error: WebAssembly (wasm32-wasip2) lowering failed: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Err(err) = fs::create_dir_all(parent)
+    {
+        eprintln!(
+            "error: failed to create output directory '{}': {err}",
+            parent.display()
+        );
+        return ExitCode::from(2);
+    }
+
+    if let Err(err) = fs::write(output_path, &report.binary.core_wasm) {
+        eprintln!(
+            "error: failed to write WASM binary '{}': {err}",
+            output_path.display()
+        );
+        return ExitCode::from(2);
+    }
+
+    let wit_path = emit_wit
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| output_path.with_extension("wit"));
+    if let Err(err) = fs::write(&wit_path, &report.wit.wit_text) {
+        eprintln!(
+            "error: failed to write WIT interface '{}': {err}",
+            wit_path.display()
+        );
+        return ExitCode::from(2);
+    }
+
+    let stem = output_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("avocet_out");
+    let comp_path = output_path.with_file_name(format!("{stem}.component.wasm"));
+    if let Err(err) = fs::write(&comp_path, &report.binary.component_wasm) {
+        eprintln!(
+            "error: failed to write WASM component '{}': {err}",
+            comp_path.display()
+        );
+        return ExitCode::from(2);
+    }
+
+    if let Some(ll_path) = emit_llvm_ir
+        && let Err(err) = fs::write(ll_path, &report.llvm_ir)
+    {
+        eprintln!(
+            "error: failed to write wasm32-wasip2 LLVM IR '{}': {err}",
+            ll_path.display()
+        );
+        return ExitCode::from(2);
+    }
+
+    match error_format {
+        ErrorFormat::AiJson => {
+            let ok = AiJsonReport::from_diagnostics(Vec::new());
+            let _ = emit_report(&ok, error_format);
+        }
+        ErrorFormat::Human => {
+            println!(
+                "Built [wasm32-wasip2] {} ({} bytes core .wasm, {} bytes component, wit={}, exports={}, nonatomic_rc={}, elided_atomics={})",
+                output_path.display(),
+                report.binary.core_wasm.len(),
+                report.binary.component_wasm.len(),
+                wit_path.display(),
+                report.binary.exported_functions.len(),
+                report.wasm_rc.nonatomic_rc_inc_ops + report.wasm_rc.nonatomic_rc_dec_ops,
+                report.wasm_rc.elided_atomic_promotions,
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(not(feature = "mlir"))]
+fn emit_wasm_artifacts(
+    _path: &Path,
+    _mir: &avocet_mir::MirProgram,
+    _output_path: &Path,
+    _emit_llvm_ir: Option<&Path>,
+    _emit_wit: Option<&Path>,
+    _error_format: ErrorFormat,
+) -> ExitCode {
+    eprintln!("error: WebAssembly backend requires building `avocet-cli` with `--features mlir`.");
+    ExitCode::from(2)
+}
+
 fn run_build(
     path: &Path,
     output: Option<&Path>,
@@ -1363,6 +1574,8 @@ fn run_emit_mlir(
     lower_scf: bool,
     lower_linalg: bool,
     simd: Option<&str>,
+    wasm: bool,
+    emit_wit: bool,
     emit_llvm_dialect: bool,
     emit_llvm: bool,
     verify_opt: bool,
@@ -1413,7 +1626,32 @@ fn run_emit_mlir(
         None => None,
     };
 
-    let text = if emit_llvm || emit_llvm_dialect {
+    let text = if emit_wit {
+        match avocet_codegen_mlir::generate_wit(
+            &mir.program,
+            &avocet_codegen_mlir::WitOptions::for_module(&opts.module_name),
+        ) {
+            Ok(w) => w.wit_text,
+            Err(err) => {
+                eprintln!("error: WIT generation failed: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else if wasm {
+        match avocet_codegen_mlir::emit_wasm_component(&mir.program, &opts) {
+            Ok(rep) => {
+                if emit_llvm {
+                    rep.llvm_ir
+                } else {
+                    rep.module.print(mode)
+                }
+            }
+            Err(err) => {
+                eprintln!("error: WASM MLIR lowering failed: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else if emit_llvm || emit_llvm_dialect {
         let rel_res = match simd_target {
             Some(target) => {
                 avocet_codegen_mlir::emit_simd_llvm_release(&mir.program, &opts, target)
@@ -1519,6 +1757,8 @@ fn run_emit_mlir(
     _lower_scf: bool,
     _lower_linalg: bool,
     _simd: Option<&str>,
+    _wasm: bool,
+    _emit_wit: bool,
     _emit_llvm_dialect: bool,
     _emit_llvm: bool,
     _verify_opt: bool,

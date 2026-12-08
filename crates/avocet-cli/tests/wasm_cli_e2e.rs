@@ -1,0 +1,188 @@
+//! Week 38 End-to-End WebAssembly (`wasm32-wasip2`) & WIT Component Model CLI Suite.
+//!
+//! Verifies:
+//! 1. `avocet build --target=wasm32-wasip2` produces valid `.wasm`, `.wit`, `.component.wasm`,
+//!    and `wasm32-wasip2` LLVM IR (`.ll`) with 0 atomic RC operations.
+//! 2. `avocet emit-mlir --emit-wit` and `avocet emit-mlir --wasm --emit-llvm` CLI commands.
+//! 3. Zero-wrapper execution of the compiled Avocet `.wasm` binary inside **Node.js** V8
+//!    (`tests/wasm/host_node.mjs`) and **Python `wasmtime`** (`tests/wasm/host_python_wasmtime.py`
+//!    when installed on the host/CI).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("crate lives under <root>/crates/avocet-cli")
+        .to_path_buf()
+}
+
+fn avocet_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_avocet")
+}
+
+fn temp_file(name: &str, ext: &str) -> PathBuf {
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    std::env::temp_dir().join(format!("avocet_w38_{name}_{pid}_{seq}{ext}"))
+}
+
+#[test]
+fn cli_build_wasm32_wasip2_emits_wit_component_and_executes_in_node_and_python() {
+    let root = workspace_root();
+    let avo_src = root.join("tests/wasm/math_wallet.avo");
+    let out_wasm = temp_file("math_wallet", ".wasm");
+    let out_wit = out_wasm.with_extension("wit");
+    let out_comp = out_wasm.with_file_name(format!(
+        "{}.component.wasm",
+        out_wasm.file_stem().unwrap().to_str().unwrap()
+    ));
+    let out_ll = temp_file("math_wallet_wasm", ".ll");
+
+    // 1. Build with `avocet build --target=wasm32-wasip2 --emit-llvm-ir <ll> -o <out.wasm>`
+    let build = Command::new(avocet_bin())
+        .args(["build", "--target=wasm32-wasip2", "--emit-llvm-ir"])
+        .arg(&out_ll)
+        .arg("-o")
+        .arg(&out_wasm)
+        .arg(&avo_src)
+        .output()
+        .expect("run avocet build --target=wasm32-wasip2");
+    assert!(
+        build.status.success(),
+        "avocet build --target=wasm32-wasip2 failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    assert!(out_wasm.exists(), "missing core .wasm binary");
+    assert!(out_wit.exists(), "missing auto-generated .wit file");
+    assert!(out_comp.exists(), "missing .component.wasm binary");
+    assert!(out_ll.exists(), "missing wasm32-wasip2 .ll file");
+
+    let wit_text = fs::read_to_string(&out_wit).unwrap();
+    assert!(wit_text.contains("package avocet:math-wallet@0.1.0;"));
+    assert!(wit_text.contains("enum currency {"));
+    assert!(wit_text.contains("variant payment-status {"));
+    assert!(wit_text.contains("add-i64: func(a: s64, b: s64) -> s64;"));
+    assert!(wit_text.contains("safe-withdraw: func(balance: s64, amount: s64) -> s64;"));
+
+    let ll_text = fs::read_to_string(&out_ll).unwrap();
+    assert!(ll_text.contains("target triple = \"wasm32-wasip2\""));
+    assert!(!ll_text.contains("atomicrmw"));
+    assert!(!ll_text.contains("cmpxchg"));
+
+    let comp_bytes = fs::read(&out_comp).unwrap();
+    assert_eq!(
+        &comp_bytes[0..8],
+        &[0x00, 0x61, 0x73, 0x6D, 0x0D, 0x00, 0x01, 0x00]
+    );
+
+    // 2. Execute compiled `.wasm` directly in Node.js V8 with zero wrapper!
+    let node_ok = Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    assert!(
+        node_ok || std::env::var("CI").is_err(),
+        "node.js runtime expected for WASM host verification"
+    );
+    if node_ok {
+        let node_host = root.join("tests/wasm/host_node.mjs");
+        let run = Command::new("node")
+            .arg(&node_host)
+            .arg(&out_wasm)
+            .arg(&out_wit)
+            .output()
+            .expect("run node host_node.mjs");
+        assert!(
+            run.status.success(),
+            "Node.js WASM host failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        let json: serde_json::Value =
+            serde_json::from_str(stdout.trim()).expect("valid JSON from Node WASM host");
+        assert_eq!(json["status"], "ok");
+        assert_eq!(json["add_i64"], 42);
+        assert_eq!(json["sum_upto_100"], 5050);
+        assert_eq!(json["fib_10"], 55);
+        assert_eq!(json["safe_withdraw"], 600);
+        assert_eq!(json["point_sum"], 73);
+        assert_eq!(json["contract_trap_verified"], true);
+    }
+
+    // 3. Execute compiled `.wasm` in Python `wasmtime` if installed on host/CI;
+    //    always verify the Python host fixture exists and references our exports.
+    let py_host = root.join("tests/wasm/host_python_wasmtime.py");
+    let py_src = fs::read_to_string(&py_host).expect("host_python_wasmtime.py exists");
+    assert!(py_src.contains("import wasmtime"));
+    assert!(py_src.contains("safe_withdraw"));
+
+    for py_bin in ["python3", "python"] {
+        let has_wasmtime = Command::new(py_bin)
+            .args(["-c", "import wasmtime"])
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if has_wasmtime {
+            let py_run = Command::new(py_bin)
+                .arg(&py_host)
+                .arg(&out_wasm)
+                .output()
+                .expect("run Python wasmtime host");
+            assert!(
+                py_run.status.success(),
+                "Python wasmtime WASM host failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&py_run.stdout),
+                String::from_utf8_lossy(&py_run.stderr)
+            );
+            break;
+        }
+    }
+
+    let _ = fs::remove_file(&out_wasm);
+    let _ = fs::remove_file(&out_wit);
+    let _ = fs::remove_file(&out_comp);
+    let _ = fs::remove_file(&out_ll);
+}
+
+#[test]
+fn cli_emit_mlir_wit_and_wasm_flags_work_cleanly() {
+    let avo_src = workspace_root().join("tests/wasm/math_wallet.avo");
+
+    let wit_out = Command::new(avocet_bin())
+        .args(["emit-mlir", "--emit-wit"])
+        .arg(&avo_src)
+        .output()
+        .expect("run avocet emit-mlir --emit-wit");
+    assert!(
+        wit_out.status.success(),
+        "emit-mlir --emit-wit failed: {}",
+        String::from_utf8_lossy(&wit_out.stderr)
+    );
+    let wit_txt = String::from_utf8_lossy(&wit_out.stdout);
+    assert!(wit_txt.contains("package avocet:math-wallet@0.1.0;"));
+    assert!(wit_txt.contains("world math-wallet {"));
+
+    let ll_out = Command::new(avocet_bin())
+        .args(["emit-mlir", "--wasm", "--emit-llvm"])
+        .arg(&avo_src)
+        .output()
+        .expect("run avocet emit-mlir --wasm --emit-llvm");
+    assert!(
+        ll_out.status.success(),
+        "emit-mlir --wasm --emit-llvm failed: {}",
+        String::from_utf8_lossy(&ll_out.stderr)
+    );
+    let ll_txt = String::from_utf8_lossy(&ll_out.stdout);
+    assert!(ll_txt.contains("target triple = \"wasm32-wasip2\""));
+    assert!(ll_txt.contains("@cabi_realloc"));
+    assert!(!ll_txt.contains("atomicrmw"));
+}
