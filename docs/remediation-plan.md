@@ -1,0 +1,263 @@
+# Avocet 구현 미흡 사항 점검 및 보완 계획 (Remediation Plan)
+
+- 작성일: 2026-12-08
+- 기준 커밋: `4989e54` (Week 50 완료 시점, `main`)
+- 대상: Week 1 ~ Week 50 (`v0.1.0-alpha.1` ~ `v0.1.0-rc.1` 진행분)
+- 관련 문서: [`milestone.md`](milestone.md), [`../CHANGELOG.md`](../CHANGELOG.md), [`spec/avocet-spec.md`](spec/avocet-spec.md)
+
+---
+
+## 1. 목적과 점검 방법
+
+`milestone.md`의 주차별 완료 기준(Exit Criteria)과 릴리스 게이트를 실제 구현과 대조했다. 대조 대상은 `CHANGELOG.md`와 릴리스 보고서에서 "완료"로 기록한 항목이다. 이 문서는 그 결과와, 다음 주차(Week 51)로 넘어가기 전후에 수행할 보완 계획을 정리한다.
+
+점검 방법:
+
+1. 릴리스 묶음 5개 구간(Week 1–12, 13–22, 23–32, 33–40, 41–50)을 나누어, 구간별로 마일스톤·CHANGELOG·스펙의 주장을 코드와 대조했다.
+2. 주장마다 `target/debug/avocet.exe`로 탐침(probe) 프로그램을 만들어 `check` / `test` / `run` / `build --release` / `--target=wasm32-wasip2` 등으로 **실제 실행**해 확인했다. 메모리는 빌드된 실행 파일의 최대 작업 집합(peak working set)으로 측정했다.
+3. 심각도 High 항목은 코드 위치를 다시 읽거나 재현해 교차 확인했다. 교차 확인 예: `jit.rs:2059`의 유일한 `drop` 호출, `main.rs:1494-1546`의 Release 경로, `simd.rs:116`의 FMA 기본값, `fmt`의 주석 삭제, 0으로 나누기 크래시.
+
+점검 환경: Windows 11, RTX 3080 Ti(CUDA/Vulkan 드라이버 있음), `clang`/`llc`/`mlir-opt` 없음. Linux·macOS 고유 동작과 Metal은 이 환경에서 직접 확인하지 못했다.
+
+---
+
+## 2. 요약
+
+**핵심 결론: 많은 항목이 "`check`는 통과하지만 컴파일된 프로그램에서는 동작하지 않는" 상태다.**
+
+- 분석 단계(HIR/MIR/MLIR 텍스트)는 대부분 구현되어 있다.
+- 그러나 분석 결과가 Cranelift 코드 생성까지 이어지지 않은 영역이 여럿이다. 테스트도 대부분 분석 단계의 출력(MIR 덤프, MLIR 텍스트, 런타임 단위 테스트)만 검증해서 이 공백이 드러나지 않았다.
+
+가장 심각한 문제 5가지:
+
+| # | 문제 | 영향 |
+| :--- | :--- | :--- |
+| 1 | **컴파일된 코드가 힙 메모리를 해제하지 않음** (Perceus `drop`이 FBIP 전용 경로에서만 생성됨) | 100만 회 루프 예제에서 924 MB 사용. "누수 0건" 게이트는 테스트 하네스가 남은 할당을 회수해서 생긴 결과였음 |
+| 2 | **`build --release`가 MLIR→LLVM `-O3`를 거치지 않음** (LLVM IR은 통계만 남기고 버리고, 바이너리는 Debug와 같은 Cranelift로 생성) | Phase 2의 성능 주장, MLIR SIMD 벡터화, `noalias` 최적화가 실제 바이너리에 반영되지 않음 |
+| 3 | **`async`/`await`/`task.scope`를 실행할 수 없음** (MIR 상태 머신은 설명용이고, 런타임에 spawn/await ABI가 없음) | Week 52 `std.net`/`std.http`, Week 53 `std.db`의 전제 조건 미충족 |
+| 4 | **WASM 백엔드가 숫자 연산 부분집합만 지원** (WASI import 없음, 리스트·enum은 메모리 범위 오류, 미지원 연산은 0으로 대체, 컴포넌트에 export 없음) | Week 38/39/50의 WASI 목표와 Week 59의 WASM 빌드 게이트 미충족 |
+| 5 | **조용히 틀린 결과를 내거나 크래시하는 기본 기능** (`for (a, b) in xs`가 0을 반환, 0으로 나누기·`for c in "abc"`가 프로세스 크래시, `invariant`를 런타임에 검사하지 않음, `fmt`가 주석 삭제) | 사용자 코드의 정확성과 데이터 손실 문제 |
+
+발견 항목 수(중복 제거 후):
+
+| 심각도 | 건수 | 비고 |
+| :--- | :---: | :--- |
+| High | 18 | 정확성·메모리·핵심 경로 미구현 |
+| Medium | 21 | 기능 부분 구현, CI에서 건너뛰는 테스트 |
+| Low | 13 | 진단 품질, 작은 사양 차이 |
+| 문서 정정 | 9 | 사실과 다른 보고·스펙 문구 (3장, DOC-1~9) |
+
+---
+
+## 3. 사실과 다른 보고 및 문서 (즉시 정정 대상)
+
+코드 수정과 별개로, 이미 공개된 문서 가운데 사실과 다른 주장이 있다. 신뢰성 문제이므로 다른 수정보다 먼저 정정한다(DOC 항목, 모두 규모 S).
+
+| ID | 위치 | 현재 주장 | 실제 | 정정 방향 |
+| :--- | :--- | :--- | :--- | :--- |
+| DOC-1 | `docs/reports/phase2-v0.1.0-beta.1.md:8,16`, CHANGELOG beta.1 요약 | Release 바이너리가 MLIR→LLVM `-O3` 경로로 생성됨 | Cranelift가 생성. LLVM IR은 검증·통계용 | "MLIR 분석 + LLVM IR 방출(실험)"으로 정정 |
+| DOC-2 | `docs/reports/phase2-v0.1.0-beta.1.md:18,60-62`, `CHANGELOG.md` (beta.1 절) | CPU 벤치마크 C `-O3` 대비 92.5%/112.8%/128.3% PASS | `tests/benchmarks/phase2_cpu_report.md` 기준 4개 중 3개가 71~75% | 같은 조건으로 재측정한 뒤 수치를 하나로 통일하고 미달은 미달로 표기 |
+| DOC-3 | AI 자가 치유 벤치마크 보고(96.7%) | 주요 LLM 자가 치유율 | LLM 호출 없음. 컴파일러 자동 패치와 고정 정답 소스만 사용하고, 루프 횟수를 2로 상한 고정(`ai_self_healing_bench_30.rs:99`) | "결정적 자동 패치 적용률"로 명칭 변경 |
+| DOC-4 | CHANGELOG alpha.3 | ASAN/LSAN 메모리 누수 0건 | JIT 테스트마다 `JitAllocScope`가 남은 할당을 회수(`alloc.rs:225-262`)하고, `reclaimed_on_teardown`은 검사하지 않음 | "런타임 단위 테스트 기준"으로 한정하고 MEM-1 해결 후 재측정 |
+| DOC-5 | `docs/spec/avocet-spec.md:205` | GPU 결과가 CPU와 비트 단위로 동일(FMA 융합 없음) | 기본 CPU 경로가 FMA 융합 커널 사용(`simd.rs:116,174`). 같은 입력에서 CPU 8, GPU 7 | GPU-1 수정으로 해결하고 회귀 테스트 추가 |
+| DOC-6 | Week 38 보고, CHANGELOG beta.2 | WASM Component + Node/Python 무래퍼 호출 | 컴포넌트에 core instance·canon lift·export 섹션이 없음(`wasm_emit.rs:276-290`). 호스트는 core 모듈을 로드하고, 스칼라 함수만 동작 | 지원 범위를 "스칼라 함수 core 모듈"로 명시 |
+| DOC-7 | `docs/reports/simd_report.md` | MLIR `vector` 자동 벡터화 성능 | 측정값은 직접 작성한 Rust SIMD 커널(`runtime/avocet-rt/src/simd.rs`)의 성능 | 측정 대상 명시 |
+| DOC-8 | CHANGELOG beta.1 | 증분 빌드 2.67 ms | 벤치마크 문서는 8.22 ms이고, CLI는 증분 캐시를 사용하지 않음 | 수치 통일, "라이브러리 수준"으로 한정 |
+| DOC-9 | Week 27 스펙·CHANGELOG | `melior` + `llvm-sys` 연동 | 의존성 없음. `mlir`/`mlir-sys` 피처는 빈 피처 | 현재 구조(텍스트 방출 + 외부 `mlir-opt` 검증)로 정정하거나 REL-3 수행 |
+
+---
+
+## 4. 영역별 미흡 사항
+
+표기: 심각도 H/M/L, 규모 S(≤2일)/M(3~5일)/L(1~2주). "원 주차"는 해당 기능이 계획되었던 주차다.
+
+### 4.1 메모리 관리 (Perceus / 런타임)
+
+| ID | 원 주차 | 심각도 | 내용 및 근거 | 수정 방향 | 규모 |
+| :--- | :---: | :---: | :--- | :--- | :---: |
+| MEM-1 | W18, W21 | **H** | 일반 코드 생성 경로(`compile_user_fn`)가 MIR의 `drop`/`dup`을 무시한다. `rt.drop` 호출은 FBIP CFG 경로(`jit.rs:2059`)에만 있고, AOT도 같은 코드를 쓴다. 측정 결과: 문자열 필드 구조체 + 32원소 리스트 100만 회 루프에서 924 MB(`--release`도 919 MB) | 모든 함수에서 CFG MIR의 `Drop`/`Dup`을 생성(타입별 `avocet_drop`/`list_drop`/`str_drop`/`tagged_drop`) | L |
+| MEM-2 | W18 | **H** (잠재) | 생존 분석이 메서드 호출의 receiver를 사용으로 세지 않아 `drop(s)`가 `s.contains(..)`보다 먼저 배치된다(`perceus.rs:686`). MEM-1을 고치면 바로 use-after-free가 된다 | `collect_rvalue_uses`에서 callee/receiver를 사용으로 집계. **MEM-1보다 먼저 수정** | S |
+| MEM-3 | W22 | **H** | 누수 감사가 누수를 가린다. `reclaimed_on_teardown > 0`을 검사하지 않고(`jit.rs:768,1062`), ASAN/LSAN CI는 Rust 테스트만 돌리며 컴파일된 `.avo` 바이너리는 실행하지 않는다 | `reclaimed_on_teardown > 0`이면 실패 처리. UI 바이너리를 ASAN으로 실행하는 CI 잡 추가 | M |
+| MEM-4 | W20 | M | MIR가 `stack` 표시한 구조체도 코드 생성에서는 항상 `rt.alloc`을 호출한다(`jit.rs:4088`). `StackStructInit`/`StackListInit`을 처리하지 않고, 작은 리스트 리터럴은 MIR에서도 승격되지 않는다 | 스택 슬롯으로 생성. `escape.rs`의 소형 리스트 조건 점검 | M |
+| MEM-5 | W20 | M | 지연 해제(`avocet_drop_deferred`)는 export만 되어 있고 호출하는 곳이 없다. 100만 노드 리스트 5회 생성 시 311 MB이며, 해제하지 않으니 스택 오버플로도 없을 뿐이다 | MEM-1 이후 재귀 해제를 지연 큐로 연결 | M |
+| MEM-6 | W19 | M | 계약(`requires` 등)이 있는 함수는 FBIP 경로에서 제외되어 재사용이 사라진다(`jit.rs:1464,1837`). 같은 예제가 5.4 MB에서 35.7 MB로 증가 | 일반 경로에서 `DropReuse`/`AllocAt`/`SwitchReuse` 생성(MEM-1과 같은 작업) | M |
+
+### 4.2 언어 기능 정확성
+
+| ID | 원 주차 | 심각도 | 내용 및 근거 | 수정 방향 | 규모 |
+| :--- | :---: | :---: | :--- | :--- | :---: |
+| LANG-1 | W10 | **H** | `for (a, b) in xs`가 `check`를 통과한 뒤 a, b가 항상 0으로 실행된다. 이름 하나짜리 패턴만 처리하고 나머지는 조용히 버린다(`jit.rs` 약 3905행) | `for` 패턴 전체를 생성하거나 진단으로 거부. `aot.rs`도 점검 | S |
+| LANG-2 | W3 | **H** | 정수를 0으로 나누면 진단 없이 프로세스가 죽는다(재현: exit 132 Illegal instruction, 환경에 따라 stack overflow·exit 139) | 나눗셈·나머지 앞에 0 검사 trap(계약 위반과 같은 형식의 런타임 오류) | S |
+| LANG-3 | W10 | **H** | `for c in "abc"`가 HIR에서 허용된 뒤 JIT가 문자열을 리스트로 취급해 크래시한다 | 문자열 순회 구현(`chars()`와 동일 의미)이나 E-코드로 거부 | S |
+| LANG-4 | W7, W15 | **H** | 구조체 `invariant`를 런타임에 검사하지 않는다. MIR에는 `check_invariant`가 있지만 코드가 생성되지 않는다. `Temperature{-300}` 생성과 변경 모두 통과한다. 스펙 53행은 생성·변경 시 검사를 약속한다 | `CheckInvariant`를 `requires`와 같은 방식으로 생성(JIT·AOT) | S–M |
+| LANG-5 | W8 | **H** | 같은 프로젝트 안의 다중 파일 모듈이 동작하지 않는다. CLI 단일 파일에서 형제 모듈 `use`가 E4002이고, 저장소 자체의 `tests/ui/modules/main_ok.avo`도 `check`에서 실패한다. 해석되지 않는 `use`는 오류 없이 통과하고, MCP `run_tests`는 cross-module call 오류를 낸다 | CLI·코드 생성에서 형제 `.avo` 모듈 해석. 해석 불가 `use`는 E4002 | M–L |
+| LANG-6 | W8 | **H** | 제네릭 enum을 쓸 수 없다. `Maybe.Just(5)`의 타입이 `Maybe<i64>`가 아니라 `Maybe`로 추론되어 match에서 E4001이 난다 | 베리언트 생성자·패턴에서 제네릭 인스턴스화 | M |
+| LANG-7 | W5 | M | 크기 지정 정수를 검사·절단하지 않는다. `let b: u8 = 250 + 10`이 260이 되고, `let z: u8 = 300`이 허용된다 | 리터럴 범위 검사, 선언 폭으로 절단 또는 trap | M |
+| LANG-8 | W7, W9 | M | 기본 매개변수 값이 `check`를 통과한 뒤 `run`에서 "Verifier errors"가 난다 | 코드 생성 전에 호출 지점에서 기본값 채우기 | S |
+| LANG-9 | W9, W49 | M | 맵 `{K: V}`와 클로저 값이 `check`를 통과한 뒤 `run`에서 내부 디버그 덤프 오류가 난다(`unsupported MIR expression ... MapLit(...)`) | 1단계: `check`에서 정식 E-코드 진단. 2단계: 맵·클로저 값 코드 생성 | S / L |
+| LANG-10 | 공통 | M | 테스트 하나에 미지원 구문이 있으면 파일 전체의 `avocet test`가 exit 2로 끝나고 다른 테스트도 실행되지 않는다 | 테스트 단위로 컴파일하고 실패는 진단으로 보고 | M |
+| LANG-11 | W9 | L | `let` 문법은 패턴을 허용(EBNF)하지만, 구현은 이름만 받는다(`let Some(x) = …`는 E1020) | 구현하거나 EBNF를 축소 | S–M |
+| LANG-12 | W8 | L | 구조체 리터럴의 명시적 제네릭 인자 `Box<str> { … }`가 비교식으로 파싱된다. EBNF에 `StructLit` 정의가 없다 | EBNF 정의 및 파서 처리 | S |
+| LANG-13 | W14 | L | 중첩 패턴의 완전성 힌트가 부정확하다(`Some(_)` 대신 `Some(Ev.Key(_))`가 맞음) | 중첩 생성자 기반 반례 생성 | S |
+| LANG-14 | W25 | L | 비동기가 아닌 함수 안의 `await`가 `check`를 통과한다 | E-코드 진단 추가 | S |
+
+### 4.3 도구 (fmt / 증분 / 패키지)
+
+| ID | 원 주차 | 심각도 | 내용 및 근거 | 수정 방향 | 규모 |
+| :--- | :---: | :---: | :--- | :--- | :---: |
+| TOOL-1 | W11 | **H** | `avocet fmt`가 모든 주석을 삭제한다(재현 확인). 렉서가 주석을 버리고(`avocet-lexer/src/lib.rs:98`) 포매터는 AST만 출력한다. 제자리 포맷은 사용자 코드 손실로 이어진다 | 렉서에서 주석을 trivia로 보존해 AST에 부착하고 주석 포함 fmt 테스트 추가. **수정 전까지 주석이 있는 파일은 `fmt`가 거부하도록 임시 가드** | M |
+| TOOL-2 | W24 | M | salsa 증분 캐시가 CLI에 연결되지 않아 모든 `build`가 처음부터 빌드한다. `IncrementalProject`는 테스트에서만 쓰인다 | `target/` 아래 캐시 영속화나 watch/daemon 모드로 `build`/`run`에 연결 | M |
+| TOOL-3 | W30 | L | `Avocet.lock`에 경로 의존성이 절대 경로로 기록되어 버전 관리에 넣을 수 없다 | 워크스페이스 루트 기준 상대 경로로 기록 | S |
+| TOOL-4 | W35 | L | LSP 통합 테스트가 4개뿐이다. 기능 자체는 탐침에서 모두 동작했다 | 기능별 테스트 추가 | S |
+| TOOL-5 | W33 | L | MCP `avocet_query_symbol`이 `c::` 표기를 찾지 못하고 `c:`만 받는다 | 두 표기 모두 허용 | S |
+
+### 4.4 동시성 (async / task.scope)
+
+| ID | 원 주차 | 심각도 | 내용 및 근거 | 수정 방향 | 규모 |
+| :--- | :---: | :---: | :--- | :--- | :---: |
+| CONC-1 | W25 | **H** | `await`, `task.scope`, `task.*` 호출이 실행되지 않는다. `'await' is not yet supported in sync JIT`(`jit.rs:4328`), `unresolved cross-module call 'task.scope'`. 파일 안 어디에든 `task.*` 호출이 있으면 파일 전체 실행이 실패한다 | 코루틴 프레임과 poll 코드 생성, `task.*` intrinsic 하강 | L |
+| CONC-2 | W25 | **H** | 런타임 `task.rs`는 스케줄러가 아니라 spawn마다 OS 스레드를 쓰는 Rust API다. C ABI에는 scope enter/cancel/sleep/exit만 있고 spawn/await/join이 없다 | `avocet_task_spawn`/`await`/`join` C ABI. 스케줄러 결정(스레드 풀 + 협력적 취소) | M–L |
+| CONC-3 | W26 | M | 원자적 RC 승격(`PromoteAtomic`)은 생성되지만 `s.spawn`이 컴파일되지 않아 실제로는 한 번도 실행되지 않는다. TSAN CI는 Rust 런타임 테스트만 대상이다 | CONC-1 이후 `.avo` spawn 스트레스 테스트를 TSAN으로 실행 | M |
+| CONC-4 | W50 | M | `std.fs` 비동기 I/O가 없다(CONC-1에 의존) | CONC-1 이후 `fs.read_text_async` 등 추가 | M |
+
+### 4.5 Release 파이프라인 (MLIR / LLVM / SIMD)
+
+| ID | 원 주차 | 심각도 | 내용 및 근거 | 수정 방향 | 규모 |
+| :--- | :---: | :---: | :--- | :--- | :---: |
+| REL-1 | W29, W37 | **H** | `build --release`가 LLVM IR을 만든 뒤 버리고 Cranelift로 바이너리를 생성한다(`main.rs:1508-1518`). Debug와 Release 오브젝트 크기가 같다. 방출된 `.ll`은 `print`와 런타임 선언이 빠져 그대로는 링크할 수 없다 | `.ll`에 런타임 호출·선언 하강, `clang -O3`로 오브젝트 생성·링크. 도구가 없으면 Cranelift로 폴백하고 경고. Debug/Release 출력 일치 E2E 테스트 | L |
+| REL-2 | W31 | **H** | CPU 벤치마크 목표(C 대비 90~100%) 미달: `sort_bench` 74.8%, `tree_update` 73.8%, `parser_scan` 71.4% | REL-1·MEM-1 이후 재측정. 그때도 미달이면 튜닝 과제로 분리 | S (측정) / L (달성) |
+| REL-3 | W27 | M | `melior`/`llvm-sys` 미연동. `sys_bridge.rs`가 손으로 선언한 `extern "C"` 7개뿐이고 `build.rs`도 링크 지시도 없어 `--features mlir-sys`는 링크에 실패한다 | `mlir-sys` 피처에 실제 의존성 + 시스템 LLVM 탐색 `build.rs`, 아니면 사양을 텍스트 방출 구조로 변경(DOC-9) | M |
+| REL-4 | W28 | M | MLIR 경계 검사 제거가 `while` 루프에서 동작하지 않는다(`sort_bench` `bce=0/15`) | `scf.while`까지 assume 범위 전파 확장 | M |
+
+### 4.6 WebAssembly / WASI
+
+| ID | 원 주차 | 심각도 | 내용 및 근거 | 수정 방향 | 규모 |
+| :--- | :---: | :---: | :--- | :--- | :---: |
+| WASM-1 | W38 | **H** | 모듈의 import가 비어 있다. `print`가 아무것도 출력하지 않고, 리스트 `push`/`len`·enum 페이로드 match·`std.par`가 `memory access out of bounds`로 실패한다 | WASI preview2 import(`fd_write`, clock, fs)와 리스트·문자열·enum 런타임을 WASM으로 하강 | L |
+| WASM-2 | W38 | **H** | 생성기가 모르는 호출·내장 함수를 0으로, 기타 연산은 조용히 생략한다(`wasm_emit.rs:986-990,1129-1137`). Week 50에 `std.fs/path/time`만 막았다 | 미지원 연산은 모두 컴파일 오류(지원 목록 방식으로 전환) | S |
+| WASM-3 | W38 | **H** | 컴포넌트가 정식 Component Model이 아니고(export 없음), WIT 시그니처가 core ABI와 맞지 않는다(`list<f32>` 인자 3개 대 ptr/len 5개 필요) | canonical ABI lift/lower 생성, 또는 당분간 스칼라 시그니처만 WIT export | M–L |
+| WASM-4 | W50 | M | `std.fs`/`std.path`/`std.time`을 WASI에서 쓸 수 없다(현재는 빌드 거부) | WASM-1 이후 WASI fs/clock으로 구현하고 Week 50 테스트를 WASI에서 실행 | M |
+| WASM-5 | W38 | L | CI에서 Python wasmtime 설치 실패를 무시(`… \|\| true`)해 테스트를 건너뛴다 | 설치 실패를 잡 실패로 처리 | S |
+
+### 4.7 GPU / HAL
+
+| ID | 원 주차 | 심각도 | 내용 및 근거 | 수정 방향 | 규모 |
+| :--- | :---: | :---: | :--- | :--- | :---: |
+| GPU-1 | W44 | **H** | 기본 CPU SIMD 경로는 FMA 융합 커널을 쓰고 `--fat`/CUDA/Vulkan 경로는 비융합이라, 같은 프로그램이 경로에 따라 8 또는 7을 출력한다 | 기본 하강에서 `<false>`(비융합) 커널 사용, 해당 입력으로 회귀 테스트 | S |
+| GPU-2 | W44 | M | GPU 커널 부분집합이 작다. `if`·형변환·헬퍼 호출이 있는 커널과 `reduce`는 GPU로 가지 않는다 | `select`, 형변환, 트리 리덕션 하강 | M–L |
+| GPU-3 | W45, W46 | M | GPU 디스패치는 `--fat`일 때만 일어난다. 연속 커널 사이에 데이터가 장치에 남지 않고 매번 다시 업로드된다(W5011) | 한 함수 안 연속 `par` 호출에서 `HalBuffer` 장치 상주 유지 | M |
+| GPU-4 | W44 | M | PTX/SPIR-V를 MLIR/LLVM이 아닌 직접 작성 방출기로 만든다(`gpu_nvptx.rs:120`, `gpu_spirv.rs:240`). 동작은 확인됨(CUDA 드라이버 JIT, Vulkan 실행) | 의도된 설계 변경으로 문서화하고, MLIR 경로는 REL-3와 함께 재평가 | S (문서) |
+| GPU-5 | W47 | M | DLPack이 소비자 장치를 확인하지 않고 CUDA를 고른다. CPU 전용 torch에서 `avocet test torch_dlpack.avo`가 실패한다. CUDA torch와 JAX는 한 번도 테스트하지 않았다 | `__dlpack_device__` 협상과 `kDLCPU` 폴백, CUDA torch 잡 | M |
+
+### 4.8 FFI
+
+| ID | 원 주차 | 심각도 | 내용 및 근거 | 수정 방향 | 규모 |
+| :--- | :---: | :---: | :--- | :--- | :---: |
+| FFI-1 | W42 | M | C 헤더 스캐너가 `#include`를 무시한다(`cheader.rs:455-457`). 여러 파일로 나뉜 헤더(curl, zlib 등)의 상수·타입을 찾지 못하고, 해석 못 한 타입은 `Unknown`으로 검사하지 않는다 | `-I` 기준 include 재귀 해석(깊이 제한) | M |
+| FFI-2 | W41 | L | 재진입 콜백 CoW 규칙에 E2E 테스트가 없다(클로저 값을 C 콜백으로 넘길 수 없음) | LANG-9 2단계 이후 E2E 추가 | M |
+| FFI-3 | W43 | L | PEP 3118 버퍼가 읽기 전용이다. free-threaded 3.13t는 검증하지 않았다 | 쓰기 가능 버퍼 옵션, 3.13t CI | M |
+
+### 4.9 테스트 / CI / 벤치마크 신뢰성
+
+| ID | 원 주차 | 심각도 | 내용 및 근거 | 수정 방향 | 규모 |
+| :--- | :---: | :---: | :--- | :--- | :---: |
+| CI-1 | W42–47 | M | FFI·GPU E2E 테스트가 일반 CI에서 건너뛰어진다. numpy·torch·sqlite 헤더를 설치하지 않고 `AVOCET_TEST_GPU`를 설정하지 않으며, 건너뛸 때 `eprintln`만 남긴다 | 의존성을 갖춘 Linux 잡, Vulkan lavapipe 야간 잡. 건너뛴 테스트 수를 집계해 보고 | S–M |
+| CI-2 | W39 | M | 교차 컴파일 테스트가 링크에 실패하면 QEMU 실행을 조용히 건너뛰고 통과한다(`cross_compile_4targets_e2e.rs:226,288`) | 교차 툴체인이 있으면 링크 성공을 필수로 | S |
+| CI-3 | W36, W56 | M | 자가 치유 벤치마크에 LLM이 없다(DOC-3) | Week 56에서 실제 LLM(녹화 또는 실시간) 하네스, 루프 상한 제거 | M |
+| CI-4 | W5 | L | Python 프로토타입 대조가 8건이고 코드·심각도만 비교한다(span·메시지·패치는 비교하지 않음) | E1010–E1013 사례와 edit 비교 추가 | S |
+| CI-5 | W12 | L | "UI 스냅샷 100건" 게이트가 모호하다(alpha.2 당시 `.avo` 105개, `.snap` 56개) | 게이트 문구 명확화 | S |
+
+### 4.10 표준 라이브러리 소스
+
+| ID | 원 주차 | 심각도 | 내용 및 근거 | 수정 방향 | 규모 |
+| :--- | :---: | :---: | :--- | :--- | :---: |
+| STD-1 | W49, W50 | L | `stdlib/std`에 `core`/`collections`/`fs`/`path`/`time`의 `.avo` 소스가 없다(HIR 내장 + 런타임). Week 57 `avocet doc`의 입력이 없다 | 시그니처·계약·예제를 담은 선언 전용 `.avo` 작성 | M |
+
+---
+
+## 5. 정상 동작이 확인된 항목
+
+보완 범위를 좁히기 위해, 실제 실행으로 확인된 항목을 함께 기록한다.
+
+- **프론트엔드**:
+  - 구조체 기본값, 트레이트/impl, 트레이트 바운드, 제네릭 구조체·함수 단형화, enum(단위·튜플·구조체 베리언트), 중첩 패턴, `?`/`??`, match 가드, `defer` LIFO(`?` 조기 반환 포함)가 모두 동작했다.
+  - 금지 패턴 E1010–E1013과 자동 패치, 구문 오류 30종 무패닉 복구가 확인됐다.
+  - `fmt` 멱등성(주석 제외), proptest 10만 건 CI도 확인됐다.
+- **계약**: `requires`/`ensures`/`old()`/`assert` 런타임 검사(E3012/E3013/E3099)가 동작했다.
+- **FBIP**: 계약이 없는 표준 `increment_head`는 AOT에서 실제로 메모리를 재사용했다(100만 회, 5.4 MB).
+- **AOT/패키지**:
+  - Cranelift AOT 독립 실행 파일이 생성됐다.
+  - `docs/examples/packages` 경로 의존성 빌드·실행·테스트가 동작했다.
+  - 5개 타깃 릴리스 워크플로가 있다.
+  - aarch64/riscv64 ELF 오브젝트가 생성됐다.
+- **MCP/LSP**:
+  - `avocet_check`/`apply_patch`/`run_tests`/`query_symbol`/`profile_hal`, 리소스, 가드레일(W9001), Streamable HTTP가 동작했다.
+  - LSP 진단·hover·정의 이동·자동완성·CodeLens가 동작했다.
+- **FFI**: `use c` sqlite3 예제와 `use py` CPython 프로세스 내 호출이 동작했고, numpy 제로 카피와 PyTorch CPU DLPack 왕복도 확인됐다.
+- **GPU**: 실제 CUDA(`cuLaunchKernel`)와 Vulkan 실행, 64KB 기준 자동 라우팅, CPU 폴백, `--strict-gpu`가 동작했다.
+- **Week 49–50 표준 라이브러리**: core/collections/arena/fs/path/time이 JIT·AOT에서 동작했다.
+
+---
+
+## 6. 보완 계획
+
+### 6.1 원칙
+
+1. **틀린 결과가 가장 먼저다.** 조용히 틀린 값을 내거나, 크래시하거나, 데이터를 잃는 결함을 기능 추가보다 먼저 고친다.
+2. **"check 통과 = 실행 가능"을 보장한다.** 코드 생성이 지원하지 않는 구문은 `check` 단계에서 정식 E-코드로 거부한다. 내부 디버그 덤프나 0 대체로 처리하지 않는다.
+3. **완료 기준은 컴파일된 프로그램의 실행 결과로 검증한다.** MIR 덤프, MLIR 텍스트, 런타임 단위 테스트만으로 주차 완료를 선언하지 않는다.
+4. **문서는 구현과 같은 날 정정한다.** 미달 항목은 Known limitations에 기록한다.
+
+### 6.2 보완 스프린트
+
+Week 51 이전에 R1~R3(약 4주)을 먼저 수행하고, R4~R6은 그 기능을 전제로 하는 마일스톤 주차 직전에 배치하는 것을 권장한다.
+
+| 스프린트 | 기간 | 범위 | 포함 ID | 완료 기준 |
+| :--- | :---: | :--- | :--- | :--- |
+| **R1. 정확성 긴급 수정 + 문서 정정** | 1주 | 조용한 오류·크래시·데이터 손실 제거, 미지원 구문 진단화, 공개 문서 정정 | DOC-1~9, LANG-1/2/3/4/8/9(1단계)/14, TOOL-1, GPU-1, WASM-2, MEM-2 | 각 결함의 재현 탐침이 회귀 테스트로 추가되어 통과. `check`를 통과한 UI `pass` 전체가 `test`로 실행 가능(미지원은 E-코드). `fmt` 전후 주석 수 동일 |
+| **R2. 메모리 관리 실동작** | 2주 | 일반 경로 Perceus 코드 생성, 스택 승격, 지연 해제, 계약 함수 FBIP, 누수 게이트 | MEM-1/3/4/5/6 | 100만 회 할당 루프 탐침(구조체·리스트·문자열)의 최대 메모리가 반복 수와 무관(≤ 10 MB). JIT 테스트 `reclaimed_on_teardown == 0`. UI 바이너리 ASAN/LSAN 0건. 100만 노드 해제 시 스택 오버플로 0건 |
+| **R3. 언어 기능 공백** | 1주 | 다중 파일 모듈, 제네릭 enum, 정수 폭, 테스트 단위 격리 | LANG-5/6/7/10/11/12/13, TOOL-3 | `tests/ui/modules/main_ok.avo` check·test 통과. 형제 모듈 호출 E2E. `Maybe<T>` 예제 실행. `u8` 오버플로 진단·trap 테스트 |
+| **R4. 구조적 동시성 실행** | 2주 (Week 52 직전) | async 코드 생성, task 런타임 ABI, 원자적 RC E2E, async fs | CONC-1~4 | `docs/examples/check-only/task-scope.avo`가 `run`으로 실행. 취소 시 `defer` 정리 E2E. `.avo` spawn 스트레스 TSAN 0건. 이 예제를 check-only에서 recipes로 이동 |
+| **R5. Release 파이프라인 정상화** | 2주 (Week 54 전) | LLVM IR→오브젝트→링크, BCE while, 벤치마크 재측정 | REL-1/2(측정)/3/4, DOC-2 재검증 | `--release` 바이너리가 LLVM 경로로 생성(도구 없으면 경고 + 폴백). Debug/Release 출력 일치 E2E 전체 통과. 벤치마크 보고서 단일화 |
+| **R6. WASM/WASI 정식화** | 2주 (Week 59 전) | WASI import, 힙 런타임, 컴포넌트 ABI, WASI fs/time | WASM-1/3/4/5 | Week 50 `std_fs_path_time` 테스트를 wasmtime(WASI)에서 통과. 리스트·enum·문자열 예제가 WASM에서 Debug와 같은 출력. 컴포넌트를 `wasmtime` component API로 호출 |
+
+### 6.3 기존 마일스톤 주차에 흡수할 항목
+
+| 항목 | 흡수 주차 | 이유 |
+| :--- | :--- | :--- |
+| LANG-9 2단계(맵·클로저 값 코드 생성), FFI-2 | Week 51 (`std.json`) | 직렬화와 콜백에 맵·클로저가 필요함 |
+| FFI-1 (`#include` 해석) | Week 53 (`std.db`) | SQLite/PostgreSQL 헤더 처리에 필요 |
+| GPU-2/3/5, GPU-4 문서화 | Week 54 (`std.par`/`std.tensor`) | 텐서·행렬 연산과 DLPack 연동 주차 |
+| CI-3 (실제 LLM 벤치마크) | Week 56 | 원래 계획된 실전 자가 치유 벤치마크 |
+| STD-1 (`.avo` 선언 소스), TOOL-2 | Week 57 (`avocet doc`) | 문서 생성 입력과 개발 경험 개선 |
+| CI-1/2/4/5, FFI-3, TOOL-4/5 | Week 58 (보안·감사) | 테스트 신뢰성 점검 주차 |
+| REL-2 달성(성능 튜닝) | Week 70 이전 | 최종 성능 리포트 전 목표 달성 |
+
+### 6.4 의존 관계
+
+```text
+MEM-2 ──▶ MEM-1 ──▶ MEM-4, MEM-5, MEM-6 ──▶ MEM-3(누수 게이트 활성화)
+                └──▶ REL-2(재측정)
+CONC-2 ──▶ CONC-1 ──▶ CONC-3, CONC-4
+REL-1 ──▶ REL-2, REL-4, DOC-7(SIMD 재측정)
+WASM-2 ──▶ WASM-1 ──▶ WASM-3, WASM-4
+LANG-9(2단계) ──▶ FFI-2
+```
+
+- MEM-2를 고치기 전에 MEM-1을 적용하면 use-after-free가 생긴다. 반드시 R1에서 먼저 처리한다.
+- MEM-3의 누수 게이트를 MEM-1보다 먼저 켜면 거의 모든 JIT 테스트가 실패한다. R2 마지막 단계에서 켠다.
+
+### 6.5 일정 영향
+
+- R1~R3(4주)을 Week 50과 51 사이에 넣으면 `v0.1.0-rc.1` 게이트(원래 Week 60)가 4주 늦어진다.
+- R4~R6(6주)은 Week 52/54/59 직전에 넣으므로 추가로 최대 6주가 늦어진다.
+- 전체 일정 72주를 지키려면 Release 8(Week 61–72)의 여유분에서 흡수하거나, Week 55(변환기)처럼 핵심 경로가 아닌 주차를 줄이는 방안을 검토한다.
+- 어느 쪽이든 결정은 R1 종료 시점에 R2 이후 규모를 다시 추정한 뒤 `milestone.md`에 반영한다.
+
+### 6.6 재발 방지
+
+1. **주차 완료 체크리스트에 "실행 증거"를 추가한다.** 완료 기준마다, 컴파일된 `.avo` 프로그램을 Debug·Release로 실행한 출력 비교 테스트를 최소 1개 요구한다.
+2. **"check는 통과, run은 실패"를 자동 탐지한다.** CI에서 `tests/ui/pass/*.avo` 전체를 `check`와 `test` 두 경로로 돌려, 앞만 통과하는 파일이 있으면 실패로 처리한다. 의도적인 check-only 파일은 목록으로 관리한다.
+3. **건너뛴 테스트를 보고한다.** 의존성 부재로 건너뛴 E2E 수를 CI 요약에 출력하고, 릴리스 QA에서는 0이어야 한다.
+4. **보고서 수치는 측정 스크립트 출력만 인용한다.** 벤치마크 보고서에 측정 명령과 커밋 해시를 함께 기록한다.
+5. **메모리 회귀 탐침을 상시 실행한다.** R2의 100만 회 할당 탐침을 벤치마크 스위트에 넣어 최대 메모리 상한을 CI에서 검사한다.
