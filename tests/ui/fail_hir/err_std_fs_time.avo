@@ -1,0 +1,26 @@
+// Week 50: diagnostics for `std.fs`, `std.path` and `std.time`.
+
+use std.fs
+use std.time
+
+pub fn load(p: str) -> str {
+    // E4002: unknown function, with the closest name as a hint.
+    return fs.read_txt(p) ?? ""
+}
+
+pub fn save(n: i64) -> bool {
+    // E4001: `fs.write_text` takes `str` arguments.
+    return fs.write_text(n, "x") == Ok(())
+}
+
+pub fn wait_ms(n: i64) -> i64 {
+    // E4001: a `Duration` plus a bare integer.
+    let d = time.ms(n) + 5
+    // E4008: unknown `Duration` method.
+    return d.as_minutes()
+}
+
+pub fn later(a: Instant, b: Instant) -> Instant {
+    // E4001: instants cannot be added; use `a.plus(d)`.
+    return a + b
+}

@@ -64,7 +64,7 @@ fn core_symbol(recv: &Ty, method: &str) -> Option<&'static str> {
 }
 
 impl FnTranslator<'_, '_, '_> {
-    fn call_core(&mut self, symbol: &str, args: &[Value]) -> Result<Value, String> {
+    pub(super) fn call_core(&mut self, symbol: &str, args: &[Value]) -> Result<Value, String> {
         let idx = avocet_rt::core_fn_index(symbol)
             .ok_or_else(|| format!("runtime symbol '{symbol}' is not in avocet_rt::CORE_FNS"))?;
         let call = self.builder.ins().call(self.core_rt[idx], args);
@@ -72,7 +72,7 @@ impl FnTranslator<'_, '_, '_> {
     }
 
     /// Translates the receiver and arguments, or `None` if a sub-expression diverged.
-    fn translate_operands(
+    pub(super) fn translate_operands(
         &mut self,
         receiver: &MirExpr,
         args: &[MirCallArg],

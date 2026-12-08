@@ -90,6 +90,7 @@ fn hir_typechecks_self_contained_pass_files() {
         "mlir_contract_loop_bce.avo",
         "std_core_collections.avo",
         "std_arena_graph.avo",
+        "std_fs_path_time.avo",
     ];
 
     for file_name in self_contained {

@@ -223,6 +223,12 @@ pub fn emit_wasm_component(
     program: &MirProgram,
     options: &MlirLowerOptions,
 ) -> Result<WasmComponentReport, String> {
+    if let Some(what) = wasm_unsupported_std_use(program) {
+        return Err(format!(
+            "{what} is not available on wasm32-wasip2 yet (no WASI file or clock imports); \
+             `std.fs`, `std.path` and `std.time` run on native targets"
+        ));
+    }
     let wit = generate_wit(program, &WitOptions::for_module(&options.module_name))?;
     let mut module = lower_mir_to_mlir(program, options);
     verify_mlir_module(&module)?;
@@ -415,4 +421,43 @@ pub fn emit_gpu_kernels(
         msl,
         msl_skipped,
     })
+}
+
+/// The first `std.fs` / `std.path` / `std.time` use in `program`, which the WebAssembly
+/// backend cannot implement yet (it has no WASI imports and would otherwise emit `0`).
+fn wasm_unsupported_std_use(program: &MirProgram) -> Option<String> {
+    const MODULES: [&str; 3] = ["std.fs.", "std.path.", "std.time."];
+    let fns = program
+        .functions
+        .iter()
+        .chain(program.impls.iter().flat_map(|i| i.methods.iter()));
+    for f in fns {
+        let cfg = &f.cfg;
+        let tys = cfg
+            .params
+            .iter()
+            .map(|p| &p.ty)
+            .chain(cfg.locals.iter().map(|l| &l.ty))
+            .chain(cfg.temps.iter().map(|t| &t.ty))
+            .chain(std::iter::once(&cfg.return_type));
+        for ty in tys {
+            let text = ty.to_string();
+            if text.contains("std.time.") {
+                return Some(format!("'{text}' (in '{}')", f.sig.name));
+            }
+        }
+        for bb in &cfg.blocks {
+            for inst in &bb.insts {
+                if let avocet_mir::MirInst::Assign {
+                    rvalue: avocet_mir::MirRvalue::Call { callee, .. },
+                    ..
+                } = inst
+                    && MODULES.iter().any(|m| callee.starts_with(m))
+                {
+                    return Some(format!("'{callee}' (in '{}')", f.sig.name));
+                }
+            }
+        }
+    }
+    None
 }

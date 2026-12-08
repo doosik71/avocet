@@ -19,6 +19,7 @@ use crate::ty::Ty;
 mod core_methods;
 mod ffi;
 mod py;
+mod std_sys;
 
 #[derive(Clone, Debug)]
 struct ConstSymbol {
@@ -1147,6 +1148,21 @@ impl<'a> Lowerer<'a> {
                         args,
                     };
                 }
+                // Week 50 `std.time` scalars: `Duration` / `time.Duration` / `std.time.Duration`.
+                for (short, full) in [
+                    ("Duration", std_sys::DURATION),
+                    ("Instant", std_sys::INSTANT),
+                ] {
+                    if args.is_empty()
+                        && (full_name == full
+                            || (full_name == short && !self.struct_map.contains_key(short)))
+                    {
+                        return Ty::Named {
+                            name: full.to_string(),
+                            args,
+                        };
+                    }
+                }
                 Ty::Named {
                     name: full_name,
                     args,
@@ -1646,7 +1662,12 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                             format_spec,
                             span: pspan,
                         } => {
-                            let checked = self.check_expr(inner, None);
+                            let mut checked = self.check_expr(inner, None);
+                            // `{d}` on a `Duration` renders as `d.to_str()` (`1.5s`, `250ms`).
+                            if checked.ty == std_sys::duration_ty() {
+                                let b = core_methods::B { span: *pspan };
+                                checked = b.method(checked, "to_str", Vec::new(), Ty::Str);
+                            }
                             // `{x:.2}` becomes `{x.__fmt(".2")}` (Week 49 formatting).
                             let checked = match format_spec {
                                 Some(spec) => self.lower_format_spec(checked, spec, *pspan),
@@ -2900,7 +2921,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     self.expect_assignable(&l.ty, &r.ty, r.span, "ordering comparison");
                     return self.str_ordering(op, l, r, span);
                 }
-                if !l.ty.is_error() && !l.ty.is_numeric() {
+                if !l.ty.is_error() && !l.ty.is_numeric() && !std_sys::is_time_scalar(&l.ty) {
                     self.lowerer.emit_error(
                         ErrorCode::E4001,
                         format!(
@@ -2933,6 +2954,22 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     _ => Some(&l.ty),
                 };
                 let r = self.check_expr(right, rhs_hint);
+                // `Duration +/- Duration` is a `Duration` (signed nanoseconds).
+                if l.ty == std_sys::duration_ty()
+                    && matches!(op, ast::BinaryOp::Add | ast::BinaryOp::Sub)
+                {
+                    self.expect_assignable(&l.ty, &r.ty, r.span, "duration arithmetic");
+                    let ty = l.ty.clone();
+                    return HirExpr {
+                        kind: HirExprKind::Binary {
+                            op,
+                            left: Box::new(l),
+                            right: Box::new(r),
+                        },
+                        ty,
+                        span,
+                    };
+                }
                 if matches!(op, ast::BinaryOp::Mod) && !l.ty.is_error() && !l.ty.is_int() {
                     self.lowerer.emit_error(
                         ErrorCode::E4001,
@@ -3041,6 +3078,10 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             // 0. RFC-0004 built-in `ffi.*` namespace and `use c` / `use py` foreign calls.
             if let Some(ffi_call) = self.try_check_ffi_call(base, field, args, expect_ty, span) {
                 return ffi_call;
+            }
+            // 0b. Week 50 `std.fs` / `std.path` / `std.time` built-in modules.
+            if let Some(call) = self.try_check_std_sys_call(base, field, args, span) {
+                return call;
             }
 
             // 1a. Imported module function call (`alias.func(args)`)

@@ -39,6 +39,7 @@ avocet run docs/examples/tutorials/hello.avo
 | [08. 명시적 숫자 변환](recipes/08-explicit-conversion.avo) | `i64`에서 `f64`로 변환, Debug·Release 출력 비교 | `3` |
 | [09. 텍스트 보고서](recipes/09-text-report.avo) | `split`·`trim`·`parse_int`로 레코드 파싱, `sort_by`·`map`·`fold`, 서식 지정자로 열 맞춤, `Pool`의 무효 핸들 | `total=26 max=12` 등 9줄 |
 | [10. 아레나 순환 연결](recipes/10-arena-cycle.avo) | `Pool<Node>`와 `Id<Node>`로 순환 연결 표현, 제거 후 슬롯 재사용과 세대 증가 | `cycle sum=40` |
+| [11. 파일 보고서](recipes/11-file-report.avo) | `std.fs`로 임시 디렉터리에 CSV 로그 쓰기·읽기·정리, `std.path`로 경로 조합, `std.time`으로 `Duration` 비교와 실행 시간 측정 | `missing=NotFound` 등 5줄 |
 
 내적 예제를 Release 경로로도 실행할 수 있습니다.
 

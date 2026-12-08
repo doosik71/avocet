@@ -1,0 +1,311 @@
+//! `std.fs`, `std.path` and `std.time` built-in modules (Week 50).
+//!
+//! The functions are called as `std.fs.read_text(p)` or through a `use std.fs` alias
+//! (`fs.read_text(p)`) and lower to `HirCallee::ImportedFunction { module: "std.fs", .. }`,
+//! which the code generators map to `avocet_rt::sys` entry points.
+//!
+//! - Fallible file operations return `Result<T, str>`. The error text starts with a stable
+//!   kind (`NotFound: `, `PermissionDenied: `, `AlreadyExists: `, ...) followed by the path and
+//!   the operating-system message.
+//! - Paths use `/` on every platform. `std.path` is lexical: it never touches the disk.
+//! - `std.time.Duration` (signed nanoseconds) and `std.time.Instant` (monotonic nanoseconds)
+//!   are 64-bit scalars like `std.arena.Id`: no allocation and no reference counting. Durations
+//!   support `+`, `-`, `==` and ordering; instants support `==` and ordering.
+
+use avocet_diag::{ByteSpan, ErrorCode};
+use avocet_parser as ast;
+
+use super::BodyChecker;
+use super::core_methods::{B, edit_distance};
+use crate::hir::{HirCallee, HirExpr, HirExprKind};
+use crate::ty::Ty;
+
+pub(crate) const DURATION: &str = "std.time.Duration";
+pub(crate) const INSTANT: &str = "std.time.Instant";
+
+/// Built-in modules handled here.
+const MODULES: &[&str] = &["std.fs", "std.path", "std.time"];
+
+pub(crate) fn duration_ty() -> Ty {
+    Ty::Named {
+        name: DURATION.into(),
+        args: Vec::new(),
+    }
+}
+
+pub(crate) fn instant_ty() -> Ty {
+    Ty::Named {
+        name: INSTANT.into(),
+        args: Vec::new(),
+    }
+}
+
+/// `std.time.Duration` or `std.time.Instant`.
+pub(crate) fn is_time_scalar(ty: &Ty) -> bool {
+    matches!(ty, Ty::Named { name, .. } if name == DURATION || name == INSTANT)
+}
+
+fn io(ok: Ty) -> Ty {
+    Ty::Result {
+        ok: Box::new(ok),
+        err: Box::new(Ty::Str),
+    }
+}
+
+fn opt(t: Ty) -> Ty {
+    Ty::Optional(Box::new(t))
+}
+
+fn strs() -> Ty {
+    Ty::List(Box::new(Ty::Str))
+}
+
+/// Function names per module, in documentation order.
+fn functions(module: &str) -> &'static [&'static str] {
+    match module {
+        "std.fs" => &[
+            "read_text",
+            "read_lines",
+            "write_text",
+            "append_text",
+            "exists",
+            "is_file",
+            "is_dir",
+            "create_dir",
+            "list_dir",
+            "file_size",
+            "modified_ms",
+            "copy",
+            "rename",
+            "remove_file",
+            "remove_dir",
+            "remove_dir_all",
+            "temp_dir",
+            "current_dir",
+        ],
+        "std.path" => &[
+            "join",
+            "parent",
+            "file_name",
+            "stem",
+            "extension",
+            "with_extension",
+            "is_absolute",
+            "normalize",
+            "components",
+            "to_native",
+            "separator",
+        ],
+        "std.time" => &[
+            "now", "unix_ms", "sleep", "sec", "ms", "us", "ns", "secs_f64",
+        ],
+        _ => &[],
+    }
+}
+
+/// Parameter and result types of a built-in module function.
+pub(crate) fn signature(module: &str, name: &str) -> Option<(Vec<Ty>, Ty)> {
+    let s = || Ty::Str;
+    Some(match (module, name) {
+        ("std.fs", "read_text") => (vec![s()], io(s())),
+        ("std.fs", "read_lines") | ("std.fs", "list_dir") => (vec![s()], io(strs())),
+        ("std.fs", "write_text") | ("std.fs", "append_text") | ("std.fs", "rename") => {
+            (vec![s(), s()], io(Ty::Unit))
+        }
+        ("std.fs", "exists") | ("std.fs", "is_file") | ("std.fs", "is_dir") => {
+            (vec![s()], Ty::Bool)
+        }
+        ("std.fs", "create_dir")
+        | ("std.fs", "remove_file")
+        | ("std.fs", "remove_dir")
+        | ("std.fs", "remove_dir_all") => (vec![s()], io(Ty::Unit)),
+        ("std.fs", "file_size") | ("std.fs", "modified_ms") => (vec![s()], io(Ty::I64)),
+        ("std.fs", "copy") => (vec![s(), s()], io(Ty::I64)),
+        ("std.fs", "temp_dir") => (vec![], s()),
+        ("std.fs", "current_dir") => (vec![], io(s())),
+        ("std.path", "join") | ("std.path", "with_extension") => (vec![s(), s()], s()),
+        ("std.path", "parent")
+        | ("std.path", "file_name")
+        | ("std.path", "stem")
+        | ("std.path", "extension") => (vec![s()], opt(s())),
+        ("std.path", "is_absolute") => (vec![s()], Ty::Bool),
+        ("std.path", "normalize") | ("std.path", "to_native") => (vec![s()], s()),
+        ("std.path", "components") => (vec![s()], strs()),
+        ("std.path", "separator") => (vec![], s()),
+        ("std.time", "now") => (vec![], instant_ty()),
+        ("std.time", "unix_ms") => (vec![], Ty::I64),
+        ("std.time", "sleep") => (vec![duration_ty()], Ty::Unit),
+        ("std.time", "sec") | ("std.time", "ms") | ("std.time", "us") | ("std.time", "ns") => {
+            (vec![Ty::I64], duration_ty())
+        }
+        ("std.time", "secs_f64") => (vec![Ty::F64], duration_ty()),
+        _ => return None,
+    })
+}
+
+/// Methods on `Duration` / `Instant` and their signatures.
+fn time_method(recv: &str, name: &str) -> Option<(Vec<Ty>, Ty)> {
+    Some(match (recv, name) {
+        (DURATION, "as_nanos" | "as_micros" | "as_millis" | "as_secs") => (vec![], Ty::I64),
+        (DURATION, "as_secs_f64") => (vec![], Ty::F64),
+        (DURATION, "mul" | "div") => (vec![Ty::I64], duration_ty()),
+        (DURATION, "abs") => (vec![], duration_ty()),
+        (DURATION, "to_str") => (vec![], Ty::Str),
+        (INSTANT, "elapsed") => (vec![], duration_ty()),
+        (INSTANT, "since") => (vec![instant_ty()], duration_ty()),
+        (INSTANT, "plus") => (vec![duration_ty()], instant_ty()),
+        _ => return None,
+    })
+}
+
+const DURATION_METHODS: &[&str] = &[
+    "as_nanos",
+    "as_micros",
+    "as_millis",
+    "as_secs",
+    "as_secs_f64",
+    "mul",
+    "div",
+    "abs",
+    "to_str",
+];
+const INSTANT_METHODS: &[&str] = &["elapsed", "since", "plus"];
+
+fn nearest(name: &str, available: &[&str]) -> Option<String> {
+    available
+        .iter()
+        .map(|m| (edit_distance(name, m), *m))
+        .filter(|(d, m)| *d <= 2 && *d < m.len())
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, m)| m.to_string())
+}
+
+impl BodyChecker<'_, '_> {
+    /// The built-in module (`std.fs`, `std.path`, `std.time`) that `base` names, if any:
+    /// `std.fs` itself, or a `use std.fs [as alias]` alias that no local shadows.
+    fn std_sys_module(&self, base: &ast::Expr) -> Option<&'static str> {
+        let path = match &base.kind {
+            ast::ExprKind::Field { base: root, field } => {
+                let is_std = matches!(&root.kind, ast::ExprKind::Ident(s)
+                    if s.name == "std" && self.lookup_local("std").is_none());
+                if !is_std {
+                    return None;
+                }
+                format!("std.{}", field.name)
+            }
+            ast::ExprKind::Ident(alias) if self.lookup_local(&alias.name).is_none() => {
+                self.lowerer.import_aliases.get(&alias.name)?.0.clone()
+            }
+            _ => return None,
+        };
+        MODULES.iter().copied().find(|m| *m == path)
+    }
+
+    /// Type-checks `std.fs.f(..)` / `fs.f(..)` (and `std.path`, `std.time`). `None` when `base`
+    /// is not one of these modules.
+    pub(super) fn try_check_std_sys_call(
+        &mut self,
+        base: &ast::Expr,
+        field: &ast::Ident,
+        args: &[ast::Expr],
+        span: ByteSpan,
+    ) -> Option<HirExpr> {
+        let module = self.std_sys_module(base)?;
+        let Some((params, ret)) = signature(module, &field.name) else {
+            let available = functions(module);
+            let hint = match nearest(&field.name, available) {
+                Some(n) => format!("did you mean '{module}.{n}'?"),
+                None => format!("available: {}", available.join(", ")),
+            };
+            self.lowerer.emit_error(
+                ErrorCode::E4002,
+                format!("Unknown function '{}' in module '{module}'.", field.name),
+                field.span,
+                hint,
+            );
+            for a in args {
+                self.check_expr(a, None);
+            }
+            return Some(HirExpr {
+                kind: HirExprKind::Error,
+                ty: Ty::Error,
+                span,
+            });
+        };
+        if args.len() != params.len() {
+            self.lowerer.emit_error(
+                ErrorCode::E4003,
+                format!(
+                    "Function '{module}.{}' expects {} argument(s), found {}.",
+                    field.name,
+                    params.len(),
+                    args.len()
+                ),
+                field.span,
+                format!("expected {} argument(s)", params.len()),
+            );
+        }
+        let lowered: Vec<HirExpr> = args
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let hint = params.get(i);
+                let checked = self.check_expr(a, hint);
+                if let Some(exp) = hint {
+                    self.expect_assignable(exp, &checked.ty, checked.span, "function argument");
+                }
+                checked
+            })
+            .collect();
+        Some(HirExpr {
+            kind: HirExprKind::Call {
+                callee: HirCallee::ImportedFunction {
+                    module: module.into(),
+                    name: field.name.clone(),
+                    param_muts: vec![false; lowered.len()],
+                },
+                args: lowered,
+            },
+            ty: ret,
+            span,
+        })
+    }
+
+    /// `d.as_millis()`, `t.elapsed()`, ... on `Duration` / `Instant` receivers.
+    pub(super) fn check_time_method(
+        &mut self,
+        recv: HirExpr,
+        method: &ast::Ident,
+        args: &[ast::Expr],
+        span: ByteSpan,
+    ) -> HirExpr {
+        let recv_name = match &recv.ty {
+            Ty::Named { name, .. } if name == DURATION => DURATION,
+            _ => INSTANT,
+        };
+        let b = B { span };
+        let Some((params, ret)) = time_method(recv_name, &method.name) else {
+            let available = if recv_name == DURATION {
+                DURATION_METHODS
+            } else {
+                INSTANT_METHODS
+            };
+            let hint = match nearest(&method.name, available) {
+                Some(n) => format!("did you mean '{n}'?"),
+                None => format!("available methods: {}", available.join(", ")),
+            };
+            self.lowerer.emit_error(
+                ErrorCode::E4008,
+                format!("Unknown method '{}' on '{recv_name}'.", method.name),
+                method.span,
+                hint,
+            );
+            for a in args {
+                self.check_expr(a, None);
+            }
+            return b.method(recv, &method.name, Vec::new(), Ty::Error);
+        };
+        let lowered = self.check_args(method, args, &params);
+        b.method(recv, &method.name, lowered, ret)
+    }
+}

@@ -37,6 +37,8 @@ mod jit_core;
 pub mod jit_ffi;
 #[path = "jit_py.rs"]
 mod jit_py;
+#[path = "jit_sys.rs"]
+mod jit_sys;
 pub(crate) use jit_ffi::{
     FfiLinkOptions, ForeignFnTable, declare_foreign_fns, load_foreign_symbols,
 };
@@ -4140,8 +4142,12 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 }
                 Ok(list_ptr)
             }
+            // `()` is the unit value 0, like the result of a unit-returning call.
+            MirExprKind::TupleLit(elems) if elems.is_empty() => {
+                Ok(self.builder.ins().iconst(types::I64, 0))
+            }
             MirExprKind::TupleLit(elems) => {
-                let sz = (elems.len().max(1) * 8) as i64;
+                let sz = (elems.len() * 8) as i64;
                 let sz_v = self.builder.ins().iconst(types::I64, sz);
                 let al_v = self.builder.ins().iconst(types::I64, 8);
                 let call = self.builder.ins().call(self.rt.alloc, &[sz_v, al_v]);
@@ -4766,12 +4772,10 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
             };
         }
 
-        // Week 49: structural `==` / `!=` on boxed optionals (`s.find(x) == Some(7)`).
-        if let Ty::Optional(inner) = &left.ty
-            && matches!(op, BinaryOp::Eq | BinaryOp::Ne)
-            && !jit_ffi::is_niche_optional(&left.ty)
-        {
-            let eq = self.emit_optional_eq(lhs, rhs, inner);
+        // Structural `==` / `!=` on boxed optionals, results and lists
+        // (`s.find(x) == Some(7)`, `fs.write_text(p, t) == Ok(())`, `xs == [1, 2]`).
+        if matches!(op, BinaryOp::Eq | BinaryOp::Ne) && Self::needs_structural_eq(&left.ty) {
+            let eq = self.emit_boxed_eq(lhs, rhs, &left.ty);
             if op == BinaryOp::Eq {
                 return Ok(eq);
             }
@@ -4782,42 +4786,113 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
         self.emit_scalar_binary(op, lhs, rhs, left.ty.is_float())
     }
 
-    /// `1` when two boxed `T?` values are equal: both `none`, or both `Some` with equal payloads
-    /// (strings by content, floats numerically, everything else by its 8-byte value).
-    fn emit_optional_eq(&mut self, lhs: Value, rhs: Value, inner: &Ty) -> Value {
-        let both_bb = self.builder.create_block();
-        let merge_bb = self.builder.create_block();
-        self.builder.append_block_param(merge_bb, types::I64);
-        let same = self.builder.ins().icmp(IntCC::Equal, lhs, rhs);
-        let lz = self.builder.ins().icmp_imm(IntCC::Equal, lhs, 0);
-        let rz = self.builder.ins().icmp_imm(IntCC::Equal, rhs, 0);
-        let any_none = self.builder.ins().bor(lz, rz);
-        let done = self.builder.ins().bor(same, any_none);
-        let same64 = self.builder.ins().uextend(types::I64, same);
-        self.builder
-            .ins()
-            .brif(done, merge_bb, &[same64], both_bb, &[]);
-        self.builder.switch_to_block(both_bb);
-        self.builder.seal_block(both_bb);
-        let lp = self.builder.ins().load(types::I64, MemFlags::new(), lhs, 8);
-        let rp = self.builder.ins().load(types::I64, MemFlags::new(), rhs, 8);
-        let eq = match inner {
+    /// Does `==` on `ty` need a structural comparison rather than comparing the 8-byte value?
+    fn needs_structural_eq(ty: &Ty) -> bool {
+        match ty {
+            Ty::Optional(_) => !jit_ffi::is_niche_optional(ty),
+            Ty::Result { .. } | Ty::List(_) => true,
+            _ => false,
+        }
+    }
+
+    /// `1` when two values of type `ty`, in their boxed 8-byte form, are equal: strings by
+    /// content, floats numerically, `T?` / `Result<T, E>` by variant and payload, lists element
+    /// by element, and everything else by its 8-byte value.
+    fn emit_boxed_eq(&mut self, lhs: Value, rhs: Value, ty: &Ty) -> Value {
+        match ty {
             Ty::Str => {
-                let c = self.builder.ins().call(self.rt.str_eq, &[lp, rp]);
+                let c = self.builder.ins().call(self.rt.str_eq, &[lhs, rhs]);
                 self.builder.inst_results(c)[0]
             }
             t if t.is_float() => {
-                let l = self.unbox_from_i64(lp, t);
-                let r = self.unbox_from_i64(rp, t);
+                let l = self.unbox_from_i64(lhs, t);
+                let r = self.unbox_from_i64(rhs, t);
                 let c = self.builder.ins().fcmp(FloatCC::Equal, l, r);
                 self.builder.ins().uextend(types::I64, c)
             }
+            Ty::Optional(inner) if !jit_ffi::is_niche_optional(ty) => {
+                let inner = inner.as_ref().clone();
+                self.emit_tagged_eq(lhs, rhs, true, |_| inner.clone())
+            }
+            Ty::Result { ok, err } => {
+                let (ok, err) = (ok.as_ref().clone(), err.as_ref().clone());
+                self.emit_tagged_eq(lhs, rhs, false, move |tag| {
+                    if tag == 0 { ok.clone() } else { err.clone() }
+                })
+            }
+            Ty::List(elem) => {
+                // 0: 8-byte values, 1: strings, 2: f64, 3: f32. Nested containers compare by
+                // their 8-byte value.
+                let kind = match elem.as_ref() {
+                    Ty::Str => 1,
+                    Ty::F64 => 2,
+                    Ty::F32 => 3,
+                    _ => 0,
+                };
+                let k = self.builder.ins().iconst(types::I64, kind);
+                let idx = avocet_rt::core_fn_index("avocet_list_eq")
+                    .expect("avocet_list_eq is in CORE_FNS");
+                let c = self.builder.ins().call(self.core_rt[idx], &[lhs, rhs, k]);
+                self.builder.inst_results(c)[0]
+            }
             _ => {
-                let c = self.builder.ins().icmp(IntCC::Equal, lp, rp);
+                let c = self.builder.ins().icmp(IntCC::Equal, lhs, rhs);
                 self.builder.ins().uextend(types::I64, c)
             }
+        }
+    }
+
+    /// Equality of two tagged boxes `[tag][payload]`. With `nullable`, `0` is a payload-less
+    /// variant (`none`). Payloads compare at `payload_ty(tag)` for tags 0 and 1.
+    fn emit_tagged_eq(
+        &mut self,
+        lhs: Value,
+        rhs: Value,
+        nullable: bool,
+        payload_ty: impl Fn(i64) -> Ty,
+    ) -> Value {
+        let tags_bb = self.builder.create_block();
+        let tag0_bb = self.builder.create_block();
+        let tag1_bb = self.builder.create_block();
+        let merge_bb = self.builder.create_block();
+        self.builder.append_block_param(merge_bb, types::I64);
+        let same = self.builder.ins().icmp(IntCC::Equal, lhs, rhs);
+        let done = if nullable {
+            let lz = self.builder.ins().icmp_imm(IntCC::Equal, lhs, 0);
+            let rz = self.builder.ins().icmp_imm(IntCC::Equal, rhs, 0);
+            let any_null = self.builder.ins().bor(lz, rz);
+            self.builder.ins().bor(same, any_null)
+        } else {
+            same
         };
-        self.builder.ins().jump(merge_bb, &[eq]);
+        let same64 = self.builder.ins().uextend(types::I64, same);
+        self.builder
+            .ins()
+            .brif(done, merge_bb, &[same64], tags_bb, &[]);
+
+        self.builder.switch_to_block(tags_bb);
+        self.builder.seal_block(tags_bb);
+        let lt = self.builder.ins().load(types::I64, MemFlags::new(), lhs, 0);
+        let rt_tag = self.builder.ins().load(types::I64, MemFlags::new(), rhs, 0);
+        let tags_differ = self.builder.ins().icmp(IntCC::NotEqual, lt, rt_tag);
+        let zero = self.builder.ins().iconst(types::I64, 0);
+        let check_bb = self.builder.create_block();
+        self.builder
+            .ins()
+            .brif(tags_differ, merge_bb, &[zero], check_bb, &[]);
+        self.builder.switch_to_block(check_bb);
+        self.builder.seal_block(check_bb);
+        let is_tag0 = self.builder.ins().icmp_imm(IntCC::Equal, lt, 0);
+        self.builder.ins().brif(is_tag0, tag0_bb, &[], tag1_bb, &[]);
+
+        for (bb, tag) in [(tag0_bb, 0), (tag1_bb, 1)] {
+            self.builder.switch_to_block(bb);
+            self.builder.seal_block(bb);
+            let lp = self.builder.ins().load(types::I64, MemFlags::new(), lhs, 8);
+            let rp = self.builder.ins().load(types::I64, MemFlags::new(), rhs, 8);
+            let eq = self.emit_boxed_eq(lp, rp, &payload_ty(tag));
+            self.builder.ins().jump(merge_bb, &[eq]);
+        }
         self.builder.switch_to_block(merge_bb);
         self.builder.seal_block(merge_bb);
         self.builder.block_params(merge_bb)[0]
@@ -5022,6 +5097,9 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 }
                 // 0b. Week 49 `std.core` / `std.collections` runtime methods and `std.arena.Pool`
                 if let Some(v) = self.try_translate_core_method(receiver, method, args)? {
+                    return Ok(v);
+                }
+                if let Some(v) = self.try_translate_time_method(receiver, method, args)? {
                     return Ok(v);
                 }
                 // 1. Built-in string & list methods
@@ -5271,6 +5349,9 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
             }
             MirCallee::ImportedFunction { module, name } => {
                 if let Some(v) = self.try_translate_arena_call(module, name, args)? {
+                    return Ok(v);
+                }
+                if let Some(v) = self.try_translate_std_sys_call(module, name, args)? {
                     return Ok(v);
                 }
                 if let Some(v) = self.try_translate_ffi_call(module, name, args, _ret_ty)? {

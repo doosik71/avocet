@@ -1,0 +1,105 @@
+---
+source: crates/avocet-hir/tests/ui_hir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 5,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E4002",
+      "severity": "error",
+      "category": "undefined_symbol",
+      "message": "Unknown function 'read_txt' in module 'std.fs'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_std_fs_time.avo",
+          "line": 8,
+          "col_start": 15,
+          "col_end": 23,
+          "snippet": "return fs.read_txt(p) ?? \"\"",
+          "label": "did you mean 'std.fs.read_text'?"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Type mismatch in function argument: expected 'str', found 'i64'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_std_fs_time.avo",
+          "line": 13,
+          "col_start": 26,
+          "col_end": 27,
+          "snippet": "return fs.write_text(n, \"x\") == Ok(())",
+          "label": "expected 'str', found 'i64'"
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Type mismatch in duration arithmetic: expected 'std.time.Duration', found 'i64'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_std_fs_time.avo",
+          "line": 18,
+          "col_start": 26,
+          "col_end": 27,
+          "snippet": "let d = time.ms(n) + 5",
+          "label": "expected 'std.time.Duration', found 'i64'"
+        }
+      ]
+    },
+    {
+      "id": "diag_04",
+      "code": "E4008",
+      "severity": "error",
+      "category": "unknown_member",
+      "message": "Unknown method 'as_minutes' on 'std.time.Duration'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_std_fs_time.avo",
+          "line": 20,
+          "col_start": 14,
+          "col_end": 24,
+          "snippet": "return d.as_minutes()",
+          "label": "available methods: as_nanos, as_micros, as_millis, as_secs, as_secs_f64, mul, div, abs, to_str"
+        }
+      ]
+    },
+    {
+      "id": "diag_05",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Arithmetic operator requires numeric operands, found 'std.time.Instant'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_std_fs_time.avo",
+          "line": 25,
+          "col_start": 12,
+          "col_end": 13,
+          "snippet": "return a + b",
+          "label": "expected numeric type"
+        }
+      ]
+    }
+  ]
+}

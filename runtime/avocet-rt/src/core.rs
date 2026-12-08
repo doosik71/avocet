@@ -26,6 +26,17 @@ use crate::arena::{
 use crate::collections::{
     AvocetList, avocet_par_alloc_list, avocet_str_bytes, avocet_str_new, list_elems_raw,
 };
+use crate::sys::{
+    avocet_duration_fmt, avocet_fs_append_text, avocet_fs_copy, avocet_fs_create_dir,
+    avocet_fs_current_dir, avocet_fs_exists, avocet_fs_file_size, avocet_fs_is_dir,
+    avocet_fs_is_file, avocet_fs_list_dir, avocet_fs_modified_ms, avocet_fs_read_lines,
+    avocet_fs_read_text, avocet_fs_remove_dir, avocet_fs_remove_dir_all, avocet_fs_remove_file,
+    avocet_fs_rename, avocet_fs_temp_dir, avocet_fs_write_text, avocet_path_components,
+    avocet_path_extension, avocet_path_file_name, avocet_path_is_absolute, avocet_path_join,
+    avocet_path_normalize, avocet_path_parent, avocet_path_separator, avocet_path_stem,
+    avocet_path_to_native, avocet_path_with_extension, avocet_time_now_ns, avocet_time_sleep_ns,
+    avocet_time_unix_ms,
+};
 
 /// ABI class of a [`CORE_FNS`] parameter or return value.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -97,6 +108,7 @@ core_fns! {
     avocet_list_reversed(I64) -> I64;
     avocet_list_slice(I64, I64, I64) -> I64;
     avocet_list_concat(I64, I64) -> I64;
+    avocet_list_eq(I64, I64, I64) -> I64;
     avocet_fmt_i64(I64, I64) -> I64;
     avocet_fmt_u64(I64, I64) -> I64;
     avocet_fmt_f64(F64, I64) -> I64;
@@ -109,6 +121,40 @@ core_fns! {
     avocet_arena_remove(I64, I64, I64) -> I64;
     avocet_arena_len(I64) -> I64;
     avocet_arena_clear(I64);
+    // Week 50 `std.fs` / `std.path` / `std.time` (`crate::sys`).
+    avocet_fs_read_text(I64) -> I64;
+    avocet_fs_read_lines(I64) -> I64;
+    avocet_fs_write_text(I64, I64) -> I64;
+    avocet_fs_append_text(I64, I64) -> I64;
+    avocet_fs_exists(I64) -> I64;
+    avocet_fs_is_file(I64) -> I64;
+    avocet_fs_is_dir(I64) -> I64;
+    avocet_fs_create_dir(I64) -> I64;
+    avocet_fs_list_dir(I64) -> I64;
+    avocet_fs_file_size(I64) -> I64;
+    avocet_fs_modified_ms(I64) -> I64;
+    avocet_fs_copy(I64, I64) -> I64;
+    avocet_fs_rename(I64, I64) -> I64;
+    avocet_fs_remove_file(I64) -> I64;
+    avocet_fs_remove_dir(I64) -> I64;
+    avocet_fs_remove_dir_all(I64) -> I64;
+    avocet_fs_temp_dir() -> I64;
+    avocet_fs_current_dir() -> I64;
+    avocet_path_join(I64, I64) -> I64;
+    avocet_path_normalize(I64) -> I64;
+    avocet_path_is_absolute(I64) -> I64;
+    avocet_path_parent(I64) -> I64;
+    avocet_path_file_name(I64) -> I64;
+    avocet_path_stem(I64) -> I64;
+    avocet_path_extension(I64) -> I64;
+    avocet_path_with_extension(I64, I64) -> I64;
+    avocet_path_components(I64) -> I64;
+    avocet_path_to_native(I64) -> I64;
+    avocet_path_separator() -> I64;
+    avocet_time_now_ns() -> I64;
+    avocet_time_unix_ms() -> I64;
+    avocet_time_sleep_ns(I64) -> I64;
+    avocet_duration_fmt(I64) -> I64;
 }
 
 /// Looks up a [`CORE_FNS`] entry by symbol name.
@@ -130,7 +176,7 @@ fn new_str(s: &str) -> *mut u8 {
     unsafe { avocet_str_new(s.as_ptr(), s.len()) }
 }
 
-fn new_list(items: &[i64]) -> *mut u8 {
+pub(crate) fn new_list(items: &[i64]) -> *mut u8 {
     let list = avocet_par_alloc_list(items.len());
     if !items.is_empty() {
         // `avocet_par_alloc_list` sizes the buffer to exactly `items.len()` elements.
@@ -659,6 +705,26 @@ pub unsafe extern "C" fn avocet_list_sorted_str(list: *const u8) -> *mut u8 {
     sorted_by(list, |a, b| unsafe {
         avocet_str_bytes(*a as *const u8).cmp(avocet_str_bytes(*b as *const u8))
     })
+}
+
+/// `a == b` on lists, element by element. `kind`: 0 compares 8-byte values, 1 strings by
+/// content, 2 `f64` and 3 `f32` numerically (stored as bits).
+///
+/// # Safety
+/// `a` and `b` must be null or valid Avocet lists whose elements match `kind`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_list_eq(a: *const u8, b: *const u8, kind: i64) -> i64 {
+    let (xs, ys) = unsafe { (list_elems_raw(a), list_elems_raw(b)) };
+    if xs.len() != ys.len() {
+        return 0;
+    }
+    let eq = xs.iter().zip(ys).all(|(&x, &y)| match kind {
+        1 => unsafe { avocet_str_bytes(x as *const u8) == avocet_str_bytes(y as *const u8) },
+        2 => f64::from_bits(x as u64) == f64::from_bits(y as u64),
+        3 => f32::from_bits(x as u32) == f32::from_bits(y as u32),
+        _ => x == y,
+    });
+    i64::from(eq)
 }
 
 /// Reversed copy of `list`.

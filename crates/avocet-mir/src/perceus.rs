@@ -43,6 +43,10 @@ pub fn needs_rc(ty: &Ty) -> bool {
         // Generational arena handle `std.arena.Id<T>` packs `(index: u32, generation: u32)`
         // into a 64-bit scalar register with zero heap allocation and zero RC overhead (RFC-0001 §5.1).
         Ty::Named { name, .. } if name == "std.arena.Id" => false,
+        // Week 50 `std.time.Duration` / `Instant` are signed / monotonic nanosecond counts.
+        Ty::Named { name, .. } if name == "std.time.Duration" || name == "std.time.Instant" => {
+            false
+        }
         // RFC-0004 FFI handles are raw machine words, never Perceus-managed: `ffi.Ptr<T>` and
         // `ffi.View<T>` point at foreign-owned memory, `ffi.CStr` borrows a pinned `str`, and
         // `ffi.PinGuard<T>` holds its +1 RC inside the runtime until `release()`.

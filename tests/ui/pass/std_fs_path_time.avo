@@ -1,0 +1,111 @@
+// Week 50: `std.fs`, `std.path` and `std.time`. Every `test` block runs on the Cranelift JIT
+// (ui_jit_tests.rs) on Linux, macOS and Windows; paths use `/` on every platform.
+
+use std.fs
+use std.path
+use std.time
+
+/// A fresh scratch directory under the system temp dir.
+fn scratch(name: str) -> str {
+    let dir = path.join(fs.temp_dir(), "avocet_ui_{name}_{time.unix_ms()}")
+    let _ = fs.remove_dir_all(dir)
+    let _ = fs.create_dir(dir)
+    return dir
+}
+
+test "write, read, append and list files" {
+    let dir = scratch("files")
+    let notes = path.join(dir, "notes.txt")
+    assert fs.exists(notes) == false
+    assert fs.write_text(notes, "alpha\nbeta\n") == Ok(())
+    assert fs.is_file(notes) and fs.is_dir(notes) == false
+    assert fs.read_text(notes) == Ok("alpha\nbeta\n")
+    assert fs.append_text(notes, "gamma\r\n") == Ok(())
+    let lines = fs.read_lines(notes) ?? []
+    assert lines.len == 3 and lines[2] == "gamma"
+    assert fs.file_size(notes) == Ok(18)
+    assert (fs.modified_ms(notes) ?? 0) > 0
+
+    let sub = path.join(dir, "a/b/c")
+    assert fs.create_dir(sub) == Ok(())
+    assert fs.create_dir(sub) == Ok(())
+    assert fs.is_dir(sub)
+    assert fs.copy(notes, path.join(dir, "copy.txt")) == Ok(18)
+    assert fs.rename(path.join(dir, "copy.txt"), path.join(sub, "moved.txt")) == Ok(())
+    assert fs.list_dir(dir) == Ok(["a", "notes.txt"])
+    assert fs.list_dir(sub) == Ok(["moved.txt"])
+
+    assert fs.remove_file(notes) == Ok(())
+    assert fs.remove_dir_all(dir) == Ok(())
+    assert fs.exists(dir) == false
+}
+
+test "io errors carry a stable kind" {
+    let dir = scratch("errors")
+    let missing = path.join(dir, "missing.txt")
+    let err = match fs.read_text(missing) {
+        Ok(_) => ""
+        Err(e) => e
+    }
+    assert err.starts_with("NotFound: ")
+    assert err.contains("missing.txt")
+    let busy = path.join(dir, "busy")
+    let _ = fs.create_dir(busy)
+    let _ = fs.write_text(path.join(busy, "x"), "x")
+    let not_empty = match fs.remove_dir(busy) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    assert not_empty
+    let _ = fs.remove_dir_all(dir)
+}
+
+test "lexical paths" {
+    assert path.join("a/b", "c.txt") == "a/b/c.txt"
+    assert path.join("a/b/", "c") == "a/b/c"
+    assert path.join("a", "/etc") == "/etc"
+    assert path.normalize("a/./b/../c//d/") == "a/c/d"
+    assert path.normalize("../x/../../y") == "../../y"
+    assert path.parent("a/b/c.txt") == Some("a/b")
+    assert path.parent("c.txt") == Some(".")
+    assert path.parent("/") == none
+    assert path.file_name("dir/archive.tar.gz") == Some("archive.tar.gz")
+    assert path.stem("dir/archive.tar.gz") == Some("archive.tar")
+    assert path.extension("dir/archive.tar.gz") == Some("gz")
+    assert path.extension("dir/.bashrc") == none
+    assert path.with_extension("report.txt", "md") == "report.md"
+    let parts = path.components("/usr/./lib/../bin")
+    assert parts.len == 3 and parts[0] == "/" and parts[2] == "bin"
+    assert path.is_absolute("/tmp") and path.is_absolute("tmp") == false
+    assert path.separator().len == 1
+    assert path.is_absolute(fs.temp_dir())
+}
+
+test "durations" {
+    let d = time.sec(2) + time.ms(500)
+    assert d.as_millis() == 2500
+    assert d.as_secs() == 2
+    assert d.as_micros() == 2500000
+    assert d.as_nanos() == 2500000000
+    assert d.as_secs_f64() == 2.5
+    assert time.secs_f64(0.25) == time.ms(250)
+    assert d.mul(2) == time.sec(5)
+    assert d.div(5) == time.ms(500)
+    assert time.ms(100) < time.ms(200)
+    assert (time.ms(1) - time.ms(3)).abs() == time.ms(2)
+    assert "{d}" == "2.5s"
+    assert "{time.us(12)}" == "12us"
+    assert time.ms(250).to_str() == "250ms"
+}
+
+test "monotonic clock and sleep" {
+    let start = time.now()
+    time.sleep(time.ms(20))
+    let later = time.now()
+    let waited = later.since(start)
+    assert waited >= time.ms(20)
+    assert later > start
+    assert start.plus(waited) == later
+    assert start.elapsed() >= waited
+    assert time.unix_ms() > 1700000000000
+}

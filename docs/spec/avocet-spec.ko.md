@@ -1,6 +1,6 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.4.8-ko
+spec_version: 0.4.9-ko
 language: avocet
 file_extension: .avo
 cli: avocet
@@ -9,7 +9,7 @@ phase2_release: v0.1.0-beta.1
 phase3a_release: v0.1.0-beta.2
 phase3b_release: v0.1.0-beta.3
 target: AI Coding Agents (Vibe Coding / MCP)
-approx_tokens: ~3,550
+approx_tokens: ~3,850
 ---
 
 # Avocet 언어 압축 명세서 (Compact Specification)
@@ -80,7 +80,7 @@ for item in items { ... }
 while cond { ... }
 ```
 
-### 기본 라이브러리 (`std.core`, `std.collections`, `std.arena`)
+### 기본 라이브러리 (`std.core`, `std.collections`, `std.arena`, `std.fs`, `std.path`, `std.time`)
 
 내장 메서드는 `use` 없이 씁니다. 리스트 메서드는 모두 새 값을 반환하며 `push`만 리스트를 변경합니다. `map`·`filter` 등에 넘기는 클로저는 지역 변수를 캡처할 수 있지만 `return`이나 `?`는 쓸 수 없습니다(`E4015`). 없는 메서드를 호출하면 `E4008`이 나며, 다른 언어에서 흔히 쓰는 이름(`length` → `len`, `to_uppercase` → `to_upper`)에는 안전한 이름 변경 패치가 붙습니다.
 
@@ -91,8 +91,13 @@ while cond { ... }
 | `[T]` | `len`, `is_empty`, `push`, `get(i) -> T?`, `first`, `last`, `contains`, `index_of -> i64?`, `slice(start, end)`, `concat`, `reversed`, `sorted`(숫자·`bool`·`str`), `sort_by(\|a, b\| a < b)`(안정 정렬), `sum`, `min`/`max -> T?`, `join(sep)`(`[str]`), `map`, `filter`, `any`, `all`, `count`, `find -> T?`, `fold(init, \|acc, x\| ...)` |
 | `Pool<T>` | `Pool.new<T>()`, `Pool.with_capacity<T>(n)`, `insert(v) -> Id<T>`, `get(id) -> T?`, `set(id, v) -> bool`, `remove(id) -> T?`, `contains`, `len`, `is_empty`, `clear` |
 | `Id<T>` | `index`, `generation`(`u32`), `==`. `Id<T>?`는 할당 없이 표현됩니다 |
+| `std.fs` | `read_text`, `read_lines`, `write_text`, `append_text`, `exists`, `is_file`, `is_dir`, `create_dir`(상위 디렉터리 포함), `list_dir`(정렬됨), `file_size`, `modified_ms`, `copy`, `rename`, `remove_file`, `remove_dir`, `remove_dir_all`, `temp_dir`, `current_dir`. 실패할 수 있는 호출은 `Result<T, str>`를 반환하며 오류 문자열은 `NotFound: `, `PermissionDenied: `, `AlreadyExists: `, `DirectoryNotEmpty: ` 같은 고정된 종류 이름으로 시작합니다 |
+| `std.path` | 디스크를 읽지 않는 문자열 연산이며 모든 OS에서 `/`를 씁니다: `join`, `parent -> str?`, `file_name`, `stem`, `extension`, `with_extension`, `is_absolute`, `normalize`, `components`, `to_native`, `separator` |
+| `std.time` | `now() -> Instant`, `unix_ms()`, `sleep(d)`, `sec`/`ms`/`us`/`ns(n)`, `secs_f64(x) -> Duration`. `Duration`: `+`, `-`, `==`, `<`, `as_nanos`/`as_micros`/`as_millis`/`as_secs`, `as_secs_f64`, `mul`, `div`, `abs`, `"{d}"` → `1.5s`. `Instant`: `elapsed`, `since(earlier)`, `plus(d)`, `<` |
 
 문자열 보간의 서식 지정자는 `{value:[[fill]align][+][0][width][.precision][type]}`입니다. 정렬은 `<` `>` `^`, 타입은 정수용 `x` `X` `b` `o`와 부동소수점용 `e`(지수 표기)입니다. `str`과 `bool`에는 채움 문자·정렬·너비만 쓸 수 있습니다. 잘못된 지정자는 `E4016`입니다.
+
+모듈 함수는 `std.fs.read_text(p)`로 부르거나 `use std.fs` 뒤에 `fs.read_text(p)`로 부릅니다. `std.fs`, `std.path`, `std.time`은 네이티브 타깃에서 실행되며, `wasm32-wasip2` 빌드에서 사용하면 오류로 중단됩니다(WASI 가져오기 미구현).
 
 ```avocet
 let names = scores.filter(|s| s.points > 5).sort_by(|a, b| a.points > b.points).map(|s| s.name)

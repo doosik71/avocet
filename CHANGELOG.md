@@ -33,14 +33,36 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
     - Randomly ordered links cost the same either way.
     - The `arena_graph.avo` grid BFS benchmark runs natively.
   - Spec bumped to `0.4.8` with a core library section (EN/KO).
+- **`std.fs`, `std.path`, `std.time` (Week 50: `avocet-hir`, `avocet-mir`, `avocet-codegen-cranelift`, `avocet-codegen-mlir`, `runtime/avocet-rt`)**:
+  - HIR types the three modules (`crates/avocet-hir/src/lower/std_sys.rs`). Calls are written `std.fs.read_text(p)` or, after `use std.fs`, `fs.read_text(p)`. An unknown function gives `E4002` with the closest name as a hint, and an unknown `Duration`/`Instant` method gives `E4008`.
+  - `std.fs` (synchronous): `read_text`, `read_lines`, `write_text`, `append_text`, `exists`, `is_file`, `is_dir`, `create_dir` (with parents), `list_dir` (sorted), `file_size`, `modified_ms`, `copy`, `rename`, `remove_file`, `remove_dir`, `remove_dir_all`, `temp_dir`, `current_dir`.
+    - Fallible calls return `Result<T, str>`.
+    - The error text starts with a platform-independent kind (`NotFound`, `PermissionDenied`, `AlreadyExists`, `DirectoryNotEmpty`, ...) followed by `:`, then the path and the OS message.
+  - `std.path` is lexical and uses `/` on every OS; Windows also accepts `\` and `C:/` roots. Functions: `join`, `parent`, `file_name`, `stem`, `extension`, `with_extension`, `is_absolute`, `normalize`, `components`, `to_native`, `separator`.
+  - `std.time`:
+    - `Duration` (signed nanoseconds) and `Instant` (monotonic nanoseconds) are RC-free 64-bit scalars.
+    - Functions: `now`, `unix_ms`, `sleep`, and the constructors `sec`/`ms`/`us`/`ns`/`secs_f64`.
+    - `Duration` supports `+`, `-`, `==` and ordering, plus `as_*`, `mul`, `div` and `abs`; `"{d}"` renders as `1.5s`. `Instant` supports `elapsed`, `since` and `plus`.
+    - Conversions are inline integer instructions; only the clock, `sleep` and formatting call the runtime.
+  - The runtime is `avocet_rt::sys`, registered in `CORE_FNS` and therefore available to the JIT and AOT alike.
+  - Tests and examples:
+    - `tests/ui/pass/std_fs_path_time.avo` (5 tests).
+    - `tests/ui/fail_hir/err_std_fs_time.avo` (snapshot).
+    - `crates/avocet-cli/tests/std_fs_time_e2e.rs`, which checks that Debug and `--release` produce the same output and that WASI builds are rejected. CI runs all of these on Linux, macOS and Windows.
+    - Recipe `docs/examples/recipes/11-file-report.avo`.
+  - Spec bumped to `0.4.9` (EN/KO); the MCP symbol index lists the new API.
 
 ### Fixed
 - `==`/`!=` on boxed optionals (`T?` other than `ffi.Ptr`/`Id`) compared box addresses, so `Some(7) == Some(7)` was false. It now compares payloads: strings by content, floats numerically.
 - Functions with Perceus reuse sites took the native FBIP CFG path even when it could not translate them (list literals, calls, comparisons), and the build failed with `unsupported FBIP CFG rvalue`. They now fall back to the general translator.
+- `==`/`!=` on `Result` and list values compared addresses: `fs.write_text(p, t) == Ok(())` and `xs == [1, 2]` were always false. Equality is now structural for optionals, results and lists (recursively; list elements through `avocet_list_eq`).
+- `()` was compiled as a fresh heap allocation, so two unit values never compared equal. It is now the constant `0`, like the result of a unit-returning call.
+- `wasm32-wasip2` builds turned calls the WebAssembly emitter cannot implement into `0`. Builds that use `std.fs`, `std.path` or `std.time` now fail with an error naming the first use.
 
 ### Known limitations
 - Maps (`{K: V}`) and closure values (functions taking `fn(T) -> U` arguments) still type-check but do not generate code.
 - `str.slice` takes byte offsets; use `chars()` for character positions.
+- `std.fs` is synchronous; async file I/O waits for `async`/`await` code generation. `std.fs`, `std.path` and `std.time` are not yet available on `wasm32-wasip2` (the WebAssembly emitter has no WASI imports).
 
 ## [0.1.0-beta.3] - 2026-12-08
 

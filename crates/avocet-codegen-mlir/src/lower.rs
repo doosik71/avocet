@@ -146,6 +146,9 @@ pub fn ty_to_mlir(ty: &Ty) -> MlirType {
         }
         Ty::Named { name, .. } if name == "TaskHandle" => MlirType::AvocetTaskHandle,
         Ty::Named { name, .. } if name == "std.arena.Id" => MlirType::I64,
+        Ty::Named { name, .. } if name == "std.time.Duration" || name == "std.time.Instant" => {
+            MlirType::I64
+        }
         Ty::Unit | Ty::Error => MlirType::I64,
         _ => MlirType::AvocetObj,
     }

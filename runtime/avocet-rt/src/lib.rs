@@ -23,6 +23,7 @@ pub mod pin;
 pub mod promote;
 pub mod python;
 pub mod simd;
+pub mod sys;
 pub mod task;
 
 pub use self::core::{CORE_FNS, CoreAbi, CoreFnDesc, core_fn_index};

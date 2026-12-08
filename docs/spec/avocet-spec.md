@@ -1,6 +1,6 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.4.8
+spec_version: 0.4.9
 language: avocet
 file_extension: .avo
 cli: avocet
@@ -9,7 +9,7 @@ phase2_release: v0.1.0-beta.1
 phase3a_release: v0.1.0-beta.2
 phase3b_release: v0.1.0-beta.3
 target: Global AI Coding Agents (Vibe Coding / MCP)
-approx_tokens: ~3,550
+approx_tokens: ~3,850
 ---
 
 # Avocet Language Compact Specification
@@ -78,7 +78,7 @@ for item in items { ... }
 while cond { ... }
 ```
 
-### Core Library (`std.core`, `std.collections`, `std.arena`)
+### Core Library (`std.core`, `std.collections`, `std.arena`, `std.fs`, `std.path`, `std.time`)
 
 Built-in methods need no `use`. Every list method returns a new value; only `push` mutates. Closures passed to `map`/`filter`/... may capture locals but cannot `return` or use `?` (`E4015`). An unknown method is `E4008`, with a safe rename patch for common names from other languages (`length` → `len`, `to_uppercase` → `to_upper`).
 
@@ -89,8 +89,13 @@ Built-in methods need no `use`. Every list method returns a new value; only `pus
 | `[T]` | `len`, `is_empty`, `push`, `get(i) -> T?`, `first`, `last`, `contains`, `index_of -> i64?`, `slice(start, end)`, `concat`, `reversed`, `sorted` (numbers, `bool`, `str`), `sort_by(\|a, b\| a < b)` (stable), `sum`, `min`/`max -> T?`, `join(sep)` (`[str]`), `map`, `filter`, `any`, `all`, `count`, `find -> T?`, `fold(init, \|acc, x\| ...)` |
 | `Pool<T>` | `Pool.new<T>()`, `Pool.with_capacity<T>(n)`, `insert(v) -> Id<T>`, `get(id) -> T?`, `set(id, v) -> bool`, `remove(id) -> T?`, `contains`, `len`, `is_empty`, `clear` |
 | `Id<T>` | `index`, `generation` (`u32`), `==`; `Id<T>?` costs no allocation |
+| `std.fs` | `read_text`, `read_lines`, `write_text`, `append_text`, `exists`, `is_file`, `is_dir`, `create_dir` (with parents), `list_dir` (sorted), `file_size`, `modified_ms`, `copy`, `rename`, `remove_file`, `remove_dir`, `remove_dir_all`, `temp_dir`, `current_dir`. Fallible calls return `Result<T, str>`; the error starts with a stable kind: `NotFound: `, `PermissionDenied: `, `AlreadyExists: `, `DirectoryNotEmpty: `, ... |
+| `std.path` | Lexical, `/` on every OS: `join`, `parent -> str?`, `file_name`, `stem`, `extension`, `with_extension`, `is_absolute`, `normalize`, `components`, `to_native`, `separator` |
+| `std.time` | `now() -> Instant`, `unix_ms()`, `sleep(d)`, `sec`/`ms`/`us`/`ns(n)`, `secs_f64(x) -> Duration`. `Duration`: `+`, `-`, `==`, `<`, `as_nanos`/`as_micros`/`as_millis`/`as_secs`, `as_secs_f64`, `mul`, `div`, `abs`, `"{d}"` → `1.5s`. `Instant`: `elapsed`, `since(earlier)`, `plus(d)`, `<` |
 
 Format specs in interpolation: `{value:[[fill]align][+][0][width][.precision][type]}` with align `<` `>` `^` and type `x` `X` `b` `o` (integers) or `e` (floats, scientific). `str`/`bool` accept only fill, align and width. Invalid specs are `E4016`.
+
+Modules are called as `std.fs.read_text(p)` or, after `use std.fs`, as `fs.read_text(p)`. `std.fs`, `std.path` and `std.time` run on native targets; a `wasm32-wasip2` build that uses them fails with an error (no WASI imports yet).
 
 ```avocet
 let names = scores.filter(|s| s.points > 5).sort_by(|a, b| a.points > b.points).map(|s| s.name)

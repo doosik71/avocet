@@ -1987,7 +1987,7 @@ fn std_fn(
 }
 
 fn builtin_std_symbols() -> Vec<IndexedSymbol> {
-    vec![
+    let mut symbols = vec![
         // std.http
         std_fn(
             "std.http",
@@ -2003,21 +2003,7 @@ fn builtin_std_symbols() -> Vec<IndexedSymbol> {
             &["requires url.len > 0"],
             "let body = await std.http.get_text(\"https://example.com\")?",
         ),
-        // std.fs
-        std_fn(
-            "std.fs",
-            "read_text",
-            "pub fn read_text(path: str) -> Result<str, IoError>",
-            &["requires path.len > 0"],
-            "let raw = std.fs.read_text(\"config.json\")?",
-        ),
-        std_fn(
-            "std.fs",
-            "write_text",
-            "pub fn write_text(path: str, content: str) -> Result<(), IoError>",
-            &["requires path.len > 0"],
-            "std.fs.write_text(\"out.txt\", \"hello\")?",
-        ),
+        // std.fs / std.path / std.time (Week 50): see `std_sys_symbols`
         // std.json
         std_fn(
             "std.json",
@@ -2062,14 +2048,6 @@ fn builtin_std_symbols() -> Vec<IndexedSymbol> {
             "pub async fn scope<T>(f: fn(TaskScope) -> T) -> T",
             &[],
             "await task.scope(|s| async { let t = s.spawn(|| work())\n return await t })",
-        ),
-        // std.time
-        std_fn(
-            "std.time",
-            "sec",
-            "pub fn sec(seconds: u64) -> Duration",
-            &[],
-            "let d = std.time.sec(3)",
         ),
         // std.arena (mirrors stdlib/std/arena.avo when workspace hasn't loaded stdlib)
         IndexedSymbol {
@@ -2195,5 +2173,286 @@ fn builtin_std_symbols() -> Vec<IndexedSymbol> {
             span: ByteSpan::new(0, 0),
             is_builtin_std: true,
         },
-    ]
+    ];
+    symbols.extend(std_sys_symbols());
+    symbols
+}
+
+/// `std.fs`, `std.path` and `std.time` (Week 50), as typed in `lower/std_sys.rs`.
+fn std_sys_symbols() -> Vec<IndexedSymbol> {
+    const ENTRIES: &[(&str, &str, &str, &str)] = &[
+        (
+            "std.fs",
+            "read_text",
+            "pub fn read_text(path: str) -> Result<str, str>",
+            "let raw = fs.read_text(\"config.json\")?",
+        ),
+        (
+            "std.fs",
+            "read_lines",
+            "pub fn read_lines(path: str) -> Result<[str], str>",
+            "let lines = fs.read_lines(p) ?? []",
+        ),
+        (
+            "std.fs",
+            "write_text",
+            "pub fn write_text(path: str, text: str) -> Result<(), str>",
+            "fs.write_text(\"out.txt\", \"hello\")?",
+        ),
+        (
+            "std.fs",
+            "append_text",
+            "pub fn append_text(path: str, text: str) -> Result<(), str>",
+            "fs.append_text(log, \"line\n\")?",
+        ),
+        (
+            "std.fs",
+            "exists",
+            "pub fn exists(path: str) -> bool",
+            "if fs.exists(p) { ... }",
+        ),
+        (
+            "std.fs",
+            "is_file",
+            "pub fn is_file(path: str) -> bool",
+            "fs.is_file(p)",
+        ),
+        (
+            "std.fs",
+            "is_dir",
+            "pub fn is_dir(path: str) -> bool",
+            "fs.is_dir(p)",
+        ),
+        (
+            "std.fs",
+            "create_dir",
+            "pub fn create_dir(path: str) -> Result<(), str>",
+            "fs.create_dir(path.join(root, \"a/b\"))?",
+        ),
+        (
+            "std.fs",
+            "list_dir",
+            "pub fn list_dir(path: str) -> Result<[str], str>",
+            "let names = fs.list_dir(dir)?",
+        ),
+        (
+            "std.fs",
+            "file_size",
+            "pub fn file_size(path: str) -> Result<i64, str>",
+            "let bytes = fs.file_size(p)?",
+        ),
+        (
+            "std.fs",
+            "modified_ms",
+            "pub fn modified_ms(path: str) -> Result<i64, str>",
+            "let ms = fs.modified_ms(p)?",
+        ),
+        (
+            "std.fs",
+            "copy",
+            "pub fn copy(from: str, to: str) -> Result<i64, str>",
+            "fs.copy(src, dst)?",
+        ),
+        (
+            "std.fs",
+            "rename",
+            "pub fn rename(from: str, to: str) -> Result<(), str>",
+            "fs.rename(tmp, final_path)?",
+        ),
+        (
+            "std.fs",
+            "remove_file",
+            "pub fn remove_file(path: str) -> Result<(), str>",
+            "fs.remove_file(p)?",
+        ),
+        (
+            "std.fs",
+            "remove_dir",
+            "pub fn remove_dir(path: str) -> Result<(), str>",
+            "fs.remove_dir(empty_dir)?",
+        ),
+        (
+            "std.fs",
+            "remove_dir_all",
+            "pub fn remove_dir_all(path: str) -> Result<(), str>",
+            "fs.remove_dir_all(scratch)?",
+        ),
+        (
+            "std.fs",
+            "temp_dir",
+            "pub fn temp_dir() -> str",
+            "let tmp = path.join(fs.temp_dir(), \"work\")",
+        ),
+        (
+            "std.fs",
+            "current_dir",
+            "pub fn current_dir() -> Result<str, str>",
+            "let cwd = fs.current_dir()?",
+        ),
+        (
+            "std.path",
+            "join",
+            "pub fn join(base: str, child: str) -> str",
+            "let p = path.join(dir, \"notes.txt\")",
+        ),
+        (
+            "std.path",
+            "parent",
+            "pub fn parent(path: str) -> str?",
+            "let dir = path.parent(p) ?? \".\"",
+        ),
+        (
+            "std.path",
+            "file_name",
+            "pub fn file_name(path: str) -> str?",
+            "path.file_name(\"a/b.txt\") == Some(\"b.txt\")",
+        ),
+        (
+            "std.path",
+            "stem",
+            "pub fn stem(path: str) -> str?",
+            "path.stem(\"a/b.tar.gz\") == Some(\"b.tar\")",
+        ),
+        (
+            "std.path",
+            "extension",
+            "pub fn extension(path: str) -> str?",
+            "path.extension(\"a/b.tar.gz\") == Some(\"gz\")",
+        ),
+        (
+            "std.path",
+            "with_extension",
+            "pub fn with_extension(path: str, ext: str) -> str",
+            "path.with_extension(\"r.txt\", \"md\")",
+        ),
+        (
+            "std.path",
+            "is_absolute",
+            "pub fn is_absolute(path: str) -> bool",
+            "path.is_absolute(\"/tmp\")",
+        ),
+        (
+            "std.path",
+            "normalize",
+            "pub fn normalize(path: str) -> str",
+            "path.normalize(\"a/./b/../c\") == \"a/c\"",
+        ),
+        (
+            "std.path",
+            "components",
+            "pub fn components(path: str) -> [str]",
+            "path.components(\"/usr/bin\")",
+        ),
+        (
+            "std.path",
+            "to_native",
+            "pub fn to_native(path: str) -> str",
+            "let shown = path.to_native(p)",
+        ),
+        (
+            "std.path",
+            "separator",
+            "pub fn separator() -> str",
+            "path.separator()",
+        ),
+        (
+            "std.time",
+            "now",
+            "pub fn now() -> Instant",
+            "let start = time.now()",
+        ),
+        (
+            "std.time",
+            "unix_ms",
+            "pub fn unix_ms() -> i64",
+            "let stamp = time.unix_ms()",
+        ),
+        (
+            "std.time",
+            "sleep",
+            "pub fn sleep(d: Duration)",
+            "time.sleep(time.ms(20))",
+        ),
+        (
+            "std.time",
+            "sec",
+            "pub fn sec(n: i64) -> Duration",
+            "let d = time.sec(3)",
+        ),
+        (
+            "std.time",
+            "ms",
+            "pub fn ms(n: i64) -> Duration",
+            "let d = time.ms(250)",
+        ),
+        (
+            "std.time",
+            "us",
+            "pub fn us(n: i64) -> Duration",
+            "let d = time.us(12)",
+        ),
+        (
+            "std.time",
+            "ns",
+            "pub fn ns(n: i64) -> Duration",
+            "let d = time.ns(800)",
+        ),
+        (
+            "std.time",
+            "secs_f64",
+            "pub fn secs_f64(s: f64) -> Duration",
+            "let d = time.secs_f64(0.25)",
+        ),
+    ];
+    let mut out: Vec<IndexedSymbol> = ENTRIES
+        .iter()
+        .map(|(module, name, sig, example)| std_fn(module, name, sig, &[], example))
+        .collect();
+    for (name, decl, members, example) in [
+        (
+            "Duration",
+            "pub struct Duration  // signed nanoseconds; +, -, ==, <",
+            &[
+                "pub fn as_nanos(self) -> i64",
+                "pub fn as_micros(self) -> i64",
+                "pub fn as_millis(self) -> i64",
+                "pub fn as_secs(self) -> i64",
+                "pub fn as_secs_f64(self) -> f64",
+                "pub fn mul(self, k: i64) -> Duration",
+                "pub fn div(self, k: i64) -> Duration",
+                "pub fn abs(self) -> Duration",
+                "pub fn to_str(self) -> str",
+            ][..],
+            "let budget = time.sec(1) + time.ms(500)",
+        ),
+        (
+            "Instant",
+            "pub struct Instant  // monotonic clock reading; ==, <",
+            &[
+                "pub fn elapsed(self) -> Duration",
+                "pub fn since(self, earlier: Instant) -> Duration",
+                "pub fn plus(self, d: Duration) -> Instant",
+            ][..],
+            "let took = start.elapsed()",
+        ),
+    ] {
+        let mut sym = std_fn("std.time", name, decl, &[], example);
+        sym.kind = SymbolKind::Struct;
+        sym.members = members
+            .iter()
+            .map(|sig| SymbolMember {
+                kind: "method".to_string(),
+                name: sig
+                    .trim_start_matches("pub fn ")
+                    .split('(')
+                    .next()
+                    .unwrap_or("")
+                    .to_string(),
+                signature: sig.to_string(),
+                contracts: Vec::new(),
+            })
+            .collect();
+        out.push(sym);
+    }
+    out
 }

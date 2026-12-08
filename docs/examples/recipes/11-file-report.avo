@@ -1,0 +1,64 @@
+// Write a small CSV log to a scratch directory, read it back, summarize it, and time the
+// whole run with `std.fs`, `std.path` and `std.time`. Paths use `/` on every platform.
+
+use std.fs
+use std.path
+use std.time
+
+struct Entry {
+    service: str
+    millis: i64
+}
+
+/// Parses `service,millis` lines; malformed lines are skipped.
+pub fn parse_log(lines: [str]) -> [Entry] {
+    let mut out: [Entry] = []
+    for line in lines {
+        let cols = line.split(",")
+        if cols.len == 2 {
+            match cols[1].trim().parse_int() {
+                Some(ms) => out.push(Entry { service: cols[0].trim(), millis: ms })
+                none => {}
+            }
+        }
+    }
+    return out
+}
+
+pub fn main() {
+    let started = time.now()
+    let dir = path.join(fs.temp_dir(), "avocet_recipe_report_{time.unix_ms()}")
+    let log = path.join(dir, "logs/requests.csv")
+    let parent = path.parent(log) ?? dir
+    match fs.create_dir(parent) {
+        Ok(_) => {}
+        Err(e) => print("cannot create {parent}: {e}")
+    }
+    let _ = fs.write_text(log, "auth, 12\nsearch, 48\nauth, 9\nbroken line\nsearch, 51\n")
+    let _ = fs.append_text(log, "upload, 230\n")
+
+    let entries = parse_log(fs.read_lines(log) ?? [])
+    let total = entries.fold(0, |acc, e| acc + e.millis)
+    let slow = entries.filter(|e| time.ms(e.millis) > time.ms(40)).map(|e| e.service)
+    let name = path.file_name(log) ?? "?"
+    let ext = path.extension(log) ?? "-"
+    print("file={name} ext={ext} entries={entries.len}")
+    let slow_list = slow.join(",")
+    print("total={time.ms(total)} slow={slow_list}")
+    let listing = (fs.list_dir(parent) ?? []).join(",")
+    print("listing={listing}")
+
+    let missing = match fs.read_text(path.join(dir, "nope.csv")) {
+        Ok(_) => "unexpected"
+        Err(e) => e.split(":")[0]
+    }
+    print("missing={missing}")
+    let cleaned = fs.remove_dir_all(dir) == Ok(())
+    print("cleaned={cleaned} exists={fs.exists(dir)} fast={started.elapsed() < time.sec(5)}")
+}
+
+test "parse skips malformed lines" {
+    let entries = parse_log(["a, 1", "bad", "b,x", "c ,3"])
+    assert entries.len == 2
+    assert entries[1].service == "c" and entries[1].millis == 3
+}

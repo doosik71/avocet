@@ -116,7 +116,7 @@ fn list(t: Ty) -> Ty {
     Ty::List(Box::new(t))
 }
 
-fn edit_distance(a: &str, b: &str) -> usize {
+pub(super) fn edit_distance(a: &str, b: &str) -> usize {
     let b: Vec<char> = b.chars().collect();
     let mut prev: Vec<usize> = (0..=b.len()).collect();
     for (i, ca) in a.chars().enumerate() {
@@ -183,8 +183,8 @@ fn sorted_kind(elem: &Ty) -> Option<&'static str> {
 
 /// Small HIR builder bound to one call's span.
 #[derive(Copy, Clone)]
-struct B {
-    span: ByteSpan,
+pub(super) struct B {
+    pub(super) span: ByteSpan,
 }
 
 impl B {
@@ -247,7 +247,7 @@ impl B {
         )
     }
     /// A built-in method call on `recv`, in the `Dynamic(Field)` shape the backends dispatch on.
-    fn method(self, recv: HirExpr, name: &str, args: Vec<HirExpr>, ret: Ty) -> HirExpr {
+    pub(super) fn method(self, recv: HirExpr, name: &str, args: Vec<HirExpr>, ret: Ty) -> HirExpr {
         let callee = self.e(
             HirExprKind::Field {
                 base: Box::new(recv),
@@ -473,6 +473,9 @@ impl BodyChecker<'_, '_> {
                 }
                 Ok(self.number_method(b, recv, method, args))
             }
+            t if super::std_sys::is_time_scalar(t) => {
+                Ok(self.check_time_method(recv, method, args, span))
+            }
             _ => Err(recv),
         }
     }
@@ -531,7 +534,7 @@ impl BodyChecker<'_, '_> {
     }
 
     /// Checks `args` against `params`, reporting arity (`E4003`) and type (`E4001`) errors.
-    fn check_args(
+    pub(super) fn check_args(
         &mut self,
         method: &ast::Ident,
         args: &[ast::Expr],

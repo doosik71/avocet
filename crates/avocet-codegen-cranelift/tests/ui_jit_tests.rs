@@ -49,6 +49,7 @@ fn jit_executes_all_passing_inline_test_files() {
         "tests/ui/pass/jit_load_config_native.avo",
         "tests/ui/pass/std_core_collections.avo",
         "tests/ui/pass/std_arena_graph.avo",
+        "tests/ui/pass/std_fs_path_time.avo",
     ];
 
     for rel in pass_files {
