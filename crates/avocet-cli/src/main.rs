@@ -193,6 +193,9 @@ enum Commands {
         /// Transport layer (stdio for Cursor / Claude Code / local agents).
         #[arg(long, value_enum, default_value_t = McpTransport::Stdio)]
         transport: McpTransport,
+        /// Optional workspace directory to pre-index `.avo` files on startup.
+        #[arg(long)]
+        workspace: Option<PathBuf>,
     },
     /// Lower an Avocet (`.avo`) source file into the `avocet` MLIR dialect textual IR
     /// (requires building `avocet-cli` with `--features mlir`).
@@ -292,7 +295,10 @@ fn main() -> ExitCode {
             stdout,
             error_format,
         } => run_fmt(&paths, check, stdout, error_format),
-        Commands::Mcp { transport } => run_mcp(transport),
+        Commands::Mcp {
+            transport,
+            workspace,
+        } => run_mcp(transport, workspace.as_deref()),
         Commands::EmitMlir {
             file,
             output,
@@ -892,12 +898,18 @@ fn run_aot_dispatch(
     }
 }
 
-fn run_mcp(transport: McpTransport) -> ExitCode {
+fn run_mcp(transport: McpTransport, workspace: Option<&Path>) -> ExitCode {
     match transport {
         McpTransport::Stdio => {
             let stdin = io::stdin();
             let stdout = io::stdout();
             let mut server = avocet_mcp::McpServer::new();
+            if let Some(ws) = workspace
+                && let Err(err) = server.load_workspace_dir(ws)
+            {
+                eprintln!("error: failed to index workspace '{}': {err}", ws.display());
+                return ExitCode::from(2);
+            }
             if let Err(err) = server.serve_stdio(stdin.lock(), stdout.lock()) {
                 eprintln!("error: MCP stdio server exited with error: {err}");
                 return ExitCode::from(2);

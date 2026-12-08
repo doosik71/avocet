@@ -3,15 +3,20 @@
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Write};
+use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use avocet_diag::{AiJsonReport, Diagnostic, Patch, ReportStatus, SourceFile};
+use avocet_hir::{ModuleIndex, ProjectSymbolIndex, module_name_from_path};
 use salsa::Setter;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::COMPACT_SPEC;
-use crate::db::{VirtualFile, check_virtual_file};
+use crate::db::{
+    VirtualDeps, VirtualFile, check_virtual_file, index_virtual_file, parse_virtual_file,
+};
 use crate::patch::{apply_text_edits, format_diff};
 
 /// MCP protocol version advertised during `initialize`.
@@ -48,8 +53,31 @@ struct RunTestsArgs {
     filter: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct QuerySymbolArgs {
+    query: String,
+    #[serde(default = "default_query_depth")]
+    depth: usize,
+}
+
+#[derive(Deserialize)]
+struct SliceContextArgs {
+    file: String,
+    symbol_name: String,
+    #[serde(default = "default_max_tokens")]
+    max_tokens: usize,
+}
+
 fn default_true() -> bool {
     true
+}
+
+fn default_query_depth() -> usize {
+    1
+}
+
+fn default_max_tokens() -> usize {
+    2000
 }
 
 #[derive(Serialize)]
@@ -68,8 +96,12 @@ struct FileTestSummary {
 pub struct McpServer {
     db: salsa::DatabaseImpl,
     files: HashMap<String, VirtualFile>,
+    file_deps: HashMap<String, VirtualDeps>,
+    module_to_file: HashMap<String, String>,
     last_reports: HashMap<String, AiJsonReport>,
     previous_errors: HashSet<(String, String, usize)>,
+    cached_index: Option<Arc<ProjectSymbolIndex>>,
+    index_dirty: bool,
 }
 
 impl Default for McpServer {
@@ -83,9 +115,44 @@ impl McpServer {
         Self {
             db: salsa::DatabaseImpl::new(),
             files: HashMap::new(),
+            file_deps: HashMap::new(),
+            module_to_file: HashMap::new(),
             last_reports: HashMap::new(),
             previous_errors: HashSet::new(),
+            cached_index: None,
+            index_dirty: true,
         }
+    }
+
+    /// Recursively loads all `.avo` files under `root` into the in-memory `salsa` database
+    /// (skipping build/VCS directories such as `target`, `.git`, and `node_modules`).
+    pub fn load_workspace_dir(&mut self, root: &Path) -> io::Result<usize> {
+        let mut loaded = 0usize;
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let path = entry.path();
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if path.is_dir() {
+                    if name_str.starts_with('.')
+                        || matches!(name_str.as_ref(), "target" | "node_modules")
+                    {
+                        continue;
+                    }
+                    stack.push(path);
+                } else if path.extension().and_then(|s| s.to_str()) == Some("avo")
+                    && let Ok(content) = fs::read_to_string(&path)
+                {
+                    let rel = path.strip_prefix(root).unwrap_or(&path);
+                    let key = normalize_path(&rel.to_string_lossy());
+                    self.upsert_file(&key, content);
+                    loaded += 1;
+                }
+            }
+        }
+        Ok(loaded)
     }
 
     /// Returns the current in-memory content of a virtual buffer, if registered.
@@ -100,13 +167,67 @@ impl McpServer {
         if let Some(&vfile) = self.files.get(&key) {
             if vfile.text(&self.db) != &content {
                 vfile.set_text(&mut self.db).to(content);
+                self.index_dirty = true;
             }
             vfile
         } else {
             let vfile = VirtualFile::new(&self.db, key.clone(), content);
+            let mod_name = module_name_from_path(&key);
+            self.module_to_file.insert(mod_name, key.clone());
             self.files.insert(key, vfile);
+            self.index_dirty = true;
             vfile
         }
+    }
+
+    /// Resolves and updates the direct [`VirtualDeps`] input for `file_key` from its `use` items.
+    fn deps_for(&mut self, file_key: &str, vfile: VirtualFile) -> VirtualDeps {
+        let parsed = parse_virtual_file(&self.db, vfile);
+        let mut resolved: Vec<VirtualFile> = Vec::new();
+        for imp in &parsed.imports {
+            if let Some(dep_key) = self.module_to_file.get(imp)
+                && dep_key != file_key
+                && let Some(&dep_vf) = self.files.get(dep_key)
+                && !resolved.contains(&dep_vf)
+            {
+                resolved.push(dep_vf);
+            }
+        }
+
+        if let Some(&existing) = self.file_deps.get(file_key) {
+            if existing.deps(&self.db) != &resolved {
+                existing.set_deps(&mut self.db).to(resolved);
+            }
+            existing
+        } else {
+            let vdeps = VirtualDeps::new(&self.db, resolved);
+            self.file_deps.insert(file_key.to_string(), vdeps);
+            vdeps
+        }
+    }
+
+    /// Returns a memoized project-wide symbol index, refreshing only dirty `salsa` modules.
+    fn project_index(&mut self) -> Arc<ProjectSymbolIndex> {
+        if !self.index_dirty
+            && let Some(idx) = &self.cached_index
+        {
+            return Arc::clone(idx);
+        }
+
+        let mut keys: Vec<String> = self.files.keys().cloned().collect();
+        keys.sort();
+        let mut module_indices: Vec<Arc<ModuleIndex>> = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(&vfile) = self.files.get(&key) {
+                let vdeps = self.deps_for(&key, vfile);
+                module_indices.push(index_virtual_file(&self.db, vfile, vdeps));
+            }
+        }
+
+        let index = Arc::new(ProjectSymbolIndex::build(&module_indices));
+        self.cached_index = Some(Arc::clone(&index));
+        self.index_dirty = false;
+        index
     }
 
     /// Runs the JSON-RPC 2.0 stdio transport loop until EOF.
@@ -258,7 +379,9 @@ impl McpServer {
         let result = match name {
             "avocet_check" => self.tool_check(args),
             "avocet_apply_patch" => self.tool_apply_patch(args),
+            "avocet_query_symbol" => self.tool_query_symbol(args),
             "avocet_run_tests" => self.tool_run_tests(args),
+            "avocet_slice_context" => self.tool_slice_context(args),
             _ => Err(format!("Unknown tool: '{name}'")),
         };
 
@@ -292,10 +415,18 @@ impl McpServer {
         let mut all_diagnostics: Vec<Diagnostic> = Vec::new();
         let mut per_file_diags: HashMap<String, Vec<Diagnostic>> = HashMap::new();
 
+        // Upsert all provided virtual buffers first so cross-file `use` imports resolve
+        // regardless of file ordering in the request payload.
+        let mut batch: Vec<(String, VirtualFile)> = Vec::with_capacity(args.files.len());
         for file_arg in args.files {
             let key = normalize_path(&file_arg.path);
             let vfile = self.upsert_file(&key, file_arg.content);
-            let checked = check_virtual_file(&self.db, vfile);
+            batch.push((key, vfile));
+        }
+
+        for (key, vfile) in batch {
+            let vdeps = self.deps_for(&key, vfile);
+            let checked = check_virtual_file(&self.db, vfile, vdeps);
             let mut diags = checked.diagnostics;
             if !args.include_patches {
                 for d in &mut diags {
@@ -361,9 +492,11 @@ impl McpServer {
 
         // Update salsa input in memory (no disk write)
         vfile.set_text(&mut self.db).to(after.clone());
+        self.index_dirty = true;
 
         // Re-validate immediately
-        let checked = check_virtual_file(&self.db, vfile);
+        let vdeps = self.deps_for(&key, vfile);
+        let checked = check_virtual_file(&self.db, vfile, vdeps);
         let recheck_report = AiJsonReport::from_diagnostics(checked.diagnostics);
         self.last_reports
             .insert(key.clone(), recheck_report.clone());
@@ -424,7 +557,8 @@ impl McpServer {
                 self.upsert_file(&key, disk_content)
             };
 
-            let checked = check_virtual_file(&self.db, vfile);
+            let vdeps = self.deps_for(&key, vfile);
+            let checked = check_virtual_file(&self.db, vfile, vdeps);
             if !checked.diagnostics.is_empty() {
                 let report = AiJsonReport::from_diagnostics(checked.diagnostics);
                 let err_count = report.summary.errors;
@@ -474,6 +608,73 @@ impl McpServer {
             "results": results,
             "latency_ms": round2(latency_ms)
         }))
+    }
+
+    /// Executes `avocet_query_symbol` returning exact signatures, contracts, invariants,
+    /// struct/enum/trait members, usage examples, and transitive related symbols (`depth >= 2`).
+    pub fn tool_query_symbol(&mut self, raw_args: Value) -> Result<Value, String> {
+        let args: QuerySymbolArgs = serde_json::from_value(raw_args)
+            .map_err(|e| format!("Invalid avocet_query_symbol arguments: {e}"))?;
+
+        let start = Instant::now();
+        let index = self.project_index();
+        let resp = index.query(&args.query, args.depth);
+        let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+        let mut value = serde_json::to_value(&resp)
+            .map_err(|e| format!("Failed to serialize query response: {e}"))?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("latency_ms".to_string(), json!(round2(latency_ms)));
+        }
+        Ok(value)
+    }
+
+    /// Executes `avocet_slice_context` extracting a target symbol's full definition plus the
+    /// minimal call-graph and type dependencies that fit within `max_tokens`.
+    pub fn tool_slice_context(&mut self, raw_args: Value) -> Result<Value, String> {
+        let args: SliceContextArgs = serde_json::from_value(raw_args)
+            .map_err(|e| format!("Invalid avocet_slice_context arguments: {e}"))?;
+
+        let start = Instant::now();
+        let key = normalize_path(&args.file);
+
+        // Fall back to loading `args.file` (and any referenced sibling `.avo` files) from disk
+        // when the target file has not yet been sent via `avocet_check`.
+        if !self.files.contains_key(&key) {
+            let disk_path = Path::new(&args.file);
+            if disk_path.is_file() {
+                let content = fs::read_to_string(disk_path)
+                    .map_err(|e| format!("Failed to read '{}': {e}", args.file))?;
+                let vfile = self.upsert_file(&key, content);
+                // Eagerly resolve direct local sibling imports on disk so cross-file slicing works.
+                if let Some(parent) = disk_path.parent() {
+                    let parsed = parse_virtual_file(&self.db, vfile);
+                    for imp in &parsed.imports {
+                        let rel_file = format!("{}.avo", imp.replace('.', "/"));
+                        let candidate = parent.join(&rel_file);
+                        if candidate.is_file() {
+                            let imp_key = normalize_path(&candidate.to_string_lossy());
+                            if !self.files.contains_key(&imp_key)
+                                && let Ok(imp_src) = fs::read_to_string(&candidate)
+                            {
+                                self.upsert_file(&imp_key, imp_src);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let index = self.project_index();
+        let slice = index.slice_context(&key, &args.symbol_name, args.max_tokens)?;
+        let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+        let mut value = serde_json::to_value(&slice)
+            .map_err(|e| format!("Failed to serialize slice response: {e}"))?;
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("latency_ms".to_string(), json!(round2(latency_ms)));
+        }
+        Ok(value)
     }
 
     fn find_patch(&self, file_key: &str, patch_id: &str) -> Result<Patch, String> {
@@ -573,6 +774,18 @@ fn tool_definitions() -> Value {
                 }
             },
             {
+                "name": "avocet_query_symbol",
+                "description": "Query exact signatures, requires/ensures contracts, struct invariants, fields/variants/methods, and usage examples for project or standard library symbols (e.g. 'std.http.get_json', 'bank.withdraw', 'Temperature').",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string" },
+                        "depth": { "type": "integer", "minimum": 1, "maximum": 4, "default": 1 }
+                    },
+                    "required": ["query"]
+                }
+            },
+            {
                 "name": "avocet_run_tests",
                 "description": "Compile and run inline `test` blocks with runtime requires/old/ensures contract verification via Cranelift JIT directly from in-memory virtual buffers (or disk).",
                 "inputSchema": {
@@ -585,6 +798,19 @@ fn tool_definitions() -> Value {
                         "filter": { "type": "string" }
                     },
                     "required": ["target_files"]
+                }
+            },
+            {
+                "name": "avocet_slice_context",
+                "description": "Extract the minimal call-graph and type-dependency context required to edit a target symbol within a strict token budget (`max_tokens`), returning compressed signatures, contracts, and the call graph.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "file": { "type": "string" },
+                        "symbol_name": { "type": "string" },
+                        "max_tokens": { "type": "integer", "minimum": 64, "default": 2000 }
+                    },
+                    "required": ["file", "symbol_name"]
                 }
             }
         ]

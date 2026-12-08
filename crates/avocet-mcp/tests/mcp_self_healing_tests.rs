@@ -80,7 +80,13 @@ fn mcp_stdio_handshake_lists_tools_and_serves_embedded_compact_spec() {
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         tool_names,
-        vec!["avocet_check", "avocet_apply_patch", "avocet_run_tests"]
+        vec![
+            "avocet_check",
+            "avocet_apply_patch",
+            "avocet_query_symbol",
+            "avocet_run_tests",
+            "avocet_slice_context"
+        ]
     );
 
     let resources = lines[2]["result"]["resources"].as_array().unwrap();

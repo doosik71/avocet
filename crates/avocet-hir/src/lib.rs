@@ -3,6 +3,7 @@
 pub mod exhaustiveness;
 pub mod hir;
 pub mod incremental;
+pub mod index;
 pub mod infer;
 mod lower;
 pub mod modules;
@@ -18,6 +19,11 @@ pub use incremental::{
     CheckedHirModule, HirIncrementalStats, ModuleInterface, ParsedModule, ProjectDeps,
     SourceModule, check_module_hir, hir_incremental_stats, module_export, module_interface,
     parse_module, reset_hir_incremental_stats,
+};
+pub use index::{
+    CallGraphEdge, DepEdgeKind, IndexedImport, IndexedSymbol, ModuleIndex, ProjectSymbolIndex,
+    SliceContextResponse, SlicedSymbolSummary, SymbolKind, SymbolMember, SymbolQueryMatch,
+    SymbolQueryResponse, UsageSite, build_module_index, estimate_tokens, module_name_from_path,
 };
 pub use modules::{ExportedMethod, ModuleExport, ModuleRegistry, ProjectHirResult};
 pub use ty::Ty;
