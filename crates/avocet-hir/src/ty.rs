@@ -223,7 +223,50 @@ impl Ty {
                     Self::infer_generic_bindings(p, a, generic_params, bindings);
                 }
             }
+            (
+                Self::Fn {
+                    params: pp,
+                    ret: pr,
+                },
+                Self::Fn {
+                    params: ap,
+                    ret: ar,
+                },
+            ) if pp.len() == ap.len() => {
+                for (p, a) in pp.iter().zip(ap.iter()) {
+                    Self::infer_generic_bindings(p, a, generic_params, bindings);
+                }
+                Self::infer_generic_bindings(pr, ar, generic_params, bindings);
+            }
             _ => {}
+        }
+    }
+
+    /// Replaces every generic parameter in `params` that is still unbound with [`Ty::Error`], the
+    /// checker's wildcard. Used to build an argument hint such as `[T]` or `fn(i64) -> U` before
+    /// the argument itself has told us what `T` / `U` are.
+    pub fn erase_params(&self, params: &[String]) -> Self {
+        if params.is_empty() {
+            return self.clone();
+        }
+        let mapping: HashMap<String, Self> =
+            params.iter().map(|p| (p.clone(), Self::Error)).collect();
+        self.substitute(&mapping)
+    }
+
+    /// Returns `true` when this type mentions [`Ty::Error`] anywhere.
+    pub fn contains_error(&self) -> bool {
+        match self {
+            Self::Error => true,
+            Self::List(inner) | Self::Optional(inner) => inner.contains_error(),
+            Self::Map { key, value } => key.contains_error() || value.contains_error(),
+            Self::Tuple(elems) => elems.iter().any(Self::contains_error),
+            Self::Result { ok, err } => ok.contains_error() || err.contains_error(),
+            Self::Fn { params, ret } => {
+                params.iter().any(Self::contains_error) || ret.contains_error()
+            }
+            Self::Named { args, .. } => args.iter().any(Self::contains_error),
+            _ => false,
         }
     }
 }

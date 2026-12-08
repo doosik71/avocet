@@ -1,6 +1,6 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.4.7
+spec_version: 0.4.8
 language: avocet
 file_extension: .avo
 cli: avocet
@@ -9,7 +9,7 @@ phase2_release: v0.1.0-beta.1
 phase3a_release: v0.1.0-beta.2
 phase3b_release: v0.1.0-beta.3
 target: Global AI Coding Agents (Vibe Coding / MCP)
-approx_tokens: ~3,050
+approx_tokens: ~3,550
 ---
 
 # Avocet Language Compact Specification
@@ -76,6 +76,30 @@ let msg = match status {
 
 for item in items { ... }
 while cond { ... }
+```
+
+### Core Library (`std.core`, `std.collections`, `std.arena`)
+
+Built-in methods need no `use`. Every list method returns a new value; only `push` mutates. Closures passed to `map`/`filter`/... may capture locals but cannot `return` or use `?` (`E4015`). An unknown method is `E4008`, with a safe rename patch for common names from other languages (`length` → `len`, `to_uppercase` → `to_upper`).
+
+| Receiver | Methods |
+| :--- | :--- |
+| `str` | `len`, `is_empty`, `contains`, `starts_with`, `ends_with`, `find(s) -> i64?`, `trim`, `trim_start`, `trim_end`, `to_upper`, `to_lower`, `replace(from, to)`, `repeat(n)`, `split(sep) -> [str]`, `lines`, `chars`, `slice(start, end)` (byte offsets), `compare(s) -> i64`, `parse_int() -> i64?`, `parse_float() -> f64?`, `pad_left(width, fill)`, `pad_right(width, fill)`; `<`/`<=`/`>`/`>=` compare strings |
+| numbers | `to_str`, `abs`, `min(x)`, `max(x)`, `clamp(lo, hi)`; floats add `to_fixed(digits)` |
+| `[T]` | `len`, `is_empty`, `push`, `get(i) -> T?`, `first`, `last`, `contains`, `index_of -> i64?`, `slice(start, end)`, `concat`, `reversed`, `sorted` (numbers, `bool`, `str`), `sort_by(\|a, b\| a < b)` (stable), `sum`, `min`/`max -> T?`, `join(sep)` (`[str]`), `map`, `filter`, `any`, `all`, `count`, `find -> T?`, `fold(init, \|acc, x\| ...)` |
+| `Pool<T>` | `Pool.new<T>()`, `Pool.with_capacity<T>(n)`, `insert(v) -> Id<T>`, `get(id) -> T?`, `set(id, v) -> bool`, `remove(id) -> T?`, `contains`, `len`, `is_empty`, `clear` |
+| `Id<T>` | `index`, `generation` (`u32`), `==`; `Id<T>?` costs no allocation |
+
+Format specs in interpolation: `{value:[[fill]align][+][0][width][.precision][type]}` with align `<` `>` `^` and type `x` `X` `b` `o` (integers) or `e` (floats, scientific). `str`/`bool` accept only fill, align and width. Invalid specs are `E4016`.
+
+```avocet
+let names = scores.filter(|s| s.points > 5).sort_by(|a, b| a.points > b.points).map(|s| s.name)
+let line = names.join(", ")
+print("{line} | {total:>6} | {ratio:.2} | {code:04x}")
+
+let mut graph = Pool.new<Vertex>()
+let a = graph.insert(Vertex { edges: [] })
+graph.remove(a)                       // `a` is now stale: graph.get(a) == none
 ```
 
 ---
@@ -269,6 +293,8 @@ pub fn torch_gelu(data: [f32]) -> Result<py.Object, PyError> {
 | `let f: f64 = int_val` | `let f: f64 = f64(int_val)` | No implicit casts |
 | `return ffi.c_str_view(p)` | `return ffi.c_str_view(p).to_owned()` | `E6010` view escape |
 | `std.par.map(xs, \|x\| "{x}")` | Keep `std.par` pure / scalar only | `E5010` dynamic RC in kernel |
+| `", ".join(xs)` / `xs.sort()` / `s.length()` | `xs.join(", ")` / `xs.sorted()` / `s.len` | `E4008` (rename patch where safe) |
+| `return` / `?` inside a `map`/`filter` closure | Use a `for` loop | `E4015` closure control flow |
 | Deleting `requires`/`invariant` to pass | Add caller guard or fix logic | `W9001` contract weakened |
 
 ---

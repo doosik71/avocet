@@ -22,7 +22,7 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use crate::jit::{
     ConstVal, ProgramMeta, StringSource, clif_val_ty, compile_fbip_cfg_fn,
     compile_fbip_unique_leaf_fn, compile_user_fn, declare_runtime_funcs, eval_consts,
-    is_leaf_fbip_candidate, target_type_name,
+    is_leaf_fbip_candidate, target_type_name, use_fbip_cfg_path,
 };
 use crate::monomorph::monomorphize_program;
 use crate::runtime::TrapTable;
@@ -252,7 +252,7 @@ pub(crate) fn compile_to_object(
                 ptr_ty,
             )?;
         }
-        if f.cfg.rc_stats().reuse_sites > 0 && f.contracts.is_empty() {
+        if use_fbip_cfg_path(f) {
             compile_fbip_cfg_fn(
                 &mut module,
                 &mut ctx,
@@ -520,7 +520,7 @@ pub(crate) fn compile_module_object(
         };
         let mut fn_imports = HashMap::new();
         collect_imported_calls_in_block(&f.body, &mut fn_imports);
-        if f.cfg.rc_stats().reuse_sites > 0 && f.contracts.is_empty() && fn_imports.is_empty() {
+        if use_fbip_cfg_path(f) && fn_imports.is_empty() {
             compile_fbip_cfg_fn(
                 &mut module,
                 &mut ctx,
@@ -793,7 +793,7 @@ pub(crate) fn compile_single_unit_object(
     let mut builder_ctx = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
 
-    if target_fn.cfg.rc_stats().reuse_sites > 0 && target_fn.contracts.is_empty() {
+    if use_fbip_cfg_path(target_fn) {
         compile_fbip_cfg_fn(
             &mut module,
             &mut ctx,

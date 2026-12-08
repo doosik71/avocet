@@ -65,6 +65,10 @@ pub enum ErrorCode {
     E4012,
     W4013,
     E4014,
+    /// `return` or `?` inside a closure passed to a built-in collection method.
+    E4015,
+    /// Malformed interpolation format spec, or one that does not fit the value's type.
+    E4016,
 
     // E5xxx: GPU / Parallel
     E5010,
@@ -126,6 +130,8 @@ impl ErrorCode {
             Self::E4012 => "E4012",
             Self::W4013 => "W4013",
             Self::E4014 => "E4014",
+            Self::E4015 => "E4015",
+            Self::E4016 => "E4016",
             Self::E5010 => "E5010",
             Self::E6010 => "E6010",
             Self::E6022 => "E6022",
@@ -184,6 +190,8 @@ impl ErrorCode {
             Self::E4012 => "non_exhaustive_match",
             Self::W4013 => "unreachable_match_arm",
             Self::E4014 => "trait_bound_unsatisfied",
+            Self::E4015 => "closure_control_flow",
+            Self::E4016 => "invalid_format_spec",
             Self::E5010 => "dynamic_rc_in_kernel",
             Self::E6010 => "ffi_view_escape",
             Self::E6022 => "ffi_unchecked_null",

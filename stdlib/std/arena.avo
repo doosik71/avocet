@@ -1,6 +1,11 @@
 // Avocet Standard Library: `std.arena` (RFC-0001 §5.1)
 // Generational index arena (`Pool<T>`) and value handles (`Id<T>`) for cyclic graphs,
 // doubly-linked lists, and DOM trees without pointer cycles or memory leaks.
+//
+// This file is the reference semantics. Compiled programs use the native runtime pool
+// (`avocet_rt::arena`, Week 49): `Id<T>` is one 64-bit register `(generation << 32) | index`,
+// generations start at 1 so `Id<T>?` needs no box (`none` is 0), and the Cranelift JIT/AOT
+// backends call the runtime directly.
 
 pub struct Id<T> {
     pub index: u32
@@ -24,6 +29,11 @@ impl<T> Pool<T> {
         return Pool { slots: [], free_list: [], count: 0 }
     }
 
+    /// Same as `new`; the native pool pre-allocates `capacity` slots.
+    pub fn with_capacity(capacity: i64) -> Pool<T> {
+        return Pool { slots: [], free_list: [], count: 0 }
+    }
+
     pub fn len(self) -> i64 {
         return self.count
     }
@@ -33,20 +43,13 @@ impl<T> Pool<T> {
     }
 
     pub fn contains(self, id: Id<T>) -> bool {
-        let idx = i64(id.index)
-        if idx < 0 or idx >= self.slots.len {
-            return false
-        }
-        let slot = self.slots[idx]
-        if slot.generation != id.generation {
-            return false
-        }
-        return match slot.value {
+        return match self.get(id) {
             Some(_) => true
             none => false
         }
     }
 
+    /// The value behind `id`, or `none` if it was removed (a stale handle).
     pub fn get(self, id: Id<T>) -> T? {
         let idx = i64(id.index)
         if idx < 0 or idx >= self.slots.len {
@@ -59,11 +62,55 @@ impl<T> Pool<T> {
         return slot.value
     }
 
+    /// Stores `value` and returns its handle. A slot freed by `remove` is reused with the
+    /// next generation, so handles to the removed value stay dead.
     pub fn insert(self: mut Pool<T>, value: T) -> Id<T> {
+        self.count += 1
+        let free = self.free_list.len
+        if free > 0 {
+            let idx = self.free_list[free - 1]
+            self.free_list = self.free_list.slice(0, free - 1)
+            let next_gen = self.slots[i64(idx)].generation + u32(1)
+            self.slots[i64(idx)] = ArenaSlot { generation: next_gen, value: Some(value) }
+            return Id { index: idx, generation: next_gen }
+        }
         let next_idx = u32(self.slots.len)
         let gen_id = u32(1)
         self.slots.push(ArenaSlot { generation: gen_id, value: Some(value) })
-        self.count += 1
         return Id { index: next_idx, generation: gen_id }
+    }
+
+    /// Replaces the value behind a live `id`; returns `false` for a stale handle.
+    pub fn set(self: mut Pool<T>, id: Id<T>, value: T) -> bool {
+        if self.contains(id) == false {
+            return false
+        }
+        self.slots[i64(id.index)] = ArenaSlot { generation: id.generation, value: Some(value) }
+        return true
+    }
+
+    /// Removes and returns the value behind `id`; `none` for a stale handle.
+    pub fn remove(self: mut Pool<T>, id: Id<T>) -> T? {
+        let found = self.get(id)
+        if found == none {
+            return none
+        }
+        self.slots[i64(id.index)] = ArenaSlot { generation: id.generation, value: none }
+        self.free_list.push(id.index)
+        self.count -= 1
+        return found
+    }
+
+    /// Removes every value; all existing handles become stale.
+    pub fn clear(self: mut Pool<T>) {
+        let mut i = 0
+        while i < self.slots.len {
+            if self.slots[i].value != none {
+                self.slots[i] = ArenaSlot { generation: self.slots[i].generation, value: none }
+                self.free_list.push(u32(i))
+            }
+            i += 1
+        }
+        self.count = 0
     }
 }

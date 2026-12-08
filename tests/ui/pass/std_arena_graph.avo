@@ -1,0 +1,176 @@
+// Week 49: `std.arena.Pool<T>` / `Id<T>` — generational handles for graphs, trees and
+// doubly-linked lists without pointer cycles. Runs on the Cranelift JIT and as an AOT binary.
+
+struct Vertex {
+    label: str
+    edges: [Id<Vertex>]
+}
+
+struct TreeNode {
+    value: i64
+    parent: Id<TreeNode>?
+    children: [Id<TreeNode>]
+}
+
+struct Link {
+    value: i64
+    prev: Id<Link>?
+    next: Id<Link>?
+}
+
+fn vertex(pool: Pool<Vertex>, id: Id<Vertex>) -> Vertex {
+    return pool.get(id) ?? Vertex { label: "?", edges: [] }
+}
+
+fn connect(pool: mut Pool<Vertex>, from: Id<Vertex>, to: Id<Vertex>) {
+    let mut v = vertex(pool, from)
+    v.edges.push(to)
+    pool.set(from, v)
+}
+
+/// Breadth-first search; returns the visit order as labels.
+fn bfs(pool: Pool<Vertex>, start: Id<Vertex>) -> [str] {
+    let mut order: [str] = []
+    let mut seen: [Id<Vertex>] = [start]
+    let mut queue: [Id<Vertex>] = [start]
+    let mut head = 0
+    while head < queue.len {
+        let v = vertex(pool, queue[head])
+        head += 1
+        order.push(v.label)
+        for next in v.edges {
+            if seen.contains(next) == false {
+                seen.push(next)
+                queue.push(next)
+            }
+        }
+    }
+    return order
+}
+
+fn subtree_sum(pool: Pool<TreeNode>, id: Id<TreeNode>) -> i64 {
+    let node = pool.get(id) ?? TreeNode { value: 0, parent: none, children: [] }
+    let mut total = node.value
+    for child in node.children {
+        total += subtree_sum(pool, child)
+    }
+    return total
+}
+
+fn depth(pool: Pool<TreeNode>, id: Id<TreeNode>) -> i64 {
+    let mut d = 0
+    let mut cur = id
+    let mut walking = true
+    while walking {
+        let node = pool.get(cur) ?? TreeNode { value: 0, parent: none, children: [] }
+        match node.parent {
+            Some(p) => {
+                d += 1
+                cur = p
+            }
+            none => {
+                walking = false
+            }
+        }
+    }
+    return d
+}
+
+test "pool basics and generation reuse" {
+    let mut pool = Pool.new<i64>()
+    assert pool.is_empty()
+    let a = pool.insert(10)
+    let b = pool.insert(20)
+    assert pool.len() == 2
+    assert pool.get(a) == Some(10)
+    assert pool.contains(b)
+    assert a != b
+    pool.set(b, 21)
+    assert pool.get(b) == Some(21)
+    assert pool.remove(a) == Some(10)
+    assert pool.remove(a) == none
+    assert pool.contains(a) == false
+    assert pool.len() == 1
+    // The freed slot is reused with a bumped generation, so the stale `a` stays dead.
+    let c = pool.insert(30)
+    assert c.index == a.index
+    assert c.generation == a.generation + 1
+    assert pool.get(a) == none
+    assert pool.get(c) == Some(30)
+    pool.clear()
+    assert pool.is_empty() and pool.contains(c) == false
+    let mut sized = Pool.with_capacity<str>(64)
+    let s = sized.insert("x")
+    assert sized.get(s) == Some("x")
+}
+
+test "cyclic graph bfs" {
+    let mut g = Pool.new<Vertex>()
+    let a = g.insert(Vertex { label: "a", edges: [] })
+    let b = g.insert(Vertex { label: "b", edges: [] })
+    let c = g.insert(Vertex { label: "c", edges: [] })
+    let d = g.insert(Vertex { label: "d", edges: [] })
+    connect(g, a, b)
+    connect(g, a, c)
+    connect(g, b, d)
+    connect(g, c, d)
+    connect(g, d, a)
+    let order = bfs(g, a)
+    assert order.join("") == "abcd"
+    assert bfs(g, d).join("") == "dabc"
+    // Removing a vertex leaves dangling handles detectable instead of dangling pointers.
+    g.remove(c)
+    assert g.contains(c) == false
+    assert g.get(c) == none
+}
+
+test "tree with parent links" {
+    let mut t = Pool.new<TreeNode>()
+    let root = t.insert(TreeNode { value: 1, parent: none, children: [] })
+    let mut kids: [Id<TreeNode>] = []
+    let mut i = 2
+    while i <= 4 {
+        kids.push(t.insert(TreeNode { value: i, parent: Some(root), children: [] }))
+        i += 1
+    }
+    t.set(root, TreeNode { value: 1, parent: none, children: kids })
+    let leaf = t.insert(TreeNode { value: 10, parent: Some(kids[0]), children: [] })
+    t.set(kids[0], TreeNode { value: 2, parent: Some(root), children: [leaf] })
+    assert subtree_sum(t, root) == 20
+    assert depth(t, leaf) == 2
+    assert depth(t, root) == 0
+    assert t.len() == 5
+}
+
+test "doubly linked list" {
+    let mut l = Pool.new<Link>()
+    let first = l.insert(Link { value: 1, prev: none, next: none })
+    let mut tail = first
+    let mut v = 2
+    while v <= 5 {
+        let node = l.insert(Link { value: v, prev: Some(tail), next: none })
+        let prev_tail = l.get(tail) ?? Link { value: 0, prev: none, next: none }
+        l.set(tail, Link { value: prev_tail.value, prev: prev_tail.prev, next: Some(node) })
+        tail = node
+        v += 1
+    }
+    // Walk forward, then backward.
+    let mut fwd = 0
+    let mut cur: Id<Link>? = Some(first)
+    while cur != none {
+        let id = cur ?? first
+        let n = l.get(id) ?? Link { value: 0, prev: none, next: none }
+        fwd = fwd * 10 + n.value
+        cur = n.next
+    }
+    assert fwd == 12345
+    let mut back = 0
+    cur = Some(tail)
+    while cur != none {
+        let id = cur ?? first
+        let n = l.get(id) ?? Link { value: 0, prev: none, next: none }
+        back = back * 10 + n.value
+        cur = n.prev
+    }
+    assert back == 54321
+}

@@ -6,6 +6,8 @@ Avocet 언어로 작성되는 공식 표준 라이브러리 디렉터리입니�
 
 | 모듈 | 역할 | 관련 RFC / 스펙 |
 | :--- | :--- | :--- |
+| `std.core` | 내장 문자열·숫자 메서드와 보간 서식 지정자 (`trim`, `split`, `parse_int`, `{x:>8.2}`) — `use` 없이 사용, Week 49 구현 | [avocet-spec.md](../docs/spec/avocet-spec.md) |
+| `std.collections` | 리스트 메서드 (`map`, `filter`, `sorted`, `sort_by`, `fold`, `join`) — Week 49 구현. 맵 코드 생성은 미지원 | [avocet-spec.md](../docs/spec/avocet-spec.md) |
 | `std.fs` | 파일 시스템 I/O (`read_text` 등) | [grammar-ebnf.md](../docs/spec/grammar-ebnf.md) |
 | `std.json` | 정적 타입 기반 JSON 직렬화/역직렬화 (`decode<T>`) | [grammar-ebnf.md](../docs/spec/grammar-ebnf.md) |
 | `std.http` | 비동기 HTTP 클라이언트 (`get_json`, `get_text`) | [avocet-spec.md](../docs/spec/avocet-spec.md) |
@@ -13,6 +15,6 @@ Avocet 언어로 작성되는 공식 표준 라이브러리 디렉터리입니�
 | `std.time` | 시간·타임아웃 유틸리티 (`time.sec`) | [grammar-ebnf.md](../docs/spec/grammar-ebnf.md) |
 | `std.db` | 비동기 DB 커넥션 풀 및 트랜잭션 (`Pool`, `acquire`, `begin`, `commit`) | [grammar-ebnf.md](../docs/spec/grammar-ebnf.md) |
 | `std.par` | MLIR 데이터 병렬 연산 (`map`, `zip_map`, `reduce` — CPU SIMD / GPU 오프로드) | [RFC-0003](../docs/rfcs/0003-backend-mlir-llvm.md) |
-| `std.arena` | 순환 자료구조용 세대 인덱스 아레나 (`Pool<T>`, `Id<T>`) | [RFC-0001](../docs/rfcs/0001-memory-mvs-perceus.md) |
+| `std.arena` | 순환 자료구조용 세대 인덱스 아레나 (`Pool<T>`, `Id<T>`) — Week 49 네이티브 런타임 구현, 참조 의미론은 [`std/arena.avo`](std/arena.avo) | [RFC-0001](../docs/rfcs/0001-memory-mvs-perceus.md) |
 | `std.tensor` | 이기종 텐서 및 DLPack 제로 카피 교환 (`Tensor<T>`, `to_dlpack`, `from_dlpack`) | [RFC-0004](../docs/rfcs/0004-zero-cost-ffi.md) |
 | `ffi` / `py` | C FFI (`Ptr<T>`, `View<T>`, `PinGuard<T>`) 및 Python FFI (`as_buffer`, `Shared<T>`, `PyError`) | [RFC-0004](../docs/rfcs/0004-zero-cost-ffi.md) |

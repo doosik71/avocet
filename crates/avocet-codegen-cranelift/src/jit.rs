@@ -31,6 +31,8 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataId, FuncId, Linkage, Module};
 
+#[path = "jit_core.rs"]
+mod jit_core;
 #[path = "jit_ffi.rs"]
 pub mod jit_ffi;
 #[path = "jit_py.rs"]
@@ -112,6 +114,8 @@ pub(crate) struct RtFuncs {
     py_err_type: FuncId,
     pin_enter: FuncId,
     pin_exit: FuncId,
+    /// `std.core` / `std.collections` entry points, indexed like `avocet_rt::CORE_FNS`.
+    core: Vec<FuncId>,
 }
 
 #[derive(Copy, Clone)]
@@ -182,6 +186,17 @@ struct LocalRtRefs {
 }
 
 impl RtFuncs {
+    fn import_core<M: Module>(
+        &self,
+        module: &mut M,
+        func: &mut cranelift_codegen::ir::Function,
+    ) -> Vec<FuncRef> {
+        self.core
+            .iter()
+            .map(|id| module.declare_func_in_func(*id, func))
+            .collect()
+    }
+
     fn import_into<M: Module>(
         &self,
         module: &mut M,
@@ -668,7 +683,7 @@ pub(crate) fn compile_and_run_tests(
         let Some(func_id) = meta.fn_ids[idx] else {
             continue;
         };
-        if f.cfg.rc_stats().reuse_sites > 0 && f.contracts.is_empty() {
+        if use_fbip_cfg_path(f) {
             compile_fbip_cfg_fn(
                 &mut module,
                 &mut ctx,
@@ -1199,6 +1214,9 @@ fn register_runtime_symbols(jit_builder: &mut JITBuilder) {
     );
     jit_builder.symbol("avocet_pin_enter", avocet_rt::avocet_pin_enter as *const u8);
     jit_builder.symbol("avocet_pin_exit", avocet_rt::avocet_pin_exit as *const u8);
+    for f in avocet_rt::CORE_FNS {
+        jit_builder.symbol(f.name, f.addr);
+    }
 }
 
 fn declare_import<M: Module>(
@@ -1423,6 +1441,17 @@ pub(crate) fn declare_runtime_funcs<M: Module>(
         py_err_type: declare_import(module, "avocet_py_err_type", &[i64t], Some(i64t))?,
         pin_enter: declare_import(module, "avocet_pin_enter", &[i64t], None)?,
         pin_exit: declare_import(module, "avocet_pin_exit", &[i64t], Some(types::I8))?,
+        core: avocet_rt::CORE_FNS
+            .iter()
+            .map(|f| {
+                let abi = |a: &avocet_rt::CoreAbi| match a {
+                    avocet_rt::CoreAbi::I64 => i64t,
+                    avocet_rt::CoreAbi::F64 => f64t,
+                };
+                let params: Vec<Type> = f.params.iter().map(abi).collect();
+                declare_import(module, f.name, &params, f.ret.as_ref().map(abi))
+            })
+            .collect::<Result<_, _>>()?,
     })
 }
 
@@ -1757,6 +1786,85 @@ pub(crate) fn compile_fbip_unique_leaf_fn<M: Module>(
 /// Compiles a function whose Week 19 CFG MIR contains Perceus FBIP reuse sites
 /// (`DropReuse` + `SwitchReuse` + `AllocAt`) directly to native Cranelift machine code,
 /// fusing `DropReuse` + `SwitchReuse` into a single header branch with cold CoW blocks in AOT mode.
+/// Whether [`compile_fbip_cfg_fn`] handles every instruction of `f`, and so whether `f` should
+/// take the native FBIP CFG path: it needs reuse sites, no contracts, and only the leaf
+/// constructs that path implements (scalar arithmetic, struct init/reuse, branches). Anything
+/// else — calls, list literals, comparisons — goes through the general tree-MIR translator,
+/// which allocates fresh instead of reusing in place but supports the whole language.
+pub(crate) fn use_fbip_cfg_path(f: &MirFn) -> bool {
+    fn place_ok(p: &MirPlace) -> bool {
+        match p {
+            MirPlace::Local { .. } | MirPlace::Temp(_) | MirPlace::ReturnSlot => true,
+            MirPlace::Field { base, .. } => {
+                matches!(**base, MirPlace::Local { .. } | MirPlace::Temp(_))
+            }
+            MirPlace::Index { .. } => false,
+        }
+    }
+    fn operand_ok(o: &MirOperand) -> bool {
+        match o {
+            MirOperand::Place(p) => place_ok(p),
+            MirOperand::ConstInt(_)
+            | MirOperand::ConstFloat(_)
+            | MirOperand::ConstStr(_)
+            | MirOperand::ConstBool(_)
+            | MirOperand::ConstNone
+            | MirOperand::ConstUnit => true,
+            _ => false,
+        }
+    }
+    fn rvalue_ok(r: &MirRvalue) -> bool {
+        match r {
+            MirRvalue::Use(op) => operand_ok(op),
+            MirRvalue::Binary { op, left, right } => {
+                matches!(
+                    op,
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
+                ) && operand_ok(left)
+                    && operand_ok(right)
+            }
+            MirRvalue::DropReuse { place, .. } => place_ok(place),
+            MirRvalue::StructInit { fields, .. } => fields.iter().all(|(_, op)| operand_ok(op)),
+            MirRvalue::AllocAt { token, fields, .. } => {
+                token.as_ref().is_none_or(operand_ok) && fields.iter().all(|(_, op)| operand_ok(op))
+            }
+            _ => false,
+        }
+    }
+    let cfg = &f.cfg;
+    if cfg.rc_stats().reuse_sites == 0 || !f.contracts.is_empty() {
+        return false;
+    }
+    cfg.blocks.iter().all(|bb| {
+        let insts_ok = bb.insts.iter().all(|inst| match inst {
+            MirInst::StorageLive { .. }
+            | MirInst::StorageDead { .. }
+            | MirInst::ContractCheck { .. }
+            | MirInst::DeferCleanup { .. } => true,
+            MirInst::Dup { place, .. }
+            | MirInst::Drop { place, .. }
+            | MirInst::PromoteAtomic { place, .. } => place_ok(place),
+            MirInst::Assign { place, rvalue, .. } => {
+                matches!(
+                    place,
+                    MirPlace::Local { .. } | MirPlace::Temp(_) | MirPlace::ReturnSlot
+                ) && rvalue_ok(rvalue)
+            }
+            _ => false,
+        });
+        let term_ok = match &bb.terminator {
+            MirTerminator::Goto { .. }
+            | MirTerminator::Unreachable
+            | MirTerminator::Return { value: None } => true,
+            MirTerminator::Return { value: Some(v) } => operand_ok(v),
+            MirTerminator::SwitchReuse { token, .. } => operand_ok(token),
+            MirTerminator::SwitchBool { cond, .. } => operand_ok(cond),
+            _ => false,
+        };
+        insts_ok && term_ok
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_fbip_cfg_fn<M: Module>(
     module: &mut M,
@@ -2293,6 +2401,7 @@ pub(crate) fn compile_user_fn<M: Module>(
     ctx.func.signature.returns.push(AbiParam::new(ret_clif_ty));
 
     let rt = rt_funcs.import_into(module, &mut ctx.func);
+    let core_rt = rt_funcs.import_core(module, &mut ctx.func);
     let local_strings = string_src.bind_in_func(module, &mut ctx.func);
     let local_fn_refs: Vec<Option<FuncRef>> = meta
         .fn_ids
@@ -2395,6 +2504,7 @@ pub(crate) fn compile_user_fn<M: Module>(
             foreign_fn_refs: local_foreign_refs,
             meta,
             rt,
+            core_rt,
             const_values: const_values.clone(),
             traps,
             strings: local_strings,
@@ -2520,6 +2630,7 @@ fn compile_test_fn(
     ctx.func.signature.returns.push(AbiParam::new(types::I64));
 
     let rt = rt_funcs.import_into(module, &mut ctx.func);
+    let core_rt = rt_funcs.import_core(module, &mut ctx.func);
     let local_strings = StringSource::Jit(string_pool).bind_in_func(module, &mut ctx.func);
     let local_fn_refs: Vec<Option<FuncRef>> = meta
         .fn_ids
@@ -2596,6 +2707,7 @@ fn compile_test_fn(
             foreign_fn_refs: local_foreign_refs,
             meta,
             rt,
+            core_rt,
             const_values: const_values.clone(),
             traps,
             strings: local_strings,
@@ -3035,6 +3147,8 @@ struct FnTranslator<'a, 'b, 'c> {
     foreign_fn_refs: HashMap<(String, String), (FuncRef, avocet_ffi::CFnSig)>,
     meta: &'c ProgramMeta<'c>,
     rt: LocalRtRefs,
+    /// Per-function refs to `avocet_rt::CORE_FNS` (Week 49 `std.core` / `std.collections`).
+    core_rt: Vec<FuncRef>,
     const_values: HashMap<String, ConstVal>,
     traps: &'b mut TrapTable,
     strings: LocalStringSource<'b>,
@@ -4063,6 +4177,11 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                         return Ok(self.emit_list_len_inline(base_val));
                     }
                 }
+                if matches!(&base.ty, Ty::Named { name, .. } if name == jit_core::ARENA_ID)
+                    && let Some(v) = self.translate_arena_id_field(base_val, field)
+                {
+                    return Ok(v);
+                }
                 if let Ty::Tuple(elems) = &base.ty
                     && let Ok(idx) = field.parse::<usize>()
                     && let Some(ety) = elems.get(idx)
@@ -4647,7 +4766,61 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
             };
         }
 
+        // Week 49: structural `==` / `!=` on boxed optionals (`s.find(x) == Some(7)`).
+        if let Ty::Optional(inner) = &left.ty
+            && matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+            && !jit_ffi::is_niche_optional(&left.ty)
+        {
+            let eq = self.emit_optional_eq(lhs, rhs, inner);
+            if op == BinaryOp::Eq {
+                return Ok(eq);
+            }
+            let ne = self.builder.ins().icmp_imm(IntCC::Equal, eq, 0);
+            return Ok(self.builder.ins().uextend(types::I64, ne));
+        }
+
         self.emit_scalar_binary(op, lhs, rhs, left.ty.is_float())
+    }
+
+    /// `1` when two boxed `T?` values are equal: both `none`, or both `Some` with equal payloads
+    /// (strings by content, floats numerically, everything else by its 8-byte value).
+    fn emit_optional_eq(&mut self, lhs: Value, rhs: Value, inner: &Ty) -> Value {
+        let both_bb = self.builder.create_block();
+        let merge_bb = self.builder.create_block();
+        self.builder.append_block_param(merge_bb, types::I64);
+        let same = self.builder.ins().icmp(IntCC::Equal, lhs, rhs);
+        let lz = self.builder.ins().icmp_imm(IntCC::Equal, lhs, 0);
+        let rz = self.builder.ins().icmp_imm(IntCC::Equal, rhs, 0);
+        let any_none = self.builder.ins().bor(lz, rz);
+        let done = self.builder.ins().bor(same, any_none);
+        let same64 = self.builder.ins().uextend(types::I64, same);
+        self.builder
+            .ins()
+            .brif(done, merge_bb, &[same64], both_bb, &[]);
+        self.builder.switch_to_block(both_bb);
+        self.builder.seal_block(both_bb);
+        let lp = self.builder.ins().load(types::I64, MemFlags::new(), lhs, 8);
+        let rp = self.builder.ins().load(types::I64, MemFlags::new(), rhs, 8);
+        let eq = match inner {
+            Ty::Str => {
+                let c = self.builder.ins().call(self.rt.str_eq, &[lp, rp]);
+                self.builder.inst_results(c)[0]
+            }
+            t if t.is_float() => {
+                let l = self.unbox_from_i64(lp, t);
+                let r = self.unbox_from_i64(rp, t);
+                let c = self.builder.ins().fcmp(FloatCC::Equal, l, r);
+                self.builder.ins().uextend(types::I64, c)
+            }
+            _ => {
+                let c = self.builder.ins().icmp(IntCC::Equal, lp, rp);
+                self.builder.ins().uextend(types::I64, c)
+            }
+        };
+        self.builder.ins().jump(merge_bb, &[eq]);
+        self.builder.switch_to_block(merge_bb);
+        self.builder.seal_block(merge_bb);
+        self.builder.block_params(merge_bb)[0]
     }
 
     fn emit_scalar_binary(
@@ -4845,6 +5018,10 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 }
                 // 0. RFC-0004 FFI methods (`as_c_str`, `View.to_owned`, `PinGuard.release`)
                 if let Some(v) = self.try_translate_ffi_method(receiver, method)? {
+                    return Ok(v);
+                }
+                // 0b. Week 49 `std.core` / `std.collections` runtime methods and `std.arena.Pool`
+                if let Some(v) = self.try_translate_core_method(receiver, method, args)? {
                     return Ok(v);
                 }
                 // 1. Built-in string & list methods
@@ -5093,6 +5270,9 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 Err("indirect closure calls are not yet supported in Cranelift JIT".to_string())
             }
             MirCallee::ImportedFunction { module, name } => {
+                if let Some(v) = self.try_translate_arena_call(module, name, args)? {
+                    return Ok(v);
+                }
                 if let Some(v) = self.try_translate_ffi_call(module, name, args, _ret_ty)? {
                     return Ok(v);
                 }

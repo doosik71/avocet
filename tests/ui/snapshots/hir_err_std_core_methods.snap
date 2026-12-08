@@ -1,0 +1,163 @@
+---
+source: crates/avocet-hir/tests/ui_hir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 6,
+    "warnings": 0,
+    "auto_fixable": 2
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E4015",
+      "severity": "error",
+      "category": "closure_control_flow",
+      "message": "'return' and '?' cannot be used inside a closure passed to a collection method; the closure body is inlined into the enclosing function.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_std_core_methods.avo",
+          "line": 10,
+          "col_start": 21,
+          "col_end": 26,
+          "snippet": "let ys = xs.map(|x| {",
+          "label": "compute the value without leaving the closure, or use a 'for' loop"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E4008",
+      "severity": "error",
+      "category": "unknown_member",
+      "message": "Unknown method 'to_uppercase' on string type 'str'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_std_core_methods.avo",
+          "line": 21,
+          "col_start": 14,
+          "col_end": 26,
+          "snippet": "return s.to_uppercase()",
+          "label": "'str' has no method 'to_uppercase'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Rename 'to_uppercase' to 'to_upper'",
+          "strategy": "rename_builtin_method",
+          "confidence": 0.9,
+          "safe_auto_apply": true,
+          "hint": "available methods: len, is_empty, contains, starts_with, ends_with, find, trim, trim_start, trim_end, to_upper, to_lower, replace, repeat, split, lines, chars, slice, compare, parse_int, parse_float, pad_left, pad_right, clone",
+          "edits": [
+            {
+              "file": "tests/ui/fail_hir/err_std_core_methods.avo",
+              "line_start": 21,
+              "col_start": 14,
+              "line_end": 21,
+              "col_end": 26,
+              "replacement": "to_upper"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E4008",
+      "severity": "error",
+      "category": "unknown_member",
+      "message": "Unknown method 'length' on list type '[i64]'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_std_core_methods.avo",
+          "line": 26,
+          "col_start": 15,
+          "col_end": 21,
+          "snippet": "return xs.length()",
+          "label": "'[i64]' has no method 'length'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Rename 'length' to 'len'",
+          "strategy": "rename_builtin_method",
+          "confidence": 0.9,
+          "safe_auto_apply": true,
+          "hint": "available methods: len, is_empty, push, get, first, last, contains, index_of, reversed, slice, concat, sorted, sort_by, sum, min, max, join, map, filter, any, all, count, find, fold, clone",
+          "edits": [
+            {
+              "file": "tests/ui/fail_hir/err_std_core_methods.avo",
+              "line_start": 26,
+              "col_start": 15,
+              "line_end": 26,
+              "col_end": 21,
+              "replacement": "len"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_04",
+      "code": "E4014",
+      "severity": "error",
+      "category": "trait_bound_unsatisfied",
+      "message": "Method 'sorted' requires numeric, bool or str elements, found 'Point'; use 'sort_by(|a, b| ...)' to sort 'Point' values.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_std_core_methods.avo",
+          "line": 31,
+          "col_start": 15,
+          "col_end": 21,
+          "snippet": "return ps.sorted()",
+          "label": "sorted() orders numbers, bools and strings only"
+        }
+      ]
+    },
+    {
+      "id": "diag_05",
+      "code": "E4016",
+      "severity": "error",
+      "category": "invalid_format_spec",
+      "message": "Invalid format spec '+5' for 'str': '+' (sign) applies to numbers only.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_std_core_methods.avo",
+          "line": 36,
+          "col_start": 13,
+          "col_end": 22,
+          "snippet": "return \"{name:+5} {n:q}\"",
+          "label": "expected '[[fill]align][+][0][width][.precision][x|X|b|o|e]'"
+        }
+      ]
+    },
+    {
+      "id": "diag_06",
+      "code": "E4016",
+      "severity": "error",
+      "category": "invalid_format_spec",
+      "message": "Invalid format spec 'q' for 'i64': unknown format type 'q'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_std_core_methods.avo",
+          "line": 36,
+          "col_start": 23,
+          "col_end": 28,
+          "snippet": "return \"{name:+5} {n:q}\"",
+          "label": "expected '[[fill]align][+][0][width][.precision][x|X|b|o|e]'"
+        }
+      ]
+    }
+  ]
+}

@@ -88,6 +88,8 @@ fn hir_typechecks_self_contained_pass_files() {
         "atomic_rc_promote_spawn.avo",
         "arena_cyclic_graph.avo",
         "mlir_contract_loop_bce.avo",
+        "std_core_collections.avo",
+        "std_arena_graph.avo",
     ];
 
     for file_name in self_contained {

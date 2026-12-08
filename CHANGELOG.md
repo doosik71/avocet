@@ -3,6 +3,45 @@
 All notable changes to **Avocet (`.avo`)** are documented in this file.
 Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release Train defined in [`docs/milestone.md`](docs/milestone.md).
 
+## [Unreleased]
+
+### Added
+- **`std.core`, `std.collections`, `std.arena` (Week 49: `avocet-hir`, `avocet-diag`, `avocet-codegen-cranelift`, `runtime/avocet-rt`, `stdlib`)**:
+  - Typed built-in method tables in HIR (`crates/avocet-hir/src/lower/core_methods.rs`):
+    - `str`: `find`, `trim`/`trim_start`/`trim_end`, `to_upper`/`to_lower`, `replace`, `repeat`, `split`, `lines`, `chars`, `slice`, `compare`, `parse_int`/`parse_float`, `pad_left`/`pad_right`, and `<`/`<=`/`>`/`>=` on strings.
+    - Numbers: `to_str`, `abs`, `min`, `max`, `clamp`, and `to_fixed` on floats.
+    - `[T]`: `get`, `first`, `last`, `contains`, `index_of`, `slice`, `concat`, `reversed`, `sorted`, a stable `sort_by`, `sum`, `min`/`max`, `join`, `map`, `filter`, `any`, `all`, `count`, `find`, and `fold`.
+  - Higher-order methods are expanded into loops in HIR, with the closure body inlined, so they need no closure values at run time and work on every backend. `sort_by` is a bottom-up merge sort.
+  - The remaining methods call one runtime table, `avocet_rt::CORE_FNS`, which the JIT registers, the AOT objects import, and `force_link` keeps.
+  - Format specs in interpolation, `{x:[[fill]align][+][0][width][.precision][x|X|b|o|e]}`, are checked per type in HIR and run by `avocet_fmt_*`.
+  - New diagnostics:
+    - `E4015` (`closure_control_flow`): `return` or `?` inside an inlined closure.
+    - `E4016` (`invalid_format_spec`).
+    - Unknown built-in methods give `E4008`, with a `safe_auto_apply` rename patch for common foreign names (`length` → `len`, `to_uppercase` → `to_upper`) and a hint listing near matches otherwise.
+  - `std.arena.Pool<T>`/`Id<T>` now compile on the Cranelift JIT and AOT:
+    - `Pool.new`, `Pool.with_capacity`, `insert`, `get`, `set`, `remove`, `contains`, `len`, `is_empty`, `clear`, and `id.index`/`id.generation` call the native generational arena.
+    - `Id<T>` is a packed 64-bit value whose generations start at 1, so `Id<T>?` is niche-encoded with no box.
+    - `stdlib/std/arena.avo` gains the same API, with free-list slot reuse, as reference semantics.
+  - Generic inference: unbound generic parameters no longer leak into argument hints, so `my_map(xs, |x| x * k)` infers `U`.
+  - Tests and examples:
+    - `tests/ui/pass/std_core_collections.avo` (7 tests) and `tests/ui/pass/std_arena_graph.avo` (cyclic graph BFS, tree with parent links, doubly-linked list, generation reuse) run on the JIT.
+    - `tests/ui/fail_hir/err_std_core_methods.avo` covers the new diagnostics as a snapshot.
+    - `crates/avocet-cli/tests/std_core_arena_e2e.rs` checks Debug and `--release` binary output.
+    - New recipes `docs/examples/recipes/09-text-report.avo` and `10-arena-cycle.avo`; the latter replaces the check-only arena example.
+  - Cache-locality benchmark ([`tests/benchmarks/arena_locality_report.md`](tests/benchmarks/arena_locality_report.md)), measured on 2M nodes against `Box`-linked nodes:
+    - Walking arena handles in insertion order is 2.6× faster, and a slot sweep is 4.0× faster.
+    - Randomly ordered links cost the same either way.
+    - The `arena_graph.avo` grid BFS benchmark runs natively.
+  - Spec bumped to `0.4.8` with a core library section (EN/KO).
+
+### Fixed
+- `==`/`!=` on boxed optionals (`T?` other than `ffi.Ptr`/`Id`) compared box addresses, so `Some(7) == Some(7)` was false. It now compares payloads: strings by content, floats numerically.
+- Functions with Perceus reuse sites took the native FBIP CFG path even when it could not translate them (list literals, calls, comparisons), and the build failed with `unsupported FBIP CFG rvalue`. They now fall back to the general translator.
+
+### Known limitations
+- Maps (`{K: V}`) and closure values (functions taking `fn(T) -> U` arguments) still type-check but do not generate code.
+- `str.slice` takes byte offsets; use `chars()` for character positions.
+
 ## [0.1.0-beta.3] - 2026-12-08
 
 ### Added

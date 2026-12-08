@@ -27,4 +27,4 @@ Avocet은 정적 타입을 가진 네이티브 컴파일 언어입니다. 지역
 
 예제는 `v0.1.0-beta.1` 이후의 컴파일러 커밋 `2e44308`을 기준으로 검증했습니다. 이 시점에 Cranelift JIT·AOT, CPU Release 경로, 패키지 관리, MCP 리소스와 LSP 코어가 들어 있습니다. 이어진 `bae9a0f`에서는 Week 36의 VS Code·Cursor 확장과 AI 코드 수정 벤치마크가 추가됐습니다. [확장 사용 안내](../../tools/vscode-avocet/README.md)
 
-확인한 맵 리터럴, 간접 클로저 호출, `std.arena.Pool<T>` 생성, `await`와 `task.scope` 예제는 정적 검사를 통과했으며 Cranelift JIT에서 코드 생성에 실패했습니다. 이 주제들과 C·Python FFI, WASM, GPU와 HAL은 소스부터 실행까지 검증할 수 있을 때 다음 장으로 추가합니다. 설계와 구현 일정은 [한국어 언어 명세](../spec/avocet-spec.ko.md), [문법 EBNF](../spec/grammar-ebnf.md), [RFC 목록](../rfcs/README.md), [개발 마일스톤](../milestone.md)을 참고하세요.
+확인한 맵 리터럴, 간접 클로저 호출, `await`와 `task.scope` 예제는 정적 검사를 통과했으며 Cranelift JIT에서 코드 생성에 실패했습니다. `std.arena.Pool<T>`와 리스트·문자열 메서드는 Week 49부터 JIT와 네이티브 빌드에서 실행되며 [예제 09·10](../examples/README.md)에서 확인할 수 있습니다. 이 주제들과 C·Python FFI, WASM, GPU와 HAL은 소스부터 실행까지 검증할 수 있을 때 다음 장으로 추가합니다. 설계와 구현 일정은 [한국어 언어 명세](../spec/avocet-spec.ko.md), [문법 EBNF](../spec/grammar-ebnf.md), [RFC 목록](../rfcs/README.md), [개발 마일스톤](../milestone.md)을 참고하세요.

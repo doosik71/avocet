@@ -215,9 +215,11 @@ pub(crate) fn load_foreign_symbols(
     Ok(LoadedLibraries { _libs: libs })
 }
 
-/// `ffi.Ptr<T>?` is represented by the raw pointer (null-pointer niche, `0` = `none`).
+/// `ffi.Ptr<T>?` is represented by the raw pointer (null-pointer niche, `0` = `none`), and
+/// `std.arena.Id<T>?` by the packed id (generations start at 1, so a live id is never 0).
 pub(crate) fn is_niche_optional(ty: &Ty) -> bool {
-    matches!(ty, Ty::Optional(inner) if matches!(inner.as_ref(), Ty::Named { name, .. } if name == FFI_PTR))
+    matches!(ty, Ty::Optional(inner) if matches!(inner.as_ref(), Ty::Named { name, .. }
+        if name == FFI_PTR || name == super::jit_core::ARENA_ID))
 }
 
 fn named_is(ty: &Ty, name: &str) -> bool {

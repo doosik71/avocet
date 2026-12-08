@@ -329,5 +329,7 @@ pub fn force_link() {
         avocet_py_err_message as *const u8,
         avocet_py_err_type as *const u8,
     ];
-    black_box((syms, aot_syms, simd_syms, ffi_syms, py_syms));
+    // `std.core` / `std.collections` (Week 49): one table shared with the code generators.
+    let core_syms: Vec<*const u8> = crate::core::CORE_FNS.iter().map(|f| f.addr).collect();
+    black_box((syms, aot_syms, simd_syms, ffi_syms, py_syms, core_syms));
 }

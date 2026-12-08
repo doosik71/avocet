@@ -1,0 +1,57 @@
+// Parse "name:points" records, rank them, and print an aligned report with
+// `std.core` string methods, `std.collections` list methods, and format specs.
+
+struct Score {
+    name: str
+    points: i64
+}
+
+struct Node {
+    value: i64
+    next: Id<Node>?
+}
+
+/// Records whose points are not an integer are reported and skipped.
+pub fn parse_scores(raw: str) -> [Score] {
+    let mut scores: [Score] = []
+    for field in raw.split(",") {
+        let parts = field.trim().split(":")
+        match parts[1].parse_int() {
+            Some(p) => scores.push(Score { name: parts[0], points: p })
+            none => print("skip {parts[0]}")
+        }
+    }
+    return scores
+}
+
+pub fn main() {
+    let scores = parse_scores(" carol:7, alice:12 ,bob:7 , dave:x ")
+    // `sort_by` is stable: carol stays ahead of bob.
+    let ranked = scores.sort_by(|a, b| a.points > b.points)
+    for s in ranked {
+        print("{s.name:<6}|{s.points:>4}|{s.points:04x}")
+    }
+    let names = ranked.map(|s| s.name.to_upper())
+    print(names.join(" "))
+    print("total={scores.fold(0, |acc, s| acc + s.points)} max={ranked.map(|s| s.points).max() ?? 0}")
+    let words = "the quick brown fox".split(" ").sorted()
+    let csv = words.join(",")
+    print("{csv} {3.14159.to_fixed(3)} {(-2.5).abs()}")
+
+    let mut pool = Pool.new<Node>()
+    let a = pool.insert(Node { value: 1, next: none })
+    let b = pool.insert(Node { value: 2, next: Some(a) })
+    pool.remove(a)
+    let c = pool.insert(Node { value: 3, next: none })
+    print("len={pool.len()} stale={pool.contains(a)} reused={c.index == a.index} gen={c.generation}")
+    let nb = pool.get(b) ?? Node { value: 0, next: none }
+    print("dangling={pool.get(nb.next ?? a) == none}")
+}
+
+test "parse and rank" {
+    let scores = parse_scores("x:3,y:oops,z:5")
+    assert scores.len == 2
+    let top = scores.sort_by(|a, b| a.points > b.points)
+    assert top[0].name == "z"
+    assert "{top[0].points:>3}" == "  5"
+}

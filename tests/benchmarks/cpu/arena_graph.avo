@@ -1,0 +1,91 @@
+// Week 49 benchmark: breadth-first search over a W x H grid graph stored in a
+// `std.arena.Pool<Vertex>`. Edges are `Id<Vertex>` handles, so the graph has cycles but no
+// pointer cycles. Prints the sum of BFS distances from the corner (checked against the
+// closed form H*W*(W-1)/2 + W*H*(H-1)/2) after `ROUNDS` full traversals.
+
+struct Vertex {
+    slot: i64
+    edges: [Id<Vertex>]
+}
+
+const W: i64 = 120
+const H: i64 = 120
+const ROUNDS: i64 = 20
+
+fn build_grid(pool: mut Pool<Vertex>) -> [Id<Vertex>] {
+    let mut ids: [Id<Vertex>] = []
+    let mut i = 0
+    while i < W * H {
+        ids.push(pool.insert(Vertex { slot: i, edges: [] }))
+        i += 1
+    }
+    let mut y = 0
+    while y < H {
+        let mut x = 0
+        while x < W {
+            let me = y * W + x
+            let mut edges: [Id<Vertex>] = []
+            if x > 0 {
+                edges.push(ids[me - 1])
+            }
+            if x + 1 < W {
+                edges.push(ids[me + 1])
+            }
+            if y > 0 {
+                edges.push(ids[me - W])
+            }
+            if y + 1 < H {
+                edges.push(ids[me + W])
+            }
+            pool.set(ids[me], Vertex { slot: me, edges: edges })
+            x += 1
+        }
+        y += 1
+    }
+    return ids
+}
+
+fn bfs_distance_sum(pool: Pool<Vertex>, start: Id<Vertex>) -> i64 {
+    let n = pool.len()
+    let mut dist: [i64] = []
+    let mut i = 0
+    while i < n {
+        dist.push(-1)
+        i += 1
+    }
+    let mut queue: [Id<Vertex>] = [start]
+    dist[i64(start.index)] = 0
+    let mut head = 0
+    let mut total = 0
+    while head < queue.len {
+        let id = queue[head]
+        head += 1
+        let d = dist[i64(id.index)]
+        total += d
+        let v = match pool.get(id) {
+            Some(v) => v
+            none => Vertex { slot: -1, edges: [] }
+        }
+        for next in v.edges {
+            let slot = i64(next.index)
+            if dist[slot] < 0 {
+                dist[slot] = d + 1
+                queue.push(next)
+            }
+        }
+    }
+    return total
+}
+
+pub fn main() {
+    let mut pool = Pool.with_capacity<Vertex>(W * H)
+    let ids = build_grid(pool)
+    let mut checksum = 0
+    let mut r = 0
+    while r < ROUNDS {
+        checksum = bfs_distance_sum(pool, ids[0])
+        r += 1
+    }
+    let expected = H * W * (W - 1) / 2 + W * H * (H - 1) / 2
+    print("vertices={pool.len()} bfs_sum={checksum} ok={checksum == expected}")
+}

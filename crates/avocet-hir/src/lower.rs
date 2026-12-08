@@ -16,6 +16,7 @@ use crate::infer::{classify_type_mismatch_fix, unify_branch_types};
 use crate::modules::ModuleRegistry;
 use crate::ty::Ty;
 
+mod core_methods;
 mod ffi;
 mod py;
 
@@ -1646,9 +1647,14 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                             span: pspan,
                         } => {
                             let checked = self.check_expr(inner, None);
+                            // `{x:.2}` becomes `{x.__fmt(".2")}` (Week 49 formatting).
+                            let checked = match format_spec {
+                                Some(spec) => self.lower_format_spec(checked, spec, *pspan),
+                                None => checked,
+                            };
                             lowered.push(HirStringPart::Expr {
                                 expr: Box::new(checked),
-                                format_spec: format_spec.clone(),
+                                format_spec: None,
                                 span: *pspan,
                             });
                         }
@@ -1678,8 +1684,10 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             }
             ast::ExprKind::Ident(id) => self.check_ident(id),
             ast::ExprKind::ListLit(elems) => {
+                // A wildcard element hint (`[_]` while a generic `T` is still unbound) is no
+                // expectation: the literal's own elements decide its type.
                 let elem_expect = match expect_ty {
-                    Some(Ty::List(inner)) => Some(inner.as_ref()),
+                    Some(Ty::List(inner)) if !inner.is_error() => Some(inner.as_ref()),
                     _ => None,
                 };
                 let mut lowered = Vec::with_capacity(elems.len());
@@ -1707,7 +1715,10 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             }
             ast::ExprKind::MapLit(entries) => {
                 let (key_expect, val_expect) = match expect_ty {
-                    Some(Ty::Map { key, value }) => (Some(key.as_ref()), Some(value.as_ref())),
+                    Some(Ty::Map { key, value }) => (
+                        Some(key.as_ref()).filter(|k| !k.is_error()),
+                        Some(value.as_ref()).filter(|v| !v.is_error()),
+                    ),
                     _ => (None, None),
                 };
                 let mut lowered = Vec::with_capacity(entries.len());
@@ -2884,11 +2895,16 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             ast::BinaryOp::Lt | ast::BinaryOp::Le | ast::BinaryOp::Gt | ast::BinaryOp::Ge => {
                 let l = self.check_expr(left, None);
                 let r = self.check_expr(right, Some(&l.ty));
+                if l.ty == Ty::Str {
+                    // Strings order by code point: `a < b` is `a.compare(b) < 0`.
+                    self.expect_assignable(&l.ty, &r.ty, r.span, "ordering comparison");
+                    return self.str_ordering(op, l, r, span);
+                }
                 if !l.ty.is_error() && !l.ty.is_numeric() {
                     self.lowerer.emit_error(
                         ErrorCode::E4001,
                         format!(
-                            "Ordering comparison requires numeric operands, found '{}'.",
+                            "Ordering comparison requires numeric or str operands, found '{}'.",
                             l.ty
                         ),
                         l.span,
@@ -3473,6 +3489,11 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 if let Some(sig) = Self::ffi_method_sig(&checked_base.ty, &field.name) {
                     return self.finish_ffi_method_call(checked_base, field, sig, args, span);
                 }
+                // Week 49 `std.core` / `std.collections` methods on `str`, `[T]`, numbers, `bool`.
+                let checked_base = match self.check_core_method(checked_base, field, args, span) {
+                    Ok(lowered) => return lowered,
+                    Err(base) => base,
+                };
                 // Built-in combinator methods on `Result<T, E>`, `Option<T>` (`T?`), and `TaskScope`
                 match &checked_base.ty {
                     Ty::Named {
@@ -4197,7 +4218,16 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 {
                     None
                 } else {
-                    Some(s)
+                    // Generic parameters the earlier arguments have not bound yet (`T` in `[T]`,
+                    // `U` in `fn(i64) -> U`) become wildcards, so the argument is checked by its
+                    // own type and then binds them below.
+                    let unbound: Vec<String> = sig
+                        .generic_params
+                        .iter()
+                        .filter(|g| !subst.contains_key(*g))
+                        .cloned()
+                        .collect();
+                    Some(s.erase_params(&unbound))
                 }
             });
             let checked = self.check_expr(arg, hint_ty.as_ref());

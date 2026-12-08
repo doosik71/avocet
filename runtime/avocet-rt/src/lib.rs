@@ -16,6 +16,7 @@ pub mod alloc;
 pub mod aot;
 pub mod arena;
 pub mod collections;
+pub mod core;
 pub mod deferred;
 pub mod header;
 pub mod pin;
@@ -24,6 +25,7 @@ pub mod python;
 pub mod simd;
 pub mod task;
 
+pub use self::core::{CORE_FNS, CoreAbi, CoreFnDesc, core_fn_index};
 pub use alloc::{
     AllocStats, AuditReport, AuditScope, DropFn, JitAllocScope, StaticBox, alloc_at_typed,
     alloc_stats, alloc_typed, avocet_alloc, avocet_alloc_at, avocet_drop, avocet_drop_reuse,

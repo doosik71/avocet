@@ -1,6 +1,6 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.4.7-ko
+spec_version: 0.4.8-ko
 language: avocet
 file_extension: .avo
 cli: avocet
@@ -9,7 +9,7 @@ phase2_release: v0.1.0-beta.1
 phase3a_release: v0.1.0-beta.2
 phase3b_release: v0.1.0-beta.3
 target: AI Coding Agents (Vibe Coding / MCP)
-approx_tokens: ~3,050
+approx_tokens: ~3,550
 ---
 
 # Avocet 언어 압축 명세서 (Compact Specification)
@@ -78,6 +78,30 @@ let label = match status {
 
 for item in items { ... }
 while cond { ... }
+```
+
+### 기본 라이브러리 (`std.core`, `std.collections`, `std.arena`)
+
+내장 메서드는 `use` 없이 씁니다. 리스트 메서드는 모두 새 값을 반환하며 `push`만 리스트를 변경합니다. `map`·`filter` 등에 넘기는 클로저는 지역 변수를 캡처할 수 있지만 `return`이나 `?`는 쓸 수 없습니다(`E4015`). 없는 메서드를 호출하면 `E4008`이 나며, 다른 언어에서 흔히 쓰는 이름(`length` → `len`, `to_uppercase` → `to_upper`)에는 안전한 이름 변경 패치가 붙습니다.
+
+| 수신자 | 메서드 |
+| :--- | :--- |
+| `str` | `len`, `is_empty`, `contains`, `starts_with`, `ends_with`, `find(s) -> i64?`, `trim`, `trim_start`, `trim_end`, `to_upper`, `to_lower`, `replace(from, to)`, `repeat(n)`, `split(sep) -> [str]`, `lines`, `chars`, `slice(start, end)`(바이트 오프셋), `compare(s) -> i64`, `parse_int() -> i64?`, `parse_float() -> f64?`, `pad_left(width, fill)`, `pad_right(width, fill)`. `<`/`<=`/`>`/`>=`로 문자열을 비교합니다 |
+| 숫자 | `to_str`, `abs`, `min(x)`, `max(x)`, `clamp(lo, hi)`. 부동소수점은 `to_fixed(digits)`도 지원합니다 |
+| `[T]` | `len`, `is_empty`, `push`, `get(i) -> T?`, `first`, `last`, `contains`, `index_of -> i64?`, `slice(start, end)`, `concat`, `reversed`, `sorted`(숫자·`bool`·`str`), `sort_by(\|a, b\| a < b)`(안정 정렬), `sum`, `min`/`max -> T?`, `join(sep)`(`[str]`), `map`, `filter`, `any`, `all`, `count`, `find -> T?`, `fold(init, \|acc, x\| ...)` |
+| `Pool<T>` | `Pool.new<T>()`, `Pool.with_capacity<T>(n)`, `insert(v) -> Id<T>`, `get(id) -> T?`, `set(id, v) -> bool`, `remove(id) -> T?`, `contains`, `len`, `is_empty`, `clear` |
+| `Id<T>` | `index`, `generation`(`u32`), `==`. `Id<T>?`는 할당 없이 표현됩니다 |
+
+문자열 보간의 서식 지정자는 `{value:[[fill]align][+][0][width][.precision][type]}`입니다. 정렬은 `<` `>` `^`, 타입은 정수용 `x` `X` `b` `o`와 부동소수점용 `e`(지수 표기)입니다. `str`과 `bool`에는 채움 문자·정렬·너비만 쓸 수 있습니다. 잘못된 지정자는 `E4016`입니다.
+
+```avocet
+let names = scores.filter(|s| s.points > 5).sort_by(|a, b| a.points > b.points).map(|s| s.name)
+let line = names.join(", ")
+print("{line} | {total:>6} | {ratio:.2} | {code:04x}")
+
+let mut graph = Pool.new<Vertex>()
+let a = graph.insert(Vertex { edges: [] })
+graph.remove(a)                       // 이제 `a`는 무효 핸들: graph.get(a) == none
 ```
 
 ---
@@ -235,6 +259,8 @@ CPython을 프로세스 내 C-API로 직접 호출하며, 모든 Python 예외�
 | `let f: f64 = int_val` | `let f: f64 = f64(int_val)` | 암묵적 형변환 금지 |
 | `return ffi.c_str_view(p)` | `return ffi.c_str_view(p).to_owned()` | `E6010` 뷰 탈출 금지 |
 | `std.par.map(xs, \|x\| "{x}")` | 순수 스칼라 연산만 유지 | `E5010` 커널 내 동적 RC 금지 |
+| `", ".join(xs)` / `xs.sort()` / `s.length()` | `xs.join(", ")` / `xs.sorted()` / `s.len` | `E4008` (안전한 경우 이름 변경 패치) |
+| `map`/`filter` 클로저 안의 `return` / `?` | `for` 루프 사용 | `E4015` 클로저 제어 흐름 |
 | 에러 회피용 `requires`/`invariant` 삭제 | 호출부에 가드 추가 또는 로직 수정 | `W9001` 계약 약화 금지 |
 
 ---

@@ -18,3 +18,22 @@ pub fn follow_cycle() -> i64? {
     let back = pool.get(back_id)?
     return Some(start.value + next.value + back.value)
 }
+
+pub fn main() {
+    let total = follow_cycle() ?? -1
+    print("cycle sum={total}")
+}
+
+test "the cycle leads back to the first node" {
+    assert follow_cycle() == Some(40)
+}
+
+test "a removed node leaves a stale handle, not a dangling pointer" {
+    let mut pool = Pool.new<Node>()
+    let a = pool.insert(Node { value: 1, next: none })
+    pool.remove(a)
+    let b = pool.insert(Node { value: 2, next: none })
+    assert b.index == a.index
+    assert pool.get(a) == none
+    assert pool.get(b) != none
+}

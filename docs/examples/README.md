@@ -37,6 +37,8 @@ avocet run docs/examples/tutorials/hello.avo
 | [06. 벡터 내적](recipes/06-dot-product.avo) | 길이 계약, 인덱스 순회, 부동소수점 누적 | `dot=21` |
 | [07. 주문 견적](recipes/07-order-quote.avo) | 구조체 리스트, 항목 검증, 오류 전파와 메시지 생성 | `total=19` |
 | [08. 명시적 숫자 변환](recipes/08-explicit-conversion.avo) | `i64`에서 `f64`로 변환, Debug·Release 출력 비교 | `3` |
+| [09. 텍스트 보고서](recipes/09-text-report.avo) | `split`·`trim`·`parse_int`로 레코드 파싱, `sort_by`·`map`·`fold`, 서식 지정자로 열 맞춤, `Pool`의 무효 핸들 | `total=26 max=12` 등 9줄 |
+| [10. 아레나 순환 연결](recipes/10-arena-cycle.avo) | `Pool<Node>`와 `Id<Node>`로 순환 연결 표현, 제거 후 슬롯 재사용과 세대 증가 | `cycle sum=40` |
 
 내적 예제를 Release 경로로도 실행할 수 있습니다.
 
@@ -127,4 +129,3 @@ avocet run docs/examples/packages/checkout
 | [map-lookup.avo](check-only/map-lookup.avo) | 맵 타입과 리터럴, 키 조회 | `avocet check docs/examples/check-only/map-lookup.avo` |
 | [function-values.avo](check-only/function-values.avo) | 함수 타입, 람다, 간접 호출 | `avocet check docs/examples/check-only/function-values.avo` |
 | [task-scope.avo](check-only/task-scope.avo) | `async fn`, `task.scope`, `spawn`, `await` | `avocet check docs/examples/check-only/task-scope.avo` |
-| [arena-cycle.avo](check-only/arena-cycle.avo) | `Pool<Node>`와 `Id<Node>`로 순환 연결 표현 | `avocet check docs/examples/check-only/arena-cycle.avo` |

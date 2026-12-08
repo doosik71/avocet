@@ -1,0 +1,158 @@
+// Week 49: `std.core` strings, numbers & formatting, and `std.collections` list methods.
+// Every `test` block runs on the Cranelift JIT (ui_jit_tests.rs) and as an AOT binary (CLI E2E).
+
+struct Item {
+    name: str
+    price: i64
+}
+
+test "list queries" {
+    let xs = [5, 3, 8, 1, 9, 2]
+    assert xs.len == 6
+    assert xs.is_empty() == false
+    assert xs.first() == Some(5)
+    assert xs.last() == Some(2)
+    assert xs.get(2) == Some(8)
+    assert xs.get(6) == none
+    assert xs.get(-1) == none
+    assert xs.contains(9)
+    assert xs.contains(7) == false
+    assert xs.index_of(8) == Some(2)
+    assert xs.index_of(4) == none
+    assert xs.sum() == 28
+    assert xs.min() == Some(1)
+    assert xs.max() == Some(9)
+    let empty: [i64] = []
+    assert empty.is_empty()
+    assert empty.first() == none
+    assert empty.max() == none
+    assert empty.sum() == 0
+}
+
+test "list transforms" {
+    let xs = [5, 3, 8, 1, 9, 2]
+    let k = 10
+    let scaled = xs.map(|x| x * k)
+    assert scaled[0] == 50 and scaled[5] == 20
+    let labels = xs.map(|x| "#{x}")
+    assert labels[1] == "#3"
+    let big = xs.filter(|x| x > 4)
+    assert big.len == 3 and big[2] == 9
+    assert xs.any(|x| x == 8)
+    assert xs.all(|x| x > 0)
+    assert xs.all(|x| x > 1) == false
+    assert xs.count(|x| x % 2 == 1) == 4
+    assert xs.find(|x| x > 6) == Some(8)
+    assert xs.find(|x| x > 100) == none
+    assert xs.fold(0, |acc, x| acc + x * x) == 184
+    assert xs.reversed()[0] == 2
+    let mid = xs.slice(1, 4)
+    assert mid.len == 3 and mid[0] == 3 and mid[2] == 1
+    let both = mid.concat([7, 7])
+    assert both.len == 5 and both[4] == 7
+    // The receiver is unchanged by every transform.
+    assert xs[0] == 5 and xs.len == 6
+}
+
+test "list sorting" {
+    let xs = [5, 3, 8, 1, 9, 2]
+    let up = xs.sorted()
+    assert up[0] == 1 and up[5] == 9
+    let down = xs.sort_by(|a, b| a > b)
+    assert down[0] == 9 and down[5] == 1
+    let fs = [2.5, -1.0, 0.5]
+    let fsorted = fs.sorted()
+    assert fsorted[0] == -1.0 and fsorted[2] == 2.5
+    let words = ["pear", "apple", "fig"]
+    let ws = words.sorted()
+    assert ws[0] == "apple" and ws[2] == "pear"
+    assert words.min() == Some("apple")
+    let by_len = words.sort_by(|a, b| a.len < b.len)
+    assert by_len[0] == "fig" and by_len[2] == "apple"
+    // `sort_by` is stable: equal keys keep their order.
+    let items = [
+        Item { name: "b", price: 2 },
+        Item { name: "a", price: 1 },
+        Item { name: "c", price: 2 },
+        Item { name: "d", price: 1 },
+    ]
+    let cheap_first = items.sort_by(|p, q| p.price < q.price)
+    assert cheap_first[0].name == "a" and cheap_first[1].name == "d"
+    assert cheap_first[2].name == "b" and cheap_first[3].name == "c"
+    let names = cheap_first.map(|p| p.name)
+    assert names.join(",") == "a,d,b,c"
+}
+
+test "string methods" {
+    let s = "  Hello, World  "
+    let t = s.trim()
+    assert t == "Hello, World"
+    assert s.trim_start() == "Hello, World  "
+    assert s.trim_end() == "  Hello, World"
+    assert t.to_upper() == "HELLO, WORLD"
+    assert t.to_lower() == "hello, world"
+    assert t.starts_with("Hello") and t.ends_with("World")
+    assert t.contains(", ")
+    assert t.find("World") == Some(7)
+    assert t.find("xyz") == none
+    assert t.replace("World", "Avocet") == "Hello, Avocet"
+    assert "ab".repeat(3) == "ababab"
+    assert t.slice(0, 5) == "Hello"
+    let parts = t.split(", ")
+    assert parts.len == 2 and parts[1] == "World"
+    assert parts.join(" & ") == "Hello & World"
+    assert "a\nb\nc".lines().len == 3
+    let cs = "héllo".chars()
+    assert cs.len == 5 and cs[1] == "é"
+    assert "".is_empty()
+    assert "7".pad_left(3, "0") == "007"
+    assert "ab".pad_right(4, ".") == "ab.."
+}
+
+test "string ordering and parsing" {
+    assert "apple" < "banana"
+    assert "b" > "a"
+    assert "abc" <= "abc"
+    assert "a".compare("b") < 0
+    assert "42".parse_int() == Some(42)
+    assert " -7 ".trim().parse_int() == Some(-7)
+    assert "4x".parse_int() == none
+    assert "2.5".parse_float() == Some(2.5)
+    assert "nope".parse_float() == none
+}
+
+test "numbers" {
+    assert (-5).abs() == 5
+    assert 3.min(9) == 3
+    assert 3.max(9) == 9
+    assert 15.clamp(0, 10) == 10
+    assert (-1.5).abs() == 1.5
+    assert 42.to_str() == "42"
+    assert 3.14159.to_fixed(2) == "3.14"
+    assert f64(2).to_fixed(1) == "2.0"
+}
+
+test "format specs" {
+    let n = 42
+    let pi = 3.14159
+    let name = "avo"
+    assert "{n:5}" == "   42"
+    assert "{n:<5}|" == "42   |"
+    assert "{n:^6}" == "  42  "
+    assert "{n:05}" == "00042"
+    assert "{n:+}" == "+42"
+    assert "{n:x}" == "2a"
+    assert "{n:X}" == "2A"
+    assert "{n:b}" == "101010"
+    assert "{n:o}" == "52"
+    assert "{n:*>6}" == "****42"
+    assert "{pi:.2}" == "3.14"
+    assert "{pi:8.3}" == "   3.142"
+    assert "{pi:+.1}" == "+3.1"
+    assert "{name:>5}" == "  avo"
+    assert "{name:-<6}" == "avo---"
+    let rows = [Item { name: "tea", price: 3 }, Item { name: "cake", price: 12 }]
+    let table = rows.map(|r| "{r.name:<6}{r.price:>4}")
+    assert table[0] == "tea      3"
+    assert table[1] == "cake    12"
+}

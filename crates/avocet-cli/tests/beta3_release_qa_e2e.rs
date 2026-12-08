@@ -259,7 +259,15 @@ fn release6_artifacts_and_served_spec_are_synced() {
     let report_rel = format!("docs/reports/phase3b-{tag}.md");
     let report = fs::read_to_string(root.join(&report_rel)).expect("Phase 3B report");
     assert!(report.contains(&tag));
-    assert!(report.contains(&format!("v{}", en["spec_version"])));
+    // The report pins the spec shipped with the release; later 0.4.x patch revisions of the
+    // spec (e.g. Week 49's `std.core` additions) keep the same minor version.
+    let (spec_minor, _) = en["spec_version"]
+        .rsplit_once('.')
+        .expect("spec_version is MAJOR.MINOR.PATCH");
+    assert!(
+        report.contains(&format!("**Language spec**: `v{spec_minor}.")),
+        "{report_rel} must name a v{spec_minor}.x language spec"
+    );
     assert!(report.contains("beta3_release_qa_e2e"));
     assert!(
         fs::read_to_string(root.join("README.md"))

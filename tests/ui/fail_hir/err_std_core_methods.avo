@@ -1,0 +1,37 @@
+// Week 49: built-in method diagnostics for `std.core` / `std.collections`.
+
+struct Point {
+    x: i64
+    y: i64
+}
+
+pub fn first_big(xs: [i64]) -> i64 {
+    // E4015: `return` inside a closure that is expanded inline would leave `first_big`.
+    let ys = xs.map(|x| {
+        if x > 100 {
+            return x
+        }
+        x * 2
+    })
+    return ys.len
+}
+
+pub fn shout(s: str) -> str {
+    // E4008 with a safe rename patch: `to_uppercase` -> `to_upper`.
+    return s.to_uppercase()
+}
+
+pub fn total(xs: [i64]) -> i64 {
+    // E4008 with a safe rename patch: `length` -> `len`.
+    return xs.length()
+}
+
+pub fn order(ps: [Point]) -> [Point] {
+    // E4014: `sorted()` needs ordered elements; points need `sort_by`.
+    return ps.sorted()
+}
+
+pub fn label(n: i64, name: str) -> str {
+    // E4016: precision is not a `str` option, and `q` is not a format type.
+    return "{name:+5} {n:q}"
+}
