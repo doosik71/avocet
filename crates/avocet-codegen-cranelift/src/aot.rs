@@ -13,6 +13,7 @@ use avocet_mir::{
     MirBlock, MirCallee, MirExpr, MirExprKind, MirFn, MirInst, MirOperand, MirProgram, MirRvalue,
     MirStmt, MirStringPart, MirTerminator,
 };
+use avocet_parser::ContractKind;
 use cranelift_codegen::ir::{AbiParam, InstBuilder, types};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
@@ -20,12 +21,42 @@ use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
 use crate::jit::{
-    ConstVal, ProgramMeta, StringSource, clif_val_ty, compile_fbip_cfg_fn,
-    compile_fbip_unique_leaf_fn, compile_user_fn, declare_runtime_funcs, eval_consts,
-    is_leaf_fbip_candidate, target_type_name, use_fbip_cfg_path,
+    ConstVal, ProgramMeta, StringSource, clif_val_ty, compile_fbip_unique_leaf_fn,
+    compile_native_cfg_fn, compile_tree_fn, compile_user_fn, declare_runtime_funcs, eval_consts,
+    is_leaf_fbip_candidate, static_string_data, target_type_name, use_fbip_cfg_path,
 };
 use crate::monomorph::monomorphize_program;
 use crate::runtime::TrapTable;
+
+/// Separates entry checks from a unique-owner FBIP leaf. The wrapper checks the original
+/// preconditions before the leaf can overwrite the first argument.
+fn contracted_fbip_body(f: &MirFn, mir: &MirProgram) -> Option<MirFn> {
+    if f.contracts.is_empty()
+        || f.contracts.iter().any(|c| c.kind != ContractKind::Requires)
+        || f.cfg.rc_stats().reuse_sites != 1
+    {
+        return None;
+    }
+    let name = target_type_name(&f.sig.params.first()?.ty);
+    let def = mir.structs.iter().find(|s| s.name == name)?;
+    if def.fields.iter().any(|f| avocet_mir::needs_rc(&f.ty)) {
+        return None;
+    }
+    let mut body = f.clone();
+    body.contracts.clear();
+    for block in &mut body.cfg.blocks {
+        block.insts.retain(|inst| {
+            !matches!(
+                inst,
+                MirInst::ContractCheck {
+                    kind: avocet_mir::cfg::ContractCheckKind::Requires,
+                    ..
+                }
+            )
+        });
+    }
+    (use_fbip_cfg_path(&body) && is_leaf_fbip_candidate(&body)).then_some(body)
+}
 
 /// Options controlling native `.o` / `.obj` emission via `cranelift-object`.
 #[derive(Clone, Debug)]
@@ -141,6 +172,7 @@ pub(crate) fn compile_to_object(
     // specializations for pure FBIP updaters called with statically proven unique owners).
     let mut fn_ids: Vec<Option<FuncId>> = Vec::with_capacity(mir.functions.len());
     let mut unique_fbip_fns: HashMap<usize, FuncId> = HashMap::new();
+    let mut contracted_fbip = HashMap::new();
     let mut main_fn_entry: Option<(FuncId, &MirFn)> = None;
     for (f_idx, f) in mir.functions.iter().enumerate() {
         if !f.sig.generic_params.is_empty() {
@@ -158,7 +190,10 @@ pub(crate) fn compile_to_object(
         let id = module
             .declare_function(&symbol, Linkage::Local, &sig)
             .map_err(|e| format!("failed to declare AOT function '{}': {e}", f.sig.name))?;
-        if f.sig.name != "main" && use_fbip_cfg_path(f) && is_leaf_fbip_candidate(f) {
+        let contracted_body = contracted_fbip_body(f, &mir);
+        if f.sig.name != "main"
+            && (contracted_body.is_some() || use_fbip_cfg_path(f) && is_leaf_fbip_candidate(f))
+        {
             let uniq_sym = format!("avocet_fn_{}_{}_unique", f.sig.id.0, f.sig.name);
             let uniq_id = module
                 .declare_function(&uniq_sym, Linkage::Local, &sig)
@@ -166,6 +201,12 @@ pub(crate) fn compile_to_object(
                     format!("failed to declare AOT unique FBIP fn '{}': {e}", f.sig.name)
                 })?;
             unique_fbip_fns.insert(f_idx, uniq_id);
+            if let Some(body) = contracted_body {
+                let body_id = module
+                    .declare_anonymous_function(&sig)
+                    .map_err(|e| e.to_string())?;
+                contracted_fbip.insert(f_idx, (body_id, body));
+            }
         }
         if f.sig.name == "main" {
             if !f.sig.params.is_empty() {
@@ -241,19 +282,38 @@ pub(crate) fn compile_to_object(
             continue;
         };
         if let Some(&uniq_id) = unique_fbip_fns.get(&idx) {
+            let (leaf_id, leaf) = contracted_fbip
+                .get(&idx)
+                .map_or((uniq_id, f), |(id, body)| (*id, body));
             compile_fbip_unique_leaf_fn(
                 &mut module,
                 &mut ctx,
                 &mut builder_ctx,
-                uniq_id,
-                f,
+                leaf_id,
+                leaf,
                 &meta,
                 &string_data_ids,
                 ptr_ty,
             )?;
+            if leaf_id != uniq_id {
+                compile_tree_fn(
+                    &mut module,
+                    &mut ctx,
+                    &mut builder_ctx,
+                    uniq_id,
+                    f,
+                    &meta,
+                    &rt_funcs,
+                    &const_values,
+                    &mut traps,
+                    StringSource::Aot(&string_data_ids),
+                    ptr_ty,
+                    Some(leaf_id),
+                )?;
+            }
         }
         if use_fbip_cfg_path(f) {
-            compile_fbip_cfg_fn(
+            compile_native_cfg_fn(
                 &mut module,
                 &mut ctx,
                 &mut builder_ctx,
@@ -521,7 +581,7 @@ pub(crate) fn compile_module_object(
         let mut fn_imports = HashMap::new();
         collect_imported_calls_in_block(&f.body, &mut fn_imports);
         if use_fbip_cfg_path(f) && fn_imports.is_empty() {
-            compile_fbip_cfg_fn(
+            compile_native_cfg_fn(
                 &mut module,
                 &mut ctx,
                 &mut builder_ctx,
@@ -794,7 +854,7 @@ pub(crate) fn compile_single_unit_object(
     let mut ctx = module.make_context();
 
     if use_fbip_cfg_path(target_fn) {
-        compile_fbip_cfg_fn(
+        compile_native_cfg_fn(
             &mut module,
             &mut ctx,
             &mut builder_ctx,
@@ -856,12 +916,8 @@ fn emit_rodata_strings_for_fn(
             .declare_data(&sym, Linkage::Local, false, false)
             .map_err(|e| format!("failed to declare rodata string '{sym}': {e}"))?;
         let mut desc = DataDescription::new();
-        // NUL-terminated so `"lit".as_c_str()` passes `.rodata` directly to C (RFC-0004 §2.1).
-        let mut bytes = Vec::with_capacity(s.len() + 1);
-        bytes.extend_from_slice(s.as_bytes());
-        bytes.push(0);
-        let bytes = bytes.into_boxed_slice();
-        desc.define(bytes);
+        desc.set_align(8);
+        desc.define(static_string_data(&s));
         module
             .define_data(data_id, &desc)
             .map_err(|e| format!("failed to define rodata string '{sym}': {e}"))?;
@@ -1054,13 +1110,8 @@ fn emit_rodata_strings(
             .declare_data(&sym, Linkage::Local, false, false)
             .map_err(|e| format!("failed to declare rodata string '{sym}': {e}"))?;
         let mut desc = DataDescription::new();
-        // Ensure non-zero byte payload in section even for empty string `""`.
-        // NUL-terminated so `"lit".as_c_str()` passes `.rodata` directly to C (RFC-0004 §2.1).
-        let mut bytes = Vec::with_capacity(s.len() + 1);
-        bytes.extend_from_slice(s.as_bytes());
-        bytes.push(0);
-        let bytes = bytes.into_boxed_slice();
-        desc.define(bytes);
+        desc.set_align(8);
+        desc.define(static_string_data(&s));
         module
             .define_data(data_id, &desc)
             .map_err(|e| format!("failed to define rodata string '{sym}': {e}"))?;

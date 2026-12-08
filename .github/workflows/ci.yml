@@ -82,6 +82,38 @@ jobs:
           cargo test -Z build-std --target x86_64-unknown-linux-gnu -p avocet-mir --tests
           cargo test -Z build-std --target x86_64-unknown-linux-gnu -p avocet-codegen-cranelift --tests
 
+      - name: Run compiled Avocet memory probe with ASAN and LSAN
+        env:
+          ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1"
+        run: |
+          cargo build -p avocet-cli --bin avocet
+          cargo build -p avocet-rt
+          probe_dir=$(mktemp -d)
+          trap 'rm -rf "$probe_dir"' EXIT
+          fixture=tests/ui/pass/remediation_r2_memory.avo
+          target/debug/avocet build --release -o "$probe_dir/native_probe" "$fixture"
+          /usr/bin/time -f '%M' -o "$probe_dir/peak_kib" "$probe_dir/native_probe"
+          peak_kib=$(cat "$probe_dir/peak_kib")
+          echo "Peak resident set: ${peak_kib} KiB"
+          test "$peak_kib" -le 10240
+          CARGO_TARGET_DIR="$probe_dir/runtime" RUSTFLAGS="-Zsanitizer=address -Zexternal-clangrt" \
+            cargo build -Zbuild-std --target x86_64-unknown-linux-gnu -p avocet-rt
+          cat > "$probe_dir/main.c" <<'EOF'
+          #include <stdint.h>
+          extern int64_t avocet_user_main(void);
+          int main(void) { return (int)avocet_user_main(); }
+          EOF
+          for probe in memory:500040388890 deferred:1000000; do
+            name=${probe%:*}
+            expected=${probe#*:}
+            target/debug/avocet build --emit-obj -o "$probe_dir/probe.o" "tests/ui/pass/remediation_r2_${name}.avo"
+            gcc -fsanitize=address -no-pie "$probe_dir/main.c" "$probe_dir/probe.o" \
+              "$probe_dir/runtime/x86_64-unknown-linux-gnu/debug/libavocet_rt.a" \
+              -lpthread -ldl -lm -lrt -lutil -o "$probe_dir/probe"
+            output=$("$probe_dir/probe")
+            test "$output" = "$expected"
+          done
+
   tsan-audit:
     name: TSAN Multi-Threaded Atomic RC & Task Scope Audit (Linux Nightly)
     runs-on: ubuntu-latest

@@ -792,13 +792,26 @@ impl<'a> CfgFnBuilder<'a> {
             }
             MirExprKind::StringInterp(parts) => {
                 let mut ops = Vec::with_capacity(parts.len());
+                let mut has_format_spec = false;
                 for p in parts {
                     match p {
                         MirStringPart::Literal(lit) => ops.push(MirOperand::ConstStr(lit.clone())),
-                        MirStringPart::Expr { expr, .. } => ops.push(self.lower_expr(expr)),
+                        MirStringPart::Expr {
+                            expr, format_spec, ..
+                        } => {
+                            has_format_spec |= format_spec.is_some();
+                            ops.push(self.lower_expr(expr));
+                        }
                     }
                 }
-                self.assign_temp(expr.ty.clone(), MirRvalue::StringInterp(ops), expr.span)
+                self.assign_temp(
+                    expr.ty.clone(),
+                    MirRvalue::StringInterp {
+                        parts: ops,
+                        has_format_spec,
+                    },
+                    expr.span,
+                )
             }
             MirExprKind::ListLit(elems) => {
                 let ops = elems.iter().map(|e| self.lower_expr(e)).collect();

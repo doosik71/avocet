@@ -1,0 +1,24 @@
+struct Point {
+    pub x: i64
+    pub y: i64
+}
+
+fn bump(point: Point, step: i64) -> Point
+    requires step > 0
+{
+    return Point { x: point.x + step, y: point.y }
+}
+
+fn bump_loop(step: i64) -> i64 {
+    let mut point = Point { x: 0, y: 7 }
+    let mut i = 0
+    while i < 1000000 {
+        point = bump(point, step)
+        i += 1
+    }
+    return point.x + point.y
+}
+
+pub fn main() {
+    print(bump_loop(1))
+}

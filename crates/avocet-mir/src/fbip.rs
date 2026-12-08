@@ -499,7 +499,7 @@ fn rvalue_is_safe_for_rc_elision(
         // Pure scalar/field reads are safe.
         MirRvalue::Unary { .. }
         | MirRvalue::Binary { .. }
-        | MirRvalue::StringInterp(_)
+        | MirRvalue::StringInterp { .. }
         | MirRvalue::OldSnapshot(_)
         | MirRvalue::Lambda { .. }
         | MirRvalue::AsyncSpawn(_)
@@ -578,7 +578,7 @@ fn inst_reads_place(inst: &MirInst, target: &MirPlace) -> bool {
         MirRvalue::ListInit(ops)
         | MirRvalue::StackListInit(ops)
         | MirRvalue::TupleInit(ops)
-        | MirRvalue::StringInterp(ops) => ops.iter().any(op_reads),
+        | MirRvalue::StringInterp { parts: ops, .. } => ops.iter().any(op_reads),
         MirRvalue::MapInit(entries) => entries.iter().any(|(k, v)| op_reads(k) || op_reads(v)),
         MirRvalue::Lambda { .. } | MirRvalue::OldSnapshot(_) | MirRvalue::AsyncSpawn(_) => false,
     };

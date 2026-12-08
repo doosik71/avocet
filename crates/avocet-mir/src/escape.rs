@@ -469,7 +469,7 @@ fn mark_rvalue_vars(rvalue: &MirRvalue, set: &mut HashSet<VarKey>) {
         MirRvalue::ListInit(ops)
         | MirRvalue::StackListInit(ops)
         | MirRvalue::TupleInit(ops)
-        | MirRvalue::StringInterp(ops) => {
+        | MirRvalue::StringInterp { parts: ops, .. } => {
             for op in ops {
                 mark_operand_var(op, set);
             }

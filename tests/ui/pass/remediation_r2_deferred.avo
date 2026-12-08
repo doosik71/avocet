@@ -1,0 +1,22 @@
+struct Node {
+    pub value: i64
+    pub next: Node?
+}
+
+fn build_and_release(count: i64) -> i64 {
+    let mut head: Node? = none
+    let mut i = 0
+    while i < count {
+        head = Some(Node { value: i, next: head })
+        i += 1
+    }
+    return i
+}
+
+pub fn main() {
+    print(build_and_release(1000000))
+}
+
+test "a million recursive nodes are reclaimed without recursing on the native stack" {
+    assert build_and_release(1000000) == 1000000
+}

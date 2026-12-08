@@ -156,7 +156,11 @@ pub enum MirRvalue {
     StackListInit(Vec<MirOperand>),
     TupleInit(Vec<MirOperand>),
     MapInit(Vec<(MirOperand, MirOperand)>),
-    StringInterp(Vec<MirOperand>),
+    StringInterp {
+        parts: Vec<MirOperand>,
+        /// Native emitters without format-spec support must keep using tree MIR.
+        has_format_spec: bool,
+    },
     Lambda {
         params: Vec<String>,
     },
@@ -264,7 +268,7 @@ impl fmt::Display for MirRvalue {
                 }
                 write!(f, "}}")
             }
-            MirRvalue::StringInterp(parts) => {
+            MirRvalue::StringInterp { parts, .. } => {
                 write!(f, "interp(")?;
                 for (i, p) in parts.iter().enumerate() {
                     if i > 0 {

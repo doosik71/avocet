@@ -890,7 +890,7 @@ impl<'a> FnLowerer<'a> {
                 });
                 (res, MlirType::AvocetObj)
             }
-            MirRvalue::StringInterp(parts) => {
+            MirRvalue::StringInterp { parts, .. } => {
                 let operands: Vec<_> = parts.iter().map(|p| self.lower_operand(p, ops)).collect();
                 let res = self.fresh_val();
                 ops.push(MlirOp::AvocetGeneric {
@@ -2368,7 +2368,7 @@ fn collect_rvalue_slot_uses(
         MirRvalue::ListInit(ops)
         | MirRvalue::StackListInit(ops)
         | MirRvalue::TupleInit(ops)
-        | MirRvalue::StringInterp(ops) => {
+        | MirRvalue::StringInterp { parts: ops, .. } => {
             for op in ops {
                 collect_operand_slot_uses(op, bb_idx, used_blocks);
             }

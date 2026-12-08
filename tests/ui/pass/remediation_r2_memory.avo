@@ -1,0 +1,44 @@
+struct Record {
+    pub value: i64
+    pub text: str
+}
+
+struct Point {
+    pub x: i64
+    pub y: i64
+}
+
+fn stack_locals() -> i64 {
+    let point = Point { x: 4, y: 6 }
+    let xs = [10, 20, 30, 40]
+    return point.x + point.y + xs[2] + xs.len
+}
+
+fn heap_loop(rounds: i64) -> i64 {
+    let mut i = 0
+    let mut total = 0
+    while i < rounds {
+        let label = "avo{i}"
+        let item = Record { value: i, text: label }
+        let xs = [
+            1, 2, 3, 4, 5, 6, 7, 8,
+            9, 10, 11, 12, 13, 14, 15, 16,
+            17, 18, 19, 20, 21, 22, 23, 24,
+            25, 26, 27, 28, 29, 30, 31, 32,
+        ]
+        let text = item.text
+        total += item.value + text.len
+        total += xs[31]
+        i += 1
+    }
+    return total
+}
+
+pub fn main() {
+    print(heap_loop(1000000))
+}
+
+test "stack objects and managed heap values leave no owned allocations" {
+    assert stack_locals() == 44
+    assert heap_loop(1000000) == 500040388890
+}

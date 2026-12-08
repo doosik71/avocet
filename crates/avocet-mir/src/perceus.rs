@@ -321,8 +321,40 @@ fn transform_body(
         }
     }
 
+    // Replacing a local consumes its old slot ownership. Keep that reference live until
+    // the overwrite even if the previous value is also passed into an owning constructor.
+    let overwrites: Vec<Vec<_>> = body
+        .blocks
+        .iter()
+        .map(|bb| {
+            let mut storage_live = None;
+            bb.insts
+                .iter()
+                .map(|inst| {
+                    let previous = storage_live.take();
+                    match inst {
+                        MirInst::StorageLive { local, .. } => {
+                            storage_live = Some(*local);
+                            None
+                        }
+                        MirInst::Assign {
+                            place: MirPlace::Local { id, .. },
+                            ..
+                        } if previous != Some(*id) => {
+                            let key = VarKey::Local(id.0);
+                            vars.get(&key)
+                                .is_some_and(|v| v.is_owned_var)
+                                .then_some(key)
+                        }
+                        _ => None,
+                    }
+                })
+                .collect()
+        })
+        .collect();
+
     // Backward fixed-point liveness analysis (`live_in[bb]`, `live_out[bb]`).
-    let (live_in, live_out) = compute_liveness(body, &vars);
+    let (live_in, live_out) = compute_liveness(body, &vars, &overwrites);
 
     // Precompute entry drops for single-predecessor branch targets where an owned RC var
     // was live in the predecessor (at branch point) but dead in this branch.
@@ -363,7 +395,7 @@ fn transform_body(
         collect_terminator_uses(&bb.terminator, &vars, &mut cur_live);
         for i in (0..inst_count).rev() {
             live_after[i] = cur_live.clone();
-            apply_inst_liveness(&bb.insts[i], &vars, &mut cur_live);
+            apply_inst_liveness(&bb.insts[i], overwrites[bb_idx][i], &vars, &mut cur_live);
         }
 
         let mut new_insts = Vec::with_capacity(inst_count + 4);
@@ -560,6 +592,7 @@ fn transform_body(
 fn compute_liveness(
     body: &MirCfgBody,
     vars: &BTreeMap<VarKey, VarMeta>,
+    overwrites: &[Vec<Option<VarKey>>],
 ) -> (Vec<BTreeSet<VarKey>>, Vec<BTreeSet<VarKey>>) {
     let n = body.blocks.len();
     let mut live_in: Vec<BTreeSet<VarKey>> = vec![BTreeSet::new(); n];
@@ -581,8 +614,8 @@ fn compute_liveness(
 
             let mut cur = out.clone();
             collect_terminator_uses(&bb.terminator, vars, &mut cur);
-            for inst in bb.insts.iter().rev() {
-                apply_inst_liveness(inst, vars, &mut cur);
+            for (inst, &overwrite) in bb.insts.iter().zip(&overwrites[bb_idx]).rev() {
+                apply_inst_liveness(inst, overwrite, vars, &mut cur);
             }
 
             if out != live_out[bb_idx] || cur != live_in[bb_idx] {
@@ -598,6 +631,7 @@ fn compute_liveness(
 
 fn apply_inst_liveness(
     inst: &MirInst,
+    overwrite: Option<VarKey>,
     vars: &BTreeMap<VarKey, VarMeta>,
     live: &mut BTreeSet<VarKey>,
 ) {
@@ -605,6 +639,7 @@ fn apply_inst_liveness(
         live.remove(&def);
     }
     collect_inst_uses(inst, vars, live);
+    live.extend(overwrite);
 }
 
 fn direct_def_var(inst: &MirInst) -> Option<VarKey> {
@@ -732,7 +767,7 @@ fn collect_rvalue_uses(
         MirRvalue::ListInit(ops)
         | MirRvalue::StackListInit(ops)
         | MirRvalue::TupleInit(ops)
-        | MirRvalue::StringInterp(ops) => {
+        | MirRvalue::StringInterp { parts: ops, .. } => {
             for op in ops {
                 collect_operand_uses(op, vars, out);
             }

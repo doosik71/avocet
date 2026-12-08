@@ -35,6 +35,9 @@ use cranelift_module::{DataId, FuncId, Linkage, Module};
 mod jit_core;
 #[path = "jit_ffi.rs"]
 pub mod jit_ffi;
+#[path = "jit_ownership.rs"]
+mod jit_ownership;
+use jit_ownership::{compile_record_scanners, optional_inner, stack_object, use_owned_cfg_path};
 #[path = "jit_py.rs"]
 mod jit_py;
 #[path = "jit_sys.rs"]
@@ -62,6 +65,10 @@ pub(crate) struct RtFuncs {
     alloc: FuncId,
     dup: FuncId,
     drop: FuncId,
+    str_drop: FuncId,
+    list_drop: FuncId,
+    drop_deferred: FuncId,
+    enqueue_deferred_child: FuncId,
     drop_reuse: FuncId,
     alloc_at: FuncId,
     promote_atomic: FuncId,
@@ -133,6 +140,9 @@ struct LocalRtRefs {
     alloc: FuncRef,
     dup: FuncRef,
     drop: FuncRef,
+    str_drop: FuncRef,
+    list_drop: FuncRef,
+    drop_deferred: FuncRef,
     drop_reuse: FuncRef,
     alloc_at: FuncRef,
     promote_atomic: FuncRef,
@@ -223,6 +233,9 @@ impl RtFuncs {
             alloc: module.declare_func_in_func(self.alloc, func),
             dup: module.declare_func_in_func(self.dup, func),
             drop: module.declare_func_in_func(self.drop, func),
+            str_drop: module.declare_func_in_func(self.str_drop, func),
+            list_drop: module.declare_func_in_func(self.list_drop, func),
+            drop_deferred: module.declare_func_in_func(self.drop_deferred, func),
             drop_reuse: module.declare_func_in_func(self.drop_reuse, func),
             alloc_at: module.declare_func_in_func(self.alloc_at, func),
             promote_atomic: module.declare_func_in_func(self.promote_atomic, func),
@@ -290,21 +303,30 @@ impl RtFuncs {
 /// Stable backing buffer for UTF-8 string literals embedded in JIT-compiled code.
 #[derive(Default)]
 pub(crate) struct StringPool {
-    buffers: Vec<Box<[u8]>>,
+    buffers: Vec<Box<[u64]>>,
 }
 
 impl StringPool {
-    fn intern(&mut self, s: &str) -> (*const u8, usize) {
-        // Trailing NUL (not counted in `len`): `"lit".as_c_str()` points straight at it.
-        let mut bytes = Vec::with_capacity(s.len() + 1);
-        bytes.extend_from_slice(s.as_bytes());
-        bytes.push(0);
-        let boxed = bytes.into_boxed_slice();
+    fn intern(&mut self, s: &str) -> *const u64 {
+        let boxed: Box<[u64]> = static_string_data(s)
+            .chunks_exact(8)
+            .map(|word| u64::from_le_bytes(word.try_into().unwrap()))
+            .collect();
         let ptr = boxed.as_ptr();
-        let len = s.len();
         self.buffers.push(boxed);
-        (ptr, len)
+        ptr
     }
+}
+
+/// String literal storage shared by JIT and AOT: static header, byte length, and UTF-8 with a NUL.
+pub(crate) fn static_string_data(s: &str) -> Box<[u8]> {
+    let header = avocet_rt::ObjHeader::new_static_const().load_raw();
+    let mut bytes = Vec::with_capacity((17 + s.len()).next_multiple_of(8));
+    bytes.extend_from_slice(&header.to_le_bytes());
+    bytes.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    bytes.extend_from_slice(s.as_bytes());
+    bytes.resize((bytes.len() + 1).next_multiple_of(8), 0);
+    bytes.into_boxed_slice()
 }
 
 /// Strategy for emitting UTF-8 string literal pointers in JIT (host heap pool) vs AOT (`.rodata` `DataId`).
@@ -339,28 +361,25 @@ impl<'b> StringSource<'b> {
 }
 
 impl LocalStringSource<'_> {
-    fn emit_ptr_and_len(
+    fn emit_static_string(
         &mut self,
         builder: &mut FunctionBuilder<'_>,
         ptr_ty: Type,
         s: &str,
-    ) -> Result<(Value, Value), String> {
-        match self {
+    ) -> Result<Value, String> {
+        let base = match self {
             LocalStringSource::Jit(pool) => {
-                let (ptr, len) = pool.intern(s);
-                let pv = builder.ins().iconst(types::I64, ptr as i64);
-                let lv = builder.ins().iconst(types::I64, len as i64);
-                Ok((pv, lv))
+                let ptr = pool.intern(s);
+                builder.ins().iconst(ptr_ty, ptr as i64)
             }
             LocalStringSource::Aot(gvs) => {
                 let &gv = gvs
                     .get(s)
                     .ok_or_else(|| format!("missing AOT .rodata entry for string literal {s:?}"))?;
-                let pv = builder.ins().symbol_value(ptr_ty, gv);
-                let lv = builder.ins().iconst(types::I64, s.len() as i64);
-                Ok((pv, lv))
+                builder.ins().symbol_value(ptr_ty, gv)
             }
-        }
+        };
+        Ok(builder.ins().iadd_imm(base, 8))
     }
 }
 
@@ -686,7 +705,7 @@ pub(crate) fn compile_and_run_tests(
             continue;
         };
         if use_fbip_cfg_path(f) {
-            compile_fbip_cfg_fn(
+            compile_native_cfg_fn(
                 &mut module,
                 &mut ctx,
                 &mut builder_ctx,
@@ -770,12 +789,7 @@ pub(crate) fn compile_and_run_tests(
         let _ = test_fn();
         let duration_ms = run_start.elapsed().as_secs_f64() * 1000.0;
         let audit = jit_scope.reclaim_and_finish();
-        if audit.double_free_attempts > 0 || audit.layout_mismatches > 0 {
-            return Err(format!(
-                "avocet-rt memory audit failed in test '{name}': double_free={}, layout_mismatch={}",
-                audit.double_free_attempts, audit.layout_mismatches
-            ));
-        }
+        check_jit_audit(&name, &audit)?;
 
         let diagnostic = take_trap().map(|(trap_id, cs)| traps.to_diagnostic(source, trap_id, cs));
         let passed = diagnostic.is_none();
@@ -796,6 +810,20 @@ pub(crate) fn compile_and_run_tests(
         compile_ms,
         total_ms,
     })
+}
+
+fn check_jit_audit(name: &str, audit: &avocet_rt::AuditReport) -> Result<(), String> {
+    let strict = std::env::var_os("AVOCET_STRICT_ALLOC_AUDIT").is_some_and(|value| value == "1");
+    if audit.double_free_attempts > 0
+        || audit.layout_mismatches > 0
+        || (strict && audit.reclaimed_on_teardown > 0)
+    {
+        return Err(format!(
+            "avocet-rt memory audit failed in test '{name}': double_free={}, layout_mismatch={}, reclaimed_on_teardown={}",
+            audit.double_free_attempts, audit.layout_mismatches, audit.reclaimed_on_teardown,
+        ));
+    }
+    Ok(())
 }
 
 /// Compiles a multi-module/multi-package Avocet project in a single Cranelift `JITModule`
@@ -1064,12 +1092,7 @@ pub(crate) fn compile_and_run_project_tests(
         let _ = test_fn();
         let duration_ms = run_start.elapsed().as_secs_f64() * 1000.0;
         let audit = jit_scope.reclaim_and_finish();
-        if audit.double_free_attempts > 0 || audit.layout_mismatches > 0 {
-            return Err(format!(
-                "avocet-rt memory audit failed in test '{name}': double_free={}, layout_mismatch={}",
-                audit.double_free_attempts, audit.layout_mismatches
-            ));
-        }
+        check_jit_audit(&name, &audit)?;
 
         let diagnostic =
             take_trap().map(|(trap_id, cs)| traps.to_diagnostic_multi(&sources, trap_id, cs));
@@ -1104,6 +1127,16 @@ fn register_runtime_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol("avocet_alloc", avocet_alloc as *const u8);
     jit_builder.symbol("avocet_dup", avocet_dup as *const u8);
     jit_builder.symbol("avocet_drop", avocet_drop as *const u8);
+    jit_builder.symbol("avocet_str_drop", avocet_rt::avocet_str_drop as *const u8);
+    jit_builder.symbol("avocet_list_drop", avocet_rt::avocet_list_drop as *const u8);
+    jit_builder.symbol(
+        "avocet_drop_deferred",
+        avocet_rt::avocet_drop_deferred as *const u8,
+    );
+    jit_builder.symbol(
+        "avocet_enqueue_deferred_child",
+        avocet_rt::avocet_enqueue_deferred_child as *const u8,
+    );
     jit_builder.symbol("avocet_drop_reuse", avocet_drop_reuse as *const u8);
     jit_builder.symbol("avocet_alloc_at", avocet_alloc_at as *const u8);
     jit_builder.symbol("avocet_promote_atomic", avocet_promote_atomic as *const u8);
@@ -1300,6 +1333,20 @@ pub(crate) fn declare_runtime_funcs<M: Module>(
         alloc: declare_import(module, "avocet_alloc", &[i64t, i64t], Some(i64t))?,
         dup: declare_import(module, "avocet_dup", &[i64t], None)?,
         drop: declare_import(module, "avocet_drop", &[i64t, i64t, i64t], Some(types::I8))?,
+        str_drop: declare_import(module, "avocet_str_drop", &[i64t], Some(types::I8))?,
+        list_drop: declare_import(module, "avocet_list_drop", &[i64t], Some(types::I8))?,
+        drop_deferred: declare_import(
+            module,
+            "avocet_drop_deferred",
+            &[i64t, i64t, i64t, i64t],
+            Some(types::I8),
+        )?,
+        enqueue_deferred_child: declare_import(
+            module,
+            "avocet_enqueue_deferred_child",
+            &[i64t, i64t, i64t, i64t],
+            None,
+        )?,
         drop_reuse: declare_import(module, "avocet_drop_reuse", &[i64t], Some(i64t))?,
         alloc_at: declare_import(module, "avocet_alloc_at", &[i64t, i64t, i64t], Some(i64t))?,
         promote_atomic: declare_import(module, "avocet_promote_atomic", &[i64t], None)?,
@@ -1680,7 +1727,7 @@ pub(crate) fn compile_fbip_unique_leaf_fn<M: Module>(
                     Ok((builder.ins().iconst(types::I64, 0), Ty::I64))
                 }
                 MirOperand::ConstStr(s) => {
-                    let (pv, _) = strings.emit_ptr_and_len(builder, ptr_ty, s)?;
+                    let pv = strings.emit_static_string(builder, ptr_ty, s)?;
                     Ok((pv, Ty::Str))
                 }
                 other => Err(format!("unsupported operand in unique FBIP leaf: {other}")),
@@ -1788,7 +1835,7 @@ pub(crate) fn compile_fbip_unique_leaf_fn<M: Module>(
 /// Compiles a function whose Week 19 CFG MIR contains Perceus FBIP reuse sites
 /// (`DropReuse` + `SwitchReuse` + `AllocAt`) directly to native Cranelift machine code,
 /// fusing `DropReuse` + `SwitchReuse` into a single header branch with cold CoW blocks in AOT mode.
-/// Whether [`compile_fbip_cfg_fn`] handles every instruction of `f`, and so whether `f` should
+/// Whether [`compile_native_cfg_fn`] handles every instruction of `f`, and so whether `f` should
 /// take the native FBIP CFG path: it needs reuse sites, no contracts or struct invariant checks, and only the leaf
 /// constructs that path implements (scalar arithmetic, struct init/reuse, branches). Anything
 /// else — calls, list literals, comparisons — goes through the general tree-MIR translator,
@@ -1880,7 +1927,7 @@ pub(crate) fn use_fbip_cfg_path(f: &MirFn) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn compile_fbip_cfg_fn<M: Module>(
+pub(crate) fn compile_native_cfg_fn<M: Module>(
     module: &mut M,
     ctx: &mut cranelift_codegen::Context,
     builder_ctx: &mut FunctionBuilderContext,
@@ -1905,6 +1952,33 @@ pub(crate) fn compile_fbip_cfg_fn<M: Module>(
     let rt = rt_funcs.import_into(module, &mut ctx.func);
     let is_aot = matches!(string_src, StringSource::Aot(_));
     let mut local_strings = string_src.bind_in_func(module, &mut ctx.func);
+    let mut struct_scanners = HashMap::new();
+    let use_scanners = cfg.rc_stats().reuse_sites == 0;
+    for inst in cfg
+        .blocks
+        .iter()
+        .flat_map(|bb| &bb.insts)
+        .filter(|_| use_scanners)
+    {
+        let MirInst::Drop { ty, .. } = inst else {
+            continue;
+        };
+        let Some(s) = meta.struct_def(optional_inner(ty)) else {
+            continue;
+        };
+        if (matches!(ty, Ty::Optional(_)) || s.fields.iter().any(|f| avocet_mir::needs_rc(&f.ty)))
+            && !struct_scanners.contains_key(&s.name)
+        {
+            let (record, optional) = compile_record_scanners(module, rt_funcs, s, ptr_ty)?;
+            struct_scanners.insert(
+                s.name.clone(),
+                (
+                    module.declare_func_in_func(record, &mut ctx.func),
+                    module.declare_func_in_func(optional, &mut ctx.func),
+                ),
+            );
+        }
+    }
 
     {
         let mut builder = FunctionBuilder::new(&mut ctx.func, builder_ctx);
@@ -1973,6 +2047,17 @@ pub(crate) fn compile_fbip_cfg_fn<M: Module>(
                         }
                     };
                     let sname = target_type_name(&base_ty);
+                    if field == "len" {
+                        let function = match base_ty {
+                            Ty::Str => Some(rt.str_len),
+                            Ty::List(_) => Some(rt.list_len),
+                            _ => None,
+                        };
+                        if let Some(function) = function {
+                            let call = builder.ins().call(function, &[base_ptr]);
+                            return Ok((builder.inst_results(call)[0], Ty::I64));
+                        }
+                    }
                     let (fidx, fty) = meta
                         .struct_field_index(&sname, field)
                         .ok_or_else(|| format!("unknown field '{sname}.{field}' in FBIP"))?;
@@ -1983,7 +2068,20 @@ pub(crate) fn compile_fbip_cfg_fn<M: Module>(
                             .load(clif_val_ty(fty), MemFlags::new(), base_ptr, offset);
                     Ok((val, fty.clone()))
                 }
-                MirPlace::Index { .. } => Err("index place unsupported in FBIP CFG".to_string()),
+                MirPlace::Index { base, index } => {
+                    let (var, _, ty) = match base.as_ref() {
+                        MirPlace::Local { id, .. } => &local_vars[&id.0],
+                        MirPlace::Temp(id) => &temp_vars[&id.0],
+                        _ => return Err("unsupported CFG list base".to_string()),
+                    };
+                    let (Ty::List(elem), MirOperand::ConstInt(raw)) = (ty, index.as_ref()) else {
+                        return Err("unsupported CFG list index".to_string());
+                    };
+                    let list = builder.use_var(*var);
+                    let index = builder.ins().iconst(types::I64, parse_int_literal(raw)?);
+                    let call = builder.ins().call(rt.list_get, &[list, index]);
+                    Ok((builder.inst_results(call)[0], elem.as_ref().clone()))
+                }
             }
         };
 
@@ -2009,9 +2107,7 @@ pub(crate) fn compile_fbip_cfg_fn<M: Module>(
                     Ok((builder.ins().iconst(types::I64, 0), Ty::I64))
                 }
                 MirOperand::ConstStr(s) => {
-                    let (pv, lv) = strings.emit_ptr_and_len(builder, ptr_ty, s)?;
-                    let call = builder.ins().call(rt.str_new, &[pv, lv]);
-                    Ok((builder.inst_results(call)[0], Ty::Str))
+                    Ok((strings.emit_static_string(builder, ptr_ty, s)?, Ty::Str))
                 }
                 other => Err(format!("unsupported operand in FBIP CFG: {other}")),
             }
@@ -2065,10 +2161,61 @@ pub(crate) fn compile_fbip_cfg_fn<M: Module>(
                     }
                     MirInst::Drop { place, ty } => {
                         let (val, _) = eval_place(&mut builder, place, &local_vars, &temp_vars)?;
-                        let size = meta.struct_payload_size(&target_type_name(ty)) as i64;
+                        if *ty == Ty::Str || matches!(ty, Ty::List(_)) {
+                            let drop = if *ty == Ty::Str {
+                                rt.str_drop
+                            } else {
+                                rt.list_drop
+                            };
+                            builder.ins().call(drop, &[val]);
+                            continue;
+                        }
+                        let name = target_type_name(optional_inner(ty));
+                        let is_optional = matches!(ty, Ty::Optional(_));
+                        let size = if is_optional {
+                            16
+                        } else {
+                            meta.struct_payload_size(&name)
+                        } as i64;
                         let sz_v = builder.ins().iconst(types::I64, size);
                         let al_v = builder.ins().iconst(types::I64, 8);
-                        builder.ins().call(rt.drop, &[val, sz_v, al_v]);
+                        if let Some(&(record, optional)) = struct_scanners.get(&name) {
+                            let scanner = if is_optional { optional } else { record };
+                            let scanner = builder.ins().func_addr(ptr_ty, scanner);
+                            builder
+                                .ins()
+                                .call(rt.drop_deferred, &[val, sz_v, al_v, scanner]);
+                        } else {
+                            builder.ins().call(rt.drop, &[val, sz_v, al_v]);
+                        }
+                    }
+                    MirInst::CompoundAssign {
+                        place, op, operand, ..
+                    } => {
+                        let MirPlace::Local { id, .. } = place else {
+                            return Err("unsupported CFG compound assignment target".to_string());
+                        };
+                        let (dst, _, _) = local_vars[&id.0];
+                        let lhs = builder.use_var(dst);
+                        let (rhs, _) = eval_op(
+                            &mut builder,
+                            operand,
+                            &mut local_strings,
+                            &local_vars,
+                            &temp_vars,
+                        )?;
+                        let op = match op {
+                            AssignOp::AddAssign => BinaryOp::Add,
+                            AssignOp::SubAssign => BinaryOp::Sub,
+                            AssignOp::MulAssign => BinaryOp::Mul,
+                            _ => {
+                                return Err(
+                                    "unsupported CFG compound assignment operator".to_string()
+                                );
+                            }
+                        };
+                        let result = emit_cfg_binop(&mut builder, op, lhs, rhs, false)?;
+                        builder.def_var(dst, result);
                     }
                     MirInst::PromoteAtomic { place, .. } => {
                         let (val, _) = eval_place(&mut builder, place, &local_vars, &temp_vars)?;
@@ -2086,6 +2233,18 @@ pub(crate) fn compile_fbip_cfg_fn<M: Module>(
                                 )?
                                 .0
                             }
+                            MirRvalue::Call { callee, args } if callee == "Some" => {
+                                let (value, _) = eval_op(
+                                    &mut builder,
+                                    &args[0].operand,
+                                    &mut local_strings,
+                                    &local_vars,
+                                    &temp_vars,
+                                )?;
+                                let tag = builder.ins().iconst(types::I64, 1);
+                                let call = builder.ins().call(rt.tagged_new1, &[tag, value]);
+                                builder.inst_results(call)[0]
+                            }
                             MirRvalue::Binary { op, left, right } => {
                                 let (lv, lty) = eval_op(
                                     &mut builder,
@@ -2101,7 +2260,26 @@ pub(crate) fn compile_fbip_cfg_fn<M: Module>(
                                     &local_vars,
                                     &temp_vars,
                                 )?;
-                                emit_cfg_binop(&mut builder, *op, lv, rv, lty.is_float())?
+                                if lty == Ty::Str {
+                                    let function = match op {
+                                        BinaryOp::Add => rt.str_concat,
+                                        BinaryOp::Eq | BinaryOp::Ne => rt.str_eq,
+                                        _ => {
+                                            return Err(
+                                                "unsupported CFG string operator".to_string()
+                                            );
+                                        }
+                                    };
+                                    let call = builder.ins().call(function, &[lv, rv]);
+                                    let result = builder.inst_results(call)[0];
+                                    if *op == BinaryOp::Ne {
+                                        builder.ins().bxor_imm(result, 1)
+                                    } else {
+                                        result
+                                    }
+                                } else {
+                                    emit_cfg_binop(&mut builder, *op, lv, rv, lty.is_float())?
+                                }
                             }
                             MirRvalue::DropReuse { place: old_p, .. } => {
                                 let (old_ptr, _) =
@@ -2141,12 +2319,19 @@ pub(crate) fn compile_fbip_cfg_fn<M: Module>(
                             }
                             MirRvalue::StructInit {
                                 type_name, fields, ..
+                            }
+                            | MirRvalue::StackStructInit {
+                                type_name, fields, ..
                             } => {
-                                let sz = meta.struct_payload_size(type_name) as i64;
-                                let sz_v = builder.ins().iconst(types::I64, sz);
-                                let al_v = builder.ins().iconst(types::I64, 8);
-                                let call = builder.ins().call(rt.alloc, &[sz_v, al_v]);
-                                let ptr = builder.inst_results(call)[0];
+                                let sz = meta.struct_payload_size(type_name);
+                                let ptr = if matches!(rvalue, MirRvalue::StackStructInit { .. }) {
+                                    stack_object(&mut builder, ptr_ty, sz)
+                                } else {
+                                    let sz_v = builder.ins().iconst(types::I64, sz as i64);
+                                    let al_v = builder.ins().iconst(types::I64, 8);
+                                    let call = builder.ins().call(rt.alloc, &[sz_v, al_v]);
+                                    builder.inst_results(call)[0]
+                                };
                                 for (fname, fop) in fields {
                                     let (fval, _) = eval_op(
                                         &mut builder,
@@ -2167,6 +2352,83 @@ pub(crate) fn compile_fbip_cfg_fn<M: Module>(
                                     }
                                 }
                                 ptr
+                            }
+                            MirRvalue::ListInit(items) | MirRvalue::StackListInit(items) => {
+                                let len = builder.ins().iconst(types::I64, items.len() as i64);
+                                let stack = matches!(rvalue, MirRvalue::StackListInit(_));
+                                let (list, data) = if stack {
+                                    let list =
+                                        stack_object(&mut builder, ptr_ty, 32 + items.len() * 8);
+                                    let data = builder.ins().iadd_imm(list, 32);
+                                    let zero = builder.ins().iconst(types::I64, 0);
+                                    for (offset, value) in
+                                        [(0, len), (8, len), (16, data), (24, zero)]
+                                    {
+                                        builder.ins().store(MemFlags::new(), value, list, offset);
+                                    }
+                                    (list, data)
+                                } else {
+                                    let call = builder.ins().call(rt.par_alloc_list, &[len]);
+                                    let list = builder.inst_results(call)[0];
+                                    let data =
+                                        builder.ins().load(ptr_ty, MemFlags::new(), list, 16);
+                                    (list, data)
+                                };
+                                for (i, operand) in items.iter().enumerate() {
+                                    let (value, _) = eval_op(
+                                        &mut builder,
+                                        operand,
+                                        &mut local_strings,
+                                        &local_vars,
+                                        &temp_vars,
+                                    )?;
+                                    builder.ins().store(
+                                        MemFlags::new(),
+                                        value,
+                                        data,
+                                        (i * 8) as i32,
+                                    );
+                                }
+                                list
+                            }
+                            MirRvalue::StringInterp {
+                                parts,
+                                has_format_spec: false,
+                            } => {
+                                let mut result = builder.ins().iconst(ptr_ty, 0);
+                                for part in parts {
+                                    let (value, ty) = eval_op(
+                                        &mut builder,
+                                        part,
+                                        &mut local_strings,
+                                        &local_vars,
+                                        &temp_vars,
+                                    )?;
+                                    let conversion = match ty {
+                                        Ty::Str => None,
+                                        Ty::I64 => Some(rt.str_from_i64),
+                                        Ty::Bool => Some(rt.str_from_bool),
+                                        _ => {
+                                            return Err(
+                                                "unsupported CFG interpolation type".to_string()
+                                            );
+                                        }
+                                    };
+                                    let text = if let Some(conversion) = conversion {
+                                        let call = builder.ins().call(conversion, &[value]);
+                                        builder.inst_results(call)[0]
+                                    } else {
+                                        value
+                                    };
+                                    let call = builder.ins().call(rt.str_concat, &[result, text]);
+                                    let next = builder.inst_results(call)[0];
+                                    builder.ins().call(rt.str_drop, &[result]);
+                                    if conversion.is_some() {
+                                        builder.ins().call(rt.str_drop, &[text]);
+                                    }
+                                    result = next;
+                                }
+                                result
                             }
                             MirRvalue::AllocAt {
                                 token,
@@ -2358,7 +2620,7 @@ pub(crate) fn compile_fbip_cfg_fn<M: Module>(
 
     module.define_function(func_id, ctx).map_err(|e| {
         format!(
-            "failed to JIT compile FBIP function '{}': {e}",
+            "failed to compile native CFG function '{}': {e}",
             mir_fn.sig.name
         )
     })
@@ -2386,6 +2648,24 @@ fn emit_cfg_binop(
             BinaryOp::Mul => builder.ins().imul(lhs, rhs),
             BinaryOp::Div => builder.ins().sdiv(lhs, rhs),
             BinaryOp::Mod => builder.ins().srem(lhs, rhs),
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge => {
+                let cc = match op {
+                    BinaryOp::Eq => IntCC::Equal,
+                    BinaryOp::Ne => IntCC::NotEqual,
+                    BinaryOp::Lt => IntCC::SignedLessThan,
+                    BinaryOp::Le => IntCC::SignedLessThanOrEqual,
+                    BinaryOp::Gt => IntCC::SignedGreaterThan,
+                    BinaryOp::Ge => IntCC::SignedGreaterThanOrEqual,
+                    _ => unreachable!(),
+                };
+                let cmp = builder.ins().icmp(cc, lhs, rhs);
+                builder.ins().uextend(types::I64, cmp)
+            }
             _ => return Err(format!("unsupported int op in FBIP CFG: {op:?}")),
         })
     }
@@ -2405,6 +2685,50 @@ pub(crate) fn compile_user_fn<M: Module>(
     string_src: StringSource<'_>,
     ptr_ty: Type,
 ) -> Result<(), String> {
+    if use_owned_cfg_path(mir_fn, meta) {
+        return compile_native_cfg_fn(
+            module,
+            ctx,
+            builder_ctx,
+            func_id,
+            mir_fn,
+            meta,
+            rt_funcs,
+            string_src,
+            ptr_ty,
+        );
+    }
+    compile_tree_fn(
+        module,
+        ctx,
+        builder_ctx,
+        func_id,
+        mir_fn,
+        meta,
+        rt_funcs,
+        const_values,
+        traps,
+        string_src,
+        ptr_ty,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_tree_fn<M: Module>(
+    module: &mut M,
+    ctx: &mut cranelift_codegen::Context,
+    builder_ctx: &mut FunctionBuilderContext,
+    func_id: FuncId,
+    mir_fn: &MirFn,
+    meta: &ProgramMeta<'_>,
+    rt_funcs: &RtFuncs,
+    const_values: &HashMap<String, ConstVal>,
+    traps: &mut TrapTable,
+    string_src: StringSource<'_>,
+    ptr_ty: Type,
+    unique_body: Option<FuncId>,
+) -> Result<(), String> {
     let ret_clif_ty = clif_val_ty(&mir_fn.sig.return_type);
     ctx.clear();
     ctx.func.signature = module.make_signature();
@@ -2417,6 +2741,7 @@ pub(crate) fn compile_user_fn<M: Module>(
     let rt = rt_funcs.import_into(module, &mut ctx.func);
     let core_rt = rt_funcs.import_core(module, &mut ctx.func);
     let local_strings = string_src.bind_in_func(module, &mut ctx.func);
+    let unique_body = unique_body.map(|id| module.declare_func_in_func(id, &mut ctx.func));
     let local_fn_refs: Vec<Option<FuncRef>> = meta
         .fn_ids
         .iter()
@@ -2579,7 +2904,12 @@ pub(crate) fn compile_user_fn<M: Module>(
         }
 
         // 3. Translate function body
-        let body_val = tr.translate_block(&mir_fn.body)?;
+        let body_val = if let Some(body) = unique_body {
+            let call = tr.builder.ins().call(body, &entry_params);
+            Some(tr.builder.inst_results(call)[0])
+        } else {
+            tr.translate_block(&mir_fn.body)?
+        };
         if !tr.terminated {
             let ret_v = body_val.unwrap_or_else(|| tr.zero_val(tr.ret_clif_ty));
             tr.emit_all_defers_lifo()?;
@@ -3457,9 +3787,11 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
     }
 
     fn emit_string_literal(&mut self, s: &str) -> Result<Value, String> {
-        let (pv, lv) = self
+        let payload = self
             .strings
-            .emit_ptr_and_len(&mut self.builder, self.ptr_ty, s)?;
+            .emit_static_string(&mut self.builder, self.ptr_ty, s)?;
+        let pv = self.builder.ins().iadd_imm(payload, 8);
+        let lv = self.builder.ins().iconst(types::I64, s.len() as i64);
         let call = self.builder.ins().call(self.rt.str_new, &[pv, lv]);
         Ok(self.builder.inst_results(call)[0])
     }

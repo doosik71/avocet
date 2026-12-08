@@ -269,9 +269,10 @@ impl FnTranslator<'_, '_, '_> {
     fn translate_as_c_str(&mut self, receiver: &MirExpr) -> Result<(Value, Option<Value>), String> {
         if let MirExprKind::StringLit(s) = &receiver.kind {
             let ptr_ty = self.ptr_ty;
-            let (pv, _) = self
+            let payload = self
                 .strings
-                .emit_ptr_and_len(&mut self.builder, ptr_ty, s)?;
+                .emit_static_string(&mut self.builder, ptr_ty, s)?;
+            let pv = self.builder.ins().iadd_imm(payload, 8);
             return Ok((pv, None));
         }
         let s = self.translate_expr(receiver)?;
