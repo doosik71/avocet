@@ -7,6 +7,11 @@
 //! - **ARM64 NEON / ASIMD**: 128-bit `vfmaq_f64` / `vfmaq_f32` (2-wide `f64`, 4-wide `f32`).
 //! - **Portable fallback**: unrolled auto-vectorized scalar loops with `mul_add`.
 //!
+//! Element-wise kernels (`scale_add`, `map_affine`) run their non-contracting variants: a
+//! multiply and an add, each rounded, so results match the scalar code and the GPU kernels bit
+//! for bit (spec: GPU parallelism). The `FUSED = true` paths of these kernels are not used by
+//! default; reductions are vectorized adds whose summation order differs from a sequential loop.
+//!
 //! Every output list is allocated in one shot (`avocet_par_alloc_list`) with `len == cap`,
 //! avoiding per-element bounds checks, capacity checks, and redundant zero-initialization.
 
@@ -105,6 +110,9 @@ unsafe fn list_parts_i64(list: *const u8) -> (*const i64, usize) {
 
 /// Vectorized DAXPY (`out[i] = alpha * a[i] + b[i]` on `[f64]`).
 ///
+/// Multiply and add round separately (no FMA contraction), so results are bit-identical to the
+/// scalar code, the `--fat` CPU fallback and the GPU kernels (spec: GPU parallelism).
+///
 /// # Safety
 /// `a` and `b` must be null or valid Avocet list pointers holding `f64` elements.
 #[unsafe(no_mangle)]
@@ -113,7 +121,7 @@ pub unsafe extern "C" fn avocet_par_scale_add_f64(
     b: *const u8,
     alpha: f64,
 ) -> *mut u8 {
-    unsafe { scale_add_f64::<true>(a, b, alpha) }
+    unsafe { scale_add_f64::<false>(a, b, alpha) }
 }
 
 /// Non-contracting SIMD fallback for an outlined GPU kernel.
@@ -163,6 +171,8 @@ unsafe fn scale_add_f64<const FUSED: bool>(a: *const u8, b: *const u8, alpha: f6
 
 /// Vectorized SAXPY (`out[i] = alpha * a[i] + b[i]` on `[f32]` stored in 64-bit list slots).
 ///
+/// Like [`avocet_par_scale_add_f64`], multiply and add round separately (no FMA contraction).
+///
 /// # Safety
 /// `a` and `b` must be null or valid Avocet list pointers holding `f32` elements.
 #[unsafe(no_mangle)]
@@ -171,7 +181,7 @@ pub unsafe extern "C" fn avocet_par_scale_add_f32(
     b: *const u8,
     alpha: f32,
 ) -> *mut u8 {
-    unsafe { scale_add_f32::<true>(a, b, alpha) }
+    unsafe { scale_add_f32::<false>(a, b, alpha) }
 }
 
 /// Non-contracting SIMD fallback for an outlined GPU kernel.
@@ -457,6 +467,8 @@ unsafe fn scale_add_f32_scalar<const FUSED: bool>(
 
 /// Vectorized affine map (`out[i] = alpha * xs[i] + beta` on `[f64]`).
 ///
+/// Like [`avocet_par_scale_add_f64`], multiply and add round separately (no FMA contraction).
+///
 /// # Safety
 /// `xs` must be null or a valid Avocet list pointer holding `f64` elements.
 #[unsafe(no_mangle)]
@@ -465,7 +477,7 @@ pub unsafe extern "C" fn avocet_par_map_affine_f64(
     alpha: f64,
     beta: f64,
 ) -> *mut u8 {
-    unsafe { map_affine_f64::<true>(xs, alpha, beta) }
+    unsafe { map_affine_f64::<false>(xs, alpha, beta) }
 }
 
 /// Non-contracting SIMD fallback for an outlined GPU kernel.

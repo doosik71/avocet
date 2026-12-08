@@ -2,7 +2,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use avocet_diag::SourceFile;
-use avocet_parser::{format_source, parse};
+use avocet_parser::{format_program, format_source, parse};
+
+fn comments(source: &SourceFile) -> Vec<&str> {
+    avocet_lexer::lex(source)
+        .comments
+        .into_iter()
+        .map(|span| &source.content()[span.start..span.end])
+        .collect()
+}
 
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -50,6 +58,7 @@ fn fmt_is_strictly_idempotent_across_all_passing_and_module_ui_files() {
 
         // Re-parsing formatted output must produce zero diagnostics
         let src2 = SourceFile::new(&rel, fmt1.clone());
+        assert_eq!(comments(&src1), comments(&src2), "comment changed in {rel}");
         let reparsed = parse(&src2);
         assert!(
             reparsed.diagnostics.is_empty(),
@@ -66,6 +75,36 @@ fn fmt_is_strictly_idempotent_across_all_passing_and_module_ui_files() {
             "formatter is NOT idempotent on {rel}!\n--- Pass 1 ---\n{fmt1}\n--- Pass 2 ---\n{fmt2}"
         );
     }
+}
+
+#[test]
+fn fmt_preserves_comments_in_collapsed_expressions_and_at_end_of_file() {
+    let src = SourceFile::new(
+        "comments.avo",
+        r#"
+// function docs
+fn f() -> i64 {
+    let xs = [
+        1, // first element
+        2, // second element
+        3, /* block */ /* consecutive */
+    ]
+    let text = "{xs[0] /* inside interpolation */ + 1}"
+    // before return
+    return xs[0]
+}
+// end of file
+"#,
+    );
+    let formatted = format_source(&src).unwrap();
+    let result = SourceFile::new("comments.avo", &formatted);
+    assert_eq!(comments(&src), comments(&result));
+    assert!(formatted.contains("/* inside interpolation */"));
+    assert_eq!(format_source(&result).unwrap(), formatted);
+    assert_eq!(
+        format_program(&parse(&src).program),
+        format_program(&parse(&result).program),
+    );
 }
 
 #[test]

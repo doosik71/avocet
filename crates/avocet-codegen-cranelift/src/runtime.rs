@@ -2,7 +2,8 @@ use std::cell::Cell;
 
 use avocet_diag::{
     ByteSpan, ContextSymbol, Diagnostic, SourceFile, build_assertion_violation,
-    build_postcondition_violation, build_precondition_violation,
+    build_division_by_zero, build_invariant_violation, build_postcondition_violation,
+    build_precondition_violation,
 };
 
 thread_local! {
@@ -70,6 +71,16 @@ pub(crate) enum TrapEntry {
         assert_span: ByteSpan,
         message: Option<String>,
     },
+    /// Integer `/` or `%` (or `/=`) with a zero divisor; `span` covers the divisor.
+    DivisionByZero { span: ByteSpan },
+    /// A struct `invariant` that was false at a construct, field-assign or method-exit site.
+    Invariant {
+        type_name: String,
+        invariant_text: String,
+        invariant_span: ByteSpan,
+        site_span: ByteSpan,
+        phase: String,
+    },
 }
 
 #[derive(Default)]
@@ -82,6 +93,15 @@ pub(crate) struct TrapTable {
 }
 
 impl TrapTable {
+    pub(crate) fn aot_operand(&self, id: u32) -> i64 {
+        use avocet_rt::aot::AotTrapKind;
+        match &self.traps[id as usize] {
+            TrapEntry::DivisionByZero { .. } => AotTrapKind::DivisionByZero.with_id(id),
+            TrapEntry::Invariant { .. } => AotTrapKind::Invariant.with_id(id),
+            _ => i64::from(id),
+        }
+    }
+
     pub(crate) fn set_current_module(&mut self, module_idx: usize) {
         self.current_module = module_idx;
     }
@@ -147,6 +167,33 @@ impl TrapTable {
         id
     }
 
+    pub(crate) fn register_division_by_zero(&mut self, span: ByteSpan) -> u32 {
+        let id = self.traps.len() as u32;
+        self.traps.push(TrapEntry::DivisionByZero { span });
+        self.trap_modules.push(self.current_module);
+        id
+    }
+
+    pub(crate) fn register_invariant(
+        &mut self,
+        type_name: String,
+        invariant_text: String,
+        invariant_span: ByteSpan,
+        site_span: ByteSpan,
+        phase: String,
+    ) -> u32 {
+        let id = self.traps.len() as u32;
+        self.traps.push(TrapEntry::Invariant {
+            type_name,
+            invariant_text,
+            invariant_span,
+            site_span,
+            phase,
+        });
+        self.trap_modules.push(self.current_module);
+        id
+    }
+
     pub(crate) fn to_diagnostic(
         &self,
         source: &SourceFile,
@@ -190,6 +237,21 @@ impl TrapTable {
                 assert_span,
                 message,
             } => build_assertion_violation(source, test_name, *assert_span, message.as_deref()),
+            TrapEntry::DivisionByZero { span } => build_division_by_zero(source, *span),
+            TrapEntry::Invariant {
+                type_name,
+                invariant_text,
+                invariant_span,
+                site_span,
+                phase,
+            } => build_invariant_violation(
+                source,
+                type_name,
+                invariant_text,
+                *invariant_span,
+                Some(*site_span),
+                phase,
+            ),
         }
     }
 

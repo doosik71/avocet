@@ -138,7 +138,7 @@ pub fn check_virtual_file(
         diagnostics.extend(analyzed.hir_diagnostics);
 
         let source = SourceFile::new(file.path(db).clone(), file.text(db).clone());
-        let mir = avocet_mir::lower_and_check(&source, &analyzed.hir_program);
+        let mir = avocet_mir::lower_and_check_for_codegen(&source, &analyzed.hir_program);
         diagnostics.extend(mir.diagnostics);
 
         if diagnostics.is_empty() {

@@ -1,6 +1,6 @@
-# MLIR `linalg` → `affine` → `vector` SIMD Benchmark Report (Week 37)
+# SIMD Runtime Kernel Benchmark and MLIR Vector IR Checks (Week 37)
 
-Measures Avocet's data-parallel `std.par` pipeline (`std.par.map`, `std.par.zip_map`, `std.par.reduce`) lowered through:
+The timings below measure the handwritten Rust SIMD kernels in `runtime/avocet-rt/src/simd.rs`, called by Cranelift-generated executables. The MLIR checks exercise vector IR emission separately.
 
 1. **MLIR Progressive SIMD Lowering (`crates/avocet-codegen-mlir/src/linalg_vector_lower.rs`)**:
    - Producer-consumer loop fusion (`map` → `zip_map` and `zip_map` → `reduce` with 0 intermediate buffers)
@@ -26,7 +26,9 @@ Benchmark sources live under [`tests/benchmarks/simd/`](simd/):
 - `scale_add.{avo,c}` — 1,000,000-element `f64` DAXPY (`std.par.zip_map(a, b, |x, y| alpha * x + y)` with `requires a.len == b.len`) + `std.par.reduce` sum checksum × 25 iterations (800 MB memory traffic).
 - `dot_reduce.{avo,c}` — 2,000,000-element `f64` fused dot product (`std.par.reduce(std.par.zip_map(a, b, |x, y| x * y), 0.0, |acc, v| acc + v)`) × 150 iterations (4.8 GB memory traffic, zero per-iteration allocation).
 
-## Measured Results (2026-12-08, Windows x86_64 MSVC, median of 5 runs)
+## Historical Results Before R1 (2026-12-08, Windows x86_64 MSVC, median of 5 runs)
+
+R1 changed the default CPU affine and scale-add kernels to round multiplication and addition separately. The figures below describe the earlier execution path.
 
 - Reference C compiler: `gcc -O3 -mavx2 -mfma` with explicit `<immintrin.h>` `_mm256_fmadd_pd` / `_mm256_add_pd` 4× unrolled loops.
 - Empty-program process startup baseline: **Avocet `7.46 ms`**, **C `-O3` `6.71 ms`**.

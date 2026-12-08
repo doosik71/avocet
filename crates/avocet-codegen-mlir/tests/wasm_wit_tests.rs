@@ -145,8 +145,8 @@ pub struct Node {
     pub weight: i64
 }
 
-pub fn bump_node(n: Node, delta: i64) -> Node {
-    return Node { val: n.val + delta, weight: n.weight }
+pub fn bump_node(val: i64, weight: i64, delta: i64) -> Node {
+    return Node { val: val + delta, weight: weight }
 }
 
 pub fn sum_range(limit: i64) -> i64
@@ -249,7 +249,7 @@ pub async fn run_scoped(p: Payload) -> i64 {
     };
 
     // Before WASM lowering, standard MLIR emits `avocet.promote_atomic` and `avocet_promote_*`.
-    let raw_mlir = avocet_codegen_mlir::lower_mir_to_mlir(&mir, &opts);
+    let mut raw_mlir = avocet_codegen_mlir::lower_mir_to_mlir(&mir, &opts);
     assert!(
         raw_mlir.dialect_op_counts().promote_atomic >= 1
             || raw_mlir
@@ -260,20 +260,22 @@ pub async fn run_scoped(p: Payload) -> i64 {
     );
 
     // After WASM lowering, ALL atomic promotions and promote helpers are completely eliminated!
-    let report = emit_wasm_component(&mir, &opts).expect("wasm lowering elides atomic promotion");
-    assert_eq!(report.wasm_rc.remaining_atomic_ops, 0);
+    let rc = avocet_codegen_mlir::lower_wasm_single_thread_rc(&mut raw_mlir);
+    assert_eq!(rc.remaining_atomic_ops, 0);
     assert!(
-        report.wasm_rc.elided_atomic_promotions >= 1 || report.wasm_rc.stripped_promote_fns >= 1,
-        "expected elided atomic promotions or stripped helpers: {:?}",
-        report.wasm_rc
+        rc.elided_atomic_promotions >= 1 || rc.stripped_promote_fns >= 1,
+        "expected elided atomic promotions or stripped helpers: {rc:?}",
     );
     assert!(
-        !report
-            .module
+        !raw_mlir
             .functions
             .iter()
             .any(|f| f.name.starts_with("avocet_promote_")),
         "no avocet_promote_* function should survive in single-threaded WASM"
     );
-    assert!(!report.llvm_ir.contains("avocet_promote_atomic"));
+    let error = emit_wasm_component(&mir, &opts).expect_err("task execution has no WASM lowering");
+    assert!(
+        error.contains("AvocetTaskScope") && error.contains("avocet.await"),
+        "{error}"
+    );
 }

@@ -548,7 +548,7 @@ fn mcp_self_healing_loop_applies_every_safe_ffi_and_gpu_patch() {
 // ---------------------------------------------------------------------------------------------
 
 #[test]
-fn shipped_examples_type_check_and_hello_builds_for_wasm() {
+fn shipped_examples_report_native_and_wasm_support() {
     let root = workspace_root();
     let mut checked = 0;
     for dir in ["tutorials", "recipes", "check-only", "gpu"] {
@@ -557,8 +557,25 @@ fn shipped_examples_type_check_and_hello_builds_for_wasm() {
             if path.extension().is_none_or(|e| e != "avo") {
                 continue;
             }
-            let out = avocet().arg("check").arg(&path).output().unwrap();
-            assert_success(&out, &format!("avocet check {}", path.display()));
+            let out = avocet()
+                .args(["check", "--error-format", "ai-json"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            if dir == "check-only" {
+                let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert_eq!(out.status.code(), Some(1), "{}", path.display());
+                assert!(
+                    report["diagnostics"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|d| d["code"] == "E4017"),
+                    "{report}"
+                );
+            } else {
+                assert_success(&out, &format!("avocet check {}", path.display()));
+            }
             checked += 1;
         }
     }
@@ -576,7 +593,11 @@ fn shipped_examples_type_check_and_hello_builds_for_wasm() {
         .arg(&wasm)
         .output()
         .unwrap();
-    assert_success(&out, "avocet build --target wasm32-wasip2 hello.avo");
-    assert_eq!(&fs::read(&wasm).unwrap()[..4], b"\0asm");
-    let _ = fs::remove_file(&wasm);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("avocet.str_interp"), "{stderr}");
+    assert!(
+        !wasm.exists(),
+        "unsupported WebAssembly build wrote a binary"
+    );
 }

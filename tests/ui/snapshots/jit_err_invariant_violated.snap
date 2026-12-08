@@ -1,0 +1,41 @@
+---
+source: crates/avocet-codegen-cranelift/tests/ui_jit_tests.rs
+expression: ai_json
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E3014",
+      "severity": "error",
+      "category": "invariant_violated",
+      "message": "Invariant 'balance >= 0' of 'Account' failed after a field assignment.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_runtime/err_invariant_violated.avo",
+          "line": 8,
+          "col_start": 9,
+          "col_end": 21,
+          "snippet": "self.balance -= amount",
+          "label": "this leaves 'Account' violating 'balance >= 0'"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_runtime/err_invariant_violated.avo",
+          "line": 3,
+          "col_start": 5,
+          "col_end": 27,
+          "label": "invariant defined here"
+        }
+      ]
+    }
+  ]
+}

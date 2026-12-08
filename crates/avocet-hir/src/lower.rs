@@ -108,6 +108,9 @@ pub(crate) struct Lowerer<'a> {
     foreign_used: HashMap<String, std::collections::BTreeMap<String, avocet_ffi::CFnSig>>,
     /// `.pyi` stubs for `use py` imports (created on the first Python import).
     py_stubs: Option<avocet_ffi::PyStubSet>,
+    /// Declared parameter defaults (`p: T = expr`) keyed by `(function name, parameter span)`;
+    /// a call that omits trailing arguments gets these expressions checked in their place.
+    param_defaults: HashMap<(String, ByteSpan), ast::Expr>,
     pub(crate) diagnostics: Vec<Diagnostic>,
 }
 
@@ -117,6 +120,7 @@ impl<'a> Lowerer<'a> {
             source,
             registry,
             imports: Vec::new(),
+            param_defaults: HashMap::new(),
             import_aliases: HashMap::new(),
             fn_sigs: Vec::new(),
             fn_map: HashMap::new(),
@@ -472,6 +476,10 @@ impl<'a> Lowerer<'a> {
             } else {
                 p.ty.span.start
             };
+            if let Some(default) = &p.default {
+                self.param_defaults
+                    .insert((f.name.name.clone(), p.span), default.clone());
+            }
             params.push(HirParam {
                 local_id: LocalId(idx),
                 name: p.name.name.clone(),
@@ -613,6 +621,10 @@ impl<'a> Lowerer<'a> {
             } else {
                 p.ty.span.start
             };
+            if let Some(default) = &p.default {
+                self.param_defaults
+                    .insert((m.name.name.clone(), p.span), default.clone());
+            }
             params.push(HirParam {
                 local_id: LocalId(idx),
                 name: p.name.name.clone(),
@@ -960,6 +972,7 @@ impl<'a> Lowerer<'a> {
         }
         let mut ctx = BodyChecker::new(self, sig.return_type.clone(), false);
         ctx.active_generic_bounds = sig.generic_bounds.clone();
+        ctx.async_depth = usize::from(sig.is_async);
         ctx.push_scope();
         for p in &sig.params {
             ctx.add_local(
@@ -973,11 +986,24 @@ impl<'a> Lowerer<'a> {
             );
         }
 
-        // Check default parameter initializers if present
         for (ast_p, hir_p) in f.params.iter().zip(sig.params.iter()) {
-            if let Some(default_expr) = &ast_p.default {
-                let lowered = ctx.check_expr(default_expr, Some(&hir_p.ty));
-                ctx.expect_assignable(&hir_p.ty, &lowered.ty, lowered.span, "default argument");
+            if let Some(default) = &ast_p.default {
+                if hir_p.is_mut {
+                    ctx.lowerer.emit_error(
+                        ErrorCode::E4003,
+                        "A mutable parameter needs an explicit argument.",
+                        default.span,
+                        "default on a mutable parameter",
+                    );
+                }
+                ctx.check_param_default(default, &hir_p.ty);
+            } else if sig.params[..hir_p.local_id.0].iter().any(|p| p.has_default) {
+                ctx.lowerer.emit_error(
+                    ErrorCode::E4003,
+                    "Required parameters must come before default parameters.",
+                    hir_p.span,
+                    "required parameter after a default",
+                );
             }
         }
 
@@ -1273,6 +1299,9 @@ struct BodyChecker<'a, 'b> {
     locals: Vec<LocalInfo>,
     scopes: Vec<HashMap<String, LocalId>>,
     local_consts: Vec<HashMap<String, ConstSymbol>>,
+    /// Nesting depth of `async fn` bodies and `async { }` blocks; `await` needs it above 0.
+    async_depth: usize,
+    active_defaults: Vec<ByteSpan>,
 }
 
 impl<'a, 'b> BodyChecker<'a, 'b> {
@@ -1285,6 +1314,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             locals: Vec::new(),
             scopes: Vec::new(),
             local_consts: Vec::new(),
+            async_depth: 0,
+            active_defaults: Vec::new(),
         }
     }
 
@@ -1472,6 +1503,14 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 })
             }
             ast::Stmt::Return(r) => {
+                if !self.active_defaults.is_empty() {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4003,
+                        "'return' is not allowed in a default argument.",
+                        r.span,
+                        "return from a default argument",
+                    );
+                }
                 let expected = self.return_type.clone();
                 let value = match &r.value {
                     Some(expr) => {
@@ -1843,6 +1882,14 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     }
                 }
                 ast::UnaryOp::Await => {
+                    if self.async_depth == 0 {
+                        self.lowerer.emit_error(
+                            ErrorCode::E4018,
+                            "'await' is only allowed inside an 'async fn' or an 'async { }' block.",
+                            expr.span,
+                            "await outside async code",
+                        );
+                    }
                     // `await expr?` applies `await` first (unwrapping `TaskHandle<Result<T, E>>` ->
                     // `Result<T, E>`) and then propagates `?` on the awaited result!
                     if let ast::ExprKind::Try(inner_try) = &operand.kind {
@@ -1999,7 +2046,9 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 }
             }
             ast::ExprKind::AsyncBlock(b) => {
+                self.async_depth += 1;
                 let blk = self.check_block(b, expect_ty);
+                self.async_depth -= 1;
                 let ty = if blk.tail_expr.is_some() {
                     blk.ty.clone()
                 } else if let Some(ret_ty) = blk.stmts.iter().rev().find_map(|s| match s {
@@ -2769,6 +2818,14 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
     }
 
     fn check_try_checked(&mut self, checked: HirExpr, span: ByteSpan) -> HirExpr {
+        if !self.active_defaults.is_empty() {
+            self.lowerer.emit_error(
+                ErrorCode::E4003,
+                "'?' is not allowed in a default argument.",
+                span,
+                "early return from a default argument",
+            );
+        }
         let fn_ret = self.return_type.clone();
         let ty = match &checked.ty {
             Ty::Optional(t) => {
@@ -4292,6 +4349,31 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             lowered_args.push(checked);
         }
 
+        // Omitted trailing arguments take the declared parameter default, checked here so the
+        // call carries every argument into MIR and code generation.
+        if args.len() >= sig.min_arity() {
+            for param in sig.params.iter().skip(args.len()) {
+                let Some(default) = self
+                    .lowerer
+                    .param_defaults
+                    .get(&(sig.name.clone(), param.span))
+                    .cloned()
+                else {
+                    self.lowerer.emit_error(
+                        ErrorCode::E4003,
+                        format!(
+                            "Pass '{}' explicitly because its default is unavailable here.",
+                            param.name
+                        ),
+                        span,
+                        "missing argument",
+                    );
+                    break;
+                };
+                lowered_args.push(self.check_param_default(&default, &param.ty.substitute(&subst)));
+            }
+        }
+
         // Verify generic trait bounds (`E4014: trait_bound_unsatisfied`)
         for (param_name, req_trait) in &sig.generic_bounds {
             if let Some(concrete_ty) = subst.get(param_name)
@@ -4329,6 +4411,37 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         let ret_ty = sig.return_type.substitute(&subst);
         let param_muts = sig.params.iter().map(|p| p.is_mut).collect();
         (lowered_args, ret_ty, param_muts)
+    }
+
+    fn check_param_default(&mut self, expr: &ast::Expr, expected: &Ty) -> HirExpr {
+        if self.active_defaults.contains(&expr.span) {
+            self.lowerer.emit_error(
+                ErrorCode::E4003,
+                "A default argument cannot recursively expand itself.",
+                expr.span,
+                "recursive default argument",
+            );
+            return HirExpr {
+                kind: HirExprKind::Error,
+                ty: Ty::Error,
+                span: expr.span,
+            };
+        }
+        // Defaults resolve module names, even when a caller shadows them with locals.
+        let scopes = std::mem::take(&mut self.scopes);
+        let local_consts = std::mem::take(&mut self.local_consts);
+        let async_depth = std::mem::take(&mut self.async_depth);
+        let in_ensures = std::mem::take(&mut self.in_ensures);
+        self.active_defaults.push(expr.span);
+        self.push_scope();
+        let checked = self.check_expr(expr, Some(expected));
+        self.expect_assignable(expected, &checked.ty, checked.span, "default argument");
+        self.active_defaults.pop();
+        self.scopes = scopes;
+        self.local_consts = local_consts;
+        self.async_depth = async_depth;
+        self.in_ensures = in_ensures;
+        checked
     }
 
     fn check_lambda(

@@ -52,7 +52,7 @@ pub struct User {
     pub id: u64
     pub name: str
     pub age: u8 = 0            // 기본값 지원
-    invariant age <= 150       // 생성·수정 시 항상 검증
+    invariant age <= 150       // 생성·직접 필드 대입 시 검증
 }
 
 pub enum Status {
@@ -147,7 +147,8 @@ pub fn read_port(path: str) -> Result<i32, AppError> {
 
 - `requires <expr>`: 함수 진입 전 호출자가 보장해야 하는 사전 조건 (MLIR 루프 경계 검사 제거에도 활용).
 - `ensures <expr>`: 함수 종료 시 보장되는 사후 조건. `old(expr)`로 진입 시점 값, `result`로 반환값 참조.
-- `invariant <expr>`: `struct` 내부 선언. 모든 메서드 경계에서 유지되는 불변식.
+- `invariant <expr>`: 네이티브 실행 시 구조체 생성과 직접 필드 대입에서 검사한다. 메서드 내부의 대입도 검사 대상이며, 위반 시 `E3014`가 발생한다.
+- 네이티브 코드의 정수 `/`, `%`, `/=`에서 제수가 0이면 `E3020`이 발생한다.
 - `test "<설명>" { ... }`: 소스 파일 내부에 작성하며 `assert <expr>`로 검증.
 
 ```avocet
@@ -204,7 +205,7 @@ pub async fn fetch_pair(url_a: str, url_b: str) -> Result<(str, str), HttpError>
   - Vulkan·WebGPU용 SPIR-V (`--emit-spirv`)
   - Metal (`--emit-msl`, `f64` 제외)
 
-  FMA 융합을 하지 않으므로 결과가 CPU와 비트 단위로 같다. GPU 하강이 없는 커널(리덕션, `if`, 형 변환)은 CPU SIMD로 실행한다.
+  CPU SIMD와 GPU의 scale-add 및 affine map은 곱셈과 덧셈을 각각 반올림한다. 리덕션의 누적 순서는 스칼라 루프와 다를 수 있다. GPU 하강을 지원하지 않는 커널은 CPU에서 실행한다.
 - **`requires`와 조합:** 배열 길이 일치 사전 조건을 선언하면 MLIR이 내부 루프 경계 검사를 제거한다.
 
 ```avocet
@@ -218,6 +219,10 @@ pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
 ---
 
 - **네이티브 Fat Binary.** `avocet build --fat <파일 또는 프로젝트>`는 CPU 프로그램과 함께 PTX, SPIR-V, 생성 가능한 MSL을 내장한다. `avocet run --fat`은 빌드 후 실행한다. 지원되는 원소별 커널의 입출력 합계가 이산 GPU에서 64 KiB, 통합 메모리에서 16 KiB 이상이면 GPU에서 실행한다. 드라이버 오류나 GPU 메모리 부족 시 CPU로 전환한다. `AVOCET_BACKEND=cpu`는 CPU 경로를 지정한다. `--strict-gpu`는 비어 있지 않은 지원 커널을 크기와 관계없이 GPU에서 시도하며, 디스패치 실패 시 종료 코드 `102`를 반환한다.
+
+### 현재 백엔드 제한 사항
+
+네이티브 `check`는 맵 리터럴, 값으로 사용한 함수와 클로저, 미지원 비동기 실행 구문에 `E4017`을 표시한다. 컬렉션 어댑터와 인라인 `std.par` 커널은 명세에 정의된 람다 형태를 지원한다. 비동기 함수나 블록 외부의 `await`는 `E4018`이다. 코어 WebAssembly는 스칼라 함수를 내보내며 미지원 연산이 있으면 빌드에 실패한다. WASI 임포트와 호출 가능한 Component Model 내보내기는 개발 계획에 포함된다.
 
 ## 7. 제로 코스트 C / Python FFI
 

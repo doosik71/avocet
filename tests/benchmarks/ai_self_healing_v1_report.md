@@ -1,6 +1,6 @@
-# AI Self-Healing Benchmark Report — 1st Measurement (Week 36, 30 Coding Tasks)
+# Deterministic Automatic-Patch and Guardrail Benchmark (Week 36)
 
-Measures Avocet's AI-Native self-healing loop (`avocet_check` → `avocet_apply_patch` / `avocet_query_symbol` / `avocet_slice_context` → `avocet_run_tests` via Cranelift JIT) and MCP guardrails (`W9001`, repeat-error escalation) across **30 realistic LLM coding tasks** spanning 6 failure categories.
+The harness exercises compiler patches, fixed corrected sources, Cranelift JIT tests, and MCP guardrails over 30 fixtures. It makes zero LLM calls and caps the loop count at two.
 
 ## Reproducing
 
@@ -12,7 +12,7 @@ cargo test -p avocet-mcp --test ai_self_healing_bench_30 --release --offline -- 
 
 | Metric | Measured Result | Target (`docs/milestone.md`) | Status |
 | :--- | :--- | :--- | :---: |
-| **Overall ≤ 2-Loop Self-Healing & Guardrail Rate** | **29 / 30 (`96.7%`)** | `≥ 90%` within 1–2 loops | **PASS** |
+| **Deterministic patch and guardrail cases passed** | **29 / 30 (`96.7%`)** | — | — |
 | **Single-Loop (1-Turn) Resolution Rate** | **23 / 30 (`76.7%`)** | — | — |
 | **Mean MCP Check / Tool Latency** | **`0.09 ms`** (max **`0.47 ms`**) | `< 10 ms` | **PASS** |
 | **Guardrail Enforcement (`W9001` & Repeat Escalation)** | **4 / 4 (`100%`)** blocked & restored/escalated | `100%` | **PASS** |
@@ -34,5 +34,5 @@ cargo test -p avocet-mcp --test ai_self_healing_bench_30 --release --offline -- 
    - All forbidden cross-language syntax (`E1010`–`E1016`), strict numeric/Result/Option conversion mismatches (`E4001`), and non-exhaustive `match` arms (`E4012`) heal deterministically in **< 0.1 ms** without requiring LLM token regeneration.
 2. **Intentional Signature Safety Boundary (`T07`: `E2042` on Function Parameter)**:
    - The single task (`T07`) not auto-applied via `safe_auto_apply: true` is mutating an immutable function parameter (`pub fn bump(x: i64, d: i64)`). `avocet-diag` deliberately marks parameter signature edits as `safe_auto_apply: false` because adding `: mut` changes caller semantics. Adding an alternative `p2` local-copy patch (`let mut x = x`) in Phase 4 will allow safe local auto-healing without breaking public APIs.
-3. **Zero-Leak JIT Verification + Guardrail Safety**:
+3. **JIT execution and guardrail checks**:
    - Every executable task passed native Cranelift JIT `avocet_run_tests` after healing, and all `W9001` contract-weakening attempts were blocked and restored cleanly in 1 loop.

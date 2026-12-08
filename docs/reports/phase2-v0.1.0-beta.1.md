@@ -5,7 +5,7 @@
 - **Host Measurement Environment**: Windows x86_64 MSVC (`rustc` 1.99.0 stable, `gcc -O3`, `rustc -C opt-level=3`, `--release` compiler profile)
 - **Core Pipeline**:
   - **Debug / Incremental Path**: `avocet-lexer` → `avocet-parser` → `avocet-hir` (`salsa` 0.18) → `avocet-mir` (MVS, Perceus Liveness/FBIP/Escape, Hot-Loop Inlining) → `avocet-codegen-cranelift` (`cranelift-jit` / `cranelift-object` AOT + `avocet-rt` static link)
-  - **Release / MLIR Path**: `avocet-mir` → `avocet-codegen-mlir` (`avocet` dialect → `avocet.assume` BCE → `scf`/`memref`/`arith` → Hot-Loop Opt → MVS `noalias` `llvm` dialect → verified LLVM IR `.ll` + optimized AOT binary)
+  - **Release**: MLIR text analysis and experimental LLVM IR emission (`--emit-llvm-ir`). Cranelift AOT generates native executables in both modes.
 
 ---
 
@@ -13,11 +13,11 @@
 
 | Release Gate (`docs/milestone.md`) | Measured Result | Target | Status |
 | :--- | :--- | :--- | :---: |
-| **Dual Build Pipelines (`avocet build` & `avocet build --release`)** | Both Debug (Cranelift AOT) and Release (MLIR → `noalias` LLVM IR → native binary) pass single-file & multi-package workspace E2E suites with bit-for-bit output parity | Both paths complete | **PASS** |
-| **10k-Line Incremental Debug Build (`salsa` 0.18 + function-level cache)** | **`2.67 ms`** (`fe=1.50 ms`, `cg=1.16 ms`; `1/20` modules, `1/440` funcs recompiled, `439` cached; `0.04 ms` no-op, `385.48 ms` cold) | `< 100 ms` | **PASS** |
-| **Core CPU Benchmarks vs C (`-O3`) & Rust (`-C opt-level=3`)** | `numeric_loop` **92.5%**, `sort_bench` **112.8%**, `tree_update` **128.3%** net vs C `-O3` (`parser_scan` **83.6%** of Rust `-O3`, ~880 MB/s); 4/4 bit-for-bit checksum parity | 90~100% of C `-O3` (core workloads) | **PASS** |
-| **Structured Concurrency (`task.scope`) & Atomic RC Promotion** | `E2044` compile-time orphan task check, LIFO `defer` on cancel/timeout, iterative O(1)-stack `SharedAtomic` promotion; 0 data races (CI Linux Nightly `tsan-audit` + stress suite) | 0 data races (TSAN) | **PASS** |
-| **Perceus FBIP & Memory Safety (`avocet-rt`)** | FBIP 100k updates: **`116 µs`** (`1` alloc, `100,000` reuse hits) vs **`6,938 µs`** naive (**59.8×** faster); 1M-node Deferred Drop **`22.70 ms`** at O(1) stack; 0 leaks (CI `sanitizer-audit` ASAN/LSAN) | 0 leaks / 0 SO / 0 FBIP mallocs | **PASS** |
+| **Native builds and experimental LLVM IR** | Both modes use Cranelift AOT. Release also runs MLIR analysis and can emit LLVM IR | LLVM-generated executable | **PARTIAL** |
+| **10k-line incremental library build** | **8.22 ms** (Release profile) for one edit, with one function recompiled and 439 cached | `< 100 ms` | **PASS (library)** |
+| **Core CPU benchmarks vs C (`-O3`)** | [Per-workload results and reproduction command](../../tests/benchmarks/phase2_cpu_report.md) | 90–100% of C `-O3` | **BELOW TARGET** |
+| **Structured concurrency** | HIR/MIR checks and Rust runtime tests cover parts of `task.scope` and RC promotion | Compiled Avocet task execution under TSAN | **PARTIAL** |
+| **Perceus FBIP & memory safety** | Rust runtime microbenchmarks cover FBIP and Deferred Drop. ASAN/LSAN covers Rust runtime tests. The JIT guard reclaims live allocations at teardown | Compiled programs release their own allocations | **PARTIAL** |
 | **MLIR `avocet` Dialect, Contract BCE & MVS `noalias`** | 100% bounds-check elimination on contracted loops (`mlir_contract_loop_bce.avo`: 0 `avocet_aot_trap(9001)`), MVS `noalias` & `@llvm.assume` emitted & verified | 100% contracted loop BCE | **PASS** |
 | **Package Manager (`avocet pkg`) & Workspaces** | `Avocet.toml`, deterministic SHA-256 `Avocet.lock`, local `path` & `git` (branch/tag/rev) deps, cycle detection, multi-package `test`/`build`/`build --release` | Multi-pkg build & test | **PASS** |
 | **Frontend Quality, Fuzzing & AI-Native MCP** | **209** `.avo` UI files, **67** AI-JSON v1.0 snapshots, **100,000** `proptest` fuzz cases (**0** crashes in `1.36 s`), CRLF/LF lexer parity fixed, MCP `< 10 ms` check & 2-loop self-healing | 0 crashes, 0 warnings | **PASS** |
@@ -53,18 +53,7 @@ cargo test -p avocet-codegen-mlir --features mlir --release
 
 ## 3. Core CPU Benchmarks (Release Profile, Median of 5 Runs)
 
-Measured on Windows x86_64 MSVC (2026-12-08) with empty-program process startup baseline subtracted (`avo = 7.32 ms`, `gcc -O3 = 7.48 ms`, `rustc -O3 = 7.38 ms`):
-
-| Benchmark | Workload | Avocet Raw | C `-O3` Raw | Avocet Net | C `-O3` Net | Rust `-O3` Net | Net vs C `-O3` | Net vs Rust `-O3` | Parity Checksum |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **`numeric_loop`** | 50M iters (`% 97`) | `38.11 ms` | `35.96 ms` | **`30.79 ms`** | `28.49 ms` | `29.61 ms` | **`92.5%`** | **`96.2%`** | `2399999909` (PASS) |
-| **`sort_bench`** | 400k `i64` Heapsort | `36.88 ms` | `40.83 ms` | **`29.56 ms`** | `33.35 ms` | `30.02 ms` | **`112.8%`** | **`101.6%`** | `3218632609` (PASS) |
-| **`tree_update`** | 50M FBIP updates | `71.93 ms` | `90.33 ms` | **`64.61 ms`** | `82.86 ms` | `74.71 ms` | **`128.3%`** | **`115.6%`** | `199999997` (PASS) |
-| **`parser_scan`** | 16M-byte expr parser | `25.51 ms` | `14.60 ms` | **`18.19 ms`** | `7.12 ms` | `15.21 ms` | `39.2%` | **`83.6%`** | `3752465280` (PASS) |
-
-> **Notes**:
-> - `numeric_loop`, `sort_bench`, and `tree_update` all meet or exceed C `-O3` and Rust `-O3` parity (**92.5%–128.3%** vs C `-O3`, **96.2%–115.6%** vs Rust `-O3`), driven by MIR hot-loop inlining, Granlund–Montgomery constant division/modulo strength reduction, 100% contract/control-flow BCE, scalar `select` (`cmov`) if-conversion, flag-loop jump threading, and zero-branch `$unique` FBIP leaf specialization.
-> - `parser_scan` achieves **~880 MB/s** (**83.6% of `rustc -C opt-level=3`**) and will capture remaining loop-unrolling / SIMD headroom once LLVM `-O3` direct object linking and `linalg`→`vector` lowering land in Phase 3 (Weeks 37–39).
+The [Week 31 CPU benchmark report](../../tests/benchmarks/phase2_cpu_report.md) records the measurements for all four workloads. The executable uses Cranelift AOT.
 
 ---
 
@@ -72,11 +61,7 @@ Measured on Windows x86_64 MSVC (2026-12-08) with empty-program process startup 
 
 ### 4.1 10,079-Line Multi-Module Incremental Build (20 Modules, 440 Functions)
 
-| Scenario | Wall Time (`--release`) | Modules Reparsed / HIR / MIR | Functions Recompiled / Cached | Target |
-| :--- | ---: | :---: | :---: | :---: |
-| Cold Full Build | `385.48 ms` | `20 / 20 / 20` | `440 / 0` | — |
-| No-Op Rebuild | `0.04 ms` | `0 / 0 / 0` | `0 / 440` | — |
-| Single-Function Edit (`mod_00.compute_00_05`, imported by 19 modules) | **`2.67 ms`** (`fe=1.50 ms`, `cg=1.16 ms`) | **`1 / 1 / 1`** | **`1 / 439`** | **`< 100 ms`** |
+The [10k-line benchmark](../../tests/benchmarks/incremental_10k.md) measures the in-process library cache. The CLI performs a fresh build.
 
 ### 4.2 Perceus Runtime Micro-Benchmarks (`runtime/avocet-rt`, `--release`)
 

@@ -1,0 +1,16 @@
+pub struct Account {
+    pub balance: i64
+    invariant balance >= 0
+}
+
+impl Account {
+    fn withdraw(mut self, amount: i64) {
+        self.balance -= amount
+    }
+}
+
+test "field mutation breaking the invariant emits E3014" {
+    let mut acc = Account { balance: 10 }
+    acc.withdraw(25)
+    assert acc.balance == -15
+}

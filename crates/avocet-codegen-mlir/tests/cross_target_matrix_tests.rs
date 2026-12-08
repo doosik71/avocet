@@ -160,14 +160,11 @@ fn single_source_lowers_cleanly_across_x86_64_arm64_riscv64_and_wasm32() {
     assert!(rv64.llvm.llvm_ir.contains("@llvm.fma.nxv4f32"));
     assert_eq!(rv64.llvm.bounds_traps, 0);
 
-    // 5. wasm32-wasip2 (single-threaded non-atomic RC + cabi_realloc)
+    // The SIMD closure has no core WebAssembly binary lowering.
     let wasm = emit_llvm_for_target(&mir, &opts, CompileTarget::Wasm32Wasip2)
-        .expect("wasm32-wasip2 lowering");
+        .expect_err("WASM build must reject unsupported SIMD");
     assert!(
-        wasm.llvm
-            .llvm_ir
-            .contains("target triple = \"wasm32-wasip2\"")
+        wasm.contains("scale_add") && wasm.contains("avocet.closure"),
+        "{wasm}"
     );
-    assert!(wasm.llvm.llvm_ir.contains("@cabi_realloc"));
-    assert!(!wasm.llvm.llvm_ir.contains("atomicrmw"));
 }

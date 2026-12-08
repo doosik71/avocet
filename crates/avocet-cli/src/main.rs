@@ -717,16 +717,23 @@ fn compile_workspace_to_mir(
             );
             return Err(ExitCode::from(2));
         };
-        let mir_res = avocet_mir::lower_and_check(src, hir_mod);
+        let mir_res = avocet_mir::lower_and_check_for_codegen(src, hir_mod);
         diagnostics.extend(mir_res.diagnostics);
         mir_programs.push(mir_res.program);
     }
 
-    if !diagnostics.is_empty() {
+    if has_errors(&diagnostics) {
         return Err(emit_report(
             &AiJsonReport::from_diagnostics(diagnostics),
             error_format,
         ));
+    }
+    // Warnings do not stop the workspace build or test run.
+    if !diagnostics.is_empty() && matches!(error_format, ErrorFormat::Human) {
+        println!(
+            "{}",
+            AiJsonReport::from_diagnostics(diagnostics).format_human()
+        );
     }
 
     let modules = workspace
@@ -1181,7 +1188,7 @@ fn run_check(path: &Path, error_format: ErrorFormat, dump_mir: bool) -> ExitCode
         let hir = lower_hir(&source, &parsed.program);
         diagnostics.extend(hir.diagnostics);
 
-        let mir = avocet_mir::lower_and_check(&source, &hir.program);
+        let mir = avocet_mir::lower_and_check_for_codegen(&source, &hir.program);
         diagnostics.extend(mir.diagnostics);
         if dump_mir && diagnostics.is_empty() {
             mir_dump = Some(mir.program.dump_cfg());
@@ -1212,12 +1219,14 @@ fn run_test(path: &Path, filter: Option<&str>, error_format: ErrorFormat) -> Exi
 
     let hir = lower_hir(&source, &parsed.program);
     diagnostics.extend(hir.diagnostics);
-    let mir = avocet_mir::lower_and_check(&source, &hir.program);
+    let mir = avocet_mir::lower_and_check_for_codegen(&source, &hir.program);
     diagnostics.extend(mir.diagnostics);
 
-    if !diagnostics.is_empty() {
+    // Errors stop here; warnings are reported and the tests still run.
+    if has_errors(&diagnostics) {
         return emit_report(&AiJsonReport::from_diagnostics(diagnostics), error_format);
     }
+    let warnings = diagnostics;
 
     match avocet_codegen_cranelift::run_tests_with_ffi(
         &source,
@@ -1226,8 +1235,18 @@ fn run_test(path: &Path, filter: Option<&str>, error_format: ErrorFormat) -> Exi
         &ffi_link_options(),
     ) {
         Ok(test_report) => match error_format {
-            ErrorFormat::AiJson => emit_report(&test_report.to_ai_json_report(), error_format),
+            ErrorFormat::AiJson => {
+                let mut all = warnings;
+                all.extend(test_report.to_ai_json_report().diagnostics);
+                emit_report(&AiJsonReport::from_diagnostics(all), error_format)
+            }
             ErrorFormat::Human => {
+                if !warnings.is_empty() {
+                    println!(
+                        "{}",
+                        AiJsonReport::from_diagnostics(warnings).format_human()
+                    );
+                }
                 println!("{}", test_report.format_human());
                 if test_report.all_passed() {
                     ExitCode::SUCCESS
@@ -1276,15 +1295,28 @@ fn compile_to_mir_or_emit(
     }
     let hir = lower_hir(&source, &parsed.program);
     diagnostics.extend(hir.diagnostics);
-    let mir = avocet_mir::lower_and_check(&source, &hir.program);
+    let mir = avocet_mir::lower_and_check_for_codegen(&source, &hir.program);
     diagnostics.extend(mir.diagnostics);
-    if !diagnostics.is_empty() {
+    if has_errors(&diagnostics) {
         return Err(emit_report(
             &AiJsonReport::from_diagnostics(diagnostics),
             error_format,
         ));
     }
+    // Warnings do not stop a build; human output shows them before the build line.
+    if !diagnostics.is_empty() && matches!(error_format, ErrorFormat::Human) {
+        println!(
+            "{}",
+            AiJsonReport::from_diagnostics(diagnostics).format_human()
+        );
+    }
     Ok(mir.program)
+}
+
+fn has_errors(diagnostics: &[avocet_diag::Diagnostic]) -> bool {
+    diagnostics
+        .iter()
+        .any(|d| d.severity == avocet_diag::Severity::Error)
 }
 
 fn is_wasm_target(target: Option<&str>) -> bool {

@@ -70,7 +70,7 @@ fn measure_median_ms(bin: &Path, runs: usize) -> (String, f64) {
 }
 
 #[test]
-fn stdlib_par_passes_avocet_check_and_emit_mlir_simd_flags() {
+fn stdlib_par_function_values_are_diagnosed_and_simd_ir_is_available() {
     let par_avo = workspace_root().join("stdlib/std/par.avo");
     let chk = Command::new(avocet_bin())
         .arg("check")
@@ -78,8 +78,8 @@ fn stdlib_par_passes_avocet_check_and_emit_mlir_simd_flags() {
         .output()
         .expect("run avocet check stdlib/std/par.avo");
     assert!(
-        chk.status.success(),
-        "avocet check stdlib/std/par.avo failed:\nstdout: {}\nstderr: {}",
+        chk.status.code() == Some(1) && String::from_utf8_lossy(&chk.stdout).contains("E4017"),
+        "expected E4017 from avocet check stdlib/std/par.avo:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&chk.stdout),
         String::from_utf8_lossy(&chk.stderr)
     );

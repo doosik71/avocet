@@ -10,6 +10,8 @@ pub use token::{Token, TokenKind};
 pub struct LexResult {
     pub tokens: Vec<Token>,
     pub diagnostics: Vec<Diagnostic>,
+    /// Spans of `// ...` and `/* ... */` comments, in source order (used by `avocet fmt`).
+    pub comments: Vec<ByteSpan>,
 }
 
 /// Tokenizes an Avocet source file without panicking on malformed input.
@@ -24,6 +26,7 @@ pub fn lex_range(source: &SourceFile, start: usize, end: usize) -> LexResult {
     LexResult {
         tokens: lexer.tokens,
         diagnostics: lexer.diagnostics,
+        comments: lexer.comments,
     }
 }
 
@@ -34,6 +37,7 @@ struct Lexer<'a> {
     end: usize,
     tokens: Vec<Token>,
     diagnostics: Vec<Diagnostic>,
+    comments: Vec<ByteSpan>,
     saw_newline: bool,
 }
 
@@ -49,6 +53,7 @@ impl<'a> Lexer<'a> {
             end: clamped_end,
             tokens: Vec::new(),
             diagnostics: Vec::new(),
+            comments: Vec::new(),
             saw_newline: false,
         }
     }
@@ -110,6 +115,7 @@ impl<'a> Lexer<'a> {
 
             // Line comment `// ...`
             if self.text[self.pos..self.end].starts_with("//") {
+                let start = self.pos;
                 self.pos += 2;
                 while let Some(ch) = self.peek() {
                     if ch == '\n' {
@@ -117,6 +123,8 @@ impl<'a> Lexer<'a> {
                     }
                     self.bump();
                 }
+                let end = start + self.text[start..self.pos].trim_end().len();
+                self.comments.push(ByteSpan::new(start, end));
                 continue;
             }
 
@@ -151,6 +159,8 @@ impl<'a> Lexer<'a> {
                         ))
                         .build(),
                     );
+                } else {
+                    self.comments.push(ByteSpan::new(start, self.pos));
                 }
                 continue;
             }

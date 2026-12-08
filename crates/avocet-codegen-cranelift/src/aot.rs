@@ -158,7 +158,7 @@ pub(crate) fn compile_to_object(
         let id = module
             .declare_function(&symbol, Linkage::Local, &sig)
             .map_err(|e| format!("failed to declare AOT function '{}': {e}", f.sig.name))?;
-        if f.sig.name != "main" && is_leaf_fbip_candidate(f) {
+        if f.sig.name != "main" && use_fbip_cfg_path(f) && is_leaf_fbip_candidate(f) {
             let uniq_sym = format!("avocet_fn_{}_{}_unique", f.sig.id.0, f.sig.name);
             let uniq_id = module
                 .declare_function(&uniq_sym, Linkage::Local, &sig)

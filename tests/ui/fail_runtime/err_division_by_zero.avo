@@ -1,0 +1,7 @@
+fn average(total: i64, count: i64) -> i64 {
+    return total / count
+}
+
+test "integer division by zero emits E3020" {
+    assert average(10, 0) == 0
+}

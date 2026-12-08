@@ -1,0 +1,112 @@
+// Remediation R1 regression tests: behaviours that type-checked but ran wrong or crashed.
+
+pub struct Gauge {
+    pub level: i64
+    invariant level >= 0 and level <= 100
+}
+
+struct Mode {
+    pub name: str
+    invariant name == "safe"
+}
+
+impl Gauge {
+    fn fill(mut self, amount: i64 = 10) {
+        self.level += amount
+    }
+}
+
+const default_times: i64 = 2
+
+fn greet(name: str, times: i64 = default_times) -> i64 {
+    return name.len() * times
+}
+
+fn quotient(a: i64, b: i64) -> i64 {
+    return a / b
+}
+
+fn remainder(a: i64, b: i64) -> i64 {
+    return a % b
+}
+
+fn has_b(i: i64) -> bool {
+    // The receiver `s` must stay alive until `contains` has read it (MEM-2).
+    let s = "abc{i}"
+    return s.contains("b")
+}
+
+pub fn scale(a: [f32], b: [f32], alpha: f32) -> [f32] {
+    return std.par.zip_map(a, b, |x, y| alpha * x + y)
+}
+
+test "for destructures tuples" {
+    let pairs = [(1, 2), (3, 8)]
+    let mut total = 0
+    for (a, b) in pairs {
+        total += a * b
+    }
+    assert total == 26
+}
+
+test "for walks the characters of a string" {
+    let mut reversed = ""
+    for c in "a한🙂" {
+        reversed = "{c}{reversed}"
+    }
+    assert reversed == "🙂한a"
+}
+
+test "for skips elements a refutable pattern does not match" {
+    let xs = [Some(4), none, Some(5)]
+    let mut total = 0
+    for Some(v) in xs {
+        total += v
+    }
+    assert total == 9
+}
+
+test "omitted arguments take parameter defaults" {
+    let default_times = 900
+    assert greet("ab") == 4
+    assert greet("ab", 3) == 6
+    let mut g = Gauge { level: 50 }
+    g.fill()
+    g.fill(5)
+    assert g.level == 65
+}
+
+test "struct invariants compare string contents" {
+    let prefix = "sa"
+    let mode = Mode { name: "{prefix}fe" }
+    assert mode.name == "safe"
+}
+
+test "integer division by minus one wraps instead of faulting" {
+    let min = -9223372036854775807 - 1
+    assert quotient(min, -1) == min
+    assert remainder(min, -1) == 0
+    assert quotient(7, -2) == -3
+    assert remainder(-7, 2) == -1
+}
+
+test "builtin method receivers stay alive until the call" {
+    assert has_b(1)
+}
+
+test "std.par scale_add does not fuse multiply and add" {
+    // 4097 * 4097 - 16785408 is 1 in exact arithmetic but 0 once the product rounds to f32;
+    // FMA would keep the exact product and give 1 (GPU-1).
+    let mut a: [f32] = []
+    let mut b: [f32] = []
+    let mut i = 0
+    while i < 65 {
+        a.push(4097.0)
+        b.push(-16785408.0)
+        i += 1
+    }
+    let out = scale(a, b, 4097.0)
+    for v in out {
+        assert v == 0.0
+    }
+}

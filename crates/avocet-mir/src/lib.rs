@@ -5,6 +5,7 @@ pub mod aliasing;
 pub mod async_lower;
 pub mod cfg;
 mod cfg_builder;
+pub mod codegen_support;
 pub mod escape;
 pub mod fbip;
 pub mod ffi_safety;
@@ -81,6 +82,18 @@ pub fn lower_and_check(source: &SourceFile, hir: &HirProgram) -> MirResult {
         program,
         diagnostics: builder.diagnostics,
     }
+}
+
+/// [`lower_and_check`] plus `E4017` (`not_yet_compiled`) for constructs that type-check but that
+/// code generation does not implement yet (map literals, closure and function values).
+///
+/// Front ends that go on to run or build the program (`avocet check`/`test`/`run`/`build`, MCP,
+/// LSP) use this, so a program they accept also compiles. Analyses of check-only programs keep
+/// using [`lower_and_check`].
+pub fn lower_and_check_for_codegen(source: &SourceFile, hir: &HirProgram) -> MirResult {
+    let mut result = lower_and_check(source, hir);
+    codegen_support::run_codegen_support_pass(source, &result.program, &mut result.diagnostics);
+    result
 }
 
 #[cfg(test)]

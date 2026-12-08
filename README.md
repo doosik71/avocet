@@ -10,9 +10,15 @@ Avocet은 **C의 실행 속도**, **Python의 간결한 문법**, **Rust의 메�
 ## 핵심 특징
 
 - **명시적 라이프타임(`'a`)·GC 없는 메모리 안전성**: 가변 값 의미론(Mutable Value Semantics, MVS)과 Perceus 정밀 참조 카운팅·제자리 재사용(FBIP)을 결합해 순환 참조와 데이터 레이스를 컴파일 타임에 차단하고 C급 속도를 달성합니다.
-- **단일 코드베이스 이기종 컴파일**: Debug 빌드에는 초고속 **Cranelift** 백엔드를, Release 빌드에는 전용 `avocet` MLIR 다이얼렉트 + **LLVM / SPIR-V / NVPTX** 백엔드를 사용하여 CPU(x86_64, ARM64, RISC-V), WebAssembly(WASI 0.2), GPU(CUDA, Vulkan, Metal)를 단일 코드로 타깃팅합니다.
-- **AI-Native 자가 치유 아키텍처**: 단일 정규 문법(One Obvious Way), 내장 계약(`requires` / `ensures` / `invariant`), 인라인 `test` 블록, 기계 적용 가능 패치가 포함된 AI-JSON 진단(`--error-format=ai-json`), 단일 바이너리 내장 MCP 서버(`avocet mcp`)를 통해 AI 에이전트가 1~2회 루프 안에 스스로 오류를 수정할 수 있습니다.
+- **단일 코드베이스 이기종 컴파일**: CPU·WebAssembly·GPU를 공통 프런트엔드로 다룹니다. 아래 현재 지원 범위와 마일스톤에서 타깃별 진척을 확인할 수 있습니다.
+- **AI-Native 자가 치유 아키텍처**: 단일 정규 문법, 내장 계약, 인라인 `test` 블록, 기계 적용 가능 패치가 포함된 AI-JSON 진단과 내장 MCP 서버를 제공합니다.
 - **제로 코스트 C / Python FFI**: 별도 래퍼 없이 C 헤더(`use c`)와 Python 모듈(`use py`)을 직접 호출하며, 64비트 객체 헤더의 `pinned` 비트와 PEP 3118 Buffer Protocol·DLPack으로 메모리 안전성과 제로 카피를 양립합니다.
+
+## 현재 지원 범위
+
+- Debug와 Release 모두 Cranelift AOT로 네이티브 실행 파일을 생성합니다. Release는 MLIR 분석과 실험적 LLVM IR 방출(`--emit-llvm-ir`)을 제공합니다.
+- WebAssembly는 코어 모듈의 스칼라 함수 호출을 지원합니다. WASI 런타임과 호출 가능한 Component Model 내보내기는 개발 계획에 포함됩니다.
+- 구조적 동시성 실행과 일반 코드 경로의 Perceus 메모리 회수는 보완 중입니다. [마일스톤](docs/milestone.md) · [보완 계획](docs/remediation-plan.md)
 
 ## 프로젝트 디렉터리 구조
 

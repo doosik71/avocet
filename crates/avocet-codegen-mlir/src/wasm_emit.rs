@@ -513,6 +513,8 @@ struct WasmFnCompiler<'a> {
     extra_local_types: Vec<WasmValType>,
     param_count: u32,
     code: Vec<u8>,
+    /// Operations this backend cannot compile; any entry fails the build (WASM-2).
+    unsupported: Vec<String>,
 }
 
 impl<'a> WasmFnCompiler<'a> {
@@ -532,7 +534,21 @@ impl<'a> WasmFnCompiler<'a> {
             extra_local_types: Vec::new(),
             param_count: func.params.len() as u32,
             code: Vec::with_capacity(256),
+            unsupported: Vec::new(),
         }
+    }
+
+    /// The function body, or an error naming every operation the backend could not compile.
+    fn finish(mut self, func_name: &str) -> Result<Vec<u8>, String> {
+        if self.unsupported.is_empty() {
+            return Ok(finalize_wasm_body(&self.extra_local_types, &self.code));
+        }
+        self.unsupported.sort();
+        self.unsupported.dedup();
+        Err(format!(
+            "{func_name}: unsupported wasm32-wasip2 operations: {}",
+            self.unsupported.join(", ")
+        ))
     }
 
     fn alloc_local(&mut self, name: &str, ty: WasmValType) -> u32 {
@@ -557,7 +573,7 @@ impl<'a> WasmFnCompiler<'a> {
             write_u32_leb(&mut self.code, idx);
             self.emit_coerce(actual_ty, expected_ty);
         } else {
-            self.emit_zero(expected_ty);
+            self.unsupported.push(format!("unresolved value {}", v.0));
         }
     }
 
@@ -565,27 +581,6 @@ impl<'a> WasmFnCompiler<'a> {
         let idx = self.alloc_local(&v.0, ty);
         self.code.push(0x21); // local.set
         write_u32_leb(&mut self.code, idx);
-    }
-
-    fn emit_zero(&mut self, ty: WasmValType) {
-        match ty {
-            WasmValType::I32 => {
-                self.code.push(0x41);
-                write_i32_leb(&mut self.code, 0);
-            }
-            WasmValType::I64 => {
-                self.code.push(0x42);
-                write_i64_leb(&mut self.code, 0);
-            }
-            WasmValType::F32 => {
-                self.code.push(0x43);
-                self.code.extend_from_slice(&0.0f32.to_le_bytes());
-            }
-            WasmValType::F64 => {
-                self.code.push(0x44);
-                self.code.extend_from_slice(&0.0f64.to_le_bytes());
-            }
-        }
     }
 
     fn emit_coerce(&mut self, from: WasmValType, to: WasmValType) {
@@ -700,7 +695,9 @@ impl<'a> WasmFnCompiler<'a> {
                         self.code.push(0x42);
                         write_i64_leb(&mut self.code, *value);
                     }
-                    _ => self.emit_zero(wt),
+                    _ => self
+                        .unsupported
+                        .push("integer constant of non-integer type".to_string()),
                 }
                 self.emit_set(result, wt);
             }
@@ -714,16 +711,24 @@ impl<'a> WasmFnCompiler<'a> {
                 let wt = mlir_ty_to_wasm(ty);
                 match wt {
                     WasmValType::F32 => {
-                        let v: f32 = cleaned.parse().unwrap_or(0.0);
+                        let Ok(v) = cleaned.parse::<f32>() else {
+                            self.unsupported.push(format!("invalid f32 constant {raw}"));
+                            return;
+                        };
                         self.code.push(0x43);
                         self.code.extend_from_slice(&v.to_le_bytes());
                     }
                     WasmValType::F64 => {
-                        let v: f64 = cleaned.parse().unwrap_or(0.0);
+                        let Ok(v) = cleaned.parse::<f64>() else {
+                            self.unsupported.push(format!("invalid f64 constant {raw}"));
+                            return;
+                        };
                         self.code.push(0x44);
                         self.code.extend_from_slice(&v.to_le_bytes());
                     }
-                    _ => self.emit_zero(wt),
+                    _ => self
+                        .unsupported
+                        .push("float constant of non-float type".to_string()),
                 }
                 self.emit_set(result, wt);
             }
@@ -966,8 +971,12 @@ impl<'a> WasmFnCompiler<'a> {
                 args,
             } => {
                 if let Some((fn_idx, sig)) = self.fn_index_map.get(callee) {
-                    for (i, (v, _)) in args.iter().enumerate() {
-                        let pty = sig.params.get(i).copied().unwrap_or(WasmValType::I64);
+                    if args.len() != sig.params.len() {
+                        self.unsupported
+                            .push(format!("call to {callee} with incorrect arity"));
+                        return;
+                    }
+                    for ((v, _), &pty) in args.iter().zip(&sig.params) {
                         self.emit_get(v, pty);
                     }
                     self.code.push(0x10); // call
@@ -978,16 +987,14 @@ impl<'a> WasmFnCompiler<'a> {
                             self.emit_coerce(ret_wt, dst_ty);
                             self.emit_set(res, dst_ty);
                         } else {
-                            self.emit_zero(dst_ty);
-                            self.emit_set(res, dst_ty);
+                            self.unsupported
+                                .push(format!("result from void function {callee}"));
                         }
                     } else if !sig.results.is_empty() {
                         self.code.push(0x1A); // drop unused return value
                     }
-                } else if let Some((res, rty)) = result {
-                    let wt = mlir_ty_to_wasm(rty);
-                    self.emit_zero(wt);
-                    self.emit_set(res, wt);
+                } else {
+                    self.unsupported.push(format!("a call to `{callee}`"));
                 }
             }
             MlirOp::AvocetAllocAt {
@@ -1126,15 +1133,20 @@ impl<'a> WasmFnCompiler<'a> {
                         self.emit_set(res, wt);
                     }
                 }
-                _ => {
-                    if let Some((res, rty)) = result {
-                        let wt = mlir_ty_to_wasm(rty);
-                        self.emit_zero(wt);
-                        self.emit_set(res, wt);
-                    }
+                "avocet.call_builtin" => {
+                    let callee = attrs
+                        .iter()
+                        .find_map(|(key, attr)| match (key.as_str(), attr) {
+                            ("callee", MlirAttr::Str(name)) => Some(name.as_str()),
+                            _ => None,
+                        });
+                    self.unsupported
+                        .push(format!("builtin call to {}", callee.unwrap_or("unknown")));
                 }
+                _ => self.unsupported.push(op_name.clone()),
             },
-            _ => {}
+            MlirOp::MemRefDealloc { .. } => {}
+            other => self.unsupported.push(format!("`{}`", mlir_op_kind(other))),
         }
     }
 
@@ -1241,6 +1253,16 @@ fn extract_field_offset_bytes(
     0
 }
 
+/// Variant name of `op` (`VectorFma`, `LinalgGeneric`, ...) for unsupported-operation errors.
+fn mlir_op_kind(op: &MlirOp) -> String {
+    let debug = format!("{op:?}");
+    debug
+        .split(|c: char| !c.is_alphanumeric())
+        .next()
+        .unwrap_or("operation")
+        .to_string()
+}
+
 fn compile_mlir_func_to_wasm(
     func: &MlirFunc,
     fn_index_map: &HashMap<String, (u32, WasmFuncSig)>,
@@ -1250,10 +1272,7 @@ fn compile_mlir_func_to_wasm(
     let ret_wt = func.return_ty.as_ref().map(mlir_ty_to_wasm);
 
     if func.blocks.is_empty() {
-        if let Some(rt) = ret_wt {
-            comp.emit_zero(rt);
-        }
-        return Ok(finalize_wasm_body(&comp.extra_local_types, &comp.code));
+        return Err(format!("{}: WASM function has no body", func.name));
     }
 
     // Predeclare all SSA results across all blocks so multi-block CFG jumps resolve exact types.
@@ -1261,30 +1280,17 @@ fn compile_mlir_func_to_wasm(
         comp.predeclare_ops(&bb.ops);
     }
 
-    if func.blocks.len() == 1 {
-        // Fast single-block path: emit directly without CFG dispatcher loop!
-        let bb = &func.blocks[0];
+    if let [bb] = func.blocks.as_slice()
+        && let MlirTerminator::Return { value } = &bb.terminator
+    {
+        // A single return block needs no CFG dispatcher.
         comp.emit_ops(&bb.ops);
-        match &bb.terminator {
-            MlirTerminator::Return {
-                value: Some((v, _)),
-            } => {
-                if let Some(rt) = ret_wt {
-                    comp.emit_get(v, rt);
-                }
-            }
-            MlirTerminator::Return { value: None } => {
-                if let Some(rt) = ret_wt {
-                    comp.emit_zero(rt);
-                }
-            }
-            _ => {
-                if let Some(rt) = ret_wt {
-                    comp.emit_zero(rt);
-                }
-            }
+        match (value, ret_wt) {
+            (Some((v, _)), Some(rt)) => comp.emit_get(v, rt),
+            (None, None) => {}
+            _ => return Err(format!("{}: WASM return type mismatch", func.name)),
         }
-        return Ok(finalize_wasm_body(&comp.extra_local_types, &comp.code));
+        return comp.finish(&func.name);
     }
 
     // General multi-block CFG path: structured `loop` + nested `block` + `br_table` dispatcher.
@@ -1367,8 +1373,8 @@ fn compile_mlir_func_to_wasm(
                 comp.code.push(0x0F); // return
             }
             MlirTerminator::Return { value: None } => {
-                if let Some(rt) = ret_wt {
-                    comp.emit_zero(rt);
+                if ret_wt.is_some() {
+                    return Err(format!("{}: WASM return value is missing", func.name));
                 }
                 comp.code.push(0x0F); // return
             }
@@ -1378,7 +1384,7 @@ fn compile_mlir_func_to_wasm(
     comp.code.push(0x0B); // end outer loop
     comp.code.push(0x00); // unreachable (satisfies non-void return type)
 
-    Ok(finalize_wasm_body(&comp.extra_local_types, &comp.code))
+    comp.finish(&func.name)
 }
 
 fn finalize_wasm_body(extra_locals: &[WasmValType], instrs: &[u8]) -> Vec<u8> {

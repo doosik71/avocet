@@ -1789,7 +1789,7 @@ pub(crate) fn compile_fbip_unique_leaf_fn<M: Module>(
 /// (`DropReuse` + `SwitchReuse` + `AllocAt`) directly to native Cranelift machine code,
 /// fusing `DropReuse` + `SwitchReuse` into a single header branch with cold CoW blocks in AOT mode.
 /// Whether [`compile_fbip_cfg_fn`] handles every instruction of `f`, and so whether `f` should
-/// take the native FBIP CFG path: it needs reuse sites, no contracts, and only the leaf
+/// take the native FBIP CFG path: it needs reuse sites, no contracts or struct invariant checks, and only the leaf
 /// constructs that path implements (scalar arithmetic, struct init/reuse, branches). Anything
 /// else — calls, list literals, comparisons — goes through the general tree-MIR translator,
 /// which allocates fresh instead of reusing in place but supports the whole language.
@@ -1819,11 +1819,22 @@ pub(crate) fn use_fbip_cfg_path(f: &MirFn) -> bool {
         match r {
             MirRvalue::Use(op) => operand_ok(op),
             MirRvalue::Binary { op, left, right } => {
-                matches!(
-                    op,
-                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod
-                ) && operand_ok(left)
-                    && operand_ok(right)
+                // `/` and `%` need the general translator's divide-by-zero trap (E3020) and
+                // `i64::MIN / -1` wrap unless the divisor is a constant other than 0 and -1.
+                let divisor_safe = || match right {
+                    MirOperand::ConstInt(v) => v
+                        .replace('_', "")
+                        .parse::<i64>()
+                        .is_ok_and(|n| n != 0 && n != -1),
+                    MirOperand::ConstFloat(_) => true,
+                    _ => false,
+                };
+                let op_ok = match op {
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => true,
+                    BinaryOp::Div | BinaryOp::Mod => divisor_safe(),
+                    _ => false,
+                };
+                op_ok && operand_ok(left) && operand_ok(right)
             }
             MirRvalue::DropReuse { place, .. } => place_ok(place),
             MirRvalue::StructInit { fields, .. } => fields.iter().all(|(_, op)| operand_ok(op)),
@@ -1841,8 +1852,9 @@ pub(crate) fn use_fbip_cfg_path(f: &MirFn) -> bool {
         let insts_ok = bb.insts.iter().all(|inst| match inst {
             MirInst::StorageLive { .. }
             | MirInst::StorageDead { .. }
-            | MirInst::ContractCheck { .. }
             | MirInst::DeferCleanup { .. } => true,
+            // Struct `invariant` checks run only in the general translator.
+            MirInst::ContractCheck { .. } => false,
             MirInst::Dup { place, .. }
             | MirInst::Drop { place, .. }
             | MirInst::PromoteAtomic { place, .. } => place_ok(place),
@@ -2527,6 +2539,7 @@ pub(crate) fn compile_user_fn<M: Module>(
             list_le_len,
             list_lt_len,
             proven_in_bounds: entry_in_bounds,
+            invariant_fields: None,
         };
 
         let ctx_sym = mir_fn.sig.to_context_symbol();
@@ -2730,6 +2743,7 @@ fn compile_test_fn(
             list_le_len: HashMap::new(),
             list_lt_len: HashMap::new(),
             proven_in_bounds: HashSet::new(),
+            invariant_fields: None,
         };
 
         let _ = tr.translate_block(&test.body)?;
@@ -3178,6 +3192,9 @@ struct FnTranslator<'a, 'b, 'c> {
     list_lt_len: HashMap<usize, HashSet<usize>>,
     /// `(list_local_id, idx_local_id)` pairs currently proven `0 <= idx < list.len` at this point.
     proven_in_bounds: HashSet<(usize, usize)>,
+    /// Field values of the struct whose `invariant` is being evaluated: inside an invariant,
+    /// `HirExprKind::Local(i)` names field `i` (see [`Self::emit_invariant_checks`]).
+    invariant_fields: Option<Vec<Value>>,
 }
 
 impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
@@ -3532,6 +3549,98 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
         Ok(())
     }
 
+    /// Evaluates every `invariant` of struct `struct_name` against the value at `ptr` and traps
+    /// with `E3014` on the first false one. `site_span` is the construction or assignment that
+    /// produced the value; `phase` is `"construct"` or `"field_assign"`.
+    fn emit_invariant_checks(
+        &mut self,
+        struct_name: &str,
+        ptr: Value,
+        site_span: ByteSpan,
+        phase: &str,
+    ) -> Result<(), String> {
+        let meta = self.meta;
+        let Some(sdef) = meta
+            .struct_by_name
+            .get(struct_name)
+            .and_then(|&idx| meta.structs.get(idx))
+        else {
+            return Ok(());
+        };
+        if sdef.invariants.is_empty() {
+            return Ok(());
+        }
+        let fields: Vec<Value> = sdef
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(i, f)| {
+                self.builder
+                    .ins()
+                    .load(clif_val_ty(&f.ty), MemFlags::new(), ptr, (i * 8) as i32)
+            })
+            .collect();
+        let outer = self.invariant_fields.replace(fields);
+        let mut result = Ok(());
+        for inv in &sdef.invariants {
+            let trap_id = self.traps.register_invariant(
+                sdef.name.clone(),
+                inv.raw_text.clone(),
+                inv.span,
+                site_span,
+                phase.to_string(),
+            );
+            match self.translate_hir_expr(&inv.condition) {
+                Ok(cond) if !self.terminated => self.emit_check_or_trap(cond, trap_id),
+                Ok(_) => break,
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
+            }
+        }
+        self.invariant_fields = outer;
+        result
+    }
+
+    /// Integer `/` and `%` with run-time checks: a zero divisor raises `E3020`, and
+    /// `i64::MIN / -1` wraps (quotient `i64::MIN`, remainder `0`) instead of faulting the CPU.
+    fn emit_checked_idiv(&mut self, lhs: Value, rhs: Value, is_rem: bool, span: ByteSpan) -> Value {
+        let trap_id = self.traps.register_division_by_zero(span);
+        let nonzero = self.builder.ins().icmp_imm(IntCC::NotEqual, rhs, 0);
+        self.emit_check_or_trap(nonzero, trap_id);
+        let ty = self.builder.func.dfg.value_type(rhs);
+        let is_neg1 = self.builder.ins().icmp_imm(IntCC::Equal, rhs, -1);
+        let one = self.builder.ins().iconst(ty, 1);
+        let safe = self.builder.ins().select(is_neg1, one, rhs);
+        if is_rem {
+            let r = self.builder.ins().srem(lhs, safe);
+            let zero = self.builder.ins().iconst(ty, 0);
+            self.builder.ins().select(is_neg1, zero, r)
+        } else {
+            let q = self.builder.ins().sdiv(lhs, safe);
+            let neg = self.builder.ins().ineg(lhs);
+            self.builder.ins().select(is_neg1, neg, q)
+        }
+    }
+
+    /// [`Self::apply_assign_op`] for statement sites that know the right-hand side's span, so
+    /// an integer `/=` gets the divide-by-zero check of [`Self::emit_checked_idiv`].
+    fn apply_assign_op_at(
+        &mut self,
+        op: AssignOp,
+        lhs: Value,
+        rhs: Value,
+        is_float: bool,
+        rhs_span: ByteSpan,
+    ) -> Value {
+        if op == AssignOp::DivAssign && !is_float {
+            self.emit_checked_idiv(lhs, rhs, false, rhs_span)
+        } else {
+            self.apply_assign_op(op, lhs, rhs, is_float)
+        }
+    }
+
     fn emit_check_or_trap(&mut self, cond: Value, trap_id: u32) {
         let pass_block = self.builder.create_block();
         let fail_block = self.builder.create_block();
@@ -3541,7 +3650,12 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
             .brif(cond, pass_block, &[], fail_block, &[]);
 
         self.builder.switch_to_block(fail_block);
-        let id_val = self.builder.ins().iconst(types::I64, i64::from(trap_id));
+        let operand = if self.is_aot {
+            self.traps.aot_operand(trap_id)
+        } else {
+            i64::from(trap_id)
+        };
+        let id_val = self.builder.ins().iconst(types::I64, operand);
         self.builder.ins().call(self.rt.trap, &[id_val]);
         let zero = self.zero_val(self.ret_clif_ty);
         self.builder.ins().return_(&[zero]);
@@ -3653,7 +3767,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                         } else {
                             self.load_local(*local_id)
                         };
-                        let new_val = self.apply_assign_op(*op, lhs, rhs, is_float);
+                        let new_val = self.apply_assign_op_at(*op, lhs, rhs, is_float, value.span);
                         self.store_local(*local_id, new_val);
                     }
                     MirExprKind::Field { base, field } => {
@@ -3676,10 +3790,11 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                                 .ins()
                                 .load(fclif, MemFlags::new(), base_ptr, offset)
                         };
-                        let new_val = self.apply_assign_op(*op, lhs, rhs, is_float);
+                        let new_val = self.apply_assign_op_at(*op, lhs, rhs, is_float, value.span);
                         self.builder
                             .ins()
                             .store(MemFlags::new(), new_val, base_ptr, offset);
+                        self.emit_invariant_checks(&sname, base_ptr, target.span, "field_assign")?;
                     }
                     MirExprKind::Index { base, index } => {
                         let cached = if let MirExprKind::Local(id) = base.kind {
@@ -3723,7 +3838,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                                 self.emit_list_get_inline(list_ptr, idx_val)
                             };
                             let cur = self.unbox_from_i64(raw, &elem_ty);
-                            self.apply_assign_op(*op, cur, rhs, is_float)
+                            self.apply_assign_op_at(*op, cur, rhs, is_float, value.span)
                         };
                         let boxed = self.box_to_i64(new_val, &elem_ty);
                         if let Some((len, data)) = cached {
@@ -3872,6 +3987,12 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 if self.terminated {
                     return Ok(());
                 }
+                // `for c in s` walks the one-character strings of `s.chars()`.
+                let list_ptr = if iterable.ty == Ty::Str {
+                    self.call_core("avocet_str_chars", &[list_ptr])?
+                } else {
+                    list_ptr
+                };
                 let len_call = self.builder.ins().call(self.rt.list_len, &[list_ptr]);
                 let len_val = self.builder.inst_results(len_call)[0];
                 let idx_slot = self.builder.create_sized_stack_slot(StackSlotData::new(
@@ -3903,19 +4024,33 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 let elem_raw = self.emit_list_get_inline(list_ptr, idx_cur);
                 let elem_ty = match &iterable.ty {
                     Ty::List(e) => e.as_ref().clone(),
+                    Ty::Str => Ty::Str,
                     _ => Ty::I64,
                 };
+                let elem_val = self.unbox_from_i64(elem_raw, &elem_ty);
+                let next_block = self.builder.create_block();
                 if let HirPatternKind::Binding(local_id) = pattern.kind {
-                    let elem_val = self.unbox_from_i64(elem_raw, &elem_ty);
                     self.store_local(local_id, elem_val);
+                } else {
+                    // Destructuring (`for (a, b) in pairs`) binds through the `match` pattern
+                    // code; an element a refutable pattern does not match is skipped.
+                    let matched = self.emit_pattern_match(pattern, elem_val, &elem_ty)?;
+                    let bound_block = self.builder.create_block();
+                    self.builder
+                        .ins()
+                        .brif(matched, bound_block, &[], next_block, &[]);
+                    self.builder.switch_to_block(bound_block);
                 }
                 let _ = self.translate_block(body)?;
                 if !self.terminated {
-                    let one = self.builder.ins().iconst(types::I64, 1);
-                    let next_idx = self.builder.ins().iadd(idx_cur, one);
-                    self.builder.ins().stack_store(next_idx, idx_slot, 0);
-                    self.builder.ins().jump(header_block, &[]);
+                    self.builder.ins().jump(next_block, &[]);
                 }
+                self.builder.switch_to_block(next_block);
+                self.terminated = false;
+                let one = self.builder.ins().iconst(types::I64, 1);
+                let next_idx = self.builder.ins().iadd(idx_cur, one);
+                self.builder.ins().stack_store(next_idx, idx_slot, 0);
+                self.builder.ins().jump(header_block, &[]);
 
                 self.builder.switch_to_block(exit_block);
                 self.terminated = false;
@@ -4105,6 +4240,13 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     self.builder
                         .ins()
                         .store(MemFlags::new(), fval, ptr, (fidx * 8) as i32);
+                }
+                if !sdef.invariants.is_empty() {
+                    let sname = sdef.name.clone();
+                    self.emit_invariant_checks(&sname, ptr, expr.span, "construct")?;
+                    if self.terminated {
+                        return Ok(Value::from_u32(0));
+                    }
                 }
                 Ok(ptr)
             }
@@ -4750,8 +4892,19 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
             return Ok(Value::from_u32(0));
         }
 
+        self.emit_binary_values(op, lhs, rhs, &left.ty, right.span)
+    }
+
+    fn emit_binary_values(
+        &mut self,
+        op: BinaryOp,
+        lhs: Value,
+        rhs: Value,
+        left_ty: &Ty,
+        divisor_span: ByteSpan,
+    ) -> Result<Value, String> {
         // String equality / inequality / concatenation
-        if left.ty == Ty::Str {
+        if *left_ty == Ty::Str {
             return match op {
                 BinaryOp::Eq => {
                     let c = self.builder.ins().call(self.rt.str_eq, &[lhs, rhs]);
@@ -4774,8 +4927,8 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
 
         // Structural `==` / `!=` on boxed optionals, results and lists
         // (`s.find(x) == Some(7)`, `fs.write_text(p, t) == Ok(())`, `xs == [1, 2]`).
-        if matches!(op, BinaryOp::Eq | BinaryOp::Ne) && Self::needs_structural_eq(&left.ty) {
-            let eq = self.emit_boxed_eq(lhs, rhs, &left.ty);
+        if matches!(op, BinaryOp::Eq | BinaryOp::Ne) && Self::needs_structural_eq(left_ty) {
+            let eq = self.emit_boxed_eq(lhs, rhs, left_ty);
             if op == BinaryOp::Eq {
                 return Ok(eq);
             }
@@ -4783,7 +4936,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
             return Ok(self.builder.ins().uextend(types::I64, ne));
         }
 
-        self.emit_scalar_binary(op, lhs, rhs, left.ty.is_float())
+        self.emit_scalar_binary(op, lhs, rhs, left_ty.is_float(), divisor_span)
     }
 
     /// Does `==` on `ty` need a structural comparison rather than comparing the 8-byte value?
@@ -4904,6 +5057,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
         lhs: Value,
         rhs: Value,
         is_float: bool,
+        divisor_span: ByteSpan,
     ) -> Result<Value, String> {
         let val = if is_float {
             match op {
@@ -4948,8 +5102,8 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 BinaryOp::Add => self.builder.ins().iadd(lhs, rhs),
                 BinaryOp::Sub => self.builder.ins().isub(lhs, rhs),
                 BinaryOp::Mul => self.builder.ins().imul(lhs, rhs),
-                BinaryOp::Div => self.builder.ins().sdiv(lhs, rhs),
-                BinaryOp::Mod => self.builder.ins().srem(lhs, rhs),
+                BinaryOp::Div => self.emit_checked_idiv(lhs, rhs, false, divisor_span),
+                BinaryOp::Mod => self.emit_checked_idiv(lhs, rhs, true, divisor_span),
                 BinaryOp::Eq => {
                     let c = self.builder.ins().icmp(IntCC::Equal, lhs, rhs);
                     self.builder.ins().uextend(types::I64, c)
@@ -6347,7 +6501,13 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
             HirExprKind::BoolLit(b) => Ok(self.builder.ins().iconst(types::I64, i64::from(*b))),
             HirExprKind::StringLit(s) => self.emit_string_literal(s),
             HirExprKind::NoneLit => Ok(self.builder.ins().iconst(types::I64, 0)),
-            HirExprKind::Local(id) => Ok(self.load_local(*id)),
+            HirExprKind::Local(id) => match &self.invariant_fields {
+                Some(fields) => fields
+                    .get(id.0)
+                    .copied()
+                    .ok_or_else(|| format!("invariant field #{} out of range", id.0)),
+                None => Ok(self.load_local(*id)),
+            },
             HirExprKind::ConstRef { name, .. } => {
                 let val = self
                     .const_values
@@ -6367,7 +6527,8 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
             HirExprKind::Field { base, field, .. } => {
                 if field == "len" {
                     if matches!(base.ty, Ty::List(_)) {
-                        if let HirExprKind::Local(id) = base.kind
+                        if self.invariant_fields.is_none()
+                            && let HirExprKind::Local(id) = base.kind
                             && let Some((len, _)) = self.cached_list_params.get(&id.0).copied()
                         {
                             return Ok(len);
@@ -6476,7 +6637,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
 
         let lhs = self.translate_hir_expr(left)?;
         let rhs = self.translate_hir_expr(right)?;
-        self.emit_scalar_binary(op, lhs, rhs, left.ty.is_float())
+        self.emit_binary_values(op, lhs, rhs, &left.ty, right.span)
     }
 }
 
@@ -6524,8 +6685,11 @@ fn eval_const_expr(expr: &HirExpr, env: &HashMap<String, ConstVal>) -> Result<Co
                     BinaryOp::Add => a.wrapping_add(b),
                     BinaryOp::Sub => a.wrapping_sub(b),
                     BinaryOp::Mul => a.wrapping_mul(b),
-                    BinaryOp::Div => a / b,
-                    BinaryOp::Mod => a % b,
+                    BinaryOp::Div | BinaryOp::Mod if b == 0 => {
+                        return Err("integer division by zero in const expression".to_string());
+                    }
+                    BinaryOp::Div => a.wrapping_div(b),
+                    BinaryOp::Mod => a.wrapping_rem(b),
                     BinaryOp::Eq => i64::from(a == b),
                     BinaryOp::Ne => i64::from(a != b),
                     BinaryOp::Lt => i64::from(a < b),

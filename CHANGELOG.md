@@ -5,6 +5,12 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
 
 ## [Unreleased]
 
+### Fixed
+
+- Native `for` binds destructured patterns and iterates Unicode string characters. Native division and remainder report `E3020` for a zero divisor, and struct construction and direct field assignment report `E3014` on invariant failure.
+- Native `check` reports `E4017` for unsupported executable constructs and `E4018` for `await` outside async code. Core WebAssembly builds fail on unsupported operations.
+- `fmt` preserves comments. CPU scale-add and affine maps round each operation separately, consistent with their GPU counterparts.
+
 ### Added
 - **`std.core`, `std.collections`, `std.arena` (Week 49: `avocet-hir`, `avocet-diag`, `avocet-codegen-cranelift`, `runtime/avocet-rt`, `stdlib`)**:
   - Typed built-in method tables in HIR (`crates/avocet-hir/src/lower/core_methods.rs`):
@@ -195,7 +201,7 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
 
 ## [0.1.0-beta.2] - 2026-12-08
 
-Phase 3A completion release (Release 5, Weeks 33–40): complete AI-Native toolchain (`avocet mcp` full 5-tool / 3-resource / guardrail / Streamable HTTP spec + `avocet lsp` + VS Code/Cursor IDE extension & `.vsix` preview), 96.7% AI self-healing benchmark, MLIR `linalg` → One-Shot Bufferization → `affine` → `vector` SIMD auto-vectorization (AVX-512, AVX2, ARM NEON, RISC-V RVV) with hardware SIMD execution, WebAssembly (`wasm32-wasip2`) Component Model + automatic WIT generation with zero-wrapper Node.js/Python hosts, and ARM64/RISC-V 4-target cross-compilation & QEMU CI matrix.
+Phase 3A (Weeks 33–40) added MCP/LSP tooling, the editor extension, deterministic automatic-patch and guardrail measurements, handwritten SIMD runtime kernels, experimental MLIR vector IR, scalar core WebAssembly exports with WIT generation, and native cross-object compilation.
 
 ### Added
 - **Full MCP Spec, Guardrails & Streamable HTTP (Weeks 33–34 — `avocet-mcp`, `avocet-hir`, `avocet-diag`)**:
@@ -204,22 +210,22 @@ Phase 3A completion release (Release 5, Weeks 33–40): complete AI-Native toolc
 - **Built-in Language Server & VS Code/Cursor Extension (Weeks 35–36 — `avocet-lsp`, `tools/vscode-avocet/`, `tests/benchmarks/`)**:
   - Activated `avocet-lsp` (`avocet lsp`) sharing `avocet-mcp`'s `salsa` database for live diagnostics, hover, go-to-definition, completion, AI-JSON Quick Fix code actions, inline `test` CodeLens (`avocet.runTest` via Cranelift JIT), document symbols, and `avocet fmt` formatting.
   - Added zero-dependency VS Code / Cursor extension (`tools/vscode-avocet/`) with TextMate grammar, snippets, automatic `avocet lsp` & `avocet mcp` wiring, and OPC `.vsix` preview packager (`package-vsix.mjs`).
-  - Published 30-task AI Self-Healing Benchmark v1 (`tests/benchmarks/ai_self_healing_v1_report.md`): **29/30 (96.7%)** healed or guarded within ≤2 loops (`0.09 ms` avg latency, 100% guardrails).
+  - Published the [30-task deterministic automatic-patch and guardrail benchmark](tests/benchmarks/ai_self_healing_v1_report.md). **29/30 (96.7%)** passed using compiler patches and fixed fixtures with a two-iteration cap and zero LLM calls.
 - **MLIR `linalg` → `affine` → `vector` SIMD & `std.par` (Week 37 — `avocet-codegen-mlir`, `stdlib/std/par.avo`, `runtime/avocet-rt`, `avocet-codegen-cranelift`)**:
   - Added canonical `stdlib/std/par.avo` (`map`, `zip_map`, `reduce`, `scale_add`, `dot_f32`/`f64`, `sum_*`).
   - Implemented producer-consumer loop fusion, `linalg.generic` lowering, One-Shot Bufferization with in-place FBIP reuse, FMA contraction (`vector.fma`), and `affine`/`vector` auto-vectorization for **AVX-512**, **AVX2**, **ARM NEON**, and **RISC-V RVV** (`vector.vscale`) with LLVM vector IR emission (`avocet emit-mlir --lower-linalg` / `--simd <target>`).
   - Added hardware AVX2+FMA / ARM NEON runtime SIMD kernels (`runtime/avocet-rt/src/simd.rs`) and Cranelift `std.par` lowering; verified `scale_add` (**91.9%**, `11.52 GB/s`) and fused `dot_reduce` (**91.3%**, `38.44 GB/s`) parity vs manual C AVX2+FMA `<immintrin.h>` (`tests/benchmarks/simd_report.md`).
-- **WebAssembly (`wasm32-wasip2`) Component Backend & Auto WIT (Week 38 — `avocet-codegen-mlir`, `avocet-cli`, `tests/wasm/`)**:
-  - Added single-threaded non-atomic RC WASM lowering (100% elision of `avocet.promote_atomic` and `avocet_promote_*`, 0 atomic instructions) and lossless WASI 0.2 Component Model WIT auto-generator (`pub struct`/`enum`/`fn` → `record`/`enum`/`variant`/`func`).
-  - Built zero-dependency Core WebAssembly 1.0 (`.wasm`) and Component Model (`.component.wasm`) binary encoder with linear memory, `cabi_realloc`, embedded `avocet.wit` custom section, and runtime contract traps (`avocet build --target=wasm32-wasip2`).
-  - Verified zero-wrapper execution directly in Node.js V8 (`tests/wasm/host_node.mjs`) and added Python `wasmtime` host (`tests/wasm/host_python_wasmtime.py`).
+- **Core WebAssembly (`wasm32-wasip2`) & WIT generation (Week 38)**:
+  - Added single-threaded non-atomic RC lowering and WIT declaration generation for public types and functions.
+  - The encoder emits core `.wasm` with scalar exports and contract traps. The experimental `.component.wasm` contains metadata and a core module. Canonical ABI lifts and component exports remain pending.
+  - Node.js and Python host fixtures load the core module and call its exports.
 - **ARM64 & RISC-V Cross-Compilation & 4-Target CI Matrix (Weeks 39–40 — `avocet-codegen-mlir`, `avocet-codegen-cranelift`, `runtime/avocet-rt`, `.github/workflows/`)**:
   - Enabled Cranelift `x86`, `arm64`, and `riscv64` native object cross-compilation (`avocet build --target=aarch64-unknown-linux-gnu|aarch64-apple-darwin|riscv64gc-unknown-linux-gnu|wasm32-wasip2`) and target-matched LLVM triples/datalayouts/SIMD ISAs (`avocet emit-mlir --target=...`).
   - Hardened `avocet-rt` with ARM64 NEON intrinsics and RISC-V RVV-friendly unrolled kernels, added 4-target QEMU CI job (`cross-target-matrix`), and published [`docs/reports/phase3a-v0.1.0-beta.2.md`](docs/reports/phase3a-v0.1.0-beta.2.md).
 
 ## [0.1.0-beta.1] - 2026-12-08
 
-Phase 2 completion release (Release 4, Weeks 23–32): standalone Cranelift AOT native binaries (`avocet build`/`run`), fine-grained `salsa` incremental function-level caching (**2.67 ms** single-function edit on a 10k-line project), structured concurrency (`async`/`await`, `task.scope`, `E2044` orphan-task ban) with automatic multi-threaded atomic RC promotion and `std.arena.Pool<T>`/`Id<T>`, full `avocet` MLIR dialect → `avocet.assume` bounds-check elimination → MVS `noalias` LLVM IR Release pipeline (`avocet build --release`), package manager & multi-package workspaces (`avocet pkg`, `Avocet.toml`, `Avocet.lock`), Phase 2 CPU benchmark tuning, and cross-platform Release QA & packaging.
+Phase 2 (Weeks 23–32) added Cranelift AOT binaries, library-level salsa incremental caching, MLIR text analysis and experimental LLVM IR, and package workspaces. Both native build modes use Cranelift AOT.
 
 ### Added
 - **Cranelift AOT Native Binaries & Static `avocet-rt` Linking (Week 23 — `avocet-codegen-cranelift`, `avocet-cli`, `runtime/avocet-rt`)**:
@@ -227,15 +233,15 @@ Phase 2 completion release (Release 4, Weeks 23–32): standalone Cranelift AOT 
   - Wired `avocet build` (`--emit-obj`, `-o`) and `avocet run` CLI commands for single files and workspaces.
 - **Fine-Grained `salsa` Incremental Cache & 10k-Line Benchmark (Week 24 — `avocet-hir`, `avocet-mir`, `avocet-codegen-cranelift`)**:
   - Span-free `ModuleInterface`/`ModuleExport` early-cutoff queries and span-independent structural MIR fingerprints (`hash_mir_fn`) enabling single-function recompilation.
-  - Verified on a 20-module, 10,079-line / 440-function synthetic project (`tests/benchmarks/incremental_10k.md`): **2.67 ms** single-function edit in Release (`1/440` recompiled, `439` cached — well under the `< 100 ms` KPI).
+  - The [10k-line library benchmark](tests/benchmarks/incremental_10k.md) recorded **8.22 ms** in the Release profile for a single-function edit (one recompiled, 439 cached). CLI builds use a fresh pipeline.
 - **Structured Concurrency (`async`/`await` & `task.scope`) and Atomic RC Promotion (Weeks 25–26 — `avocet-mir`, `runtime/avocet-rt`, `stdlib/std/arena.avo`)**:
   - Coroutine state-machine lowering for `async fn`, structured `task.scope` scheduler with cooperative cancellation propagation and LIFO `defer` cleanup on cancel/timeout, and compile-time orphan-task escape check (`E2044`).
   - Iterative O(1)-stack `kind: 00 -> 01` (`ThreadLocal` → `SharedAtomic`) object-tree promotion across `s.spawn(...)` boundaries, verified under Linux nightly ThreadSanitizer (`tsan-audit` CI job, 0 data races).
   - Implemented `std.arena.Pool<T>` and generational value handles `Id<T>` for leak-free cyclic graphs and doubly-linked structures.
-- **MLIR `avocet` Dialect, Contract BCE & MVS `noalias` LLVM Release Pipeline (Weeks 27–29 — `avocet-codegen-mlir`, `avocet-cli`)**:
+- **MLIR text emission, contract BCE & experimental LLVM IR (Weeks 27–29)**:
   - Activated `--features mlir` (default in `avocet-cli`) and implemented the `avocet` MLIR dialect (`avocet.dup`, `avocet.drop_reuse`, `avocet.alloc_at`, `avocet.assume`, `avocet.assert`, `avocet.par_map`, `avocet.task.scope`, `avocet.task.spawn`) with internal verifier and `mlir-opt` CI verification (`avocet emit-mlir`).
   - Implemented `avocet.assume` range/equality propagation eliminating **100%** of inner-loop bounds checks on contracted loops, and progressive lowering to `scf` + `memref` + `arith`.
-  - Added MVS `noalias` parameter attribute inference, MLIR → LLVM IR (`.ll`) lowering with `@llvm.assume`, and `avocet build --release` / `avocet run --release` (`--emit-llvm-ir`).
+  - Added MVS `noalias` and `@llvm.assume` to experimental LLVM IR (`--emit-llvm-ir`). The MLIR crate emits text and supports optional external `mlir-opt` verification.
 - **Package Manager & Multi-Package Workspaces (Week 30 — `avocet-cli`)**:
   - Implemented `Avocet.toml` manifest parser/writer, deterministic FIPS 180-4 SHA-256 `Avocet.lock` lockfile, local `path` and `git` (`branch`/`tag`/`rev`) dependency resolution with cycle detection, and `avocet pkg init|add|lock|tree`.
   - Connected `avocet check`, `avocet test`, `avocet build [--release]`, and `avocet run [--release]` to multi-package workspaces.
@@ -243,7 +249,7 @@ Phase 2 completion release (Release 4, Weeks 23–32): standalone Cranelift AOT 
   - Added 4 core CPU benchmarks (`numeric_loop`, `sort_bench`, `tree_update`, `parser_scan`) with bit-for-bit C `-O3` and Rust `-C opt-level=3` reference implementations.
   - Added MIR hot-loop helper inlining (`inline.rs`), 100% FBIP preserved-field RC elision, MLIR hot-loop optimization (`hot_opt.rs`, `alwaysinline`/`add nsw i64`/stack `alloca`), Cranelift SSA register promotion, Granlund–Montgomery constant division/remainder strength reduction, direct `brif` condition lowering, unsigned range peepholes, flag-loop jump threading, `select` (`cmov`) if-conversion, contract/control-flow BCE, and zero-branch `$unique` FBIP leaf specialization.
 - **Phase 2 QA, Benchmark Report & Cross-Platform Release Packaging (Week 32 — `docs/reports/`, `.github/workflows/`, `avocet-cli`)**:
-  - Published [`docs/reports/phase2-v0.1.0-beta.1.md`](docs/reports/phase2-v0.1.0-beta.1.md) covering all Phase 2 KPIs (`numeric_loop` 92.5%, `sort_bench` 112.8%, `tree_update` 128.3% net vs C `-O3`; 10k-line incremental 2.67 ms; FBIP 59.8× speedup; 1M-node Deferred Drop 22.70 ms).
+  - Published the [Phase 2 QA report](docs/reports/phase2-v0.1.0-beta.1.md). Three workloads fell short of the C `-O3` target. [Week 31 CPU benchmark](tests/benchmarks/phase2_cpu_report.md)
   - Updated `docs/spec/avocet-spec.md` & `docs/spec/avocet-spec.ko.md` to `spec_version: 0.3.0` (`phase2_release: v0.1.0-beta.1`).
   - Added `beta1_release_qa_e2e.rs` release gate tests and upgraded `.github/workflows/release.yml` with release-profile KPI/MLIR/fuzz gates, native binary smoke tests, and bundled benchmark report + `stdlib/std/arena.avo`.
 
@@ -258,7 +264,7 @@ Phase 2 completion release (Release 4, Weeks 23–32): standalone Cranelift AOT 
 
 ## [0.1.0-alpha.3] - 2026-12-07
 
-Phase 2A completion release (Release 3, Weeks 13–22): complete bidirectional static type checker with trait bounds and `match` exhaustiveness, CFG-based MIR with LIFO `defer`/contract/invariant lowering, precision field/index MVS aliasing and 2nd-class reference escape ban, 64-bit `ObjHeader` Perceus runtime (`avocet-rt`), exact liveness + borrowing inference + FBIP in-place reuse + escape-analysis stack promotion + O(1)-stack deferred drop, Cranelift JIT Perceus/collection/generic monomorphization integration, and zero-leak memory audit across 200+ UI tests.
+Phase 2A (Weeks 13–22) added bidirectional typing, CFG MIR, MVS checks, Perceus analyses and runtime support, and native JIT regression coverage.
 
 ### Added
 - **Bidirectional Static Type Checker, Trait Bounds & Exhaustiveness (`avocet-hir`, `avocet-diag`)**:
@@ -281,8 +287,8 @@ Phase 2A completion release (Release 3, Weeks 13–22): complete bidirectional s
   - Full native JIT lowering for structs, enums, slices/lists, strings/interpolation, `Option`/`Result`, `match` (nested patterns + guards), `?`/`??`, `for`, LIFO `defer`, `impl`/`trait` methods (`mut self`), and native FBIP reuse CFGs (`jit_node_fbip_native.avo` hitting real `avocet_rt::alloc_stats().reuse_hits`).
 - **Memory Stabilization, Profiling Report & 200+ UI Test Suite (`docs/reports/`, `.github/workflows/ci.yml`, `tests/ui/`)**:
   - Published [`docs/reports/perceus-v0.1.0-alpha.3.md`](docs/reports/perceus-v0.1.0-alpha.3.md) with release-mode Perceus benchmarks and memory audit findings.
-  - Added Linux nightly ASAN/LSAN `sanitizer-audit` CI job.
-  - Expanded UI suite to **204 `.avo` files** (including 84 end-to-end native Cranelift JIT `alpha3_*` tests verified with zero leaks) and **66 AI-JSON v1.0 snapshots**.
+  - Added Linux nightly ASAN/LSAN for Rust runtime tests. The JIT guard reclaims allocations on teardown, which can mask leaks in compiled programs.
+  - Expanded the suite to 204 `.avo` fixtures, including 84 end-to-end `alpha3_*` JIT fixtures, and 66 AI-JSON snapshots. The JIT test harness reclaims remaining allocations.
 
 ## [0.1.0-alpha.2] - 2026-12-07
 

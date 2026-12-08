@@ -72,7 +72,7 @@ fn tool_exists(bin: &str) -> bool {
 #[test]
 fn cross_compile_and_verify_all_four_targets_x86_64_arm64_riscv64_and_wasm() {
     let src_path = temp_file("matrix_prog", ".avo");
-    let src = r#"
+    let scalar_src = r#"
 pub struct Point {
     pub x: i64
     pub y: i64
@@ -103,7 +103,8 @@ pub fn point_score(x: i64, y: i64) -> i64 {
     let p = Point { x: x, y: y }
     return p.x * 10 + p.y
 }
-
+"#;
+    let native_only = r#"
 pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
     requires a.len == b.len
 {
@@ -117,7 +118,7 @@ pub fn main() {
     print(s + f + p)
 }
 "#;
-    fs::write(&src_path, src).unwrap();
+    fs::write(&src_path, [scalar_src, native_only].concat()).unwrap();
 
     // Expected combined result across all 4 targets: 5050 + 55 + 73 = 5178
     let expected_sum = "5178";
@@ -306,9 +307,11 @@ pub fn main() {
     }
 
     // ========================================================================
-    // Target 4: WebAssembly (`wasm32-wasip2` Component + live Node.js V8 parity!)
+    // Target 4: Core WebAssembly in Node.js. The host calls the numeric exports directly.
     // ========================================================================
     let wasm_out = temp_file("matrix_wasm", ".wasm");
+    let wasm_src = temp_file("matrix_wasm", ".avo");
+    fs::write(&wasm_src, scalar_src).unwrap();
     let wit_out = wasm_out.with_extension("wit");
     let comp_out = wasm_out.with_file_name(format!(
         "{}.component.wasm",
@@ -317,7 +320,7 @@ pub fn main() {
     let wasm_build = Command::new(avocet_bin())
         .args(["build", "--target=wasm32-wasip2", "-o"])
         .arg(&wasm_out)
-        .arg(&src_path)
+        .arg(&wasm_src)
         .output()
         .expect("build wasm32-wasip2");
     assert!(
@@ -357,6 +360,7 @@ pub fn main() {
     let _ = fs::remove_file(&wasm_out);
     let _ = fs::remove_file(&wit_out);
     let _ = fs::remove_file(&comp_out);
+    let _ = fs::remove_file(&wasm_src);
     let _ = fs::remove_file(&src_path);
 }
 

@@ -795,6 +795,66 @@ pub fn build_assertion_violation(
         .build()
 }
 
+/// Builds an `E3014` (`invariant_violated`) diagnostic: a struct `invariant` was false after the
+/// value was constructed (`phase == "construct"`) or mutated (`"field_assign"`, `"exit"`).
+pub fn build_invariant_violation(
+    source: &SourceFile,
+    type_name: &str,
+    invariant_text: &str,
+    invariant_span: ByteSpan,
+    site_span: Option<ByteSpan>,
+    phase: &str,
+) -> Diagnostic {
+    let cond = invariant_text
+        .strip_prefix("invariant")
+        .map(str::trim)
+        .unwrap_or(invariant_text);
+    let when = match phase {
+        "construct" => "when the value was constructed",
+        "field_assign" => "after a field assignment",
+        _ => "after a mutating method returned",
+    };
+    let mut builder = Diagnostic::builder(
+        ErrorCode::E3014,
+        format!("Invariant '{cond}' of '{type_name}' failed {when}."),
+    );
+    if let Some(site) = site_span {
+        builder = builder.with_span(source.diagnostic_span(
+            site,
+            SpanRole::Primary,
+            Some(format!("this leaves '{type_name}' violating '{cond}'")),
+            true,
+        ));
+        builder = builder.with_span(source.diagnostic_span(
+            invariant_span,
+            SpanRole::Secondary,
+            Some("invariant defined here".to_string()),
+            false,
+        ));
+    } else {
+        builder = builder.with_span(source.diagnostic_span(
+            invariant_span,
+            SpanRole::Primary,
+            Some("invariant evaluated to false".to_string()),
+            true,
+        ));
+    }
+    builder.build()
+}
+
+/// Builds an `E3020` (`division_by_zero`) diagnostic for an integer `/` or `%` whose divisor
+/// was zero at run time.
+pub fn build_division_by_zero(source: &SourceFile, op_span: ByteSpan) -> Diagnostic {
+    Diagnostic::builder(ErrorCode::E3020, "Integer division by zero.".to_string())
+        .with_span(source.diagnostic_span(
+            op_span,
+            SpanRole::Primary,
+            Some("the divisor is zero here".to_string()),
+            true,
+        ))
+        .build()
+}
+
 /// Builds an RFC-0002 `W9001` (`contract_weakened`) guardrail warning when an agent attempts
 /// to delete or weaken an existing `requires`, `ensures`, or `invariant` clause.
 ///

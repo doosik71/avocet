@@ -1,0 +1,8 @@
+async fn fetch(n: i64) -> i64 {
+    return n * 2
+}
+
+fn main() {
+    let v = await fetch(3)
+    print(v)
+}

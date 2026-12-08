@@ -50,7 +50,7 @@ pub struct User {
     pub id: u64
     pub name: str
     pub age: u8 = 0
-    invariant age <= 150       // Enforced on construction and mutation
+    invariant age <= 150       // Checked on construction and direct field assignment
 }
 
 pub enum Status {
@@ -145,7 +145,8 @@ pub fn read_port(path: str) -> Result<i32, AppError> {
 
 - `requires <expr>`: Precondition proven by caller (also used by MLIR to eliminate bounds checks).
 - `ensures <expr>`: Postcondition. Reference entry values with `old(expr)` and return value with `result`.
-- `invariant <expr>`: Struct-level invariant checked across method boundaries.
+- `invariant <expr>`: Checked when a native program constructs the struct or assigns directly to one of its fields, including assignments inside methods. A violation raises `E3014`.
+- Integer `/`, `%` and `/=` raise `E3020` for a zero divisor in native code.
 - `test "<name>" { ... }`: Co-located unit tests using `assert <expr>`.
 
 ```avocet
@@ -202,7 +203,7 @@ Use `std.par` (`map`, `zip_map`, `reduce`) for compute kernels. The MLIR backend
   - SPIR-V for Vulkan/WebGPU (`--emit-spirv`);
   - Metal (`--emit-msl`; no `f64`).
 
-  Results are bit-identical to the CPU (no FMA fusion). Kernels without a GPU lowering (reductions, `if`, casts) stay on CPU SIMD.
+  CPU SIMD and GPU scale-add and affine maps round multiplication and addition separately. Reductions can accumulate in a different order from a scalar loop. Kernels without a GPU lowering stay on CPU.
 - **Pair with `requires`:** Add length-equality preconditions so MLIR eliminates inner loop bounds checks.
 
 ```avocet
@@ -216,6 +217,10 @@ pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
 ---
 
 - **Native fat binary.** `avocet build --fat <file-or-project>` embeds the outlined PTX, SPIR-V, and available MSL alongside the CPU program. `avocet run --fat` builds and runs it. The HAL can route eligible element-wise kernels to a GPU at 64 KiB of input and output on discrete devices or 16 KiB on unified devices. Driver errors and GPU OOM fall back to CPU execution. Set `AVOCET_BACKEND=cpu` to use the CPU directly. `--strict-gpu` attempts eligible, nonempty kernels regardless of size and reports dispatch failure with exit status `102`.
+
+### Current backend limitations
+
+Native `check` reports `E4017` for map literals, first-class function and closure values, and unsupported async execution constructs. Collection adapters and inline `std.par` kernels support their documented lambda forms. `await` outside an async function or block is `E4018`. Core WebAssembly supports scalar function exports. Unsupported target operations fail the build. WASI imports and callable Component Model exports are pending.
 
 ## 7. Zero-Cost C & Python FFI
 

@@ -18,7 +18,7 @@
 | **Escape Analysis Stack Promotion (`avocet-mir`)** | **0 `dup` / 0 `drop`** & **0 heap allocs** for non-escaping local structs & small lists (`<= 16` elems) | 스택 승격 시 RC 0건 | PASS |
 | **Deferred Drop (1,000,000-node linked list)** | **37.86 ms** (~37.9 ns/node), **O(1)** call-stack depth, **0** stack overflows | 깊이 100만 리스트 SO 0건 | PASS |
 | **Incremental Frame-Budget Drain (10k nodes, 256/slice)** | **40 slices**, peak slice **137 µs** (0.14 ms) | 프레임 스파이크 없음 | PASS |
-| **Memory Leak & UAF Audit (`AuditScope` + `JitAllocScope` + CI ASAN/LSAN)** | **0 leaks**, **0 double-frees**, **0 layout mismatches** across 204 UI tests & 4k concurrent race iterations | 메모리 누수 0건 | PASS |
+| **Rust runtime audit and CI ASAN/LSAN** | Runtime tests cover leaks, double frees and layout mismatches. The JIT guard reclaims allocations on teardown | Leak-free compiled Avocet programs | PARTIAL |
 | **UI Regression Suite** | **204 `.avo` UI files** (incl. 84 `alpha3_*` E2E native JIT tests) + **66 AI-JSON v1.0 snapshots** | UI 테스트 200+건 통과 | PASS |
 
 ---

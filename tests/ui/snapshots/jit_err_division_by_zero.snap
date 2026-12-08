@@ -1,0 +1,33 @@
+---
+source: crates/avocet-codegen-cranelift/tests/ui_jit_tests.rs
+expression: ai_json
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E3020",
+      "severity": "error",
+      "category": "division_by_zero",
+      "message": "Integer division by zero.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_runtime/err_division_by_zero.avo",
+          "line": 2,
+          "col_start": 20,
+          "col_end": 25,
+          "snippet": "return total / count",
+          "label": "the divisor is zero here"
+        }
+      ]
+    }
+  ]
+}

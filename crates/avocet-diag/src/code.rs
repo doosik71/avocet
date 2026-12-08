@@ -8,7 +8,7 @@ use crate::ai_json::Severity;
 ///
 /// - `E1xxx`: Lexical & syntax errors (including forbidden patterns)
 /// - `E2xxx`: Memory / MVS aliasing (`E2041`) & mutability (`E2042`)
-/// - `E3xxx`: Contract violations (`E3012`, `E3013`, `E3099`)
+/// - `E3xxx`: Contract and runtime-check violations (`E3012`, `E3013`, `E3014`, `E3020`, `E3099`)
 /// - `E4xxx`: Type system errors
 /// - `E5xxx`: GPU / parallel kernel safety (`E5010`)
 /// - `E6xxx` / `W6xxx`: FFI safety rules
@@ -48,6 +48,8 @@ pub enum ErrorCode {
     // E3xxx: Contracts & Assertions
     E3012,
     E3013,
+    E3014,
+    E3020,
     E3099,
 
     // E4xxx: Type Checker & Name Resolution
@@ -69,6 +71,8 @@ pub enum ErrorCode {
     E4015,
     /// Malformed interpolation format spec, or one that does not fit the value's type.
     E4016,
+    E4017,
+    E4018,
 
     // E5xxx: GPU / Parallel
     E5010,
@@ -115,6 +119,8 @@ impl ErrorCode {
             Self::E2044 => "E2044",
             Self::E3012 => "E3012",
             Self::E3013 => "E3013",
+            Self::E3014 => "E3014",
+            Self::E3020 => "E3020",
             Self::E3099 => "E3099",
             Self::E4001 => "E4001",
             Self::E4002 => "E4002",
@@ -132,6 +138,8 @@ impl ErrorCode {
             Self::E4014 => "E4014",
             Self::E4015 => "E4015",
             Self::E4016 => "E4016",
+            Self::E4017 => "E4017",
+            Self::E4018 => "E4018",
             Self::E5010 => "E5010",
             Self::E6010 => "E6010",
             Self::E6022 => "E6022",
@@ -175,6 +183,8 @@ impl ErrorCode {
             Self::E2044 => "orphan_task_escape",
             Self::E3012 => "contract_unmet",
             Self::E3013 => "postcondition_failed",
+            Self::E3014 => "invariant_violated",
+            Self::E3020 => "division_by_zero",
             Self::E3099 => "assertion_failed",
             Self::E4001 => "type_mismatch",
             Self::E4002 => "undefined_symbol",
@@ -192,6 +202,8 @@ impl ErrorCode {
             Self::E4014 => "trait_bound_unsatisfied",
             Self::E4015 => "closure_control_flow",
             Self::E4016 => "invalid_format_spec",
+            Self::E4017 => "not_yet_compiled",
+            Self::E4018 => "await_outside_async",
             Self::E5010 => "dynamic_rc_in_kernel",
             Self::E6010 => "ffi_view_escape",
             Self::E6022 => "ffi_unchecked_null",

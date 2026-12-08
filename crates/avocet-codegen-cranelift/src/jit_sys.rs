@@ -104,7 +104,7 @@ impl FnTranslator<'_, '_, '_> {
                 self.builder.ins().fdiv(f, scale)
             }
             (true, "mul") => self.builder.ins().imul(v, vals[1]),
-            (true, "div") => self.builder.ins().sdiv(v, vals[1]),
+            (true, "div") => self.emit_checked_idiv(v, vals[1], false, args[0].span),
             (true, "abs") => {
                 let neg = self.builder.ins().ineg(v);
                 let is_neg = self.builder.ins().icmp_imm(IntCC::SignedLessThan, v, 0);

@@ -1,0 +1,33 @@
+---
+source: crates/avocet-hir/tests/ui_hir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E4018",
+      "severity": "error",
+      "category": "await_outside_async",
+      "message": "'await' is only allowed inside an 'async fn' or an 'async { }' block.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_await_outside_async.avo",
+          "line": 6,
+          "col_start": 13,
+          "col_end": 27,
+          "snippet": "let v = await fetch(3)",
+          "label": "await outside async code"
+        }
+      ]
+    }
+  ]
+}

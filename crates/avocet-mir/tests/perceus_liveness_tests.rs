@@ -190,3 +190,35 @@ fn perceus_exact_liveness_and_zero_rc_read_only_borrowing() {
         insta::assert_snapshot!("mir_perceus_liveness_and_borrowing", dump);
     });
 }
+
+/// Remediation MEM-2: built-in method receivers (`s.contains(..)`, `s.len()`) live inside the
+/// CFG callee string. Liveness must still treat them as read, so `drop(s)` comes after the call.
+#[test]
+fn perceus_keeps_builtin_method_receiver_live_until_the_call() {
+    let src = SourceFile::new(
+        "receiver_liveness.avo",
+        "fn f(i: i64) -> bool {\n    let s = \"abc{i}\"\n    return s.contains(\"b\")\n}\n\nfn g(i: i64) -> i64 {\n    let s = \"abc{i}\"\n    return s.len()\n}\n".to_string(),
+    );
+    let parsed = avocet_parser::parse(&src);
+    assert!(parsed.diagnostics.is_empty());
+    let hir = avocet_hir::lower_and_check(&src, &parsed.program);
+    assert!(hir.diagnostics.is_empty(), "{:?}", hir.diagnostics);
+    let mir = avocet_mir::lower_and_check(&src, &hir.program);
+    assert!(mir.diagnostics.is_empty(), "{:?}", mir.diagnostics);
+
+    let dump = mir.program.dump_cfg();
+    for call in ["s.contains(", "s.len("] {
+        let call_at = dump
+            .find(call)
+            .unwrap_or_else(|| panic!("missing `{call}` in\n{dump}"));
+        let fn_start = dump[..call_at].rfind("fn ").unwrap();
+        let fn_end = dump[call_at..]
+            .find("\n}")
+            .map_or(dump.len(), |e| call_at + e);
+        let drop_at = dump[fn_start..fn_end]
+            .find("drop(s)")
+            .map(|d| fn_start + d)
+            .unwrap_or_else(|| panic!("missing drop(s) in\n{dump}"));
+        assert!(drop_at > call_at, "drop(s) precedes `{call}`:\n{dump}");
+    }
+}

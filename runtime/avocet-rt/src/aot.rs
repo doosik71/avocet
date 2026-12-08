@@ -60,13 +60,30 @@ pub extern "C" fn avocet_aot_set_call_site(call_site: i64) {
     LAST_CALL_SITE.with(|c| c.set(call_site));
 }
 
-/// Handles a runtime contract (`requires`/`ensures`/`invariant`) or `assert` trap in an AOT binary.
+/// A source-level check identified in the high bits of an AOT trap operand.
+#[repr(u32)]
+pub enum AotTrapKind {
+    Invariant = 3014,
+    DivisionByZero = 3020,
+}
+
+impl AotTrapKind {
+    pub const fn with_id(self, id: u32) -> i64 {
+        ((self as i64) << 32) | id as i64
+    }
+}
+
+/// Reports a failed runtime check and terminates the AOT process.
 #[unsafe(no_mangle)]
-pub extern "C" fn avocet_aot_trap(trap_id: i64) {
+pub extern "C" fn avocet_aot_trap(trap: i64) {
     let cs = LAST_CALL_SITE.with(Cell::get);
-    eprintln!(
-        "avocet runtime error: contract or assertion failed (trap_id={trap_id}, call_site={cs})"
-    );
+    let trap_id = trap as u32;
+    let cause = match (trap >> 32) as u32 {
+        code if code == AotTrapKind::Invariant as u32 => "E3014: struct invariant failed",
+        code if code == AotTrapKind::DivisionByZero as u32 => "E3020: integer division by zero",
+        _ => "contract or assertion failed",
+    };
+    eprintln!("avocet runtime error: {cause} (trap_id={trap_id}, call_site={cs})");
     process::exit(101);
 }
 

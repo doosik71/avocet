@@ -91,6 +91,7 @@ fn hir_typechecks_self_contained_pass_files() {
         "std_core_collections.avo",
         "std_arena_graph.avo",
         "std_fs_path_time.avo",
+        "remediation_r1_runtime.avo",
     ];
 
     for file_name in self_contained {

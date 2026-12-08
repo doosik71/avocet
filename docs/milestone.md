@@ -4,6 +4,10 @@
 
 ---
 
+Week 1~50의 실제 구현 범위와 미달 게이트는 [보완 계획](remediation-plan.md)과 릴리스 QA 보고서에 기록합니다. 아래 표의 완료 기준은 주차별 목표입니다.
+
+Week 51 전에 R2(일반 경로 메모리 회수·누수 검증)와 R3(언어 기능 공백)을 순서대로 배치합니다. 기존 주차 번호를 기준으로 R4는 Week 52, R5는 Week 54, R6은 Week 59 직전에 배치합니다. [보완 스프린트와 일정 영향](remediation-plan.md#62-보완-스프린트)
+
 ## 1. 버전 부여 및 배포 원칙 (Versioning & Release Train)
 
 ### 1.1. 버전 체계 (SemVer 2.0.0)
@@ -120,7 +124,7 @@
 | **Week 24** | 증분 컴파일 캐시(`salsa`) 최적화 | • 파일/모듈 단위 `salsa` 쿼리 세분화 및 변경 함수 단위 재컴파일<br>• 1만 줄 합성 프로젝트 증분 빌드 벤치마크 구축 | `avocet-hir`, `avocet-mir`, `tests/benchmarks` | 1만 줄 기준 단일 함수 수정 증분 빌드 100ms 미만 달성 |
 | **Week 25** | `async`/`await` 상태 머신 & `task.scope` | • `async fn` 코루틴 상태 머신 하강 및 `task.scope` 구조적 동시성 스케줄러 구현<br>• 스코프 탈출 고아 태스크 컴파일 타임 차단 및 취소 전파 | `avocet-mir`, `runtime/avocet-rt` | `fetch_pair`·`timeout` 병렬 테스트 및 취소 시 `defer` 정리 통과 |
 | **Week 26** | 멀티스레드 원자적 RC 자동 승격 | • `s.spawn` 경계 통과 객체 트리의 헤더 `kind` 비트 `00 → 01`(원자적) 승격 함수 생성<br>• `std.arena.Pool<T>` / `Id<T>` 순환 자료구조 프로토타입 구현 | `avocet-mir`, `runtime/avocet-rt`, `stdlib` | TSAN 활성화 멀티스레드 스트레스 테스트 데이터 레이스 0건 |
-| **Week 27** | `avocet-codegen-mlir` 활성화 & `avocet` 다이얼렉트 | • `--features mlir` 피처 플래그 연결(`melior` + `llvm-sys`)<br>• 전용 `avocet` MLIR 다이얼렉트(`avocet.dup`, `drop_reuse`, `alloc_at`, `assume`, `assert`) 정의 | `avocet-codegen-mlir`, `Cargo.toml` | MIR → `avocet` MLIR 텍스트 IR 방출 및 `mlir-opt` 검증 통과 |
+| **Week 27** | `avocet-codegen-mlir` 활성화 & `avocet` 다이얼렉트 | • MLIR 텍스트 방출 및 외부 `mlir-opt` 검증 경로<br>• 전용 `avocet` MLIR 다이얼렉트(`avocet.dup`, `drop_reuse`, `alloc_at`, `assume`, `assert`) 정의 | `avocet-codegen-mlir`, `Cargo.toml` | MIR → `avocet` MLIR 텍스트 IR 방출 및 `mlir-opt` 검증 통과 |
 | **Week 28** | MLIR 계약 기반 최적화 & `scf`/`memref` 하강 | • `avocet.assume` 범위 전파를 통한 배열 경계 검사 제거 패스<br>• `avocet` 다이얼렉트 → `scf` + `memref` + `arith` 점진적 하강 | `avocet-codegen-mlir` | 계약 조건이 있는 루프에서 경계 검사 분기 100% 제거 확인 |
 | **Week 29** | MLIR → LLVM IR & `noalias` 네이티브 방출 | • MVS 규칙 기반 함수 매개변수 `noalias` 속성 자동 부여<br>• `memref`/`scf` → `llvm` 다이얼렉트 → LLVM `-O3` 오브젝트 방출(`avocet build --release`) | `avocet-codegen-mlir`, `avocet-cli` | Release 모드 네이티브 바이너리 생성 및 전 기능 테스트 통과 |
 | **Week 30** | 패키지 매니저(`avocet pkg`) & 매니페스트 초안 | • `Avocet.toml` 프로젝트 매니페스트 및 잠금 파일(`Avocet.lock`) 스키마 구현<br>• 로컬/Git 의존성 해석 및 워크스페이스 빌드 연결 | `avocet-cli` | 멀티 패키지 프로젝트 `avocet build` / `avocet test` 정상 동작 |

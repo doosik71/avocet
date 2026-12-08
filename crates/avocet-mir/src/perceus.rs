@@ -668,6 +668,32 @@ fn collect_operand_uses(
     }
 }
 
+/// Built-in methods (`s.contains(x)`, `xs.len()`) reach CFG MIR as a dynamic callee whose
+/// receiver is spelled inside the callee string (`"s.contains"`), not as an argument. The
+/// call still reads the receiver, so its root variable must stay live until the call;
+/// otherwise its `drop` lands before the call and frees the value the call reads.
+/// Same-named locals in different scopes are all kept live, which can only delay a drop.
+fn collect_callee_receiver_uses(
+    callee: &str,
+    vars: &BTreeMap<VarKey, VarMeta>,
+    out: &mut BTreeSet<VarKey>,
+) {
+    let root = callee.split(['.', '[']).next().unwrap_or("");
+    if root.is_empty() {
+        return;
+    }
+    for (key, meta) in vars {
+        let named = match &meta.place {
+            MirPlace::Local { name, .. } => name.as_str() == root,
+            MirPlace::Temp(_) => meta.place.to_string() == root,
+            _ => false,
+        };
+        if named {
+            out.insert(*key);
+        }
+    }
+}
+
 fn collect_rvalue_uses(
     rv: &MirRvalue,
     vars: &BTreeMap<VarKey, VarMeta>,
@@ -683,7 +709,8 @@ fn collect_rvalue_uses(
             collect_operand_uses(left, vars, out);
             collect_operand_uses(right, vars, out);
         }
-        MirRvalue::Call { args, .. } => {
+        MirRvalue::Call { callee, args } => {
+            collect_callee_receiver_uses(callee, vars, out);
             for a in args {
                 collect_operand_uses(&a.operand, vars, out);
             }
