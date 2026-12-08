@@ -265,15 +265,12 @@ fn verify_mlir_func(func: &MlirFunc) -> Result<(), String> {
         ) -> Result<(), String>,
     {
         // Validate MemRefElementTypeInterface on memref allocation ops.
-        match op {
-            MlirOp::MemRefAlloca { elem_ty, .. } | MlirOp::MemRefAlloc { elem_ty, .. } => {
-                if !elem_ty.is_valid_memref_elem() {
-                    return Err(format!(
-                        "MLIR verify error in '@{func_name}': invalid memref element type '{elem_ty}'"
-                    ));
-                }
-            }
-            _ => {}
+        if let MlirOp::MemRefAlloca { elem_ty, .. } | MlirOp::MemRefAlloc { elem_ty, .. } = op
+            && !elem_ty.is_valid_memref_elem()
+        {
+            return Err(format!(
+                "MLIR verify error in '@{func_name}': invalid memref element type '{elem_ty}'"
+            ));
         }
 
         for (operand, expected_ty) in op_operands(op) {

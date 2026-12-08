@@ -232,12 +232,13 @@ fn promote_non_escaping_in_body(
                             }
                             MirRvalue::Use(op)
                             | MirRvalue::UnwrapTry(op)
-                            | MirRvalue::PropagateTry(op) => {
-                                if matches!(place, MirPlace::Field { .. } | MirPlace::Index { .. })
-                                    && mark_operand_var(op, &mut escaped)
-                                {
-                                    changed = true;
-                                }
+                            | MirRvalue::PropagateTry(op)
+                                if matches!(
+                                    place,
+                                    MirPlace::Field { .. } | MirPlace::Index { .. }
+                                ) && mark_operand_var(op, &mut escaped) =>
+                            {
+                                changed = true;
                             }
                             _ => {}
                         }

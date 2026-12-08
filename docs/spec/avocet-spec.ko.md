@@ -1,12 +1,13 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.2.1-ko
+spec_version: 0.3.0-ko
 language: avocet
 file_extension: .avo
 cli: avocet
 phase1_freeze: v0.1.0-alpha.2
+phase2_release: v0.1.0-beta.1
 target: AI Coding Agents (Vibe Coding / MCP)
-approx_tokens: ~2,950
+approx_tokens: ~3,050
 ---
 
 # Avocet 언어 압축 명세서 (Compact Specification)
@@ -38,6 +39,8 @@ Avocet은 정적 타입·네이티브 컴파일·이기종(CPU, WASM, GPU) 언�
 | Result | `Result<T, E>` (`Ok(v)` / `Err(e)`) | 모든 실패 경로 명시 (`.map`, `.map_err`) |
 | 람다 | `\|a, b\| a + b`, `\|\| expr`, `\|x\| { ... }` | 양방향 타입 추론 지원 |
 | 모듈·가시성 | `use std.http` / `use std.json as j` | 외부 모듈 접근 시 `pub` 필수 (`E4011`) |
+| 빌드·실행 | `avocet build [--release]` / `avocet run [--release]` | Debug: Cranelift AOT, Release: MLIR → `noalias` LLVM |
+| 패키지 관리 | `Avocet.toml`, `Avocet.lock`, `avocet pkg <init\|add\|lock\|tree>` | 로컬·Git 의존성, 멀티 패키지 워크스페이스 지원 |
 | 정규 포매터 | `avocet fmt <paths> [--check]` | 멱등 AST 기반 One-Obvious-Way 포매터 |
 
 ### 제어 흐름 및 데이터 정의
@@ -140,8 +143,9 @@ test "출금 검증" {
 
 ### 6.1. 구조적 동시성 & `defer`
 
-- **구조적 동시성:** 비동기 병렬 실행은 반드시 `task.scope` 블록 내에서 `s.spawn(...)`으로 생성한다. 스코프를 탈출하는 고아 태스크는 원천 차단된다.
-- **`defer` 정리:** 스코프 종료(정상/에러 전파 포함) 시 역순(LIFO) 실행된다.
+- **구조적 동시성:** 비동기 병렬 실행은 반드시 `task.scope` 블록 내에서 `s.spawn(...)`으로 생성한다. 스코프를 탈출하는 고아 태스크는 컴파일 타임에 차단(`E2044`)된다.
+- **자동 원자적 RC 승격:** `s.spawn(...)` 경계를 통과하는 객체 트리는 비원자적(`kind=00`)에서 원자적(`kind=01`) 참조 카운팅으로 자동 승격된다.
+- **`defer` 정리:** 스코프 종료(정상 반환·`?` 에러 전파·태스크 취소 포함) 시 역순(LIFO) 실행된다.
 
 ```avocet
 pub async fn fetch_pair(url_a: str, url_b: str) -> Result<(str, str), HttpError> {

@@ -100,7 +100,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "avocet-cli"
-version = "0.1.0-alpha.3"
+version = "0.1.0-beta.1"
 dependencies = [
  "avocet-codegen-cranelift",
  "avocet-codegen-mlir",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "avocet-codegen-cranelift"
-version = "0.1.0-alpha.3"
+version = "0.1.0-beta.1"
 dependencies = [
  "avocet-diag",
  "avocet-hir",
@@ -136,7 +136,7 @@ dependencies = [
 
 [[package]]
 name = "avocet-codegen-mlir"
-version = "0.1.0-alpha.3"
+version = "0.1.0-beta.1"
 dependencies = [
  "avocet-diag",
  "avocet-hir",
@@ -148,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "avocet-diag"
-version = "0.1.0-alpha.3"
+version = "0.1.0-beta.1"
 dependencies = [
  "insta",
  "serde",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "avocet-hir"
-version = "0.1.0-alpha.3"
+version = "0.1.0-beta.1"
 dependencies = [
  "avocet-diag",
  "avocet-parser",
@@ -169,7 +169,7 @@ dependencies = [
 
 [[package]]
 name = "avocet-lexer"
-version = "0.1.0-alpha.3"
+version = "0.1.0-beta.1"
 dependencies = [
  "avocet-diag",
  "serde",
@@ -177,7 +177,7 @@ dependencies = [
 
 [[package]]
 name = "avocet-mcp"
-version = "0.1.0-alpha.3"
+version = "0.1.0-beta.1"
 dependencies = [
  "avocet-codegen-cranelift",
  "avocet-diag",
@@ -192,7 +192,7 @@ dependencies = [
 
 [[package]]
 name = "avocet-mir"
-version = "0.1.0-alpha.3"
+version = "0.1.0-beta.1"
 dependencies = [
  "avocet-diag",
  "avocet-hir",
@@ -206,7 +206,7 @@ dependencies = [
 
 [[package]]
 name = "avocet-parser"
-version = "0.1.0-alpha.3"
+version = "0.1.0-beta.1"
 dependencies = [
  "avocet-diag",
  "avocet-lexer",
@@ -218,7 +218,7 @@ dependencies = [
 
 [[package]]
 name = "avocet-rt"
-version = "0.1.0-alpha.3"
+version = "0.1.0-beta.1"
 
 [[package]]
 name = "bit-set"

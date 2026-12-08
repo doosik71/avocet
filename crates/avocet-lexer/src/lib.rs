@@ -714,7 +714,7 @@ impl<'a> Lexer<'a> {
                     closed = true;
                     break;
                 }
-                '\n' => {
+                '\n' | '\r' => {
                     break;
                 }
                 '\\' => {
@@ -795,5 +795,24 @@ mod tests {
         let codes: Vec<&str> = res.diagnostics.iter().map(|d| d.code.as_str()).collect();
         assert_eq!(codes, vec!["E1011", "E1012", "E1012", "E1010"]);
         assert!(res.diagnostics.iter().all(|d| d.is_auto_fixable()));
+    }
+
+    #[test]
+    fn unterminated_string_has_identical_span_across_lf_and_crlf() {
+        let lf = SourceFile::new("lf.avo", "fn main() {\n    let s = \"unterminated\n}\n");
+        let crlf = SourceFile::new(
+            "crlf.avo",
+            "fn main() {\r\n    let s = \"unterminated\r\n}\r\n",
+        );
+        let res_lf = lex(&lf);
+        let res_crlf = lex(&crlf);
+        assert_eq!(res_lf.diagnostics.len(), 1);
+        assert_eq!(res_crlf.diagnostics.len(), 1);
+        let s_lf = &res_lf.diagnostics[0].spans[0];
+        let s_crlf = &res_crlf.diagnostics[0].spans[0];
+        assert_eq!(s_lf.line, s_crlf.line);
+        assert_eq!(s_lf.col_start, s_crlf.col_start);
+        assert_eq!(s_lf.col_end, s_crlf.col_end);
+        assert_eq!(s_lf.snippet, s_crlf.snippet);
     }
 }

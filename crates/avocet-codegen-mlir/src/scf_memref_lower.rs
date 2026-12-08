@@ -807,10 +807,7 @@ fn bufferize_op_types(op: MlirOp) -> MlirOp {
 /// exiting to `exit_bb`) and lifts them into a structured `scf.for` loop in `preheader`!
 fn lift_canonical_while_loops(func: &mut MlirFunc, fresh: &mut FreshSsa) -> usize {
     let mut lifted = 0usize;
-    loop {
-        let Some(plan) = find_liftable_while_loop(&func.blocks) else {
-            break;
-        };
+    while let Some(plan) = find_liftable_while_loop(&func.blocks) {
         apply_while_loop_lift(func, plan, fresh);
         lifted += 1;
     }

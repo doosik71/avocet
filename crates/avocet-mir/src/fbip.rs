@@ -356,15 +356,12 @@ fn place_written_or_dropped_between(
 ) -> bool {
     for inst in &insts[start..end] {
         match inst {
-            MirInst::Assign { place, .. } | MirInst::CompoundAssign { place, .. } => {
-                if places_overlap(place, target) {
-                    return true;
-                }
-            }
-            MirInst::Drop { place, .. } => {
-                if places_overlap(place, target) {
-                    return true;
-                }
+            MirInst::Assign { place, .. }
+            | MirInst::CompoundAssign { place, .. }
+            | MirInst::Drop { place, .. }
+                if places_overlap(place, target) =>
+            {
+                return true;
             }
             _ => {}
         }
@@ -388,11 +385,7 @@ fn run_rc_elision_on_body(
     callee_ownership: &HashMap<String, Vec<ParamOwnership>>,
 ) {
     for bb in &mut body.blocks {
-        loop {
-            let Some((dup_idx, drop_idx)) = find_elidable_rc_pair(&bb.insts, callee_ownership)
-            else {
-                break;
-            };
+        while let Some((dup_idx, drop_idx)) = find_elidable_rc_pair(&bb.insts, callee_ownership) {
             // Remove higher index first so `dup_idx` stays valid.
             bb.insts.remove(drop_idx);
             bb.insts.remove(dup_idx);

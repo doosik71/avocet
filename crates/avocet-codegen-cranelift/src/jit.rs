@@ -5647,15 +5647,11 @@ fn block_has_defer(block: &MirBlock) -> bool {
     for stmt in &block.stmts {
         match stmt {
             MirStmt::Defer { .. } => return true,
-            MirStmt::While { body, .. } | MirStmt::For { body, .. } => {
-                if block_has_defer(body) {
-                    return true;
-                }
+            MirStmt::While { body, .. } | MirStmt::For { body, .. } if block_has_defer(body) => {
+                return true;
             }
-            MirStmt::Expr(e) => {
-                if expr_has_defer(e) {
-                    return true;
-                }
+            MirStmt::Expr(e) if expr_has_defer(e) => {
+                return true;
             }
             _ => {}
         }
@@ -6244,15 +6240,17 @@ fn verify_local_writes_bounded_in_block(
                     }
                 }
             }
-            MirStmt::Expr(e) => {
-                if !verify_local_writes_bounded_in_expr(target_id, e, &cur, non_neg, lt_vars) {
-                    return false;
-                }
+            MirStmt::Expr(e)
+                if !verify_local_writes_bounded_in_expr(target_id, e, &cur, non_neg, lt_vars) =>
+            {
+                return false;
             }
-            MirStmt::While { body, .. } | MirStmt::For { body, .. } => {
-                if !verify_local_writes_bounded_in_block(target_id, body, &cur, non_neg, lt_vars) {
-                    return false;
-                }
+            MirStmt::While { body, .. } | MirStmt::For { body, .. }
+                if !verify_local_writes_bounded_in_block(
+                    target_id, body, &cur, non_neg, lt_vars,
+                ) =>
+            {
+                return false;
             }
             _ => {}
         }

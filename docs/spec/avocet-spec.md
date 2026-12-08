@@ -1,12 +1,13 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.2.1
+spec_version: 0.3.0
 language: avocet
 file_extension: .avo
 cli: avocet
 phase1_freeze: v0.1.0-alpha.2
+phase2_release: v0.1.0-beta.1
 target: Global AI Coding Agents (Vibe Coding / MCP)
-approx_tokens: ~2,950
+approx_tokens: ~3,050
 ---
 
 # Avocet Language Compact Specification
@@ -36,6 +37,8 @@ Avocet is a statically typed, natively compiled, heterogeneous language (CPU, WA
 | Result | `Result<T, E>` (`Ok(v)` / `Err(e)`) | Exhaustive error paths (`.map`, `.map_err`) |
 | Lambda | `\|a, b\| a + b`, `\|\| expr`, `\|x\| { ... }` | Bidirectional type inference |
 | Imports & Privacy | `use std.http` / `use std.json as j` | `pub` required for cross-module access (`E4011`) |
+| Build & Run | `avocet build [--release]` / `avocet run [--release]` | Debug: Cranelift AOT; Release: MLIR → `noalias` LLVM |
+| Packages | `Avocet.toml`, `Avocet.lock`, `avocet pkg <init\|add\|lock\|tree>` | Local path & Git deps, multi-package workspaces |
 | Canonical Format | `avocet fmt <paths> [--check]` | Idempotent One-Obvious-Way AST formatter |
 
 ### Data Definitions & Control Flow
@@ -138,8 +141,9 @@ test "withdraw updates balance" {
 
 ### 6.1. Structured Concurrency & `defer`
 
-- Spawn async tasks **only** inside `task.scope(|s| ...)`. Orphan tasks cannot escape a scope.
-- `defer <expr|block>` runs in LIFO order on scope exit (normal return or `?` error propagation).
+- Spawn async tasks **only** inside `task.scope(|s| ...)`. Orphan tasks escaping a scope are rejected at compile time (`E2044`).
+- Objects crossing an `s.spawn(...)` boundary are automatically promoted from non-atomic (`kind=00`) to atomic (`kind=01`) RC.
+- `defer <expr|block>` runs in LIFO order on scope exit (normal return, `?` error propagation, or task cancellation).
 
 ```avocet
 pub async fn fetch_pair(u1: str, u2: str) -> Result<(str, str), HttpError> {

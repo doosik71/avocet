@@ -3,6 +3,45 @@
 All notable changes to **Avocet (`.avo`)** are documented in this file.
 Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release Train defined in [`docs/milestone.md`](docs/milestone.md).
 
+## [0.1.0-beta.1] - 2026-12-08
+
+Phase 2 completion release (Release 4, Weeks 23–32): standalone Cranelift AOT native binaries (`avocet build`/`run`), fine-grained `salsa` incremental function-level caching (**2.67 ms** single-function edit on a 10k-line project), structured concurrency (`async`/`await`, `task.scope`, `E2044` orphan-task ban) with automatic multi-threaded atomic RC promotion and `std.arena.Pool<T>`/`Id<T>`, full `avocet` MLIR dialect → `avocet.assume` bounds-check elimination → MVS `noalias` LLVM IR Release pipeline (`avocet build --release`), package manager & multi-package workspaces (`avocet pkg`, `Avocet.toml`, `Avocet.lock`), Phase 2 CPU benchmark tuning, and cross-platform Release QA & packaging.
+
+### Added
+- **Cranelift AOT Native Binaries & Static `avocet-rt` Linking (Week 23 — `avocet-codegen-cranelift`, `avocet-cli`, `runtime/avocet-rt`)**:
+  - Added `cranelift-object` `.o`/`.obj` emission and automatic host linker integration (MSVC `link.exe`, `cc`/`clang`/`gcc`) producing standalone executables statically linked against `avocet-rt`.
+  - Wired `avocet build` (`--emit-obj`, `-o`) and `avocet run` CLI commands for single files and workspaces.
+- **Fine-Grained `salsa` Incremental Cache & 10k-Line Benchmark (Week 24 — `avocet-hir`, `avocet-mir`, `avocet-codegen-cranelift`)**:
+  - Span-free `ModuleInterface`/`ModuleExport` early-cutoff queries and span-independent structural MIR fingerprints (`hash_mir_fn`) enabling single-function recompilation.
+  - Verified on a 20-module, 10,079-line / 440-function synthetic project (`tests/benchmarks/incremental_10k.md`): **2.67 ms** single-function edit in Release (`1/440` recompiled, `439` cached — well under the `< 100 ms` KPI).
+- **Structured Concurrency (`async`/`await` & `task.scope`) and Atomic RC Promotion (Weeks 25–26 — `avocet-mir`, `runtime/avocet-rt`, `stdlib/std/arena.avo`)**:
+  - Coroutine state-machine lowering for `async fn`, structured `task.scope` scheduler with cooperative cancellation propagation and LIFO `defer` cleanup on cancel/timeout, and compile-time orphan-task escape check (`E2044`).
+  - Iterative O(1)-stack `kind: 00 -> 01` (`ThreadLocal` → `SharedAtomic`) object-tree promotion across `s.spawn(...)` boundaries, verified under Linux nightly ThreadSanitizer (`tsan-audit` CI job, 0 data races).
+  - Implemented `std.arena.Pool<T>` and generational value handles `Id<T>` for leak-free cyclic graphs and doubly-linked structures.
+- **MLIR `avocet` Dialect, Contract BCE & MVS `noalias` LLVM Release Pipeline (Weeks 27–29 — `avocet-codegen-mlir`, `avocet-cli`)**:
+  - Activated `--features mlir` (default in `avocet-cli`) and implemented the `avocet` MLIR dialect (`avocet.dup`, `avocet.drop_reuse`, `avocet.alloc_at`, `avocet.assume`, `avocet.assert`, `avocet.par_map`, `avocet.task.scope`, `avocet.task.spawn`) with internal verifier and `mlir-opt` CI verification (`avocet emit-mlir`).
+  - Implemented `avocet.assume` range/equality propagation eliminating **100%** of inner-loop bounds checks on contracted loops, and progressive lowering to `scf` + `memref` + `arith`.
+  - Added MVS `noalias` parameter attribute inference, MLIR → LLVM IR (`.ll`) lowering with `@llvm.assume`, and `avocet build --release` / `avocet run --release` (`--emit-llvm-ir`).
+- **Package Manager & Multi-Package Workspaces (Week 30 — `avocet-cli`)**:
+  - Implemented `Avocet.toml` manifest parser/writer, deterministic FIPS 180-4 SHA-256 `Avocet.lock` lockfile, local `path` and `git` (`branch`/`tag`/`rev`) dependency resolution with cycle detection, and `avocet pkg init|add|lock|tree`.
+  - Connected `avocet check`, `avocet test`, `avocet build [--release]`, and `avocet run [--release]` to multi-package workspaces.
+- **Phase 2 CPU Benchmark Suite & Compiler Performance Tuning (Week 31 — `avocet-mir`, `avocet-codegen-mlir`, `avocet-codegen-cranelift`, `tests/benchmarks/`)**:
+  - Added 4 core CPU benchmarks (`numeric_loop`, `sort_bench`, `tree_update`, `parser_scan`) with bit-for-bit C `-O3` and Rust `-C opt-level=3` reference implementations.
+  - Added MIR hot-loop helper inlining (`inline.rs`), 100% FBIP preserved-field RC elision, MLIR hot-loop optimization (`hot_opt.rs`, `alwaysinline`/`add nsw i64`/stack `alloca`), Cranelift SSA register promotion, Granlund–Montgomery constant division/remainder strength reduction, direct `brif` condition lowering, unsigned range peepholes, flag-loop jump threading, `select` (`cmov`) if-conversion, contract/control-flow BCE, and zero-branch `$unique` FBIP leaf specialization.
+- **Phase 2 QA, Benchmark Report & Cross-Platform Release Packaging (Week 32 — `docs/reports/`, `.github/workflows/`, `avocet-cli`)**:
+  - Published [`docs/reports/phase2-v0.1.0-beta.1.md`](docs/reports/phase2-v0.1.0-beta.1.md) covering all Phase 2 KPIs (`numeric_loop` 92.5%, `sort_bench` 112.8%, `tree_update` 128.3% net vs C `-O3`; 10k-line incremental 2.67 ms; FBIP 59.8× speedup; 1M-node Deferred Drop 22.70 ms).
+  - Updated `docs/spec/avocet-spec.md` & `docs/spec/avocet-spec.ko.md` to `spec_version: 0.3.0` (`phase2_release: v0.1.0-beta.1`).
+  - Added `beta1_release_qa_e2e.rs` release gate tests and upgraded `.github/workflows/release.yml` with release-profile KPI/MLIR/fuzz gates, native binary smoke tests, and bundled benchmark report + `stdlib/std/arena.avo`.
+
+### Fixed
+- **Cross-Platform CRLF Unterminated String Lexing (`avocet-lexer`)**: Stopped `lex_string` on `'\r'` as well as `'\n'` so unterminated string spans and patch columns match identically across Linux LF and Windows CRLF files.
+- **Rust 1.99 Strict Clippy Compliance (`avocet-mir`, `avocet-codegen-cranelift`, `avocet-codegen-mlir`)**: Resolved all `collapsible_match` and `while_let_loop` lints for clean `--all-targets --all-features -- -D warnings`.
+
+### Migration Notes (`v0.1.0-alpha.3` → `v0.1.0-beta.1`)
+- Core language syntax remains frozen from `v0.1.0-alpha.2`; existing `.avo` files require no source changes.
+- Multi-file projects can now adopt `Avocet.toml` manifests and deterministic `Avocet.lock` files via `avocet pkg init` and `avocet pkg lock`.
+- Tasks spawned with `s.spawn(...)` that attempt to escape their enclosing `task.scope` are now statically rejected with `E2044`.
+
 ## [0.1.0-alpha.3] - 2026-12-07
 
 Phase 2A completion release (Release 3, Weeks 13–22): complete bidirectional static type checker with trait bounds and `match` exhaustiveness, CFG-based MIR with LIFO `defer`/contract/invariant lowering, precision field/index MVS aliasing and 2nd-class reference escape ban, 64-bit `ObjHeader` Perceus runtime (`avocet-rt`), exact liveness + borrowing inference + FBIP in-place reuse + escape-analysis stack promotion + O(1)-stack deferred drop, Cranelift JIT Perceus/collection/generic monomorphization integration, and zero-leak memory audit across 200+ UI tests.

@@ -25,16 +25,25 @@ jobs:
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy check
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Full workspace test suite
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Full workspace test suite (Debug)
         env:
           INSTA_UPDATE: "no"
         run: cargo nextest run --workspace --profile ci
+      - name: Release-profile KPI, MLIR, and Fuzz gates
+        env:
+          INSTA_UPDATE: "no"
+        run: |
+          cargo test -p avocet-codegen-mlir --features mlir --release
+          cargo test -p avocet-parser --test fuzz_proptest --release
+          cargo test -p avocet-codegen-cranelift --test incremental_10k_bench --release -- --nocapture
+          cargo test -p avocet-rt --test rt_perceus_profile_tests --release -- --nocapture
+          cargo test -p avocet-cli --test beta1_release_qa_e2e --release
       - name: Python prototype parity check
         run: |
-          cargo build -p avocet-cli
+          cargo build --release -p avocet-cli
           python3 tools/proto-py/avocet_proto.py
-          python3 tools/proto-py/compare_regression.py target/debug/avocet
+          python3 tools/proto-py/compare_regression.py target/release/avocet
 
   package:
     name: Build & Package (${{ matrix.target }})
@@ -80,15 +89,36 @@ jobs:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
         run: cargo build --release -p avocet-cli --target ${{ matrix.target }}
 
+      - name: Smoke-test native release binary (Unix)
+        if: matrix.cross != true && matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          "${BIN}" --version
+          "${BIN}" test tests/ui/pass/bank_ok.avo
+          "${BIN}" build --release tests/benchmarks/cpu/numeric_loop.avo -o /tmp/avocet_smoke_bin
+          /tmp/avocet_smoke_bin
+
+      - name: Smoke-test native release binary (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $bin = "target/${{ matrix.target }}/release/${{ matrix.bin }}"
+          & $bin --version
+          & $bin test tests/ui/pass/bank_ok.avo
+          & $bin build --release tests/benchmarks/cpu/numeric_loop.avo -o "$env:TEMP\avocet_smoke_bin.exe"
+          & "$env:TEMP\avocet_smoke_bin.exe"
+
       - name: Package release archive (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
           TAG="${GITHUB_REF_NAME:-dev}"
           PKG="avocet-${TAG}-${{ matrix.target }}"
-          mkdir -p "${PKG}"
+          mkdir -p "${PKG}/stdlib/std"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${PKG}/"
-          cp docs/spec/avocet-spec.md docs/spec/ai-json-v1.0.schema.json CHANGELOG.md "${PKG}/"
+          cp docs/spec/avocet-spec.md docs/spec/ai-json-v1.0.schema.json docs/reports/phase2-v0.1.0-beta.1.md CHANGELOG.md "${PKG}/"
+          cp stdlib/std/arena.avo "${PKG}/stdlib/std/"
           tar -czf "${PKG}.tar.gz" "${PKG}"
           sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
 
@@ -98,9 +128,10 @@ jobs:
         run: |
           $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
           $pkg = "avocet-$tag-${{ matrix.target }}"
-          New-Item -ItemType Directory -Force -Path $pkg | Out-Null
+          New-Item -ItemType Directory -Force -Path "$pkg/stdlib/std" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$pkg/"
-          Copy-Item docs/spec/avocet-spec.md, docs/spec/ai-json-v1.0.schema.json, CHANGELOG.md "$pkg/"
+          Copy-Item docs/spec/avocet-spec.md, docs/spec/ai-json-v1.0.schema.json, docs/reports/phase2-v0.1.0-beta.1.md, CHANGELOG.md "$pkg/"
+          Copy-Item stdlib/std/arena.avo "$pkg/stdlib/std/"
           Compress-Archive -Path $pkg -DestinationPath "$pkg.zip" -Force
           $hash = (Get-FileHash "$pkg.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $pkg.zip" | Out-File -Encoding ascii "$pkg.zip.sha256"
@@ -134,4 +165,5 @@ jobs:
             dist/*
             docs/spec/avocet-spec.md
             docs/spec/ai-json-v1.0.schema.json
+            docs/reports/phase2-v0.1.0-beta.1.md
           body_path: CHANGELOG.md
