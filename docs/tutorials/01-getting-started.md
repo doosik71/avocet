@@ -6,6 +6,8 @@
 
 ## 컴파일러 준비
 
+시스템 폴더에 설치하거나 PATH를 영구적으로 설정할 때는 [Avocet 설치 가이드](../installation-guide.md)를 참고하세요.
+
 안정판 Rust와 Cargo를 준비한 뒤 저장소 루트에서 CLI와 네이티브 링크에 사용할 런타임을 빌드합니다. 네이티브 실행 파일을 만들려면 Rust 툴체인이 사용하는 시스템 링커도 필요합니다. Windows의 MSVC 툴체인에서는 Visual Studio C++ 빌드 도구와 Windows SDK를 사용합니다.
 
 ```sh

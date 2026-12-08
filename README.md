@@ -61,6 +61,7 @@ avocet/
 
 ## 문서 인덱스
 
+- [Avocet 설치 가이드](docs/installation-guide.md) — 소스 빌드, Windows 시스템 설치, PATH 설정과 설치 확인
 - [Avocet 튜토리얼](docs/tutorials/README.md) — 첫 프로그램, 인라인 테스트, 값 의미론, 패키지까지 단계별 실습
 - [Avocet 예제 모음](docs/examples/README.md) — 튜토리얼 소스, 기능별 실습, 패키지 및 진단 예제
 
