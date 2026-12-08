@@ -1343,6 +1343,23 @@ pub struct SliceContextResponse {
     pub context_code: String,
 }
 
+/// Public API summary for a single workspace module (served by `avocet://project/api-index`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleApiIndex {
+    pub module: String,
+    pub file: String,
+    pub symbols: Vec<SymbolQueryMatch>,
+}
+
+/// Workspace-wide index of all `pub` structs, enums, traits, functions, methods, contracts,
+/// and invariants (RFC-0002 §2.3 `avocet://project/api-index`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectApiIndex {
+    pub total_modules: usize,
+    pub total_pub_symbols: usize,
+    pub modules: Vec<ModuleApiIndex>,
+}
+
 /// Fast multi-module index combining workspace [`ModuleIndex`]es with built-in `std.*` symbols.
 #[derive(Clone, Debug)]
 pub struct ProjectSymbolIndex {
@@ -1411,6 +1428,40 @@ impl ProjectSymbolIndex {
 
     pub fn symbol_count(&self) -> usize {
         self.symbols.len()
+    }
+
+    /// Builds a deterministic index of all workspace `pub` symbols, contracts, and invariants
+    /// for the `avocet://project/api-index` MCP resource.
+    pub fn public_api_index(&self) -> ProjectApiIndex {
+        let mut by_mod: BTreeMap<(String, String), Vec<SymbolQueryMatch>> = BTreeMap::new();
+        let mut total_pub_symbols = 0usize;
+
+        for (idx, sym) in self.symbols.iter().enumerate() {
+            if sym.is_builtin_std || !sym.is_pub {
+                continue;
+            }
+            by_mod
+                .entry((sym.module.clone(), sym.file.clone()))
+                .or_default()
+                .push(self.to_query_match(idx));
+            total_pub_symbols += 1;
+        }
+
+        let mut modules = Vec::with_capacity(by_mod.len());
+        for ((module, file), mut syms) in by_mod {
+            syms.sort_by(|a, b| (a.line, &a.qualified_name).cmp(&(b.line, &b.qualified_name)));
+            modules.push(ModuleApiIndex {
+                module,
+                file,
+                symbols: syms,
+            });
+        }
+
+        ProjectApiIndex {
+            total_modules: modules.len(),
+            total_pub_symbols,
+            modules,
+        }
     }
 
     /// Executes `avocet_query_symbol(query, depth)` in O(1) for exact/module matches.

@@ -21,9 +21,10 @@ pub use incremental::{
     parse_module, reset_hir_incremental_stats,
 };
 pub use index::{
-    CallGraphEdge, DepEdgeKind, IndexedImport, IndexedSymbol, ModuleIndex, ProjectSymbolIndex,
-    SliceContextResponse, SlicedSymbolSummary, SymbolKind, SymbolMember, SymbolQueryMatch,
-    SymbolQueryResponse, UsageSite, build_module_index, estimate_tokens, module_name_from_path,
+    CallGraphEdge, DepEdgeKind, IndexedImport, IndexedSymbol, ModuleApiIndex, ModuleIndex,
+    ProjectApiIndex, ProjectSymbolIndex, SliceContextResponse, SlicedSymbolSummary, SymbolKind,
+    SymbolMember, SymbolQueryMatch, SymbolQueryResponse, UsageSite, build_module_index,
+    estimate_tokens, module_name_from_path,
 };
 pub use modules::{ExportedMethod, ModuleExport, ModuleRegistry, ProjectHirResult};
 pub use ty::Ty;

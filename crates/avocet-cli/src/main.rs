@@ -33,6 +33,7 @@ enum ErrorFormat {
 #[derive(Copy, Clone, Debug, ValueEnum)]
 enum McpTransport {
     Stdio,
+    Http,
 }
 
 #[derive(Subcommand, Debug)]
@@ -190,9 +191,12 @@ enum Commands {
     },
     /// Start the built-in Model Context Protocol (MCP) server for AI coding agents.
     Mcp {
-        /// Transport layer (stdio for Cursor / Claude Code / local agents).
+        /// Transport layer (`stdio` for local IDE/CLI agents, `http` for remote Streamable HTTP).
         #[arg(long, value_enum, default_value_t = McpTransport::Stdio)]
         transport: McpTransport,
+        /// Bind address when `--transport http` is selected (default: `127.0.0.1:8765`).
+        #[arg(long, default_value = "127.0.0.1:8765")]
+        bind: String,
         /// Optional workspace directory to pre-index `.avo` files on startup.
         #[arg(long)]
         workspace: Option<PathBuf>,
@@ -297,8 +301,9 @@ fn main() -> ExitCode {
         } => run_fmt(&paths, check, stdout, error_format),
         Commands::Mcp {
             transport,
+            bind,
             workspace,
-        } => run_mcp(transport, workspace.as_deref()),
+        } => run_mcp(transport, &bind, workspace.as_deref()),
         Commands::EmitMlir {
             file,
             output,
@@ -898,20 +903,29 @@ fn run_aot_dispatch(
     }
 }
 
-fn run_mcp(transport: McpTransport, workspace: Option<&Path>) -> ExitCode {
+fn run_mcp(transport: McpTransport, bind: &str, workspace: Option<&Path>) -> ExitCode {
+    let mut server = avocet_mcp::McpServer::new();
+    if let Some(ws) = workspace
+        && let Err(err) = server.load_workspace_dir(ws)
+    {
+        eprintln!("error: failed to index workspace '{}': {err}", ws.display());
+        return ExitCode::from(2);
+    }
+
     match transport {
         McpTransport::Stdio => {
             let stdin = io::stdin();
             let stdout = io::stdout();
-            let mut server = avocet_mcp::McpServer::new();
-            if let Some(ws) = workspace
-                && let Err(err) = server.load_workspace_dir(ws)
-            {
-                eprintln!("error: failed to index workspace '{}': {err}", ws.display());
-                return ExitCode::from(2);
-            }
             if let Err(err) = server.serve_stdio(stdin.lock(), stdout.lock()) {
                 eprintln!("error: MCP stdio server exited with error: {err}");
+                return ExitCode::from(2);
+            }
+            ExitCode::SUCCESS
+        }
+        McpTransport::Http => {
+            eprintln!("avocet mcp (Streamable HTTP) listening on http://{bind}/mcp");
+            if let Err(err) = server.serve_http(bind) {
+                eprintln!("error: MCP HTTP server exited with error: {err}");
                 return ExitCode::from(2);
             }
             ExitCode::SUCCESS

@@ -12,10 +12,10 @@ pub use ai_json::{
 pub use code::ErrorCode;
 pub use patches::{
     ImmutableBindingPatchSite, MissingMatchArm, TypeMismatchFix, build_aliasing_violation,
-    build_assertion_violation, build_immutability_violation, build_non_exhaustive_match,
-    build_orphan_task_violation, build_path_aliasing_violation, build_postcondition_violation,
-    build_precondition_violation, build_reference_escape_violation, build_type_mismatch,
-    build_unreachable_match_arm,
+    build_assertion_violation, build_contract_weakened_warning, build_immutability_violation,
+    build_non_exhaustive_match, build_orphan_task_violation, build_path_aliasing_violation,
+    build_postcondition_violation, build_precondition_violation, build_reference_escape_violation,
+    build_type_mismatch, build_unreachable_match_arm,
 };
 pub use span::{ByteSpan, LineCol, SourceFile};
 

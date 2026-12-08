@@ -1,6 +1,6 @@
-//! Built-in MCP (Model Context Protocol) JSON-RPC 2.0 server over stdio.
+//! Built-in MCP (Model Context Protocol) JSON-RPC 2.0 server (stdio & Streamable HTTP).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -17,6 +17,8 @@ use crate::COMPACT_SPEC;
 use crate::db::{
     VirtualDeps, VirtualFile, check_virtual_file, index_virtual_file, parse_virtual_file,
 };
+use crate::guardrails::{FileContractBaseline, RepeatErrorTracker, detect_contract_weakening};
+use crate::http::{self, HttpServerHandle};
 use crate::patch::{apply_text_edits, format_diff};
 
 /// MCP protocol version advertised during `initialize`.
@@ -24,6 +26,12 @@ pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
 /// Canonical URI for the compile-time embedded compact Avocet language specification.
 pub const COMPACT_SPEC_URI: &str = "avocet://spec/compact";
+
+/// Canonical URI for the workspace public API index (structs, functions, contracts, invariants).
+pub const PROJECT_API_INDEX_URI: &str = "avocet://project/api-index";
+
+/// Canonical URI for the live aggregated workspace diagnostics stream.
+pub const LIVE_DIAGNOSTICS_URI: &str = "avocet://diagnostics/live";
 
 #[derive(Deserialize)]
 struct CheckFileArg {
@@ -36,6 +44,9 @@ struct CheckArgs {
     files: Vec<CheckFileArg>,
     #[serde(default = "default_true")]
     include_patches: bool,
+    /// Must be explicitly `true` (after user confirmation) to accept deleted or weakened contracts.
+    #[serde(default)]
+    approve_contract_changes: bool,
 }
 
 #[derive(Deserialize)]
@@ -99,9 +110,11 @@ pub struct McpServer {
     file_deps: HashMap<String, VirtualDeps>,
     module_to_file: HashMap<String, String>,
     last_reports: HashMap<String, AiJsonReport>,
-    previous_errors: HashSet<(String, String, usize)>,
+    contract_baselines: HashMap<String, FileContractBaseline>,
+    repeat_tracker: RepeatErrorTracker,
     cached_index: Option<Arc<ProjectSymbolIndex>>,
     index_dirty: bool,
+    revision: u64,
 }
 
 impl Default for McpServer {
@@ -118,14 +131,27 @@ impl McpServer {
             file_deps: HashMap::new(),
             module_to_file: HashMap::new(),
             last_reports: HashMap::new(),
-            previous_errors: HashSet::new(),
+            contract_baselines: HashMap::new(),
+            repeat_tracker: RepeatErrorTracker::default(),
             cached_index: None,
             index_dirty: true,
+            revision: 0,
         }
     }
 
+    /// Runs this server over Streamable HTTP synchronously on `bind_addr` (e.g. `"127.0.0.1:8765"`).
+    pub fn serve_http(self, bind_addr: &str) -> io::Result<()> {
+        http::serve_http_blocking(self, bind_addr)
+    }
+
+    /// Spawns this server on a background Streamable HTTP thread (supports `"127.0.0.1:0"`).
+    pub fn spawn_http(self, bind_addr: &str) -> io::Result<HttpServerHandle> {
+        http::spawn_http(self, bind_addr)
+    }
+
     /// Recursively loads all `.avo` files under `root` into the in-memory `salsa` database
-    /// (skipping build/VCS directories such as `target`, `.git`, and `node_modules`).
+    /// (skipping build/VCS directories such as `target`, `.git`, and `node_modules`) and
+    /// captures their initial contract baselines for the `W9001` guardrail.
     pub fn load_workspace_dir(&mut self, root: &Path) -> io::Result<usize> {
         let mut loaded = 0usize;
         let mut stack = vec![root.to_path_buf()];
@@ -147,12 +173,99 @@ impl McpServer {
                 {
                     let rel = path.strip_prefix(root).unwrap_or(&path);
                     let key = normalize_path(&rel.to_string_lossy());
-                    self.upsert_file(&key, content);
+                    let vfile = self.upsert_file(&key, content);
+                    self.record_initial_baseline(&key, vfile);
                     loaded += 1;
                 }
             }
         }
         Ok(loaded)
+    }
+
+    fn record_initial_baseline(&mut self, key: &str, vfile: VirtualFile) {
+        if self.contract_baselines.contains_key(key) {
+            return;
+        }
+        let parsed = parse_virtual_file(&self.db, vfile);
+        let source = SourceFile::new(key, vfile.text(&self.db).clone());
+        let baseline = FileContractBaseline::from_ast(&source, &parsed.program);
+        self.contract_baselines.insert(key.to_string(), baseline);
+    }
+
+    /// Evaluates the `W9001` contract-weakening guardrail for `key` against its stored baseline.
+    fn check_contract_guardrail(
+        &mut self,
+        key: &str,
+        vfile: VirtualFile,
+        approve_contract_changes: bool,
+    ) -> Vec<Diagnostic> {
+        let parsed = parse_virtual_file(&self.db, vfile);
+        let source = SourceFile::new(key, vfile.text(&self.db).clone());
+
+        if let Some(baseline) = self.contract_baselines.get(key) {
+            if approve_contract_changes {
+                let updated = FileContractBaseline::from_ast(&source, &parsed.program);
+                self.contract_baselines.insert(key.to_string(), updated);
+                return Vec::new();
+            }
+
+            let warnings = detect_contract_weakening(baseline, &source, &parsed.program);
+            if warnings.is_empty() && parsed.diagnostics.is_empty() {
+                // Allow valid contract strengthening / additions to become the new baseline.
+                let updated = FileContractBaseline::from_ast(&source, &parsed.program);
+                self.contract_baselines.insert(key.to_string(), updated);
+            }
+            warnings
+        } else {
+            let baseline = FileContractBaseline::from_ast(&source, &parsed.program);
+            self.contract_baselines.insert(key.to_string(), baseline);
+            Vec::new()
+        }
+    }
+
+    /// Builds a live workspace-wide diagnostics snapshot for `avocet://diagnostics/live` and
+    /// `GET /mcp` SSE streams.
+    pub fn live_diagnostics_snapshot(&mut self) -> Value {
+        let mut keys: Vec<String> = self.files.keys().cloned().collect();
+        keys.sort();
+
+        let mut all_diagnostics: Vec<Diagnostic> = Vec::new();
+        let mut per_file: Vec<Value> = Vec::with_capacity(keys.len());
+
+        for key in &keys {
+            let report = if let Some(cached) = self.last_reports.get(key) {
+                cached.clone()
+            } else if let Some(&vfile) = self.files.get(key) {
+                let vdeps = self.deps_for(key, vfile);
+                let checked = check_virtual_file(&self.db, vfile, vdeps);
+                let rep = AiJsonReport::from_diagnostics(checked.diagnostics);
+                self.last_reports.insert(key.clone(), rep.clone());
+                rep
+            } else {
+                continue;
+            };
+
+            per_file.push(json!({
+                "file": key,
+                "status": report.status,
+                "errors": report.summary.errors,
+                "warnings": report.summary.warnings
+            }));
+            all_diagnostics.extend(report.diagnostics);
+        }
+
+        let mut aggregated = AiJsonReport::from_diagnostics(all_diagnostics);
+        if aggregated.diagnostics.iter().any(|d| d.code == "W9001") {
+            aggregated.escalation_recommended = Some(true);
+        }
+
+        json!({
+            "uri": LIVE_DIAGNOSTICS_URI,
+            "revision": self.revision,
+            "files_checked": keys.len(),
+            "report": aggregated,
+            "per_file": per_file
+        })
     }
 
     /// Returns the current in-memory content of a virtual buffer, if registered.
@@ -330,16 +443,28 @@ impl McpServer {
                         {
                             "uri": COMPACT_SPEC_URI,
                             "name": "Avocet Language Compact Specification",
-                            "description": "Single-source-of-truth compact Avocet language specification (~2.9K tokens) embedded at compile time.",
+                            "description": "Single-source-of-truth compact Avocet language specification (~3.0K tokens) embedded at compile time.",
                             "mimeType": "text/markdown"
+                        },
+                        {
+                            "uri": PROJECT_API_INDEX_URI,
+                            "name": "Avocet Project Public API Index",
+                            "description": "Structured index of all `pub` structs, enums, traits, functions, methods, contracts, and invariants across the workspace.",
+                            "mimeType": "application/json"
+                        },
+                        {
+                            "uri": LIVE_DIAGNOSTICS_URI,
+                            "name": "Avocet Live Workspace Diagnostics",
+                            "description": "Aggregated real-time AI-JSON v1.0 diagnostics and guardrail alerts across all tracked workspace files.",
+                            "mimeType": "application/json"
                         }
                     ]
                 }),
             )),
             "resources/read" => {
                 let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
-                if uri == COMPACT_SPEC_URI {
-                    Some(json_rpc_ok(
+                match uri {
+                    COMPACT_SPEC_URI => Some(json_rpc_ok(
                         req_id,
                         json!({
                             "contents": [
@@ -350,13 +475,44 @@ impl McpServer {
                                 }
                             ]
                         }),
-                    ))
-                } else {
-                    Some(json_rpc_error(
+                    )),
+                    PROJECT_API_INDEX_URI => {
+                        let api_index = self.project_index().public_api_index();
+                        let text = serde_json::to_string_pretty(&api_index).unwrap_or_default();
+                        Some(json_rpc_ok(
+                            req_id,
+                            json!({
+                                "contents": [
+                                    {
+                                        "uri": PROJECT_API_INDEX_URI,
+                                        "mimeType": "application/json",
+                                        "text": text
+                                    }
+                                ]
+                            }),
+                        ))
+                    }
+                    LIVE_DIAGNOSTICS_URI => {
+                        let snapshot = self.live_diagnostics_snapshot();
+                        let text = serde_json::to_string_pretty(&snapshot).unwrap_or_default();
+                        Some(json_rpc_ok(
+                            req_id,
+                            json!({
+                                "contents": [
+                                    {
+                                        "uri": LIVE_DIAGNOSTICS_URI,
+                                        "mimeType": "application/json",
+                                        "text": text
+                                    }
+                                ]
+                            }),
+                        ))
+                    }
+                    _ => Some(json_rpc_error(
                         req_id,
                         -32602,
                         format!("Unknown resource URI: '{uri}'"),
-                    ))
+                    )),
                 }
             }
             other => Some(json_rpc_error(
@@ -428,6 +584,12 @@ impl McpServer {
             let vdeps = self.deps_for(&key, vfile);
             let checked = check_virtual_file(&self.db, vfile, vdeps);
             let mut diags = checked.diagnostics;
+
+            // Enforce RFC-0002 `W9001: contract_weakened` guardrail against established baseline.
+            let contract_warnings =
+                self.check_contract_guardrail(&key, vfile, args.approve_contract_changes);
+            diags.extend(contract_warnings);
+
             if !args.include_patches {
                 for d in &mut diags {
                     d.patches.clear();
@@ -438,6 +600,7 @@ impl McpServer {
         }
 
         let mut report = AiJsonReport::from_diagnostics(all_diagnostics);
+        self.revision += 1;
 
         // Cache per-file reports with matching deterministic diagnostic IDs for `avocet_apply_patch`
         for (file_key, diags) in per_file_diags {
@@ -445,23 +608,13 @@ impl McpServer {
                 .insert(file_key, AiJsonReport::from_diagnostics(diags));
         }
 
-        // Repeat-error guardrail (RFC-0002 §3): detect same `(file, code, line)` twice in a row
-        let current_errors: HashSet<(String, String, usize)> = report
-            .diagnostics
-            .iter()
-            .filter_map(|d| {
-                let sp = d.spans.first()?;
-                Some((sp.file.clone(), d.code.clone(), sp.line))
-            })
-            .collect();
-
-        if current_errors
-            .iter()
-            .any(|sig| self.previous_errors.contains(sig))
+        // Repeat-error & W9001 escalation guardrail (RFC-0002 §3)
+        if self
+            .repeat_tracker
+            .record_and_should_escalate(&report.diagnostics)
         {
             report.escalation_recommended = Some(true);
         }
-        self.previous_errors = current_errors;
 
         let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
         let mut value = report
@@ -494,10 +647,21 @@ impl McpServer {
         vfile.set_text(&mut self.db).to(after.clone());
         self.index_dirty = true;
 
-        // Re-validate immediately
+        // Re-validate immediately (including W9001 contract-weakening guardrail)
         let vdeps = self.deps_for(&key, vfile);
         let checked = check_virtual_file(&self.db, vfile, vdeps);
-        let recheck_report = AiJsonReport::from_diagnostics(checked.diagnostics);
+        let mut recheck_diags = checked.diagnostics;
+        let contract_warnings = self.check_contract_guardrail(&key, vfile, false);
+        recheck_diags.extend(contract_warnings);
+
+        let mut recheck_report = AiJsonReport::from_diagnostics(recheck_diags);
+        if self
+            .repeat_tracker
+            .record_and_should_escalate(&recheck_report.diagnostics)
+        {
+            recheck_report.escalation_recommended = Some(true);
+        }
+        self.revision += 1;
         self.last_reports
             .insert(key.clone(), recheck_report.clone());
 
@@ -755,6 +919,10 @@ fn tool_definitions() -> Value {
                         "include_patches": {
                             "type": "boolean",
                             "default": true
+                        },
+                        "approve_contract_changes": {
+                            "type": "boolean",
+                            "default": false
                         }
                     },
                     "required": ["files"]

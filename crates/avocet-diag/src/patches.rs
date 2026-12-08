@@ -794,3 +794,70 @@ pub fn build_assertion_violation(
         ))
         .build()
 }
+
+/// Builds an RFC-0002 `W9001` (`contract_weakened`) guardrail warning when an agent attempts
+/// to delete or weaken an existing `requires`, `ensures`, or `invariant` clause.
+///
+/// Includes a deterministic `restore_contract` patch (`p1`) alongside an explicit
+/// `request_user_approval` advisory patch (`p2`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_contract_weakened_warning(
+    source: &SourceFile,
+    primary_span: ByteSpan,
+    edit_span: ByteSpan,
+    symbol_name: &str,
+    original_clause: &str,
+    weakened_clause: Option<&str>,
+    restore_replacement: &str,
+    context_symbol: Option<ContextSymbol>,
+) -> Diagnostic {
+    let (message, label, patch_title) = match weakened_clause {
+        Some(new_clause) => (
+            format!(
+                "Contract clause '{original_clause}' on '{symbol_name}' was weakened to '{new_clause}'; explicit user approval is required."
+            ),
+            format!("weakened from '{original_clause}'"),
+            format!("Restore original contract '{original_clause}'"),
+        ),
+        None => (
+            format!(
+                "Contract clause '{original_clause}' on '{symbol_name}' was deleted; explicit user approval is required."
+            ),
+            format!("missing baseline contract '{original_clause}'"),
+            format!("Restore deleted contract '{original_clause}'"),
+        ),
+    };
+
+    let mut builder = Diagnostic::builder(ErrorCode::W9001, message)
+        .with_span(source.diagnostic_span(primary_span, SpanRole::Primary, Some(label), true));
+
+    if let Some(ctx) = context_symbol {
+        builder = builder.with_context_symbol(ctx);
+    }
+
+    builder
+        .with_patch(Patch {
+            patch_id: "p1".to_string(),
+            title: patch_title,
+            strategy: "restore_contract".to_string(),
+            confidence: 0.98,
+            safe_auto_apply: true,
+            hint: Some(format!(
+                "Restores '{original_clause}' so '{symbol_name}' preserves its verified specification."
+            )),
+            edits: vec![source.text_edit(edit_span, restore_replacement)],
+        })
+        .with_patch(Patch {
+            patch_id: "p2".to_string(),
+            title: "Request explicit user approval before modifying contract".to_string(),
+            strategy: "request_user_approval".to_string(),
+            confidence: 0.50,
+            safe_auto_apply: false,
+            hint: Some(
+                "Do not delete or weaken contracts to make errors pass. Ask the user to approve the specification change or fix the caller/body."
+                    .to_string(),
+            ),
+            edits: Vec::new(),
+        })
+        .build()
+}
