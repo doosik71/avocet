@@ -1,0 +1,12 @@
+fn scale(points: i64) -> f64 {
+    let factor: f64 = f64(points)
+    return factor * 0.5
+}
+
+pub fn main() {
+    print(scale(6))
+}
+
+test "scale converts points" {
+    assert scale(6) == 3.0
+}

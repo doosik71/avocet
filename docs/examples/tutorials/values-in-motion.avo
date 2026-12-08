@@ -1,0 +1,40 @@
+struct Counter {
+    count: i64
+}
+
+fn read(counter: Counter) -> i64 {
+    return counter.count
+}
+
+fn increase(counter: mut Counter, amount: i64) {
+    counter.count += amount
+}
+
+fn move_one(source: mut i64, target: mut i64) {
+    source -= 1
+    target += 1
+}
+
+test "reassigning an integer preserves the original" {
+    let original = 4
+    let mut updated = original
+    updated += 3
+    assert original == 4
+    assert updated == 7
+}
+
+test "changing a separately constructed record preserves the original" {
+    let original = Counter { count: 4 }
+    let mut updated = Counter { count: read(original) }
+    increase(updated, 3)
+    assert read(original) == 4
+    assert read(updated) == 7
+}
+
+test "two independent mutable arguments" {
+    let mut available = 4
+    let mut reserved = 1
+    move_one(available, reserved)
+    assert available == 3
+    assert reserved == 2
+}

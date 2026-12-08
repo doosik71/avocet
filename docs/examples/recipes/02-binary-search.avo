@@ -1,0 +1,30 @@
+// Search a list sorted in ascending order. The candidate interval is [low, high).
+fn find_sorted(values: [i64], needle: i64) -> i64? {
+    let mut low = 0
+    let mut high = values.len
+    while low < high {
+        let middle = low + (high - low) / 2
+        let candidate = values[middle]
+        if candidate == needle {
+            return Some(middle)
+        }
+        if candidate < needle {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    return none
+}
+
+test "finds the first and last positions" {
+    let values = [2, 4, 8, 16, 32]
+    assert (find_sorted(values, 2) ?? -1) == 0
+    assert (find_sorted(values, 32) ?? -1) == 4
+}
+
+test "handles gaps and an empty list" {
+    assert (find_sorted([2, 4], 3) ?? -1) == -1
+    assert (find_sorted([2, 4], 8) ?? -1) == -1
+    assert (find_sorted([], 2) ?? -1) == -1
+}

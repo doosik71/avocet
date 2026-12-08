@@ -1,0 +1,21 @@
+enum Reading {
+    Sample(i64)
+    Missing
+}
+
+fn report(reading: Reading) -> str {
+    return match reading {
+        Reading.Sample(level) if level >= 80 => "high: {level}"
+        Reading.Sample(level) if level < 20 => "low: {level}"
+        Reading.Sample(level) => "normal: {level}"
+        Reading.Missing => "no sample"
+    }
+}
+
+test "guarded arms share the same variant" {
+    assert report(Reading.Sample(19)) == "low: 19"
+    assert report(Reading.Sample(20)) == "normal: 20"
+    assert report(Reading.Sample(79)) == "normal: 79"
+    assert report(Reading.Sample(80)) == "high: 80"
+    assert report(Reading.Missing) == "no sample"
+}

@@ -1,0 +1,13 @@
+async fn double(value: i64) -> i64 {
+    return value * 2
+}
+
+pub async fn combined_result() -> i64 {
+    return await task.scope(|scope| async {
+        let first = scope.spawn(|| double(10))
+        let second = scope.spawn(|| double(11))
+        let left = await first
+        let right = await second
+        return left + right
+    })
+}

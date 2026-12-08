@@ -1,0 +1,9 @@
+fn move_one(source: mut i64, target: mut i64) {
+    source -= 1
+    target += 1
+}
+
+test "overlapping mutable arguments" {
+    let mut available = 4
+    move_one(available, available)
+}

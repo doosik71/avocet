@@ -1,0 +1,7 @@
+fn apply(value: i64, transform: fn(i64) -> i64) -> i64 {
+    return transform(value)
+}
+
+pub fn double_sample() -> i64 {
+    return apply(21, |number| number * 2)
+}

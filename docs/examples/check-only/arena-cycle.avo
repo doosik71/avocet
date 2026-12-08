@@ -1,0 +1,20 @@
+use std.arena
+
+struct Node {
+    value: i64
+    next: Id<Node>?
+}
+
+pub fn follow_cycle() -> i64? {
+    let mut pool: Pool<Node> = std.arena.Pool.new<Node>()
+    let first = pool.insert(Node { value: 10, next: none })
+    let second = pool.insert(Node { value: 20, next: Some(first) })
+    let _updated = pool.set(first, Node { value: 10, next: Some(second) })
+
+    let start = pool.get(first)?
+    let next_id = start.next?
+    let next = pool.get(next_id)?
+    let back_id = next.next?
+    let back = pool.get(back_id)?
+    return Some(start.value + next.value + back.value)
+}

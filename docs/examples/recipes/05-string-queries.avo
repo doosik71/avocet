@@ -1,0 +1,21 @@
+fn count_tagged(lines: [str], prefix: str, marker: str) -> i64 {
+    let mut count = 0
+    for line in lines {
+        if line.starts_with(prefix) and line.contains(marker) {
+            count += 1
+        }
+    }
+    return count
+}
+
+fn summarize(lines: [str], prefix: str, marker: str) -> str {
+    let count = count_tagged(lines, prefix, marker)
+    return "{prefix}: {count}/{lines.len}"
+}
+
+test "both string predicates must hold" {
+    let lines = ["INFO ready", "WARN cold", "WARN retry 1", "WARN retry 2"]
+    assert summarize(lines, "WARN", "retry") == "WARN: 2/4"
+    assert summarize(lines, "INFO", "retry") == "INFO: 0/4"
+    assert summarize([], "WARN", "retry") == "WARN: 0/0"
+}

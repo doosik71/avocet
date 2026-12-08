@@ -1,0 +1,68 @@
+struct OrderLine {
+    quantity: i64
+    unit_price: i64
+}
+
+enum QuoteError {
+    EmptyOrder
+    InvalidQuantity(i64)
+    NegativePrice(i64)
+}
+
+fn line_total(line: OrderLine) -> Result<i64, QuoteError> {
+    if line.quantity <= 0 {
+        return Err(QuoteError.InvalidQuantity(line.quantity))
+    }
+    if line.unit_price < 0 {
+        return Err(QuoteError.NegativePrice(line.unit_price))
+    }
+    return Ok(line.quantity * line.unit_price)
+}
+
+fn quote(lines: [OrderLine]) -> Result<i64, QuoteError> {
+    if lines.len == 0 {
+        return Err(QuoteError.EmptyOrder)
+    }
+    let mut total = 0
+    for line in lines {
+        let item_total = line_total(line)?
+        total += item_total
+    }
+    return Ok(total)
+}
+
+fn quote_summary(lines: [OrderLine]) -> str {
+    return match quote(lines) {
+        Ok(total) => "total={total}"
+        Err(QuoteError.EmptyOrder) => "empty order"
+        Err(QuoteError.InvalidQuantity(value)) => "invalid quantity: {value}"
+        Err(QuoteError.NegativePrice(value)) => "negative price: {value}"
+    }
+}
+
+pub fn main() {
+    let order = [
+        OrderLine { quantity: 2, unit_price: 5 },
+        OrderLine { quantity: 1, unit_price: 9 },
+    ]
+    print(quote_summary(order))
+}
+
+test "adds valid lines and allows a zero price" {
+    let order = [
+        OrderLine { quantity: 2, unit_price: 5 },
+        OrderLine { quantity: 1, unit_price: 9 },
+        OrderLine { quantity: 3, unit_price: 0 },
+    ]
+    assert quote_summary(order) == "total=19"
+}
+
+test "returns a reason for incomplete or invalid orders" {
+    assert quote_summary([]) == "empty order"
+    assert quote_summary([OrderLine { quantity: 0, unit_price: 5 }]) == "invalid quantity: 0"
+    let mixed_order = [
+        OrderLine { quantity: 2, unit_price: 5 },
+        OrderLine { quantity: 1, unit_price: -1 },
+    ]
+    assert quote_summary(mixed_order) == "negative price: -1"
+}

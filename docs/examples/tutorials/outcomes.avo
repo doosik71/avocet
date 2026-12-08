@@ -1,0 +1,53 @@
+fn first_score(scores: [i64]) -> i64? {
+    if scores.len == 0 {
+        return none
+    }
+    return Some(scores[0])
+}
+
+fn first_with_bonus(scores: [i64], bonus: i64) -> i64? {
+    let score = first_score(scores)?
+    return Some(score + bonus)
+}
+
+test "optional score" {
+    assert (first_with_bonus([10, 5], 2) ?? -1) == 12
+    assert (first_with_bonus([], 2) ?? -1) == -1
+
+    let empty = match first_score([]) {
+        Some(_) => false
+        none => true
+    }
+    assert empty
+}
+
+enum PortError {
+    OutsideRange(i64)
+}
+
+fn validate_port(port: i64) -> Result<i64, PortError> {
+    if port < 1 or port > 65535 {
+        return Err(PortError.OutsideRange(port))
+    }
+    return Ok(port)
+}
+
+fn endpoint(port: i64) -> Result<str, PortError> {
+    let valid_port = validate_port(port)?
+    return Ok("localhost:{valid_port}")
+}
+
+fn describe_port(port: i64) -> str {
+    return match endpoint(port) {
+        Ok(address) => address
+        Err(PortError.OutsideRange(value)) => "invalid port: {value}"
+    }
+}
+
+test "valid ports and specific failures" {
+    assert describe_port(8080) == "localhost:8080"
+    assert describe_port(1) == "localhost:1"
+    assert describe_port(65535) == "localhost:65535"
+    assert describe_port(0) == "invalid port: 0"
+    assert describe_port(65536) == "invalid port: 65536"
+}

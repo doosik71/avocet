@@ -1,0 +1,4 @@
+fn as_price(points: i64) -> f64 {
+    let price: f64 = points
+    return price
+}

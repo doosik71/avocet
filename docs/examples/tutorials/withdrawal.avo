@@ -1,0 +1,83 @@
+struct Account {
+    balance: i64
+    invariant balance >= 0
+}
+
+enum WithdrawalError {
+    NonPositive
+    Insufficient
+}
+
+fn debit(balance: mut i64, amount: i64) -> i64
+    requires amount > 0
+    requires balance >= amount
+    ensures balance == old(balance) - amount
+    ensures result == balance
+{
+    balance -= amount
+    return balance
+}
+
+fn withdraw(account: mut Account, amount: i64) -> Result<i64, WithdrawalError> {
+    if amount <= 0 {
+        return Err(WithdrawalError.NonPositive)
+    }
+    if account.balance < amount {
+        return Err(WithdrawalError.Insufficient)
+    }
+    let mut balance = account.balance
+    let remaining = debit(balance, amount)
+    account.balance = balance
+    return Ok(remaining)
+}
+
+test "full withdrawal leaves zero" {
+    let mut account = Account { balance: 100 }
+    assert (withdraw(account, 100) ?? -1) == 0
+    assert account.balance == 0
+}
+
+test "invalid withdrawals preserve the balance" {
+    let mut account = Account { balance: 100 }
+    let zero_rejected = match withdraw(account, 0) {
+        Err(WithdrawalError.NonPositive) => true
+        _ => false
+    }
+    let limit_rejected = match withdraw(account, 101) {
+        Err(WithdrawalError.Insufficient) => true
+        _ => false
+    }
+    assert zero_rejected and limit_rejected
+    assert account.balance == 100
+}
+
+fn audited_withdrawal(
+    account: mut Account,
+    events: mut [i64],
+    amount: i64,
+) -> Result<i64, WithdrawalError> {
+    events.push(10)
+    defer events.push(40)
+    defer events.push(30)
+    let balance = withdraw(account, amount)?
+    events.push(20)
+    return Ok(balance)
+}
+
+test "success records work and cleanup in order" {
+    let mut account = Account { balance: 100 }
+    let mut events: [i64] = []
+    assert (audited_withdrawal(account, events, 40) ?? -1) == 60
+    assert events.len == 4
+    assert events[0] == 10 and events[1] == 20
+    assert events[2] == 30 and events[3] == 40
+}
+
+test "early error skips work and still runs cleanup" {
+    let mut account = Account { balance: 100 }
+    let mut events: [i64] = []
+    assert (audited_withdrawal(account, events, 101) ?? -1) == -1
+    assert account.balance == 100
+    assert events.len == 3
+    assert events[0] == 10 and events[1] == 30 and events[2] == 40
+}

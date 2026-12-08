@@ -61,6 +61,9 @@ avocet/
 
 ## 문서 인덱스
 
+- [Avocet 튜토리얼](docs/tutorials/README.md) — 첫 프로그램, 인라인 테스트, 값 의미론, 패키지까지 단계별 실습
+- [Avocet 예제 모음](docs/examples/README.md) — 튜토리얼 소스, 기능별 실습, 패키지 및 진단 예제
+
 ### 1. 기획 및 실행 계획
 
 - [개발 계획서](docs/development-plan.md) — 목표, 언어 비교, 핵심 설계 전략, 18개월 로드맵, 팀 구성, 리스크 대응

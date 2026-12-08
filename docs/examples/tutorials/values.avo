@@ -1,0 +1,24 @@
+const POINTS_PER_BOX: i64 = 12
+
+fn invoice(boxes: i64, price_per_point: f64) -> f64 {
+    let points = boxes * POINTS_PER_BOX
+    return f64(points) * price_per_point
+}
+
+fn progress(done: i64, total: i64) -> str {
+    let finished = done == total
+    return "{done}/{total}, complete={finished}"
+}
+
+test "constant and explicit number conversion" {
+    assert invoice(3, 0.5) == 18.0
+    assert invoice(0, 0.5) == 0.0
+}
+
+test "mutable binding and interpolation" {
+    let mut packed = 0
+    packed += 2
+    packed += 1
+    assert progress(packed, 4) == "3/4, complete=false"
+    assert progress(packed, 3) == "3/3, complete=true"
+}

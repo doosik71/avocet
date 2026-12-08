@@ -1,0 +1,82 @@
+# Avocet 예제
+
+튜토리얼의 코드 블록을 `.avo` 파일로 바로 실행할 수 있습니다. 재귀, 패턴 가드, 가변 메서드, 수치 계산처럼 개별 기능을 살펴보는 예제에도 인라인 테스트가 있습니다. 아래 명령은 저장소 루트에서 실행합니다. [컴파일러 준비](../tutorials/01-getting-started.md)
+
+```sh
+avocet check docs/examples/tutorials/hello.avo
+avocet test docs/examples/tutorials/hello.avo
+avocet run docs/examples/tutorials/hello.avo
+```
+
+테스트 하나가 통과하고 `run`은 `Hello, Avocet!`을 출력합니다. 다른 파일의 테스트도 `avocet test <파일 경로>`로 실행할 수 있습니다. 표에 출력이 적힌 예제는 `avocet run <파일 경로>`로도 실행할 수 있습니다.
+
+## 튜토리얼 파일
+
+| 장 | 소스 | 확인할 기능 |
+| --- | --- | --- |
+| [01. 첫 프로그램](../tutorials/01-getting-started.md) | [hello.avo](tutorials/hello.avo) | `main`, 출력, 인라인 테스트 |
+| [02. 값과 타입](../tutorials/02-values-and-types.md) | [values.avo](tutorials/values.avo) | 상수, `let mut`, 숫자 변환과 문자열 보간 |
+| [03. 함수와 제어 흐름](../tutorials/03-functions-and-control-flow.md) | [control.avo](tutorials/control.avo) | 값으로 쓰는 `if`, `while`, `for` |
+| [04. 컬렉션과 데이터 모델](../tutorials/04-collections-and-data.md) | [inventory.avo](tutorials/inventory.avo) | 리스트 갱신, 튜플, 기본 필드값, 열거형 |
+| [05. 값의 부재와 실패](../tutorials/05-option-and-result.md) | [outcomes.avo](tutorials/outcomes.avo) | `Some`과 `none`, `Result`, `?`와 `??` |
+| [06. 가변 값 의미론](../tutorials/06-mutable-value-semantics.md) | [values-in-motion.avo](tutorials/values-in-motion.avo) | 독립적인 값과 `mut` 인자 |
+| [07. 계약과 자원 정리](../tutorials/07-contracts-and-defer.md) | [withdrawal.avo](tutorials/withdrawal.avo) | 사전·사후 조건, `old`, `defer`의 실행 순서 |
+| [08. 제네릭과 트레이트](../tutorials/08-generics-and-traits.md) | [generic-report.avo](tutorials/generic-report.avo) | 타입 추론, 트레이트 구현과 제약 |
+| [09. 모듈과 패키지](../tutorials/09-modules-and-packages.md) | [라이브러리](packages/pricing/src/lib.avo), [호출 프로그램](packages/checkout/src/main.avo) | `pub`, 별칭 임포트, 로컬 의존성 |
+| [10. 진단과 네이티브 빌드](../tutorials/10-diagnostics-and-builds.md) | [오류가 있는 소스](diagnostics/diagnostic.avo), [수정한 소스](recipes/08-explicit-conversion.avo) | AI-JSON 진단, 명시적 변환, 네이티브 실행 |
+
+## 기능별 실습
+
+| 예제 | 확인할 동작 | `run` 출력 |
+| --- | --- | --- |
+| [01. 재귀](recipes/01-recursion.avo) | 팩토리얼의 종료 조건과 `i64`에 들어가는 입력 범위 | `6! = 720` |
+| [02. 이진 탐색](recipes/02-binary-search.avo) | 정렬된 리스트의 탐색 구간과 `i64?` 반환 | |
+| [03. 가변 메서드](recipes/03-mutable-methods.avo) | `mut self`로 재고 갱신, 예약 실패 후 기존 값 확인 | |
+| [04. 패턴 가드](recipes/04-match-guards.avo) | 같은 열거형 변형을 값의 범위에 따라 분기 | |
+| [05. 문자열 검색](recipes/05-string-queries.avo) | 리스트 순회와 `starts_with`·`contains` 조합 | |
+| [06. 벡터 내적](recipes/06-dot-product.avo) | 길이 계약, 인덱스 순회, 부동소수점 누적 | `dot=21` |
+| [07. 주문 견적](recipes/07-order-quote.avo) | 구조체 리스트, 항목 검증, 오류 전파와 메시지 생성 | `total=19` |
+| [08. 명시적 숫자 변환](recipes/08-explicit-conversion.avo) | `i64`에서 `f64`로 변환, Debug·Release 출력 비교 | `3` |
+
+내적 예제를 Release 경로로도 실행할 수 있습니다.
+
+```sh
+avocet run docs/examples/recipes/06-dot-product.avo --release
+```
+
+## 로컬 패키지 실습
+
+두 패키지의 매니페스트가 준비되어 있습니다. `checkout`은 `../pricing`의 공개 함수 `quote`를 사용합니다. 아래 명령으로 잠금 파일을 생성하고 라이브러리와 호출 프로그램을 확인합니다.
+
+```sh
+avocet pkg lock --manifest-path docs/examples/packages/checkout/Avocet.toml
+avocet pkg lock --check --manifest-path docs/examples/packages/checkout/Avocet.toml
+avocet pkg tree --manifest-path docs/examples/packages/checkout/Avocet.toml
+avocet test docs/examples/packages/pricing
+avocet test docs/examples/packages/checkout
+avocet run docs/examples/packages/checkout
+```
+
+의존성 트리에서 `checkout` 아래에 `pricing`이 표시되고, 프로그램은 `total=17`을 출력합니다. 생성된 `Avocet.lock`은 로컬 의존성의 절대 경로를 담으므로 예제 폴더에서 각자 생성합니다.
+
+## 진단 실습
+
+다음 명령은 표의 진단을 내고 종료 코드 1을 반환합니다. 계약 위반은 `check`를 통과한 뒤 `test`가 해당 호출을 실행할 때 발생합니다.
+
+| 소스 | 명령 | 기대 진단 |
+| --- | --- | --- |
+| [mixed-number.avo](diagnostics/mixed-number.avo) | `avocet check docs/examples/diagnostics/mixed-number.avo` | `E4001` 숫자 타입 불일치 |
+| [shared-target.avo](diagnostics/shared-target.avo) | `avocet check docs/examples/diagnostics/shared-target.avo` | `E2041` 같은 변수에 겹치는 가변 접근 |
+| [contract-failure.avo](diagnostics/contract-failure.avo) | `avocet test docs/examples/diagnostics/contract-failure.avo` | `E3012` 호출 시 사전 조건 위반 |
+| [diagnostic.avo](diagnostics/diagnostic.avo) | `avocet check docs/examples/diagnostics/diagnostic.avo --error-format=ai-json` | `E4001`과 명시적 변환 패치 |
+
+## 정적 검사로 살펴보는 문법
+
+아래의 소스는 `avocet check`로 확인할 수 있습니다. 검증한 Cranelift JIT에서는 이 기능들의 예제가 코드 생성 단계에서 실패하므로 정적 검사 명령을 사용하세요.
+
+| 소스 | 확인할 문법 | 명령 |
+| --- | --- | --- |
+| [map-lookup.avo](check-only/map-lookup.avo) | 맵 타입과 리터럴, 키 조회 | `avocet check docs/examples/check-only/map-lookup.avo` |
+| [function-values.avo](check-only/function-values.avo) | 함수 타입, 람다, 간접 호출 | `avocet check docs/examples/check-only/function-values.avo` |
+| [task-scope.avo](check-only/task-scope.avo) | `async fn`, `task.scope`, `spawn`, `await` | `avocet check docs/examples/check-only/task-scope.avo` |
+| [arena-cycle.avo](check-only/arena-cycle.avo) | `Pool<Node>`와 `Id<Node>`로 순환 연결 표현 | `avocet check docs/examples/check-only/arena-cycle.avo` |

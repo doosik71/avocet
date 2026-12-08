@@ -1,0 +1,9 @@
+fn positive_double(value: i64) -> i64
+    requires value > 0
+{
+    return value * 2
+}
+
+test "call violates the precondition" {
+    let _doubled = positive_double(0)
+}

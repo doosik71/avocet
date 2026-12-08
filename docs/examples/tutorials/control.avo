@@ -1,0 +1,45 @@
+fn delivery_fee(total: i64, member: bool, remote: bool) -> i64 {
+    let free_delivery = (member or total >= 50) and not remote
+    let fee = if free_delivery {
+        0
+    } else if remote {
+        12
+    } else {
+        5
+    }
+    return fee
+}
+
+test "delivery rule boundaries" {
+    assert delivery_fee(49, false, false) == 5
+    assert delivery_fee(50, false, false) == 0
+    assert delivery_fee(20, true, false) == 0
+    assert delivery_fee(100, true, true) == 12
+}
+
+fn sum_to(limit: i64) -> i64 {
+    let mut next = 1
+    let mut total = 0
+    while next <= limit {
+        total += next
+        next += 1
+    }
+    return total
+}
+
+fn sum_positive(values: [i64]) -> i64 {
+    let mut total = 0
+    for value in values {
+        if value > 0 {
+            total += value
+        }
+    }
+    return total
+}
+
+test "while and for loops" {
+    assert sum_to(4) == 10
+    assert sum_to(0) == 0
+    assert sum_positive([-2, 3, 0, 5]) == 8
+    assert sum_positive([]) == 0
+}

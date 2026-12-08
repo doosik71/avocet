@@ -1,0 +1,12 @@
+fn greeting(name: str) -> str {
+    return "Hello, {name}!"
+}
+
+pub fn main() {
+    print(greeting("Avocet"))
+}
+
+test "greeting includes the name" {
+    assert greeting("Avocet") == "Hello, Avocet!"
+    assert greeting("Mina") == "Hello, Mina!"
+}

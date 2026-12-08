@@ -1,0 +1,8 @@
+fn sample_prices() -> {str: i64} {
+    return {"pen": 2, "book": 9}
+}
+
+pub fn book_price() -> i64 {
+    let prices = sample_prices()
+    return prices["book"]
+}

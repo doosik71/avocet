@@ -1,0 +1,45 @@
+fn choose<T>(use_first: bool, first: T, second: T) -> T {
+    if use_first {
+        return first
+    }
+    return second
+}
+
+test "one function works with numbers and strings" {
+    assert choose(true, 12, 20) == 12
+    assert choose(false, "draft", "ready") == "ready"
+}
+
+trait Summary {
+    fn summary(self) -> str
+}
+
+struct Count {
+    items: i64
+}
+
+struct Note {
+    body: str
+}
+
+impl Summary for Count {
+    fn summary(self) -> str {
+        return "items={self.items}"
+    }
+}
+
+impl Summary for Note {
+    fn summary(self) -> str {
+        return "note={self.body}"
+    }
+}
+
+fn render<T: Summary>(value: T) -> str {
+    let content = value.summary()
+    return "[{content}]"
+}
+
+test "one renderer uses each type's implementation" {
+    assert render(Count { items: 7 }) == "[items=7]"
+    assert render(Note { body: "packed" }) == "[note=packed]"
+}

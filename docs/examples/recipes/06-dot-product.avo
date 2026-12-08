@@ -1,0 +1,22 @@
+pub fn dot_product(left: [f64], right: [f64]) -> f64
+    requires left.len == right.len
+{
+    let mut index = 0
+    let mut sum = 0.0
+    while index < left.len {
+        sum += left[index] * right[index]
+        index += 1
+    }
+    return sum
+}
+
+pub fn main() {
+    let total = dot_product([1.5, 2.0, 3.0], [2.0, 3.0, 4.0])
+    print("dot={total}")
+}
+
+test "pairs each element with its counterpart" {
+    assert dot_product([1.5, 2.0, 3.0], [2.0, 3.0, 4.0]) == 21.0
+    assert dot_product([-2.0, 4.0], [3.0, 0.0]) == -6.0
+    assert dot_product([], []) == 0.0
+}
