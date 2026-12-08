@@ -12,6 +12,66 @@
 
 use crate::collections::{AvocetList, avocet_par_alloc_list};
 
+/// Returns a stable architecture code for the compiled `avocet-rt` binary:
+/// `0 = x86_64`, `1 = aarch64`, `2 = riscv64`, `3 = wasm32`, `99 = other`.
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_rt_target_arch() -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        0
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        1
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        2
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        3
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "wasm32"
+    )))]
+    {
+        99
+    }
+}
+
+/// Returns the canonical target architecture string for this `avocet-rt` build.
+pub const fn avocet_rt_arch_name() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        "x86_64"
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        "aarch64"
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        "riscv64"
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        "wasm32"
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "wasm32"
+    )))]
+    {
+        "unknown"
+    }
+}
+
 #[inline]
 unsafe fn list_parts_f64(list: *const u8) -> (*const f64, usize) {
     if list.is_null() {
@@ -274,10 +334,41 @@ pub unsafe extern "C" fn avocet_par_map_affine_f64(
         }
     }
 
-    for i in 0..n {
-        unsafe { *out_ptr.add(i) = alpha.mul_add(*xp.add(i), beta) };
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { map_affine_f64_neon(xp, out_ptr, n, alpha, beta) };
+        return out_list;
     }
-    out_list
+
+    #[allow(unreachable_code)]
+    {
+        for i in 0..n {
+            unsafe { *out_ptr.add(i) = alpha.mul_add(*xp.add(i), beta) };
+        }
+        out_list
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn map_affine_f64_neon(xs: *const f64, out: *mut f64, n: usize, alpha: f64, beta: f64) {
+    use std::arch::aarch64::{vdupq_n_f64, vfmaq_f64, vld1q_f64, vst1q_f64};
+    let va = vdupq_n_f64(alpha);
+    let vb = vdupq_n_f64(beta);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        let x0 = unsafe { vld1q_f64(xs.add(i)) };
+        let x1 = unsafe { vld1q_f64(xs.add(i + 2)) };
+        unsafe {
+            vst1q_f64(out.add(i), vfmaq_f64(vb, x0, va));
+            vst1q_f64(out.add(i + 2), vfmaq_f64(vb, x1, va));
+        }
+        i += 4;
+    }
+    while i < n {
+        unsafe { *out.add(i) = alpha.mul_add(*xs.add(i), beta) };
+        i += 1;
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -448,11 +539,50 @@ pub unsafe extern "C" fn avocet_par_reduce_sum_f64(xs: *const u8, init: f64) -> 
         }
     }
 
-    let mut acc = init;
-    for i in 0..n {
-        acc += unsafe { *xp.add(i) };
+    #[cfg(target_arch = "aarch64")]
+    {
+        return init + unsafe { reduce_sum_f64_neon(xp, n) };
     }
-    acc
+
+    #[allow(unreachable_code)]
+    {
+        // 4-way unrolled accumulator for RISC-V RVV & portable auto-vectorization.
+        let (mut a0, mut a1, mut a2, mut a3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let mut i = 0usize;
+        while i + 4 <= n {
+            a0 += unsafe { *xp.add(i) };
+            a1 += unsafe { *xp.add(i + 1) };
+            a2 += unsafe { *xp.add(i + 2) };
+            a3 += unsafe { *xp.add(i + 3) };
+            i += 4;
+        }
+        let mut acc = init + (a0 + a1) + (a2 + a3);
+        while i < n {
+            acc += unsafe { *xp.add(i) };
+            i += 1;
+        }
+        acc
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn reduce_sum_f64_neon(xs: *const f64, n: usize) -> f64 {
+    use std::arch::aarch64::{vaddq_f64, vaddvq_f64, vdupq_n_f64, vld1q_f64};
+    let mut acc0 = vdupq_n_f64(0.0);
+    let mut acc1 = vdupq_n_f64(0.0);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        acc0 = vaddq_f64(acc0, unsafe { vld1q_f64(xs.add(i)) });
+        acc1 = vaddq_f64(acc1, unsafe { vld1q_f64(xs.add(i + 2)) });
+        i += 4;
+    }
+    let mut total = vaddvq_f64(vaddq_f64(acc0, acc1));
+    while i < n {
+        total += unsafe { *xs.add(i) };
+        i += 1;
+    }
+    total
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -624,11 +754,54 @@ pub unsafe extern "C" fn avocet_par_dot_f64(a: *const u8, b: *const u8, init: f6
         }
     }
 
-    let mut acc = init;
-    for i in 0..n {
-        acc = unsafe { (*ap.add(i)).mul_add(*bp.add(i), acc) };
+    #[cfg(target_arch = "aarch64")]
+    {
+        return init + unsafe { dot_f64_neon(ap, bp, n) };
     }
-    acc
+
+    #[allow(unreachable_code)]
+    {
+        // 4-way unrolled FMA accumulator for RISC-V RVV & portable auto-vectorization.
+        let (mut a0, mut a1, mut a2, mut a3) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let mut i = 0usize;
+        while i + 4 <= n {
+            a0 = unsafe { (*ap.add(i)).mul_add(*bp.add(i), a0) };
+            a1 = unsafe { (*ap.add(i + 1)).mul_add(*bp.add(i + 1), a1) };
+            a2 = unsafe { (*ap.add(i + 2)).mul_add(*bp.add(i + 2), a2) };
+            a3 = unsafe { (*ap.add(i + 3)).mul_add(*bp.add(i + 3), a3) };
+            i += 4;
+        }
+        let mut acc = init + (a0 + a1) + (a2 + a3);
+        while i < n {
+            acc = unsafe { (*ap.add(i)).mul_add(*bp.add(i), acc) };
+            i += 1;
+        }
+        acc
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_f64_neon(a: *const f64, b: *const f64, n: usize) -> f64 {
+    use std::arch::aarch64::{vaddq_f64, vaddvq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64};
+    let mut acc0 = vdupq_n_f64(0.0);
+    let mut acc1 = vdupq_n_f64(0.0);
+    let mut i = 0usize;
+    while i + 4 <= n {
+        acc0 = vfmaq_f64(acc0, unsafe { vld1q_f64(a.add(i)) }, unsafe {
+            vld1q_f64(b.add(i))
+        });
+        acc1 = vfmaq_f64(acc1, unsafe { vld1q_f64(a.add(i + 2)) }, unsafe {
+            vld1q_f64(b.add(i + 2))
+        });
+        i += 4;
+    }
+    let mut total = vaddvq_f64(vaddq_f64(acc0, acc1));
+    while i < n {
+        total = unsafe { (*a.add(i)).mul_add(*b.add(i), total) };
+        i += 1;
+    }
+    total
 }
 
 #[cfg(target_arch = "x86_64")]

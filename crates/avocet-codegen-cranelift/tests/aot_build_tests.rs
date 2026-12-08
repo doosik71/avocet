@@ -47,6 +47,7 @@ pub fn add_scaled(a: i64, b: i64) -> i64 {
             module_name: "lib_obj".to_string(),
             require_main: false,
             emit_c_main: false,
+            target_triple: None,
         },
     )
     .expect("compile_object must succeed");
@@ -185,6 +186,7 @@ pub fn main() {
         &BuildOptions {
             output_path: exe_path.clone(),
             emit_object_only: false,
+            target_triple: None,
         },
     )
     .expect("AOT build_executable must succeed");
@@ -229,6 +231,7 @@ pub fn main() -> i64 {
         &BuildOptions {
             output_path: exe1.clone(),
             emit_object_only: false,
+            target_triple: None,
         },
     )
     .expect("build exit_code binary");
@@ -264,6 +267,7 @@ pub fn main() {
         &BuildOptions {
             output_path: exe2.clone(),
             emit_object_only: false,
+            target_triple: None,
         },
     )
     .expect("build contract_trap binary");

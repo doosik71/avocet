@@ -133,3 +133,41 @@ jobs:
           MLIR_OPT="$MLIR_OPT_BIN" cargo run -p avocet-cli --features mlir -- emit-mlir tests/ui/pass/bank_contract.avo --verify
           MLIR_OPT="$MLIR_OPT_BIN" cargo run -p avocet-cli --features mlir -- emit-mlir tests/ui/pass/mlir_contract_loop_bce.avo --lower-scf --verify
           AVOCET_LLVM_CLANG="$CLANG_BIN" cargo run -p avocet-cli --features mlir -- emit-mlir tests/ui/pass/mlir_contract_loop_bce.avo --emit-llvm --verify
+
+  cross-target-matrix:
+    name: 4-Target Cross-Compilation Matrix (x86_64, ARM64, RISC-V, WASM)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain with ARM64 & RISC-V cross targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-gnu,riscv64gc-unknown-linux-gnu
+
+      - name: Install QEMU user-mode emulators, ARM64/RISC-V cross-GCC, Node.js, and Python wasmtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu gcc-riscv64-linux-gnu qemu-user
+          python3 -m pip install --user wasmtime || true
+
+      - name: Cross-build and test `avocet-rt` on ARM64 (qemu-aarch64) & RISC-V (qemu-riscv64)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER: qemu-aarch64 -L /usr/aarch64-linux-gnu
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_RUNNER: qemu-riscv64 -L /usr/riscv64-linux-gnu
+        run: |
+          cargo build -p avocet-rt --target aarch64-unknown-linux-gnu --release
+          cargo test -p avocet-rt --target aarch64-unknown-linux-gnu --test rt_header_and_alloc_tests --test rt_collections_tests
+          cargo build -p avocet-rt --target riscv64gc-unknown-linux-gnu --release
+          cargo test -p avocet-rt --target riscv64gc-unknown-linux-gnu --test rt_header_and_alloc_tests --test rt_collections_tests
+
+      - name: Run 4-target cross-compilation E2E tests (x86_64, ARM64, RISC-V, WASM32-WASIP2)
+        env:
+          INSTA_UPDATE: "no"
+        run: |
+          cargo test -p avocet-codegen-mlir --test cross_target_matrix_tests --test wasm_wit_tests
+          cargo test -p avocet-cli --test cross_compile_4targets_e2e --test wasm_cli_e2e -- --nocapture

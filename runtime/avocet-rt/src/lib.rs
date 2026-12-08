@@ -60,7 +60,7 @@ pub use promote::{
 pub use simd::{
     avocet_par_dot_f64, avocet_par_map_affine_f64, avocet_par_reduce_sum_f32,
     avocet_par_reduce_sum_f64, avocet_par_reduce_sum_i64, avocet_par_scale_add_f32,
-    avocet_par_scale_add_f64, avocet_par_zip_binop_f64,
+    avocet_par_scale_add_f64, avocet_par_zip_binop_f64, avocet_rt_arch_name, avocet_rt_target_arch,
 };
 pub use task::{
     CancelToken, Coroutine, Poll, ScopedHandle, TaskContext, TaskError, TaskScope,

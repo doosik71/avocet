@@ -35,6 +35,10 @@ pub struct ObjectOptions {
     pub require_main: bool,
     /// Also emit C-ABI `main() -> i32` calling `avocet_user_main()` (for direct `cc` linking).
     pub emit_c_main: bool,
+    /// Optional explicit Cranelift target triple for cross-compilation (e.g.
+    /// `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `riscv64gc-unknown-linux-gnu`,
+    /// `x86_64-unknown-linux-gnu`). Uses the host ISA when `None`.
+    pub target_triple: Option<String>,
 }
 
 impl Default for ObjectOptions {
@@ -43,6 +47,30 @@ impl Default for ObjectOptions {
             module_name: "avocet_aot".to_string(),
             require_main: true,
             emit_c_main: false,
+            target_triple: None,
+        }
+    }
+}
+
+fn build_target_isa(
+    target_triple: Option<&str>,
+    flag_builder: settings::Builder,
+) -> Result<std::sync::Arc<dyn cranelift_codegen::isa::TargetIsa>, String> {
+    let flags = settings::Flags::new(flag_builder);
+    match target_triple {
+        Some(triple) => {
+            let isa_builder = cranelift_codegen::isa::lookup_by_name(triple)
+                .map_err(|e| format!("Cranelift target ISA '{triple}' unavailable: {e}"))?;
+            isa_builder
+                .finish(flags)
+                .map_err(|e| format!("failed to configure target ISA '{triple}': {e}"))
+        }
+        None => {
+            let isa_builder =
+                cranelift_native::builder().map_err(|e| format!("host ISA unavailable: {e}"))?;
+            isa_builder
+                .finish(flags)
+                .map_err(|e| format!("failed to build host ISA: {e}"))
         }
     }
 }
@@ -79,11 +107,7 @@ pub(crate) fn compile_to_object(
         .set("preserve_frame_pointers", "false")
         .map_err(|e| format!("cranelift flag error: {e}"))?;
 
-    let isa_builder =
-        cranelift_native::builder().map_err(|e| format!("host ISA unavailable: {e}"))?;
-    let isa = isa_builder
-        .finish(settings::Flags::new(flag_builder))
-        .map_err(|e| format!("failed to build host ISA: {e}"))?;
+    let isa = build_target_isa(opts.target_triple.as_deref(), flag_builder)?;
 
     let obj_builder = ObjectBuilder::new(
         isa,
@@ -330,11 +354,7 @@ pub(crate) fn compile_module_object(
         .set("preserve_frame_pointers", "false")
         .map_err(|e| format!("cranelift flag error: {e}"))?;
 
-    let isa_builder =
-        cranelift_native::builder().map_err(|e| format!("host ISA unavailable: {e}"))?;
-    let isa = isa_builder
-        .finish(settings::Flags::new(flag_builder))
-        .map_err(|e| format!("failed to build host ISA: {e}"))?;
+    let isa = build_target_isa(opts.target_triple.as_deref(), flag_builder)?;
 
     let safe_mod = safe_symbol_segment(module_name);
     let obj_builder = ObjectBuilder::new(

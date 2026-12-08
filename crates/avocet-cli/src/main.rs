@@ -141,7 +141,7 @@ enum Commands {
         /// Output binary (or object) path.
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Build target triple (default: host native; supports `wasm32-wasip2`, `wasm32-wasi`, `wasm32`).
+        /// Build target triple (default: host native; supports `x86_64-*`, `aarch64-*`, `riscv64-*`, `wasm32-wasip2`).
         #[arg(long)]
         target: Option<String>,
         /// Build in optimized Release mode (MLIR contract BCE + MVS `noalias` + LLVM `-O3` pipeline).
@@ -237,6 +237,11 @@ enum Commands {
         /// Run single-threaded non-atomic RC lowering for WebAssembly (`wasm32-wasip2`).
         #[arg(long)]
         wasm: bool,
+        /// Target architecture triple for cross-target MLIR/LLVM IR emission
+        /// (`x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`,
+        /// `riscv64-unknown-linux-gnu`, `wasm32-wasip2`).
+        #[arg(long)]
+        target: Option<String>,
         /// Emit the auto-generated WASI 0.2 Component Model WIT specification instead of MLIR.
         #[arg(long)]
         emit_wit: bool,
@@ -342,6 +347,7 @@ fn main() -> ExitCode {
             lower_linalg,
             simd,
             wasm,
+            target,
             emit_wit,
             emit_llvm_dialect,
             emit_llvm,
@@ -355,6 +361,7 @@ fn main() -> ExitCode {
             lower_linalg,
             simd.as_deref(),
             wasm,
+            target.as_deref(),
             emit_wit,
             emit_llvm_dialect,
             emit_llvm,
@@ -776,15 +783,22 @@ fn run_build_dispatch(
             if is_wasm_target(target) {
                 return run_wasm_build(&p, output, emit_llvm_ir, emit_wit, error_format);
             }
-            if let Some(t) = target
-                && !matches!(t, "native" | "host")
-            {
-                eprintln!(
-                    "error: unsupported target '{t}'; supported targets: native, wasm32-wasip2, wasm32-wasi, wasm32"
-                );
-                return ExitCode::from(2);
-            }
-            run_build(&p, output, release, emit_obj, emit_llvm_ir, error_format)
+            let cross_triple = match parse_native_target_triple(target) {
+                Ok(t) => t,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            run_build(
+                &p,
+                output,
+                cross_triple.as_deref(),
+                release,
+                emit_obj,
+                emit_llvm_ir,
+                error_format,
+            )
         }
         Ok(TargetInput::Workspace(mp)) => {
             let compiled = match compile_workspace_to_mir(&mp, error_format) {
@@ -840,6 +854,7 @@ fn run_build_dispatch(
                 match run_mlir_release_checks(
                     &entry_mod.pkg.entry_file,
                     &entry_mod.mir,
+                    target,
                     emit_llvm_ir,
                 ) {
                     Ok(summary) => release_note = summary,
@@ -855,9 +870,17 @@ fn run_build_dispatch(
                 .iter()
                 .map(|m| (m.pkg.module_name.clone(), &m.mir))
                 .collect();
+            let cross_triple = match parse_native_target_triple(target) {
+                Ok(t) => t,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(2);
+                }
+            };
             let opts = BuildOptions {
                 output_path,
                 emit_object_only: emit_obj,
+                target_triple: cross_triple,
             };
             match avocet_codegen_cranelift::build_project_executable(
                 &project_mirs,
@@ -926,7 +949,7 @@ fn run_aot_dispatch(
                     .find(|m| m.pkg.name == entry_pkg.name)
                     .expect("entry package present");
                 if let Err(err) =
-                    run_mlir_release_checks(&entry_mod.pkg.entry_file, &entry_mod.mir, None)
+                    run_mlir_release_checks(&entry_mod.pkg.entry_file, &entry_mod.mir, None, None)
                 {
                     eprintln!("error: MLIR Release optimization/LLVM lowering failed: {err}");
                     return ExitCode::from(2);
@@ -945,6 +968,7 @@ fn run_aot_dispatch(
             let opts = BuildOptions {
                 output_path: tmp_exe.clone(),
                 emit_object_only: false,
+                target_triple: None,
             };
             if let Err(err) = avocet_codegen_cranelift::build_project_executable(
                 &project_mirs,
@@ -1327,9 +1351,59 @@ fn emit_wasm_artifacts(
     ExitCode::from(2)
 }
 
+fn parse_native_target_triple(target: Option<&str>) -> Result<Option<String>, String> {
+    let Some(raw) = target else {
+        return Ok(None);
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "native" | "host" | "auto") {
+        return Ok(None);
+    }
+    let canonical = match lower.as_str() {
+        "x86_64-unknown-linux-gnu" | "x86_64-linux-gnu" | "x86_64-linux" | "x86_64" => {
+            "x86_64-unknown-linux-gnu"
+        }
+        "x86_64-pc-windows-msvc" | "x86_64-windows" => "x86_64-pc-windows-msvc",
+        "x86_64-apple-darwin" | "x86_64-macos" => "x86_64-apple-darwin",
+        "aarch64-unknown-linux-gnu"
+        | "aarch64-unknown-linux-musl"
+        | "aarch64-linux-gnu"
+        | "aarch64-linux"
+        | "aarch64"
+        | "arm64" => "aarch64-unknown-linux-gnu",
+        "aarch64-apple-darwin" | "arm64-apple-darwin" | "aarch64-macos" | "arm64-macos" => {
+            "aarch64-apple-darwin"
+        }
+        "aarch64-pc-windows-msvc" | "aarch64-windows" => "aarch64-pc-windows-msvc",
+        "riscv64gc-unknown-linux-gnu"
+        | "riscv64-unknown-linux-gnu"
+        | "riscv64gc-unknown-linux-musl"
+        | "riscv64-linux-gnu"
+        | "riscv64-linux"
+        | "riscv64gc"
+        | "riscv64" => "riscv64gc-unknown-linux-gnu",
+        other => {
+            return Err(format!(
+                "unsupported target '{other}'; supported targets: native, x86_64-unknown-linux-gnu, \
+                 x86_64-pc-windows-msvc, x86_64-apple-darwin, aarch64-unknown-linux-gnu, \
+                 aarch64-apple-darwin, aarch64-pc-windows-msvc, riscv64gc-unknown-linux-gnu, \
+                 riscv64-unknown-linux-gnu, wasm32-wasip2"
+            ));
+        }
+    };
+    #[cfg(feature = "mlir")]
+    if let Ok(ct) = avocet_codegen_mlir::CompileTarget::parse(raw)
+        && ct.is_host()
+    {
+        return Ok(None);
+    }
+    Ok(Some(canonical.to_string()))
+}
+
 fn run_build(
     path: &Path,
     output: Option<&Path>,
+    target_triple: Option<&str>,
     release: bool,
     emit_obj: bool,
     emit_llvm_ir: Option<&Path>,
@@ -1345,8 +1419,8 @@ fn run_build(
         .unwrap_or_else(|| default_build_output(path, emit_obj));
 
     let mut release_note = String::new();
-    if release {
-        match run_mlir_release_checks(path, &mir, emit_llvm_ir) {
+    if release || emit_llvm_ir.is_some() {
+        match run_mlir_release_checks(path, &mir, target_triple, emit_llvm_ir) {
             Ok(summary) => release_note = summary,
             Err(err) => {
                 eprintln!("error: MLIR Release optimization/LLVM lowering failed: {err}");
@@ -1358,6 +1432,7 @@ fn run_build(
     let opts = BuildOptions {
         output_path,
         emit_object_only: emit_obj,
+        target_triple: target_triple.map(str::to_string),
     };
 
     match avocet_codegen_cranelift::build_executable(&mir, &opts) {
@@ -1394,6 +1469,7 @@ fn run_build(
 fn run_mlir_release_checks(
     path: &Path,
     mir: &avocet_mir::MirProgram,
+    target_spec: Option<&str>,
     emit_llvm_ir: Option<&Path>,
 ) -> Result<String, String> {
     let mod_name = path
@@ -1405,7 +1481,13 @@ fn run_mlir_release_checks(
         module_name: mod_name,
         include_tests: false,
     };
-    let rel = avocet_codegen_mlir::emit_llvm_release(mir, &opts)?;
+    let rel = match target_spec {
+        Some(spec) => {
+            let ct = avocet_codegen_mlir::CompileTarget::parse(spec)?;
+            avocet_codegen_mlir::emit_llvm_for_target(mir, &opts, ct)?
+        }
+        None => avocet_codegen_mlir::emit_llvm_release(mir, &opts)?,
+    };
     if let Some(ll_path) = emit_llvm_ir {
         fs::write(ll_path, &rel.llvm.llvm_ir)
             .map_err(|e| format!("failed to write LLVM IR '{}': {e}", ll_path.display()))?;
@@ -1425,6 +1507,7 @@ fn run_mlir_release_checks(
 fn run_mlir_release_checks(
     _path: &Path,
     _mir: &avocet_mir::MirProgram,
+    _target_spec: Option<&str>,
     _emit_llvm_ir: Option<&Path>,
 ) -> Result<String, String> {
     Err(
@@ -1440,7 +1523,7 @@ fn run_aot(path: &Path, release: bool, error_format: ErrorFormat, args: &[String
     };
 
     if release {
-        if let Err(err) = run_mlir_release_checks(path, &mir, None) {
+        if let Err(err) = run_mlir_release_checks(path, &mir, None, None) {
             eprintln!("error: MLIR Release optimization/LLVM lowering failed: {err}");
             return ExitCode::from(2);
         }
@@ -1454,6 +1537,7 @@ fn run_aot(path: &Path, release: bool, error_format: ErrorFormat, args: &[String
     let opts = BuildOptions {
         output_path: tmp_exe.clone(),
         emit_object_only: false,
+        target_triple: None,
     };
 
     if let Err(err) = avocet_codegen_cranelift::build_executable(&mir, &opts) {
@@ -1575,6 +1659,7 @@ fn run_emit_mlir(
     lower_linalg: bool,
     simd: Option<&str>,
     wasm: bool,
+    target: Option<&str>,
     emit_wit: bool,
     emit_llvm_dialect: bool,
     emit_llvm: bool,
@@ -1648,6 +1733,31 @@ fn run_emit_mlir(
             }
             Err(err) => {
                 eprintln!("error: WASM MLIR lowering failed: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else if let Some(target_spec) = target {
+        let ct = match avocet_codegen_mlir::CompileTarget::parse(target_spec) {
+            Ok(t) => t,
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::from(2);
+            }
+        };
+        match avocet_codegen_mlir::emit_llvm_for_target(&mir.program, &opts, ct) {
+            Ok(rel) => {
+                if emit_llvm {
+                    rel.llvm.llvm_ir
+                } else if emit_llvm_dialect {
+                    rel.llvm.llvm_dialect_mlir
+                } else {
+                    rel.module.print(mode)
+                }
+            }
+            Err(err) => {
+                eprintln!(
+                    "error: cross-target MLIR/LLVM lowering failed for '{target_spec}': {err}"
+                );
                 return ExitCode::from(1);
             }
         }
@@ -1758,6 +1868,7 @@ fn run_emit_mlir(
     _lower_linalg: bool,
     _simd: Option<&str>,
     _wasm: bool,
+    _target: Option<&str>,
     _emit_wit: bool,
     _emit_llvm_dialect: bool,
     _emit_llvm: bool,

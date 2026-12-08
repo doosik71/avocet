@@ -16,6 +16,7 @@ pub mod lower;
 pub mod noalias;
 pub mod scf_memref_lower;
 pub mod sys_bridge;
+pub mod target;
 pub mod verifier;
 pub mod wasm_emit;
 pub mod wasm_lower;
@@ -36,12 +37,14 @@ pub use linalg_vector_lower::{
 };
 pub use llvm_lower::{
     LlvmEmitReport, LlvmToolStatus, compile_llvm_ir_to_object, emit_llvm_dialect_mlir,
-    emit_llvm_ir, find_llvm_o3_compiler, lower_to_llvm_ir, mlir_ty_to_llvm_ir, verify_llvm_ir,
+    emit_llvm_ir, emit_llvm_ir_for_target, find_llvm_o3_compiler, lower_to_llvm_ir,
+    lower_to_llvm_ir_for_target, mlir_ty_to_llvm_ir, verify_llvm_ir,
 };
 pub use lower::{MlirLowerOptions, lower_mir_to_mlir, ty_to_mlir};
 pub use noalias::{NoAliasStats, apply_mvs_noalias_attributes, is_pointer_param};
 pub use scf_memref_lower::{ScfMemRefLowerStats, lower_avocet_to_scf_memref};
 pub use sys_bridge::{NativeMlirBridgeStatus, verify_in_process_c_api};
+pub use target::{CompileTarget, TargetArch};
 pub use verifier::{
     MlirOptStatus, MlirVerifyReport, find_mlir_opt, verify_mlir_module, verify_mlir_module_full,
     verify_with_mlir_opt,
@@ -223,6 +226,75 @@ pub fn emit_wasm_component(
         wit,
         llvm_ir,
         binary,
+    })
+}
+
+/// Full Week 39 cross-target Release lowering pipeline targeting any [`CompileTarget`]
+/// (`x86_64-*`, `aarch64-*`, `riscv64-*`, `wasm32-wasip2`), automatically selecting the target's
+/// native SIMD ISA (`AVX2`, `ARM NEON`, `RISC-V RVV`), LLVM triple, and data layout.
+pub fn emit_llvm_for_target(
+    program: &MirProgram,
+    options: &MlirLowerOptions,
+    target: CompileTarget,
+) -> Result<ReleasePipelineReport, String> {
+    if target.is_wasm() {
+        let rep = emit_wasm_component(program, options)?;
+        let llvm_dialect_mlir = emit_llvm_dialect_mlir(&rep.module);
+        return Ok(ReleasePipelineReport {
+            module: rep.module,
+            contract_opt: rep.contract_opt,
+            simd: None,
+            scf_memref: rep.scf_memref,
+            hot_opt: HotLoopOptStats::default(),
+            llvm: LlvmEmitReport {
+                noalias_stats: NoAliasStats::default(),
+                llvm_dialect_mlir,
+                llvm_ir: rep.llvm_ir,
+                assume_intrinsics: 0,
+                bounds_traps: 0,
+            },
+        });
+    }
+
+    let mut module = lower_mir_to_mlir(program, options);
+    verify_mlir_module(&module)?;
+    let contract_opt = run_contract_range_opt_pass(&mut module);
+    verify_mlir_module(&module)?;
+    let counts = module.dialect_op_counts();
+    let simd = if (counts.par_map > 0 || counts.par_reduce > 0)
+        && let Some(simd_target) = target.default_simd()
+    {
+        let linalg = lower_par_to_linalg(&mut module);
+        verify_mlir_module(&module)?;
+        let bufferize = run_one_shot_bufferization(&mut module);
+        verify_mlir_module(&module)?;
+        let vectorize = lower_linalg_to_affine_vector(&mut module, simd_target);
+        verify_mlir_module(&module)?;
+        Some(SimdPipelineStats {
+            target: simd_target,
+            linalg,
+            bufferize,
+            vectorize,
+        })
+    } else {
+        None
+    };
+    let scf_memref = lower_avocet_to_scf_memref(&mut module);
+    verify_mlir_module(&module)?;
+    let hot_opt = run_hot_loop_opt_pass(&mut module);
+    verify_mlir_module(&module)?;
+    let llvm = lower_to_llvm_ir_for_target(
+        &mut module,
+        target.llvm_triple(),
+        Some(target.llvm_datalayout()),
+    )?;
+    Ok(ReleasePipelineReport {
+        module,
+        contract_opt,
+        simd,
+        scf_memref,
+        hot_opt,
+        llvm,
     })
 }
 

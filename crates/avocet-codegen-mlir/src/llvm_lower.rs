@@ -146,11 +146,23 @@ fn llvm_vec_intrinsic_suffix(vec_ty: &MlirType) -> String {
     }
 }
 
-/// Applies MVS `noalias` attributes and emits BOTH MLIR `llvm` dialect IR and textual LLVM IR (`.ll`).
+/// Applies MVS `noalias` attributes and emits BOTH MLIR `llvm` dialect IR and textual LLVM IR
+/// (`.ll`) for the host target.
 pub fn lower_to_llvm_ir(module: &mut MlirModule) -> Result<LlvmEmitReport, String> {
+    lower_to_llvm_ir_for_target(module, host_llvm_triple(), None)
+}
+
+/// Applies MVS `noalias` attributes and emits BOTH MLIR `llvm` dialect IR and textual LLVM IR
+/// (`.ll`) targeting an explicit LLVM triple and optional data layout (Week 39 cross-compilation).
+pub fn lower_to_llvm_ir_for_target(
+    module: &mut MlirModule,
+    target_triple: &str,
+    data_layout: Option<&str>,
+) -> Result<LlvmEmitReport, String> {
     let noalias_stats = apply_mvs_noalias_attributes(module);
     let llvm_dialect_mlir = emit_llvm_dialect_mlir(module);
-    let (llvm_ir, assume_intrinsics, bounds_traps) = emit_llvm_ir(module);
+    let (llvm_ir, assume_intrinsics, bounds_traps) =
+        emit_llvm_ir_for_target(module, target_triple, data_layout);
     verify_llvm_ir(&llvm_ir)?;
     Ok(LlvmEmitReport {
         noalias_stats,
@@ -669,12 +681,25 @@ fn emit_llvm_dialect_ops(out: &mut String, ops: &[MlirOp], lbl_counter: &mut usi
 ///
 /// Returns `(llvm_ir_text, assume_count, bounds_trap_count)`.
 pub fn emit_llvm_ir(module: &MlirModule) -> (String, usize, usize) {
+    emit_llvm_ir_for_target(module, host_llvm_triple(), None)
+}
+
+/// Emits flat, compilable LLVM 17–20 opaque-pointer LLVM IR (`.ll`) targeting an explicit
+/// `target_triple` and optional `data_layout` (`x86_64-*`, `aarch64-*`, `riscv64-*`, `wasm32-*`).
+pub fn emit_llvm_ir_for_target(
+    module: &MlirModule,
+    target_triple: &str,
+    data_layout: Option<&str>,
+) -> (String, usize, usize) {
     let mut emitter = LlvmIrEmitter::new(module);
     let body = emitter.emit_module(module);
     let mut full = String::new();
     let _ = writeln!(full, "; ModuleID = '{}'", module.name);
     let _ = writeln!(full, "source_filename = \"{}.avo\"", module.name);
-    let _ = writeln!(full, "target triple = \"{}\"", host_llvm_triple());
+    if let Some(dl) = data_layout {
+        let _ = writeln!(full, "target datalayout = \"{dl}\"");
+    }
+    let _ = writeln!(full, "target triple = \"{target_triple}\"");
     full.push('\n');
 
     // Emit external declarations for all referenced LLVM intrinsics and `avocet-rt` C-ABI symbols.
@@ -697,6 +722,8 @@ fn host_llvm_triple() -> &'static str {
         "x86_64-apple-darwin"
     } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
         "aarch64-unknown-linux-gnu"
+    } else if cfg!(all(target_os = "linux", target_arch = "riscv64")) {
+        "riscv64-unknown-linux-gnu"
     } else {
         "x86_64-unknown-linux-gnu"
     }

@@ -22,6 +22,9 @@ pub struct BuildOptions {
     pub output_path: PathBuf,
     /// When `true`, writes the native `.o`/`.obj` object file without invoking the linker.
     pub emit_object_only: bool,
+    /// Optional explicit Cranelift target triple for cross-compilation (`aarch64-unknown-linux-gnu`,
+    /// `riscv64gc-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, ...).
+    pub target_triple: Option<String>,
 }
 
 /// Summary of a completed AOT build.
@@ -71,6 +74,7 @@ pub(crate) fn build_native(mir: &MirProgram, opts: &BuildOptions) -> Result<Buil
                     .to_string(),
                 require_main: false,
                 emit_c_main: false,
+                target_triple: opts.target_triple.clone(),
             },
         )?;
         fs::write(&opts.output_path, &obj.bytes).map_err(|e| {
@@ -79,14 +83,20 @@ pub(crate) fn build_native(mir: &MirProgram, opts: &BuildOptions) -> Result<Buil
                 opts.output_path.display()
             )
         })?;
+        let target_label = opts.target_triple.as_deref().unwrap_or("host");
         return Ok(BuildReport {
             output_path: opts.output_path.clone(),
             object_bytes: obj.bytes.len(),
             compile_ms: obj.compile_ms,
             link_ms: 0.0,
             total_ms: total_start.elapsed().as_secs_f64() * 1000.0,
-            linker_used: "none (--emit-obj)".to_string(),
+            linker_used: format!("none (--emit-obj, target={target_label})"),
         });
+    }
+
+    // Cross-target linking path (e.g., `aarch64-unknown-linux-gnu`, `riscv64gc-unknown-linux-gnu`)
+    if let Some(triple) = opts.target_triple.as_deref() {
+        return build_cross_native(mir, triple, opts, total_start);
     }
 
     let rt = find_rt_artifacts()?;
@@ -103,6 +113,7 @@ pub(crate) fn build_native(mir: &MirProgram, opts: &BuildOptions) -> Result<Buil
                 .to_string(),
             require_main: true,
             emit_c_main: prefer_direct_cc,
+            target_triple: None,
         },
     )?;
 
@@ -197,6 +208,7 @@ pub(crate) fn build_project_native(
                 module_name: base_name.clone(),
                 require_main: is_entry && !opts.emit_object_only,
                 emit_c_main: is_entry && prefer_direct_cc,
+                target_triple: opts.target_triple.clone(),
             },
         )?;
         total_obj_bytes += obj.bytes.len();
@@ -431,4 +443,124 @@ fn find_rt_artifacts() -> Result<RtArtifacts, String> {
         staticlib: staticlib.map(|(p, _)| p),
         deps_dir,
     })
+}
+
+/// Cross-compiles `mir` for a foreign target triple (`aarch64-unknown-linux-gnu`,
+/// `riscv64gc-unknown-linux-gnu`, etc.) and links it into a standalone target executable
+/// when the target cross-linker (`aarch64-linux-gnu-gcc` / `riscv64-linux-gnu-gcc`) and
+/// cross-built `avocet-rt` staticlib are available on the host/CI.
+fn build_cross_native(
+    mir: &MirProgram,
+    triple: &str,
+    opts: &BuildOptions,
+    total_start: Instant,
+) -> Result<BuildReport, String> {
+    let cross_cc = if triple.starts_with("aarch64") && triple.contains("linux") {
+        Some("aarch64-linux-gnu-gcc")
+    } else if triple.starts_with("riscv64") && triple.contains("linux") {
+        Some("riscv64-linux-gnu-gcc")
+    } else if triple.starts_with("x86_64") && triple.contains("linux") {
+        Some("x86_64-linux-gnu-gcc")
+    } else {
+        None
+    };
+
+    let obj = compile_to_object(
+        mir,
+        &ObjectOptions {
+            module_name: opts
+                .output_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("avocet_cross")
+                .to_string(),
+            require_main: true,
+            emit_c_main: true,
+            target_triple: Some(triple.to_string()),
+        },
+    )?;
+
+    let Some(cc_bin) = cross_cc.filter(|cc| {
+        Command::new(cc)
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }) else {
+        return Err(format!(
+            "compiled {} bytes of '{triple}' machine code, but cross-linker '{}' is not installed on PATH; \
+             pass `--emit-obj` to emit the relocatable target object file directly",
+            obj.bytes.len(),
+            cross_cc.unwrap_or("target-cc")
+        ));
+    };
+
+    let rt_staticlib = find_cross_rt_staticlib(triple).ok_or_else(|| {
+        format!(
+            "could not locate cross-compiled `libavocet_rt.a` for '{triple}'; \
+             build it via `cargo build -p avocet-rt --target {triple}` or pass `--emit-obj`"
+        )
+    })?;
+
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp_obj = std::env::temp_dir().join(format!("avocet_cross_{pid}_{seq}.o"));
+    fs::write(&tmp_obj, &obj.bytes).map_err(|e| {
+        format!(
+            "failed to write temporary cross object '{}': {e}",
+            tmp_obj.display()
+        )
+    })?;
+
+    let link_start = Instant::now();
+    let mut cmd = Command::new(cc_bin);
+    cmd.arg(&tmp_obj)
+        .arg(&rt_staticlib)
+        .arg("-o")
+        .arg(&opts.output_path)
+        .args(["-lpthread", "-ldl", "-lm"]);
+    let out = cmd
+        .output()
+        .map_err(|e| format!("failed to execute cross-linker '{cc_bin}': {e}"))?;
+    let _ = fs::remove_file(&tmp_obj);
+    if !out.status.success() {
+        return Err(format!(
+            "cross-linker '{cc_bin}' failed for '{triple}':\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+
+    let link_ms = link_start.elapsed().as_secs_f64() * 1000.0;
+    Ok(BuildReport {
+        output_path: opts.output_path.clone(),
+        object_bytes: obj.bytes.len(),
+        compile_ms: obj.compile_ms,
+        link_ms,
+        total_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+        linker_used: format!("{cc_bin} (cross staticlib, target={triple})"),
+    })
+}
+
+fn find_cross_rt_staticlib(triple: &str) -> Option<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(explicit) = std::env::var("AVOCET_RT_DIR") {
+        dirs.push(PathBuf::from(explicit));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.join("target").join(triple).join("release"));
+        dirs.push(cwd.join("target").join(triple).join("debug"));
+    }
+    let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent);
+    if let Some(root) = manifest_root {
+        dirs.push(root.join("target").join(triple).join("release"));
+        dirs.push(root.join("target").join(triple).join("debug"));
+    }
+    for dir in dirs {
+        let cand = dir.join("libavocet_rt.a");
+        if cand.exists() {
+            return Some(cand);
+        }
+    }
+    None
 }

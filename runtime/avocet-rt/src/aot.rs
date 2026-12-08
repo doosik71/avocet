@@ -34,7 +34,7 @@ use crate::promote::{
 use crate::simd::{
     avocet_par_dot_f64, avocet_par_map_affine_f64, avocet_par_reduce_sum_f32,
     avocet_par_reduce_sum_f64, avocet_par_reduce_sum_i64, avocet_par_scale_add_f32,
-    avocet_par_scale_add_f64, avocet_par_zip_binop_f64,
+    avocet_par_scale_add_f64, avocet_par_zip_binop_f64, avocet_rt_target_arch,
 };
 use crate::task::{
     avocet_task_is_cancelled, avocet_task_scope_cancel, avocet_task_scope_enter,
@@ -169,7 +169,7 @@ pub fn force_link() {
         avocet_arena_clear as *const u8,
         avocet_arena_drop as *const u8,
     ];
-    let simd_syms: [*const u8; 9] = [
+    let simd_syms: [*const u8; 10] = [
         avocet_par_alloc_list as *const u8,
         avocet_par_scale_add_f64 as *const u8,
         avocet_par_scale_add_f32 as *const u8,
@@ -179,6 +179,7 @@ pub fn force_link() {
         avocet_par_reduce_sum_f32 as *const u8,
         avocet_par_reduce_sum_i64 as *const u8,
         avocet_par_dot_f64 as *const u8,
+        avocet_rt_target_arch as *const u8,
     ];
     black_box((syms, aot_syms, simd_syms));
 }
