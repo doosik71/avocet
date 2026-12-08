@@ -76,9 +76,9 @@ fn frame_lsp(msg: &Value) -> String {
 }
 
 #[test]
-fn beta2_version_handshakes_and_release_artifacts_are_synced() {
+fn version_handshakes_and_release_artifacts_are_synced() {
     let root = workspace_root();
-    assert_eq!(env!("CARGO_PKG_VERSION"), "0.1.0-beta.2");
+    let version = env!("CARGO_PKG_VERSION");
 
     // 1. CLI `--version`
     let ver = Command::new(avocet_bin())
@@ -87,7 +87,9 @@ fn beta2_version_handshakes_and_release_artifacts_are_synced() {
         .expect("run avocet --version");
     assert!(ver.status.success());
     assert!(
-        String::from_utf8_lossy(&ver.stdout).contains("0.1.0-beta.2"),
+        String::from_utf8_lossy(&ver.stdout)
+            .trim()
+            .ends_with(version),
         "unexpected --version: {}",
         String::from_utf8_lossy(&ver.stdout)
     );
@@ -121,10 +123,7 @@ fn beta2_version_handshakes_and_release_artifacts_are_synced() {
         .filter(|l| !l.trim().is_empty())
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(
-        mcp_lines[0]["result"]["serverInfo"]["version"],
-        "0.1.0-beta.2"
-    );
+    assert_eq!(mcp_lines[0]["result"]["serverInfo"]["version"], version);
     let spec_txt = mcp_lines[1]["result"]["contents"][0]["text"]
         .as_str()
         .unwrap();
@@ -168,8 +167,8 @@ fn beta2_version_handshakes_and_release_artifacts_are_synced() {
     assert!(lsp_out.status.success());
     let lsp_stdout = String::from_utf8_lossy(&lsp_out.stdout);
     assert!(
-        lsp_stdout.contains("\"version\":\"0.1.0-beta.2\""),
-        "expected LSP serverInfo version 0.1.0-beta.2 in: {lsp_stdout}"
+        lsp_stdout.contains(&format!("\"version\":\"{version}\"")),
+        "expected LSP serverInfo version {version} in: {lsp_stdout}"
     );
 
     // 4. Release 5 artifacts & VS Code manifest sync
@@ -199,10 +198,11 @@ fn beta2_version_handshakes_and_release_artifacts_are_synced() {
         &fs::read_to_string(root.join("tools/vscode-avocet/package.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(vscode_pkg["version"], "0.1.0-beta.2");
+    assert_eq!(vscode_pkg["version"], version);
 
     let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
     assert!(changelog.contains("## [0.1.0-beta.2]"));
+    assert!(changelog.contains(&format!("## [{version}]")));
 }
 
 #[test]
@@ -438,7 +438,7 @@ fn beta2_vscode_vsix_preview_package_builds_valid_opc_archive() {
     let info: Value = serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim())
         .expect("valid JSON from package-vsix.mjs");
     assert_eq!(info["package"], "avocet-lang.avocet-lang");
-    assert_eq!(info["version"], "0.1.0-beta.2");
+    assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(info["entries"], 8);
 
     let bytes = fs::read(&vsix_out).expect("read .vsix bytes");

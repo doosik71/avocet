@@ -1,6 +1,6 @@
 # Avocet 설치 가이드
 
-이 문서는 저장소의 `v0.1.0-beta.2`를 기준으로 Avocet 컴파일러를 빌드하고 설치하는 방법을 설명합니다. Windows에서는 빌드한 폴더에서 바로 사용하거나, 관리자 권한으로 Program Files 아래의 `Avocet` 폴더에 설치할 수 있습니다.
+이 문서는 `v0.1.0-beta.3`의 소스 빌드와 배포 아카이브 설치 방법을 설명합니다. Windows에서는 빌드한 폴더에서 바로 사용하거나, 관리자 권한으로 Program Files 아래의 `Avocet` 폴더에 설치할 수 있습니다.
 
 ## Windows에서 소스 빌드
 
@@ -22,6 +22,7 @@ if ($LASTEXITCODE -ne 0) { throw "Avocet 빌드에 실패했습니다." }
 | --- | --- |
 | `avocet.exe` | Avocet CLI |
 | `libavocet_rt.rlib` | `avocet build`와 `avocet run`이 Windows에서 네이티브 실행 파일을 링크할 때 사용하는 런타임 |
+| `deps\*.rlib` | 런타임을 링크할 때 함께 사용하는 의존성 라이브러리 |
 
 `cargo build --release`는 **Avocet 컴파일러 자체**를 최적화해 빌드합니다. `avocet build --release`는 **Avocet 소스 프로그램**을 최적화해 빌드합니다. 기본 Cargo 빌드는 소스 프로그램의 Release 빌드에 필요한 `mlir` 기능을 활성화합니다.
 
@@ -41,23 +42,20 @@ avocet --version
 
 ### 모든 사용자용으로 설치
 
-소스 빌드가 끝나면 **관리자 PowerShell**을 열고 저장소 루트로 이동한 뒤 다음 명령을 실행합니다.
+배포 ZIP을 내려받거나 저장소 루트에서 Python 3.12 이상으로 `python tools/package-release.py x86_64-pc-windows-msvc --smoke`를 실행해 ZIP을 생성합니다. 압축을 푼 뒤 **관리자 PowerShell**에서 압축을 푼 폴더 안으로 이동합니다.
 
 ```powershell
 $avocetInstallDir = Join-Path $env:ProgramFiles 'Avocet'
 
 New-Item -ItemType Directory -Force -Path $avocetInstallDir -ErrorAction Stop | Out-Null
-Copy-Item -LiteralPath @(
-    '.\target\release\avocet.exe'
-    '.\target\release\libavocet_rt.rlib'
-) -Destination $avocetInstallDir -Force -ErrorAction Stop
+Copy-Item -LiteralPath @('.\avocet.exe', '.\avocet-runtime') -Destination $avocetInstallDir -Recurse -Force -ErrorAction Stop
 
 & (Join-Path $avocetInstallDir 'avocet.exe') --version
 ```
 
 관리자 PowerShell에서 `$avocetInstallDir`을 실행해 설치 디렉터리의 절대 경로를 확인하고, 그 경로를 Windows의 **환경 변수 → 시스템 변수 → Path**에 추가하세요. 새 PowerShell에서 `Get-Command avocet`을 실행하면 실제로 선택된 실행 파일의 경로를 확인할 수 있습니다. 관리자 권한 없이 별도 폴더에 설치하려면 위 명령의 설치 경로를 `Join-Path $env:LOCALAPPDATA 'Avocet'`으로 바꾸고, 그 경로를 사용자 Path에 추가하세요.
 
-Windows에서 Avocet 소스를 네이티브 실행 파일로 만드는 계정에는 PATH에서 접근할 수 있는 `rustc`와 MSVC 링커 및 SDK가 필요합니다. 런타임을 별도 위치에 보관하려면 `AVOCET_RT_DIR`에 `libavocet_rt.rlib`가 있는 **디렉터리의 절대 경로**를 지정하세요. 설치를 업데이트할 때는 같은 빌드에서 나온 CLI와 런타임을 함께 교체합니다.
+Windows에서 Avocet 소스를 네이티브 실행 파일로 만드는 계정에는 PATH에서 접근할 수 있는 `rustc`와 MSVC 링커 및 SDK가 필요합니다. `avocet-runtime\rustc-version.txt`의 Rust 컴파일러와 일치하는 툴체인을 사용하세요. 런타임을 별도 위치에 보관하려면 `AVOCET_RT_DIR`에 해당 디렉터리의 절대 경로를 지정합니다. 설치를 업데이트할 때는 같은 빌드에서 나온 CLI와 런타임을 함께 교체합니다.
 
 ## Linux 및 macOS에서 소스 빌드
 
@@ -69,11 +67,11 @@ export PATH="$PWD/target/release:$PATH"
 avocet --version
 ```
 
-이 PATH 설정은 현재 셸에 적용됩니다. 새 셸에서도 사용하려면 셸 시작 파일에 `target/release`의 절대 경로를 PATH에 추가합니다. Avocet이 같은 폴더의 정적 런타임을 사용할 수 있도록 빌드 산출물 `libavocet_rt.a`와 `libavocet_rt.rlib`를 함께 보관하세요.
+이 PATH 설정은 현재 셸에 적용됩니다. 새 셸에서도 사용하려면 셸 시작 파일에 `target/release`의 절대 경로를 PATH에 추가합니다. 네이티브 링크에는 같은 빌드의 정적 런타임 `libavocet_rt.a`와 호스트 C 링커가 필요합니다.
 
 ## 배포 아카이브 사용
 
-Windows x64 배포 워크플로는 `avocet-v0.1.0-beta.2-x86_64-pc-windows-msvc.zip` 형식의 파일과 SHA-256 체크섬을 생성하도록 구성되어 있습니다. 아카이브를 사용한다면 압축을 풀고 `avocet.exe`가 있는 디렉터리를 PATH에 추가합니다. Windows 배포 아카이브의 구성에는 `libavocet_rt.rlib`가 빠져 있으므로, `build`나 `run`을 쓰려면 대응하는 소스에서 런타임을 빌드해 실행 파일 옆에 두거나 `AVOCET_RT_DIR`로 그 위치를 지정하세요. [릴리스 패키징 설정](../.github/workflows/release.yml)
+호스트 타깃에 맞는 아카이브와 SHA-256 체크섬을 내려받습니다. Windows x64 파일명은 `avocet-v0.1.0-beta.3-x86_64-pc-windows-msvc.zip`입니다. 압축을 풀고 실행 파일이 있는 디렉터리를 PATH에 추가합니다. `avocet-runtime` 폴더를 실행 파일 옆에 두면 `build`와 `run`에서 패키지에 포함된 런타임과 의존성을 사용합니다. [릴리스 패키징 설정](../.github/workflows/release.yml)
 
 ## VS Code 및 Cursor 확장 설치
 
@@ -81,7 +79,7 @@ Windows x64 배포 워크플로는 `avocet-v0.1.0-beta.2-x86_64-pc-windows-msvc.
 
 ### VSIX 파일 준비
 
-릴리스에 `avocet-lang-v0.1.0-beta.2.vsix`가 첨부되어 있으면 내려받아 사용하세요. 직접 패키징할 때는 Node.js를 준비하고 저장소 루트에서 다음 명령을 실행합니다. 아래 예시는 `target/avocet-lang.vsix`를 생성합니다.
+릴리스에 `avocet-lang-v0.1.0-beta.3.vsix`가 첨부되어 있으면 내려받아 사용하세요. 직접 패키징할 때는 Node.js를 준비하고 저장소 루트에서 다음 명령을 실행합니다. 아래 예시는 `target/avocet-lang.vsix`를 생성합니다.
 
 ```sh
 node tools/vscode-avocet/package-vsix.mjs target/avocet-lang.vsix

@@ -3,3 +3,6 @@ PROMPTS.md
 /target/
 *.snap.new
 commit_message.txt
+
+# Release archives produced by tools/package-release.py
+/dist/

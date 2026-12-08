@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency VS Code / Cursor `.vsix` Preview Packager (Week 40, v0.1.0-beta.2).
+ * Zero-dependency VS Code / Cursor `.vsix` preview packager.
  *
  * Packages `tools/vscode-avocet/` into a valid Open Packaging Conventions (OPC) `.vsix`
  * archive (`[Content_Types].xml`, `extension.vsixmanifest`, `extension/...`) ready for

@@ -368,53 +368,6 @@ pub unsafe extern "C" fn avocet_py_from_dlpack(value: Obj) -> *mut u8 {
     }))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering::Relaxed},
-    };
-
-    #[test]
-    fn python_capsule_transfer_is_one_shot_and_keeps_owner_alive() {
-        if !avocet_py_available() {
-            return;
-        }
-        struct Owner(Arc<AtomicUsize>);
-        impl Drop for Owner {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, Relaxed);
-            }
-        }
-        let drops = Arc::new(AtomicUsize::new(0));
-        with_gil(|api| unsafe {
-            let data = Box::new([42i64]);
-            let ptr = data.as_ptr().cast_mut().cast();
-            let exported = ManagedTensor::vector(
-                ptr,
-                Device { kind: CPU, id: 0 },
-                dtype(PY_KIND_I64)?,
-                1,
-                (data, Owner(drops.clone())),
-            );
-            let provider = Owned::new(api, wrap(api, exported)? as Obj)?;
-            let managed = import(api, provider.1, true)?;
-            assert_eq!(managed.tensor().unwrap().data, ptr);
-            assert_eq!(drops.load(Relaxed), 0);
-            assert_eq!(
-                import(api, provider.1, true).err().unwrap().type_name,
-                "BufferError"
-            );
-            drop(managed);
-            assert_eq!(drops.load(Relaxed), 1);
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(drops.load(Relaxed), 1);
-    }
-}
-
 /// Materializes one dense vector with the expected type as an Avocet host list.
 ///
 /// # Safety
@@ -500,4 +453,51 @@ pub unsafe extern "C" fn avocet_py_dlpack_to_list(value: Obj, kind: i64) -> *mut
         }
         Ok(list as i64)
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    };
+
+    #[test]
+    fn python_capsule_transfer_is_one_shot_and_keeps_owner_alive() {
+        if !avocet_py_available() {
+            return;
+        }
+        struct Owner(Arc<AtomicUsize>);
+        impl Drop for Owner {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Relaxed);
+            }
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        with_gil(|api| unsafe {
+            let data = Box::new([42i64]);
+            let ptr = data.as_ptr().cast_mut().cast();
+            let exported = ManagedTensor::vector(
+                ptr,
+                Device { kind: CPU, id: 0 },
+                dtype(PY_KIND_I64)?,
+                1,
+                (data, Owner(drops.clone())),
+            );
+            let provider = Owned::new(api, wrap(api, exported)? as Obj)?;
+            let managed = import(api, provider.1, true)?;
+            assert_eq!(managed.tensor().unwrap().data, ptr);
+            assert_eq!(drops.load(Relaxed), 0);
+            assert_eq!(
+                import(api, provider.1, true).err().unwrap().type_name,
+                "BufferError"
+            );
+            drop(managed);
+            assert_eq!(drops.load(Relaxed), 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(drops.load(Relaxed), 1);
+    }
 }

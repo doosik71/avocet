@@ -880,16 +880,15 @@ fn run_build_dispatch(
                     return ExitCode::from(2);
                 }
             };
-            run_build(
-                &p,
-                output,
-                cross_triple.as_deref(),
-                release,
-                emit_obj,
-                gpu,
-                emit_llvm_ir,
-                error_format,
-            )
+            let opts = BuildOptions {
+                output_path: output
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| default_build_output(&p, emit_obj)),
+                emit_object_only: emit_obj,
+                target_triple: cross_triple,
+                ffi: ffi_link_options(),
+            };
+            run_build(&p, &opts, release, gpu, emit_llvm_ir, error_format)
         }
         Ok(TargetInput::Workspace(mp)) => {
             let compiled = match compile_workspace_to_mir(&mp, error_format) {
@@ -1494,10 +1493,8 @@ fn parse_native_target_triple(target: Option<&str>) -> Result<Option<String>, St
 
 fn run_build(
     path: &Path,
-    output: Option<&Path>,
-    target_triple: Option<&str>,
+    opts: &BuildOptions,
     release: bool,
-    emit_obj: bool,
     gpu: GpuBuild,
     emit_llvm_ir: Option<&Path>,
     error_format: ErrorFormat,
@@ -1507,13 +1504,9 @@ fn run_build(
         Err(code) => return code,
     };
 
-    let output_path = output
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| default_build_output(path, emit_obj));
-
     let mut release_note = String::new();
     if release || emit_llvm_ir.is_some() {
-        match run_mlir_release_checks(path, &mir, target_triple, emit_llvm_ir) {
+        match run_mlir_release_checks(path, &mir, opts.target_triple.as_deref(), emit_llvm_ir) {
             Ok(summary) => release_note = summary,
             Err(err) => {
                 eprintln!("error: MLIR Release optimization/LLVM lowering failed: {err}");
@@ -1522,14 +1515,7 @@ fn run_build(
         }
     }
 
-    let opts = BuildOptions {
-        output_path,
-        emit_object_only: emit_obj,
-        target_triple: target_triple.map(str::to_string),
-        ffi: ffi_link_options(),
-    };
-
-    let build = gpu.build_source(path, &mir, &opts);
+    let build = gpu.build_source(path, &mir, opts);
     match build {
         Ok(report) => {
             match error_format {

@@ -297,22 +297,32 @@ pub fn compute_24_00(x: i64, y: i64) -> i64
     return rec.score
 }
 "#;
-    let _ = server
-        .tool_check(json!({
-            "files": [{ "path": "src/mod_24.avo", "content": edited_mod24 }],
-            "include_patches": false
-        }))
-        .unwrap();
+    // A single wall-clock sample is at the mercy of the scheduler when the workspace suite runs
+    // test binaries in parallel, so the KPI uses the median of several genuine edits: each round
+    // changes the body, which invalidates the salsa inputs before the slice is re-derived.
+    let mut samples = Vec::new();
+    let mut inc_slice = Value::Null;
+    for round in 1..=5 {
+        let content = edited_mod24.replace("prev + 1", &format!("prev + {round}"));
+        let _ = server
+            .tool_check(json!({
+                "files": [{ "path": "src/mod_24.avo", "content": content }],
+                "include_patches": false
+            }))
+            .unwrap();
 
-    let t_inc = Instant::now();
-    let inc_slice = server
-        .tool_slice_context(json!({
-            "file": "src/mod_24.avo",
-            "symbol_name": "compute_24_00",
-            "max_tokens": 350
-        }))
-        .unwrap();
-    let inc_ms = t_inc.elapsed().as_secs_f64() * 1000.0;
+        let t_inc = Instant::now();
+        inc_slice = server
+            .tool_slice_context(json!({
+                "file": "src/mod_24.avo",
+                "symbol_name": "compute_24_00",
+                "max_tokens": 350
+            }))
+            .unwrap();
+        samples.push(t_inc.elapsed().as_secs_f64() * 1000.0);
+    }
+    samples.sort_by(f64::total_cmp);
+    let inc_ms = samples[samples.len() / 2];
     assert!(
         inc_slice["context_code"]
             .as_str()

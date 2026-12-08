@@ -22,6 +22,17 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: taiki-e/install-action@nextest
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install FFI and WASM smoke-test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev
+          python -m pip install numpy wasmtime
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          echo "AVOCET_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
+          echo "AVOCET_TEST_SQLITE_INCLUDE=/usr/include" >> "$GITHUB_ENV"
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy check
@@ -41,7 +52,13 @@ jobs:
           cargo test -p avocet-cli --test beta1_release_qa_e2e --release
           cargo test -p avocet-mcp --test ai_self_healing_bench_30 --release -- --nocapture
           cargo test -p avocet-cli --test simd_benchmarks_e2e --features mlir --release -- --nocapture
-          cargo test -p avocet-cli --test wasm_cli_e2e --test cross_compile_4targets_e2e --test beta2_release_qa_e2e --release -- --nocapture
+          cargo test -p avocet-cli --test wasm_cli_e2e --test cross_compile_4targets_e2e --test beta2_release_qa_e2e --test fat_binary_e2e --test beta3_release_qa_e2e --release -- --nocapture
+      - name: DLPack round-trip with the CPU PyTorch build
+        env:
+          AVOCET_BACKEND: cpu
+        run: |
+          target/release/avocet test docs/examples/ffi/torch_dlpack.avo
+          target/release/avocet run --release docs/examples/ffi/torch_dlpack.avo
       - name: Python prototype parity check
         run: |
           cargo build --release -p avocet-cli
@@ -58,28 +75,18 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            archive: tar.gz
-            bin: avocet
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
-            archive: tar.gz
-            bin: avocet
             cross: true
             cross_pkg: gcc-aarch64-linux-gnu
           - os: ubuntu-latest
             target: riscv64gc-unknown-linux-gnu
-            archive: tar.gz
-            bin: avocet
             cross: true
             cross_pkg: gcc-riscv64-linux-gnu
           - os: macos-latest
             target: aarch64-apple-darwin
-            archive: tar.gz
-            bin: avocet
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            archive: zip
-            bin: avocet.exe
 
     steps:
       - uses: actions/checkout@v4
@@ -88,74 +95,37 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Install Linux cross-linker (${{ matrix.cross_pkg }})
         if: matrix.cross == true
         run: |
           sudo apt-get update
           sudo apt-get install -y ${{ matrix.cross_pkg }}
 
-      - name: Build release binary
+      - name: Build, package and verify the extracted native release
+        shell: pwsh
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
-        run: cargo build --release -p avocet-cli --target ${{ matrix.target }}
-
-      - name: Smoke-test native release binary (Unix)
-        if: matrix.cross != true && matrix.archive == 'tar.gz'
-        shell: bash
+          AVOCET_CROSS: ${{ matrix.cross }}
         run: |
-          BIN="target/${{ matrix.target }}/release/${{ matrix.bin }}"
-          "${BIN}" --version
-          "${BIN}" test tests/ui/pass/bank_ok.avo
-          "${BIN}" build --release tests/benchmarks/cpu/numeric_loop.avo -o /tmp/avocet_smoke_bin
-          /tmp/avocet_smoke_bin
-
-      - name: Smoke-test native release binary (Windows)
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        run: |
-          $bin = "target/${{ matrix.target }}/release/${{ matrix.bin }}"
-          & $bin --version
-          & $bin test tests/ui/pass/bank_ok.avo
-          & $bin build --release tests/benchmarks/cpu/numeric_loop.avo -o "$env:TEMP\avocet_smoke_bin.exe"
-          & "$env:TEMP\avocet_smoke_bin.exe"
-
-      - name: Package release archive (Unix)
-        if: matrix.archive == 'tar.gz'
-        shell: bash
-        run: |
-          TAG="${GITHUB_REF_NAME:-dev}"
-          PKG="avocet-${TAG}-${{ matrix.target }}"
-          mkdir -p "${PKG}/stdlib/std"
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${PKG}/"
-          cp docs/spec/avocet-spec.md docs/spec/ai-json-v1.0.schema.json docs/reports/phase2-v0.1.0-beta.1.md docs/reports/phase3a-v0.1.0-beta.2.md CHANGELOG.md "${PKG}/"
-          cp stdlib/std/arena.avo stdlib/std/par.avo "${PKG}/stdlib/std/"
-          tar -czf "${PKG}.tar.gz" "${PKG}"
-          sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
-
-      - name: Package release archive (Windows)
-        if: matrix.archive == 'zip'
-        shell: pwsh
-        run: |
-          $tag = if ($env:GITHUB_REF_NAME) { $env:GITHUB_REF_NAME } else { "dev" }
-          $pkg = "avocet-$tag-${{ matrix.target }}"
-          New-Item -ItemType Directory -Force -Path "$pkg/stdlib/std" | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$pkg/"
-          Copy-Item docs/spec/avocet-spec.md, docs/spec/ai-json-v1.0.schema.json, docs/reports/phase2-v0.1.0-beta.1.md, docs/reports/phase3a-v0.1.0-beta.2.md, CHANGELOG.md "$pkg/"
-          Copy-Item stdlib/std/arena.avo, stdlib/std/par.avo "$pkg/stdlib/std/"
-          Compress-Archive -Path $pkg -DestinationPath "$pkg.zip" -Force
-          $hash = (Get-FileHash "$pkg.zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $pkg.zip" | Out-File -Encoding ascii "$pkg.zip.sha256"
+          $options = @("${{ matrix.target }}", "--output", "dist")
+          if ($env:GITHUB_REF_TYPE -eq "tag") { $options += @("--tag", $env:GITHUB_REF_NAME) }
+          if ($env:AVOCET_CROSS -ne "true") { $options += "--smoke" }
+          python tools/package-release.py @options
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: avocet-${{ matrix.target }}
           path: |
-            avocet-*.tar.gz
-            avocet-*.tar.gz.sha256
-            avocet-*.zip
-            avocet-*.zip.sha256
+            dist/avocet-*.tar.gz
+            dist/avocet-*.tar.gz.sha256
+            dist/avocet-*.zip
+            dist/avocet-*.zip.sha256
 
   package-vscode-extension:
     name: Package VS Code / Cursor Extension (.vsix Preview)
@@ -202,4 +172,5 @@ jobs:
             docs/spec/ai-json-v1.0.schema.json
             docs/reports/phase2-v0.1.0-beta.1.md
             docs/reports/phase3a-v0.1.0-beta.2.md
+            docs/reports/phase3b-v0.1.0-beta.3.md
           body_path: CHANGELOG.md

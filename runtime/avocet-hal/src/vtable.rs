@@ -139,7 +139,7 @@ unsafe extern "C" fn get_kernel(module: Handle, index: usize, out: *mut Handle) 
     if index >= module.count {
         return HalStatus::KernelNotFound;
     }
-    unsafe { out.write(*module.kernels.add(index) as Handle) };
+    unsafe { out.write(*module.kernels.add(index) as usize as Handle) };
     HalStatus::Ok
 }
 

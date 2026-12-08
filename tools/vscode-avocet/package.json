@@ -2,7 +2,7 @@
   "name": "avocet-lang",
   "displayName": "Avocet (.avo) Language Support",
   "description": "Official VS Code and Cursor IDE extension for Avocet (.avo): TextMate syntax highlighting, built-in `avocet lsp` (diagnostics, hover, go-to-definition, completion, AI-JSON Quick Fix, inline test CodeLens, `avocet fmt`), and automatic `avocet mcp` integration.",
-  "version": "0.1.0-beta.2",
+  "version": "0.1.0-beta.3",
   "publisher": "avocet-lang",
   "license": "Apache-2.0 OR MIT",
   "repository": {

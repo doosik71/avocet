@@ -3,7 +3,7 @@
 All notable changes to **Avocet (`.avo`)** are documented in this file.
 Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release Train defined in [`docs/milestone.md`](docs/milestone.md).
 
-## [Unreleased] — v0.1.0-beta.3 cycle
+## [0.1.0-beta.3] - 2026-12-08
 
 ### Added
 - **FFI Memory Pinning & Safety Diagnostics (Week 41: `avocet-ffi`, `avocet-parser`, `avocet-hir`, `avocet-mir`, `avocet-diag`, `runtime/avocet-rt`)**:
@@ -104,6 +104,18 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
   - `py.to_dlpack`, `py.from_dlpack`, and `py.dlpack_to_list` provide managed CUDA and CPU tensor exchange. Python providers preserve the original pointer and DLPack deleter, with an explicit host readback.
   - `AVOCET_HAL_TRACE=1` emits JSON lines to stderr. MCP `avocet_profile_hal` aggregates transfer and fallback statistics and reports correlated readback/re-upload as `W5011` with a reviewable patch hint.
   - Spec bumped to `0.4.7`.
+- **Release stabilization (Week 48)**
+  - Native archives now include the matching AOT runtime. Windows archives also carry the runtime's Rust dependency libraries and compiler version.
+  - The release gate checks FFI and Fat Binary regressions and executes the extracted native archive outside the checkout. See the [Phase 3B verification report](docs/reports/phase3b-v0.1.0-beta.3.md).
+  - New integrated gate `crates/avocet-cli/tests/beta3_release_qa_e2e.rs` drives the `avocet` binary and its stdio MCP server:
+    - `sqlite_query`, `numpy_normalize` and `torch_dlpack` under `avocet test`, `avocet run` and `avocet run --release`, with matching Debug and Release output.
+    - A Fat Binary CPU-fallback trace fed to `avocet_profile_hal`, and `--strict-gpu` exit code `102`.
+    - All 20 `E6010` / `E6022` / `W6030` / `E5010` fixture diagnostics carry a patch, and the MCP `avocet_check` → `avocet_apply_patch` loop applies all 9 safe patches.
+    - Compact spec sync between the repository, the Korean translation and `avocet://spec/compact`.
+  - The release workflow runs the new gate. Python and SQLite checks print `skipping:` when the host lacks them.
+
+### Fixed
+- **Flaky MCP slice latency check (`avocet-mcp`)**: `large_project_10k_lines_query_and_slice_under_10ms` took one Debug-build timing sample and failed under parallel test load (17.7 ms against a 10 ms limit; about 3.5 ms alone). It now takes the median of five incremental edits.
 
 ### Known limitations
 - The Cranelift JIT inline fast paths for `list.set`/`push` do not consult the pin table yet. Rule 2 CoW is enforced in the runtime primitives (`avocet_list_set` / `avocet_list_push`) and in `avocet_drop_reuse`.

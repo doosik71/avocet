@@ -447,13 +447,19 @@ fn find_rt_artifacts() -> Result<RtArtifacts, String> {
 
     if let Ok(custom) = std::env::var("AVOCET_RT_DIR") {
         let p = PathBuf::from(custom);
-        search_dirs.push(p.clone());
-        search_dirs.push(p.join("deps"));
+        let runtime = scan_rt_artifacts(&[p.clone(), p.join("deps")]);
+        if runtime.rlib.is_some() || (cfg!(unix) && runtime.staticlib.is_some()) {
+            return Ok(runtime);
+        }
     }
 
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
+        let packaged = scan_rt_artifacts(&[dir.join("avocet-runtime")]);
+        if packaged.rlib.is_some() || (cfg!(unix) && packaged.staticlib.is_some()) {
+            return Ok(packaged);
+        }
         search_dirs.push(dir.to_path_buf());
         search_dirs.push(dir.join("deps"));
         if let Some(parent) = dir.parent() {
@@ -482,10 +488,14 @@ fn find_rt_artifacts() -> Result<RtArtifacts, String> {
         }
     }
 
+    Ok(scan_rt_artifacts(&search_dirs))
+}
+
+fn scan_rt_artifacts(search_dirs: &[PathBuf]) -> RtArtifacts {
     let mut rlib: Option<(PathBuf, SystemTime)> = None;
     let mut staticlib: Option<(PathBuf, SystemTime)> = None;
 
-    for dir in &search_dirs {
+    for dir in search_dirs {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
@@ -494,10 +504,13 @@ fn find_rt_artifacts() -> Result<RtArtifacts, String> {
             let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let mtime = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            if !metadata.is_file() {
+                continue;
+            }
+            let mtime = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
 
             if (name == "libavocet_rt.rlib"
                 || (name.starts_with("libavocet_rt-") && name.ends_with(".rlib")))
@@ -512,15 +525,20 @@ fn find_rt_artifacts() -> Result<RtArtifacts, String> {
         }
     }
 
-    let deps_dir = rlib
-        .as_ref()
-        .and_then(|(p, _)| p.parent().map(Path::to_path_buf));
+    let deps_dir = rlib.as_ref().and_then(|(p, _)| p.parent()).map(|dir| {
+        let deps = dir.join("deps");
+        if deps.is_dir() {
+            deps
+        } else {
+            dir.to_path_buf()
+        }
+    });
 
-    Ok(RtArtifacts {
+    RtArtifacts {
         rlib: rlib.map(|(p, _)| p),
         staticlib: staticlib.map(|(p, _)| p),
         deps_dir,
-    })
+    }
 }
 
 /// Cross-compiles `mir` for a foreign target triple (`aarch64-unknown-linux-gnu`,

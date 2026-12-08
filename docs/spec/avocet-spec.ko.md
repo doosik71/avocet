@@ -7,6 +7,7 @@ cli: avocet
 phase1_freeze: v0.1.0-alpha.2
 phase2_release: v0.1.0-beta.1
 phase3a_release: v0.1.0-beta.2
+phase3b_release: v0.1.0-beta.3
 target: AI Coding Agents (Vibe Coding / MCP)
 approx_tokens: ~3,050
 ---
