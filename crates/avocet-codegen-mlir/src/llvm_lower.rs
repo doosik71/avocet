@@ -19,6 +19,7 @@
 //!      installed on the host/CI, or cleanly reports [`LlvmToolStatus::NotInstalled`] so callers
 //!      can fall back smoothly on minimal offline hosts.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 use std::fs;
@@ -28,7 +29,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::dialect::{
     ArithFloatBinOp, ArithIntBinOp, MlirFunc, MlirModule, MlirOp, MlirParam, MlirTerminator,
-    MlirType, MlirValue, format_mlir_sym,
+    MlirType, MlirValue, VectorReductionKind, format_mlir_sym,
 };
 use crate::hot_opt::func_has_bool_attr;
 use crate::noalias::{
@@ -61,16 +62,29 @@ pub struct LlvmEmitReport {
     pub bounds_traps: usize,
 }
 
-/// Maps an [`MlirType`] to its LLVM 17+ opaque-pointer IR type string (`i1`, `i64`, `double`, `ptr`, ...).
-pub fn mlir_ty_to_llvm_ir(ty: &MlirType) -> &'static str {
+/// Maps an [`MlirType`] to its LLVM 17+ opaque-pointer IR type string
+/// (`i1`, `i64`, `float`, `double`, `<16 x float>`, `<vscale x 4 x float>`, `ptr`, ...).
+pub fn mlir_ty_to_llvm_ir(ty: &MlirType) -> Cow<'static, str> {
     match ty {
-        MlirType::I1 => "i1",
-        MlirType::I8 => "i8",
-        MlirType::I16 => "i16",
-        MlirType::I32 => "i32",
-        MlirType::I64 | MlirType::Index => "i64",
-        MlirType::F32 => "float",
-        MlirType::F64 => "double",
+        MlirType::I1 => Cow::Borrowed("i1"),
+        MlirType::I8 => Cow::Borrowed("i8"),
+        MlirType::I16 => Cow::Borrowed("i16"),
+        MlirType::I32 => Cow::Borrowed("i32"),
+        MlirType::I64 | MlirType::Index => Cow::Borrowed("i64"),
+        MlirType::F32 => Cow::Borrowed("float"),
+        MlirType::F64 => Cow::Borrowed("double"),
+        MlirType::Vector {
+            lanes,
+            scalable,
+            elem,
+        } => {
+            let e = mlir_ty_to_llvm_ir(elem);
+            if *scalable {
+                Cow::Owned(format!("<vscale x {lanes} x {e}>"))
+            } else {
+                Cow::Owned(format!("<{lanes} x {e}>"))
+            }
+        }
         MlirType::TensorDyn(_)
         | MlirType::MemRef0D(_)
         | MlirType::MemRefDyn(_)
@@ -79,7 +93,7 @@ pub fn mlir_ty_to_llvm_ir(ty: &MlirType) -> &'static str {
         | MlirType::AvocetList
         | MlirType::AvocetReuseToken
         | MlirType::AvocetTaskHandle
-        | MlirType::AvocetPtr => "ptr",
+        | MlirType::AvocetPtr => Cow::Borrowed("ptr"),
     }
 }
 
@@ -88,20 +102,47 @@ fn llvm_align_for_ty(ty: &MlirType) -> usize {
         MlirType::I1 | MlirType::I8 => 1,
         MlirType::I16 => 2,
         MlirType::I32 | MlirType::F32 => 4,
+        MlirType::Vector { elem, .. } => llvm_align_for_ty(elem),
         _ => 8,
     }
 }
 
-fn mlir_ty_to_llvm_dialect_ty(ty: &MlirType) -> &'static str {
+fn mlir_ty_to_llvm_dialect_ty(ty: &MlirType) -> Cow<'static, str> {
     match ty {
-        MlirType::I1 => "i1",
-        MlirType::I8 => "i8",
-        MlirType::I16 => "i16",
-        MlirType::I32 => "i32",
-        MlirType::I64 | MlirType::Index => "i64",
-        MlirType::F32 => "f32",
-        MlirType::F64 => "f64",
-        _ => "!llvm.ptr",
+        MlirType::I1 => Cow::Borrowed("i1"),
+        MlirType::I8 => Cow::Borrowed("i8"),
+        MlirType::I16 => Cow::Borrowed("i16"),
+        MlirType::I32 => Cow::Borrowed("i32"),
+        MlirType::I64 | MlirType::Index => Cow::Borrowed("i64"),
+        MlirType::F32 => Cow::Borrowed("f32"),
+        MlirType::F64 => Cow::Borrowed("f64"),
+        MlirType::Vector { .. } => Cow::Owned(format!("{ty}")),
+        _ => Cow::Borrowed("!llvm.ptr"),
+    }
+}
+
+/// Formats the LLVM intrinsic vector suffix (e.g. `v16f32`, `nxv4f32`, `v4f64`, `nxv2i64`).
+fn llvm_vec_intrinsic_suffix(vec_ty: &MlirType) -> String {
+    match vec_ty {
+        MlirType::Vector {
+            lanes,
+            scalable,
+            elem,
+        } => {
+            let prefix = if *scalable { "nxv" } else { "v" };
+            let esuf = match elem.as_ref() {
+                MlirType::F32 => "f32",
+                MlirType::F64 => "f64",
+                MlirType::I8 => "i8",
+                MlirType::I16 => "i16",
+                MlirType::I32 => "i32",
+                _ => "i64",
+            };
+            format!("{prefix}{lanes}{esuf}")
+        }
+        MlirType::F32 => "f32".to_string(),
+        MlirType::F64 => "f64".to_string(),
+        _ => "i64".to_string(),
     }
 }
 
@@ -149,7 +190,7 @@ pub fn emit_llvm_dialect_mlir(module: &MlirModule) -> String {
                 out.push_str(", ");
             }
             let pty = if param_ownership(p) == "mut" {
-                "!llvm.ptr"
+                Cow::Borrowed("!llvm.ptr")
             } else {
                 mlir_ty_to_llvm_dialect_ty(&p.ty)
             };
@@ -477,6 +518,134 @@ fn emit_llvm_dialect_ops(out: &mut String, ops: &[MlirOp], lbl_counter: &mut usi
                 let _ = writeln!(out, "    llvm.br ^for_hdr_{id}(%for_next_{id} : i64)");
                 let _ = writeln!(out, "  ^for_exit_{id}:");
             }
+            MlirOp::AffineFor {
+                iv,
+                lower,
+                upper,
+                step,
+                body_ops,
+                ..
+            } => {
+                let id = *lbl_counter;
+                *lbl_counter += 1;
+                let _ = writeln!(
+                    out,
+                    "    %aff_step_{id} = llvm.mlir.constant({step} : i64) : i64"
+                );
+                let _ = writeln!(out, "    llvm.br ^aff_hdr_{id}({lower} : i64)");
+                let _ = writeln!(out, "  ^aff_hdr_{id}({iv}: i64):");
+                let _ = writeln!(
+                    out,
+                    "    %aff_cmp_{id} = llvm.icmp \"slt\" {iv}, {upper} : i64"
+                );
+                let _ = writeln!(
+                    out,
+                    "    llvm.cond_br %aff_cmp_{id}, ^aff_body_{id}, ^aff_exit_{id}"
+                );
+                let _ = writeln!(out, "  ^aff_body_{id}:");
+                emit_llvm_dialect_ops(out, body_ops, lbl_counter);
+                let _ = writeln!(
+                    out,
+                    "    %aff_next_{id} = llvm.add {iv}, %aff_step_{id} : i64"
+                );
+                let _ = writeln!(out, "    llvm.br ^aff_hdr_{id}(%aff_next_{id} : i64)");
+                let _ = writeln!(out, "  ^aff_exit_{id}:");
+            }
+            MlirOp::VectorBroadcast {
+                result,
+                scalar,
+                scalar_ty,
+                vec_ty,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "    {result} = vector.broadcast {scalar} : {} to {vec_ty}",
+                    mlir_ty_to_llvm_dialect_ty(scalar_ty)
+                );
+            }
+            MlirOp::VectorLoad {
+                result,
+                memref,
+                indices,
+                vec_ty,
+                ..
+            } => {
+                let elem_d = vec_ty
+                    .element_type()
+                    .map(mlir_ty_to_llvm_dialect_ty)
+                    .unwrap_or(Cow::Borrowed("f32"));
+                let gep = format!("vgep_{}", *lbl_counter);
+                *lbl_counter += 1;
+                if let Some(idx) = indices.first() {
+                    let _ = writeln!(
+                        out,
+                        "    %{gep} = llvm.getelementptr inbounds {memref}[{idx}] : (!llvm.ptr, i64) -> !llvm.ptr, {elem_d}"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "    {result} = llvm.load %{gep} : !llvm.ptr -> {vec_ty}"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "    {result} = llvm.load {memref} : !llvm.ptr -> {vec_ty}"
+                    );
+                }
+            }
+            MlirOp::VectorStore {
+                value,
+                memref,
+                indices,
+                vec_ty,
+                ..
+            } => {
+                let elem_d = vec_ty
+                    .element_type()
+                    .map(mlir_ty_to_llvm_dialect_ty)
+                    .unwrap_or(Cow::Borrowed("f32"));
+                let gep = format!("vgep_{}", *lbl_counter);
+                *lbl_counter += 1;
+                if let Some(idx) = indices.first() {
+                    let _ = writeln!(
+                        out,
+                        "    %{gep} = llvm.getelementptr inbounds {memref}[{idx}] : (!llvm.ptr, i64) -> !llvm.ptr, {elem_d}"
+                    );
+                    let _ = writeln!(out, "    llvm.store {value}, %{gep} : {vec_ty}, !llvm.ptr");
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "    llvm.store {value}, {memref} : {vec_ty}, !llvm.ptr"
+                    );
+                }
+            }
+            MlirOp::VectorFma {
+                result,
+                lhs,
+                rhs,
+                acc,
+                vec_ty,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "    {result} = \"llvm.intr.fma\"({lhs}, {rhs}, {acc}) : ({vec_ty}, {vec_ty}, {vec_ty}) -> {vec_ty}"
+                );
+            }
+            MlirOp::VectorReduction {
+                result,
+                kind,
+                vector,
+                vec_ty,
+                elem_ty,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "    {result} = vector.reduction <{kind}>, {vector} : {vec_ty} into {}",
+                    mlir_ty_to_llvm_dialect_ty(elem_ty)
+                );
+            }
+            MlirOp::VectorVscale { result } => {
+                let _ = writeln!(out, "    {result} = llvm.intr.vscale() : i64");
+            }
             MlirOp::AvocetGeneric {
                 op_name, result, ..
             } => {
@@ -590,7 +759,10 @@ impl LlvmIrEmitter {
 
     fn emit_func(&mut self, out: &mut String, func: &MlirFunc) {
         let linkage = if func.is_private { "internal " } else { "" };
-        let ret_ty = func.return_ty.as_ref().map_or("void", mlir_ty_to_llvm_ir);
+        let ret_ty = func
+            .return_ty
+            .as_ref()
+            .map_or(Cow::Borrowed("void"), mlir_ty_to_llvm_ir);
 
         let _ = write!(
             out,
@@ -604,7 +776,7 @@ impl LlvmIrEmitter {
             }
             let is_mut = param_ownership(p) == "mut";
             let pty = if is_mut {
-                "ptr"
+                Cow::Borrowed("ptr")
             } else {
                 mlir_ty_to_llvm_ir(&p.ty)
             };
@@ -615,7 +787,7 @@ impl LlvmIrEmitter {
             if param_has_bool_attr(p, "llvm.readonly") {
                 out.push_str(" readonly");
             }
-            if is_mut && mlir_ty_to_llvm_ir(&p.ty) != "ptr" {
+            if is_mut && mlir_ty_to_llvm_ir(&p.ty).as_ref() != "ptr" {
                 // Rename incoming pointer parameter to `%argN.ptr` and load `%argN` at entry!
                 let _ = write!(out, " %{}.ptr", p.value.0);
                 mut_scalar_params.push((i, p));
@@ -935,14 +1107,14 @@ impl LlvmIrEmitter {
                             format!("{} {}", mlir_ty_to_llvm_ir(t), self.resolve_val(v, remap))
                         })
                         .collect();
-                    let expected_ret = self
+                    let expected_ret: Cow<'_, str> = self
                         .fn_sigs
                         .get(callee)
-                        .map(|(_, r)| r.as_str())
+                        .map(|(_, r)| Cow::Borrowed(r.as_str()))
                         .unwrap_or_else(|| {
                             result
                                 .as_ref()
-                                .map_or("void", |(_, t)| mlir_ty_to_llvm_ir(t))
+                                .map_or(Cow::Borrowed("void"), |(_, t)| mlir_ty_to_llvm_ir(t))
                         });
                     match result {
                         Some((res, _)) if expected_ret != "void" => {
@@ -1061,6 +1233,230 @@ impl LlvmIrEmitter {
                     }
                     *cur_label = exit_lbl;
                 }
+                MlirOp::AffineFor {
+                    results,
+                    iv,
+                    lower,
+                    upper,
+                    step,
+                    iter_args,
+                    body_ops,
+                    yield_vals,
+                } => {
+                    let id = self.tmp_seq;
+                    self.tmp_seq += 1;
+                    let entry_pred = cur_label.clone();
+                    let hdr_lbl = format!("aff_hdr_{id}");
+                    let body_lbl = format!("aff_body_{id}");
+                    let latch_lbl = format!("aff_latch_{id}");
+                    let exit_lbl = format!("aff_exit_{id}");
+
+                    let lb = self.resolve_val(lower, remap);
+                    let ub = self.resolve_val(upper, remap);
+                    let iv_name = format_llvm_val(iv);
+                    let iv_next = format!("%aff_iv_next_{id}");
+
+                    let resolved_inits: Vec<String> = iter_args
+                        .iter()
+                        .map(|(_, init_v, _)| self.resolve_val(init_v, remap))
+                        .collect();
+
+                    let _ = writeln!(out, "  br label %{hdr_lbl}");
+                    let _ = writeln!(out, "{hdr_lbl}:");
+                    let _ = writeln!(
+                        out,
+                        "  {iv_name} = phi i64 [ {lb}, %{entry_pred} ], [ {iv_next}, %{latch_lbl} ]"
+                    );
+                    for (idx, (arg_v, _, ty)) in iter_args.iter().enumerate() {
+                        let lty = mlir_ty_to_llvm_ir(ty);
+                        let yv = format_llvm_val(&yield_vals[idx].0);
+                        let _ = writeln!(
+                            out,
+                            "  {} = phi {lty} [ {}, %{entry_pred} ], [ {yv}, %{latch_lbl} ]",
+                            format_llvm_val(arg_v),
+                            resolved_inits[idx]
+                        );
+                    }
+                    let cmp = format!("%aff_cmp_{id}");
+                    let _ = writeln!(out, "  {cmp} = icmp slt i64 {iv_name}, {ub}");
+                    let _ = writeln!(out, "  br i1 {cmp}, label %{body_lbl}, label %{exit_lbl}");
+
+                    let _ = writeln!(out, "{body_lbl}:");
+                    let mut bl = body_lbl;
+                    self.emit_ops(out, body_ops, &mut bl, remap);
+                    let _ = writeln!(out, "  br label %{latch_lbl}");
+
+                    let _ = writeln!(out, "{latch_lbl}:");
+                    let _ = writeln!(out, "  {iv_next} = add nsw i64 {iv_name}, {step}");
+                    let _ = writeln!(out, "  br label %{hdr_lbl}");
+
+                    let _ = writeln!(out, "{exit_lbl}:");
+                    for (idx, (res_v, _)) in results.iter().enumerate() {
+                        remap.insert(res_v.0.clone(), format_llvm_val(&iter_args[idx].0));
+                    }
+                    *cur_label = exit_lbl;
+                }
+                MlirOp::VectorBroadcast {
+                    result,
+                    scalar,
+                    scalar_ty,
+                    vec_ty,
+                } => {
+                    let s = self.resolve_val(scalar, remap);
+                    let sty = mlir_ty_to_llvm_ir(scalar_ty);
+                    let vty = mlir_ty_to_llvm_ir(vec_ty);
+                    let mask_ty = match vec_ty {
+                        MlirType::Vector {
+                            lanes, scalable, ..
+                        } => {
+                            if *scalable {
+                                format!("<vscale x {lanes} x i32>")
+                            } else {
+                                format!("<{lanes} x i32>")
+                            }
+                        }
+                        _ => "<4 x i32>".to_string(),
+                    };
+                    let ins = self.fresh("vsplat_ins");
+                    let _ = writeln!(
+                        out,
+                        "  {ins} = insertelement {vty} poison, {sty} {s}, i64 0"
+                    );
+                    let _ = writeln!(
+                        out,
+                        "  {} = shufflevector {vty} {ins}, {vty} poison, {mask_ty} zeroinitializer",
+                        format_llvm_val(result)
+                    );
+                }
+                MlirOp::VectorLoad {
+                    result,
+                    memref,
+                    indices,
+                    vec_ty,
+                    ..
+                } => {
+                    let m = self.resolve_val(memref, remap);
+                    let vty = mlir_ty_to_llvm_ir(vec_ty);
+                    let elem_ty = vec_ty.element_type().unwrap_or(&MlirType::F32);
+                    let ety = mlir_ty_to_llvm_ir(elem_ty);
+                    let align = llvm_align_for_ty(elem_ty);
+                    if let Some(idx) = indices.first() {
+                        let iv = self.resolve_val(idx, remap);
+                        let gep = self.fresh("vgep");
+                        let _ = writeln!(
+                            out,
+                            "  {gep} = getelementptr inbounds {ety}, ptr {m}, i64 {iv}"
+                        );
+                        let _ = writeln!(
+                            out,
+                            "  {} = load {vty}, ptr {gep}, align {align}",
+                            format_llvm_val(result)
+                        );
+                    } else {
+                        let _ = writeln!(
+                            out,
+                            "  {} = load {vty}, ptr {m}, align {align}",
+                            format_llvm_val(result)
+                        );
+                    }
+                }
+                MlirOp::VectorStore {
+                    value,
+                    memref,
+                    indices,
+                    vec_ty,
+                    ..
+                } => {
+                    let v = self.resolve_val(value, remap);
+                    let m = self.resolve_val(memref, remap);
+                    let vty = mlir_ty_to_llvm_ir(vec_ty);
+                    let elem_ty = vec_ty.element_type().unwrap_or(&MlirType::F32);
+                    let ety = mlir_ty_to_llvm_ir(elem_ty);
+                    let align = llvm_align_for_ty(elem_ty);
+                    if let Some(idx) = indices.first() {
+                        let iv = self.resolve_val(idx, remap);
+                        let gep = self.fresh("vgep");
+                        let _ = writeln!(
+                            out,
+                            "  {gep} = getelementptr inbounds {ety}, ptr {m}, i64 {iv}"
+                        );
+                        let _ = writeln!(out, "  store {vty} {v}, ptr {gep}, align {align}");
+                    } else {
+                        let _ = writeln!(out, "  store {vty} {v}, ptr {m}, align {align}");
+                    }
+                }
+                MlirOp::VectorFma {
+                    result,
+                    lhs,
+                    rhs,
+                    acc,
+                    vec_ty,
+                } => {
+                    let vty = mlir_ty_to_llvm_ir(vec_ty);
+                    let suf = llvm_vec_intrinsic_suffix(vec_ty);
+                    self.decls.insert(format!(
+                        "declare {vty} @llvm.fma.{suf}({vty}, {vty}, {vty})"
+                    ));
+                    let l = self.resolve_val(lhs, remap);
+                    let r = self.resolve_val(rhs, remap);
+                    let a = self.resolve_val(acc, remap);
+                    let _ = writeln!(
+                        out,
+                        "  {} = call {vty} @llvm.fma.{suf}({vty} {l}, {vty} {r}, {vty} {a})",
+                        format_llvm_val(result)
+                    );
+                }
+                MlirOp::VectorReduction {
+                    result,
+                    kind,
+                    vector,
+                    vec_ty,
+                    elem_ty,
+                } => {
+                    let vty = mlir_ty_to_llvm_ir(vec_ty);
+                    let ety = mlir_ty_to_llvm_ir(elem_ty);
+                    let suf = llvm_vec_intrinsic_suffix(vec_ty);
+                    let v = self.resolve_val(vector, remap);
+                    let is_float = matches!(elem_ty, MlirType::F32 | MlirType::F64);
+                    if is_float {
+                        let (intr, start) = match kind {
+                            VectorReductionKind::Mul => ("fmul", "1.0"),
+                            _ => ("fadd", "-0.0"),
+                        };
+                        self.decls.insert(format!(
+                            "declare {ety} @llvm.vector.reduce.{intr}.{suf}({ety}, {vty})"
+                        ));
+                        let _ = writeln!(
+                            out,
+                            "  {} = call {ety} @llvm.vector.reduce.{intr}.{suf}({ety} {start}, {vty} {v})",
+                            format_llvm_val(result)
+                        );
+                    } else {
+                        let intr = match kind {
+                            VectorReductionKind::Mul => "mul",
+                            VectorReductionKind::Min => "smin",
+                            VectorReductionKind::Max => "smax",
+                            VectorReductionKind::Add => "add",
+                        };
+                        self.decls.insert(format!(
+                            "declare {ety} @llvm.vector.reduce.{intr}.{suf}({vty})"
+                        ));
+                        let _ = writeln!(
+                            out,
+                            "  {} = call {ety} @llvm.vector.reduce.{intr}.{suf}({vty} {v})",
+                            format_llvm_val(result)
+                        );
+                    }
+                }
+                MlirOp::VectorVscale { result } => {
+                    self.decls
+                        .insert("declare i64 @llvm.vscale.i64()".to_string());
+                    let _ = writeln!(
+                        out,
+                        "  {} = call i64 @llvm.vscale.i64()",
+                        format_llvm_val(result)
+                    );
+                }
                 MlirOp::AvocetGeneric {
                     op_name,
                     result,
@@ -1157,7 +1553,7 @@ impl LlvmIrEmitter {
                     _ => {
                         if let Some((res, rty)) = result {
                             let lty = mlir_ty_to_llvm_ir(rty);
-                            let zero = llvm_zero_literal(lty);
+                            let zero = llvm_zero_literal(&lty);
                             let _ = writeln!(
                                 out,
                                 "  {} = select i1 true, {lty} {zero}, {lty} {zero}",
@@ -1169,7 +1565,7 @@ impl LlvmIrEmitter {
                 MlirOp::AvocetTaskScope { result, .. } => {
                     if let Some((res, rty)) = result {
                         let lty = mlir_ty_to_llvm_ir(rty);
-                        let zero = llvm_zero_literal(lty);
+                        let zero = llvm_zero_literal(&lty);
                         let _ = writeln!(
                             out,
                             "  {} = select i1 true, {lty} {zero}, {lty} {zero}",
@@ -1186,7 +1582,10 @@ impl LlvmIrEmitter {
                 }
                 MlirOp::AvocetBoundsCheck { .. }
                 | MlirOp::AvocetParMap { .. }
-                | MlirOp::AvocetParReduce { .. } => {}
+                | MlirOp::AvocetParReduce { .. }
+                | MlirOp::TensorDim { .. }
+                | MlirOp::TensorEmpty { .. }
+                | MlirOp::LinalgGeneric { .. } => {}
             }
         }
     }

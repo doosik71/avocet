@@ -13,11 +13,13 @@ use avocet_mir::{
 use avocet_parser::{AssignOp, BinaryOp, ContractKind, UnaryOp};
 use avocet_rt::{
     avocet_alloc, avocet_alloc_at, avocet_drop, avocet_drop_reuse, avocet_dup, avocet_list_get,
-    avocet_list_len, avocet_list_new, avocet_list_push, avocet_list_set, avocet_promote_atomic,
-    avocet_str_concat, avocet_str_contains, avocet_str_eq, avocet_str_from_bool,
-    avocet_str_from_f64, avocet_str_from_i64, avocet_str_len, avocet_str_new,
-    avocet_str_starts_with, avocet_tagged_alloc, avocet_tagged_field, avocet_tagged_new1,
-    avocet_tagged_tag,
+    avocet_list_len, avocet_list_new, avocet_list_push, avocet_list_set, avocet_par_alloc_list,
+    avocet_par_dot_f64, avocet_par_map_affine_f64, avocet_par_reduce_sum_f32,
+    avocet_par_reduce_sum_f64, avocet_par_reduce_sum_i64, avocet_par_scale_add_f32,
+    avocet_par_scale_add_f64, avocet_par_zip_binop_f64, avocet_promote_atomic, avocet_str_concat,
+    avocet_str_contains, avocet_str_eq, avocet_str_from_bool, avocet_str_from_f64,
+    avocet_str_from_i64, avocet_str_len, avocet_str_new, avocet_str_starts_with,
+    avocet_tagged_alloc, avocet_tagged_field, avocet_tagged_new1, avocet_tagged_tag,
 };
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
@@ -69,6 +71,15 @@ pub(crate) struct RtFuncs {
     tagged_new1: FuncId,
     tagged_tag: FuncId,
     tagged_field: FuncId,
+    par_alloc_list: FuncId,
+    par_scale_add_f64: FuncId,
+    par_scale_add_f32: FuncId,
+    par_map_affine_f64: FuncId,
+    par_zip_binop_f64: FuncId,
+    par_reduce_sum_f64: FuncId,
+    par_reduce_sum_f32: FuncId,
+    par_reduce_sum_i64: FuncId,
+    par_dot_f64: FuncId,
 }
 
 #[derive(Copy, Clone)]
@@ -105,6 +116,15 @@ struct LocalRtRefs {
     tagged_new1: FuncRef,
     tagged_tag: FuncRef,
     tagged_field: FuncRef,
+    par_alloc_list: FuncRef,
+    par_scale_add_f64: FuncRef,
+    par_scale_add_f32: FuncRef,
+    par_map_affine_f64: FuncRef,
+    par_zip_binop_f64: FuncRef,
+    par_reduce_sum_f64: FuncRef,
+    par_reduce_sum_f32: FuncRef,
+    par_reduce_sum_i64: FuncRef,
+    par_dot_f64: FuncRef,
 }
 
 impl RtFuncs {
@@ -153,6 +173,15 @@ impl RtFuncs {
             tagged_new1: module.declare_func_in_func(self.tagged_new1, func),
             tagged_tag: module.declare_func_in_func(self.tagged_tag, func),
             tagged_field: module.declare_func_in_func(self.tagged_field, func),
+            par_alloc_list: module.declare_func_in_func(self.par_alloc_list, func),
+            par_scale_add_f64: module.declare_func_in_func(self.par_scale_add_f64, func),
+            par_scale_add_f32: module.declare_func_in_func(self.par_scale_add_f32, func),
+            par_map_affine_f64: module.declare_func_in_func(self.par_map_affine_f64, func),
+            par_zip_binop_f64: module.declare_func_in_func(self.par_zip_binop_f64, func),
+            par_reduce_sum_f64: module.declare_func_in_func(self.par_reduce_sum_f64, func),
+            par_reduce_sum_f32: module.declare_func_in_func(self.par_reduce_sum_f32, func),
+            par_reduce_sum_i64: module.declare_func_in_func(self.par_reduce_sum_i64, func),
+            par_dot_f64: module.declare_func_in_func(self.par_dot_f64, func),
         }
     }
 }
@@ -980,6 +1009,37 @@ fn register_runtime_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol("avocet_tagged_new1", avocet_tagged_new1 as *const u8);
     jit_builder.symbol("avocet_tagged_tag", avocet_tagged_tag as *const u8);
     jit_builder.symbol("avocet_tagged_field", avocet_tagged_field as *const u8);
+    // Hardware SIMD `std.par` kernels (Week 37)
+    jit_builder.symbol("avocet_par_alloc_list", avocet_par_alloc_list as *const u8);
+    jit_builder.symbol(
+        "avocet_par_scale_add_f64",
+        avocet_par_scale_add_f64 as *const u8,
+    );
+    jit_builder.symbol(
+        "avocet_par_scale_add_f32",
+        avocet_par_scale_add_f32 as *const u8,
+    );
+    jit_builder.symbol(
+        "avocet_par_map_affine_f64",
+        avocet_par_map_affine_f64 as *const u8,
+    );
+    jit_builder.symbol(
+        "avocet_par_zip_binop_f64",
+        avocet_par_zip_binop_f64 as *const u8,
+    );
+    jit_builder.symbol(
+        "avocet_par_reduce_sum_f64",
+        avocet_par_reduce_sum_f64 as *const u8,
+    );
+    jit_builder.symbol(
+        "avocet_par_reduce_sum_f32",
+        avocet_par_reduce_sum_f32 as *const u8,
+    );
+    jit_builder.symbol(
+        "avocet_par_reduce_sum_i64",
+        avocet_par_reduce_sum_i64 as *const u8,
+    );
+    jit_builder.symbol("avocet_par_dot_f64", avocet_par_dot_f64 as *const u8);
 }
 
 fn declare_import<M: Module>(
@@ -1086,6 +1146,55 @@ pub(crate) fn declare_runtime_funcs<M: Module>(
         tagged_new1: declare_import(module, "avocet_tagged_new1", &[i64t, i64t], Some(i64t))?,
         tagged_tag: declare_import(module, "avocet_tagged_tag", &[i64t], Some(i64t))?,
         tagged_field: declare_import(module, "avocet_tagged_field", &[i64t, i64t], Some(i64t))?,
+        par_alloc_list: declare_import(module, "avocet_par_alloc_list", &[i64t], Some(i64t))?,
+        par_scale_add_f64: declare_import(
+            module,
+            "avocet_par_scale_add_f64",
+            &[i64t, i64t, f64t],
+            Some(i64t),
+        )?,
+        par_scale_add_f32: declare_import(
+            module,
+            "avocet_par_scale_add_f32",
+            &[i64t, i64t, types::F32],
+            Some(i64t),
+        )?,
+        par_map_affine_f64: declare_import(
+            module,
+            "avocet_par_map_affine_f64",
+            &[i64t, f64t, f64t],
+            Some(i64t),
+        )?,
+        par_zip_binop_f64: declare_import(
+            module,
+            "avocet_par_zip_binop_f64",
+            &[i64t, i64t, i64t],
+            Some(i64t),
+        )?,
+        par_reduce_sum_f64: declare_import(
+            module,
+            "avocet_par_reduce_sum_f64",
+            &[i64t, f64t],
+            Some(f64t),
+        )?,
+        par_reduce_sum_f32: declare_import(
+            module,
+            "avocet_par_reduce_sum_f32",
+            &[i64t, types::F32],
+            Some(types::F32),
+        )?,
+        par_reduce_sum_i64: declare_import(
+            module,
+            "avocet_par_reduce_sum_i64",
+            &[i64t, i64t],
+            Some(i64t),
+        )?,
+        par_dot_f64: declare_import(
+            module,
+            "avocet_par_dot_f64",
+            &[i64t, i64t, f64t],
+            Some(f64t),
+        )?,
     })
 }
 
@@ -4706,6 +4815,9 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 Err("indirect closure calls are not yet supported in Cranelift JIT".to_string())
             }
             MirCallee::ImportedFunction { module, name } => {
+                if module == "std.par" && matches!(name.as_str(), "map" | "zip_map" | "reduce") {
+                    return self.translate_std_par_call(name, args, _ret_ty);
+                }
                 let Some(&func_ref) = self.imported_fn_refs.get(&(module.clone(), name.clone()))
                 else {
                     return Err(format!(
@@ -4740,6 +4852,373 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 }
                 Ok(result)
             }
+        }
+    }
+
+    /// Lowers `std.par.map`, `std.par.zip_map`, and `std.par.reduce` to hardware SIMD kernels
+    /// (`avocet-rt::simd` AVX2+FMA / NEON) for canonical numerical patterns, with a zero-growth
+    /// inline native loop fallback for arbitrary lambdas (Week 37).
+    fn translate_std_par_call(
+        &mut self,
+        name: &str,
+        args: &[MirCallArg],
+        ret_ty: &Ty,
+    ) -> Result<Value, String> {
+        match name {
+            "zip_map" => {
+                if args.len() != 3 {
+                    return Err(format!(
+                        "std.par.zip_map expects 3 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let a_ptr = self.translate_expr(&args[0].expr)?;
+                if self.terminated {
+                    return Ok(Value::from_u32(0));
+                }
+                let b_ptr = self.translate_expr(&args[1].expr)?;
+                if self.terminated {
+                    return Ok(Value::from_u32(0));
+                }
+                let MirExprKind::Lambda { params, body } = &args[2].expr.kind else {
+                    return Err("std.par.zip_map requires an inline lambda kernel".to_string());
+                };
+                if params.len() != 2 {
+                    return Err("std.par.zip_map lambda must take 2 parameters".to_string());
+                }
+                let x_id = params[0].local_id;
+                let y_id = params[1].local_id;
+                let a_elem = match &args[0].expr.ty {
+                    Ty::List(e) => e.as_ref().clone(),
+                    _ => Ty::I64,
+                };
+                let b_elem = match &args[1].expr.ty {
+                    Ty::List(e) => e.as_ref().clone(),
+                    _ => Ty::I64,
+                };
+                let out_elem = match ret_ty {
+                    Ty::List(e) => e.as_ref().clone(),
+                    _ => a_elem.clone(),
+                };
+
+                // SIMD Fast-Path 1: `scale_add` (`alpha * x + y` on `[f64]` or `[f32]`)
+                if a_elem == b_elem
+                    && a_elem == out_elem
+                    && matches!(a_elem, Ty::F64 | Ty::F32)
+                    && let Some((alpha_expr, swapped)) = match_scale_add_expr(body, x_id, y_id)
+                {
+                    let alpha_val = self.translate_expr(alpha_expr)?;
+                    if self.terminated {
+                        return Ok(Value::from_u32(0));
+                    }
+                    let (first, second) = if swapped {
+                        (b_ptr, a_ptr)
+                    } else {
+                        (a_ptr, b_ptr)
+                    };
+                    let func = if a_elem == Ty::F64 {
+                        self.rt.par_scale_add_f64
+                    } else {
+                        self.rt.par_scale_add_f32
+                    };
+                    let call = self.builder.ins().call(func, &[first, second, alpha_val]);
+                    return Ok(self.builder.inst_results(call)[0]);
+                }
+
+                // SIMD Fast-Path 2: `zip_map(a, b, |x, y| x <op> y)` on `[f64]`
+                if a_elem == Ty::F64
+                    && b_elem == Ty::F64
+                    && out_elem == Ty::F64
+                    && let Some(op_code) = match_zip_binop_expr(body, x_id, y_id)
+                {
+                    let op_v = self.builder.ins().iconst(types::I64, op_code);
+                    let call = self
+                        .builder
+                        .ins()
+                        .call(self.rt.par_zip_binop_f64, &[a_ptr, b_ptr, op_v]);
+                    return Ok(self.builder.inst_results(call)[0]);
+                }
+
+                // General zero-growth inline loop fallback for any lambda `|x, y| body`
+                self.ensure_lambda_local_storage(x_id, &a_elem);
+                self.ensure_lambda_local_storage(y_id, &b_elem);
+                let len_a = self.emit_list_len_inline(a_ptr);
+                let len_b = self.emit_list_len_inline(b_ptr);
+                let a_lt_b = self.builder.ins().icmp(IntCC::SignedLessThan, len_a, len_b);
+                let n = self.builder.ins().select(a_lt_b, len_a, len_b);
+                let alloc_call = self.builder.ins().call(self.rt.par_alloc_list, &[n]);
+                let out_ptr = self.builder.inst_results(alloc_call)[0];
+                let a_data = self
+                    .builder
+                    .ins()
+                    .load(self.ptr_ty, MemFlags::new(), a_ptr, 16);
+                let b_data = self
+                    .builder
+                    .ins()
+                    .load(self.ptr_ty, MemFlags::new(), b_ptr, 16);
+                let out_data = self
+                    .builder
+                    .ins()
+                    .load(self.ptr_ty, MemFlags::new(), out_ptr, 16);
+
+                let hdr_bb = self.builder.create_block();
+                let body_bb = self.builder.create_block();
+                let exit_bb = self.builder.create_block();
+                self.builder.append_block_param(hdr_bb, types::I64);
+
+                let zero = self.builder.ins().iconst(types::I64, 0);
+                self.builder.ins().jump(hdr_bb, &[zero]);
+
+                self.builder.switch_to_block(hdr_bb);
+                let idx = self.builder.block_params(hdr_bb)[0];
+                let cond = self.builder.ins().icmp(IntCC::SignedLessThan, idx, n);
+                self.builder.ins().brif(cond, body_bb, &[], exit_bb, &[]);
+
+                self.builder.switch_to_block(body_bb);
+                let raw_x = self.emit_list_get_unchecked(a_data, idx);
+                let raw_y = self.emit_list_get_unchecked(b_data, idx);
+                let vx = self.unbox_from_i64(raw_x, &a_elem);
+                let vy = self.unbox_from_i64(raw_y, &b_elem);
+                self.store_local(x_id, vx);
+                self.store_local(y_id, vy);
+                let out_v = self.translate_expr(body)?;
+                if !self.terminated {
+                    let boxed = self.box_to_i64(out_v, &out_elem);
+                    self.emit_list_set_unchecked(out_data, idx, boxed);
+                    let next = self.builder.ins().iadd_imm(idx, 1);
+                    self.builder.ins().jump(hdr_bb, &[next]);
+                }
+
+                self.builder.switch_to_block(exit_bb);
+                self.terminated = false;
+                Ok(out_ptr)
+            }
+            "map" => {
+                if args.len() != 2 {
+                    return Err(format!(
+                        "std.par.map expects 2 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let xs_ptr = self.translate_expr(&args[0].expr)?;
+                if self.terminated {
+                    return Ok(Value::from_u32(0));
+                }
+                let MirExprKind::Lambda { params, body } = &args[1].expr.kind else {
+                    return Err("std.par.map requires an inline lambda kernel".to_string());
+                };
+                if params.len() != 1 {
+                    return Err("std.par.map lambda must take 1 parameter".to_string());
+                }
+                let x_id = params[0].local_id;
+                let in_elem = match &args[0].expr.ty {
+                    Ty::List(e) => e.as_ref().clone(),
+                    _ => Ty::I64,
+                };
+                let out_elem = match ret_ty {
+                    Ty::List(e) => e.as_ref().clone(),
+                    _ => in_elem.clone(),
+                };
+
+                // SIMD Fast-Path: affine map `alpha * x + beta` on `[f64]`
+                if in_elem == Ty::F64
+                    && out_elem == Ty::F64
+                    && let Some((alpha_opt, beta_opt)) = match_map_affine_expr(body, x_id)
+                {
+                    let alpha_v = match alpha_opt {
+                        Some(ae) => self.translate_expr(ae)?,
+                        None => self.builder.ins().f64const(1.0),
+                    };
+                    if self.terminated {
+                        return Ok(Value::from_u32(0));
+                    }
+                    let beta_v = match beta_opt {
+                        Some(be) => self.translate_expr(be)?,
+                        None => self.builder.ins().f64const(0.0),
+                    };
+                    if self.terminated {
+                        return Ok(Value::from_u32(0));
+                    }
+                    let call = self
+                        .builder
+                        .ins()
+                        .call(self.rt.par_map_affine_f64, &[xs_ptr, alpha_v, beta_v]);
+                    return Ok(self.builder.inst_results(call)[0]);
+                }
+
+                // General zero-growth inline loop fallback for any lambda `|x| body`
+                self.ensure_lambda_local_storage(x_id, &in_elem);
+                let n = self.emit_list_len_inline(xs_ptr);
+                let alloc_call = self.builder.ins().call(self.rt.par_alloc_list, &[n]);
+                let out_ptr = self.builder.inst_results(alloc_call)[0];
+                let xs_data = self
+                    .builder
+                    .ins()
+                    .load(self.ptr_ty, MemFlags::new(), xs_ptr, 16);
+                let out_data = self
+                    .builder
+                    .ins()
+                    .load(self.ptr_ty, MemFlags::new(), out_ptr, 16);
+
+                let hdr_bb = self.builder.create_block();
+                let body_bb = self.builder.create_block();
+                let exit_bb = self.builder.create_block();
+                self.builder.append_block_param(hdr_bb, types::I64);
+
+                let zero = self.builder.ins().iconst(types::I64, 0);
+                self.builder.ins().jump(hdr_bb, &[zero]);
+
+                self.builder.switch_to_block(hdr_bb);
+                let idx = self.builder.block_params(hdr_bb)[0];
+                let cond = self.builder.ins().icmp(IntCC::SignedLessThan, idx, n);
+                self.builder.ins().brif(cond, body_bb, &[], exit_bb, &[]);
+
+                self.builder.switch_to_block(body_bb);
+                let raw_x = self.emit_list_get_unchecked(xs_data, idx);
+                let vx = self.unbox_from_i64(raw_x, &in_elem);
+                self.store_local(x_id, vx);
+                let out_v = self.translate_expr(body)?;
+                if !self.terminated {
+                    let boxed = self.box_to_i64(out_v, &out_elem);
+                    self.emit_list_set_unchecked(out_data, idx, boxed);
+                    let next = self.builder.ins().iadd_imm(idx, 1);
+                    self.builder.ins().jump(hdr_bb, &[next]);
+                }
+
+                self.builder.switch_to_block(exit_bb);
+                self.terminated = false;
+                Ok(out_ptr)
+            }
+            "reduce" => {
+                if args.len() != 3 {
+                    return Err(format!(
+                        "std.par.reduce expects 3 arguments, got {}",
+                        args.len()
+                    ));
+                }
+                let MirExprKind::Lambda { params, body } = &args[2].expr.kind else {
+                    return Err("std.par.reduce requires an inline lambda kernel".to_string());
+                };
+                if params.len() != 2 {
+                    return Err("std.par.reduce lambda must take 2 parameters".to_string());
+                }
+                let acc_id = params[0].local_id;
+                let x_id = params[1].local_id;
+                let elem_ty = match &args[0].expr.ty {
+                    Ty::List(e) => e.as_ref().clone(),
+                    _ => ret_ty.clone(),
+                };
+                let is_add = match_reduce_add_expr(body, acc_id, x_id);
+
+                // SIMD Fast-Path 1: Fused dot product `reduce(zip_map(a, b, |x, y| x * y), init, |acc, v| acc + v)`
+                if is_add
+                    && *ret_ty == Ty::F64
+                    && let MirExprKind::Call {
+                        callee: MirCallee::ImportedFunction { module, name },
+                        args: zargs,
+                    } = &args[0].expr.kind
+                    && module == "std.par"
+                    && name == "zip_map"
+                    && zargs.len() == 3
+                    && let MirExprKind::Lambda {
+                        params: zp,
+                        body: zb,
+                    } = &zargs[2].expr.kind
+                    && zp.len() == 2
+                    && match_zip_binop_expr(zb, zp[0].local_id, zp[1].local_id) == Some(2)
+                {
+                    let a_ptr = self.translate_expr(&zargs[0].expr)?;
+                    if self.terminated {
+                        return Ok(Value::from_u32(0));
+                    }
+                    let b_ptr = self.translate_expr(&zargs[1].expr)?;
+                    if self.terminated {
+                        return Ok(Value::from_u32(0));
+                    }
+                    let init_v = self.translate_expr(&args[1].expr)?;
+                    if self.terminated {
+                        return Ok(Value::from_u32(0));
+                    }
+                    let call = self
+                        .builder
+                        .ins()
+                        .call(self.rt.par_dot_f64, &[a_ptr, b_ptr, init_v]);
+                    return Ok(self.builder.inst_results(call)[0]);
+                }
+
+                let xs_ptr = self.translate_expr(&args[0].expr)?;
+                if self.terminated {
+                    return Ok(Value::from_u32(0));
+                }
+                let init_v = self.translate_expr(&args[1].expr)?;
+                if self.terminated {
+                    return Ok(Value::from_u32(0));
+                }
+
+                // SIMD Fast-Path 2: Sum reduction `|acc, x| acc + x` on `[f64]` / `[f32]` / `[i64]`
+                if is_add && elem_ty == *ret_ty {
+                    let rt_fn = match ret_ty {
+                        Ty::F64 => Some(self.rt.par_reduce_sum_f64),
+                        Ty::F32 => Some(self.rt.par_reduce_sum_f32),
+                        Ty::I64 => Some(self.rt.par_reduce_sum_i64),
+                        _ => None,
+                    };
+                    if let Some(func) = rt_fn {
+                        let call = self.builder.ins().call(func, &[xs_ptr, init_v]);
+                        return Ok(self.builder.inst_results(call)[0]);
+                    }
+                }
+
+                // General inline reduction loop fallback
+                self.ensure_lambda_local_storage(acc_id, ret_ty);
+                self.ensure_lambda_local_storage(x_id, &elem_ty);
+                let n = self.emit_list_len_inline(xs_ptr);
+                let xs_data = self
+                    .builder
+                    .ins()
+                    .load(self.ptr_ty, MemFlags::new(), xs_ptr, 16);
+                let acc_clif_ty = clif_val_ty(ret_ty);
+
+                let hdr_bb = self.builder.create_block();
+                let body_bb = self.builder.create_block();
+                let exit_bb = self.builder.create_block();
+                self.builder.append_block_param(hdr_bb, types::I64);
+                self.builder.append_block_param(hdr_bb, acc_clif_ty);
+
+                let zero = self.builder.ins().iconst(types::I64, 0);
+                self.builder.ins().jump(hdr_bb, &[zero, init_v]);
+
+                self.builder.switch_to_block(hdr_bb);
+                let idx = self.builder.block_params(hdr_bb)[0];
+                let cur_acc = self.builder.block_params(hdr_bb)[1];
+                let cond = self.builder.ins().icmp(IntCC::SignedLessThan, idx, n);
+                self.builder.ins().brif(cond, body_bb, &[], exit_bb, &[]);
+
+                self.builder.switch_to_block(body_bb);
+                let raw_x = self.emit_list_get_unchecked(xs_data, idx);
+                let vx = self.unbox_from_i64(raw_x, &elem_ty);
+                self.store_local(acc_id, cur_acc);
+                self.store_local(x_id, vx);
+                let next_acc = self.translate_expr(body)?;
+                if !self.terminated {
+                    let next_idx = self.builder.ins().iadd_imm(idx, 1);
+                    self.builder.ins().jump(hdr_bb, &[next_idx, next_acc]);
+                }
+
+                self.builder.switch_to_block(exit_bb);
+                self.terminated = false;
+                Ok(cur_acc)
+            }
+            other => Err(format!("unknown std.par function '{other}'")),
+        }
+    }
+
+    fn ensure_lambda_local_storage(&mut self, id: LocalId, ty: &Ty) {
+        let cty = clif_val_ty(ty);
+        while self.storage.len() <= id.0 {
+            let var = Variable::from_u32((self.storage.len() + self.old_vars.len() + 1024) as u32);
+            self.builder.declare_var(var, cty);
+            self.storage.push(LocalStorage::Reg(var, cty));
         }
     }
 
@@ -6739,4 +7218,189 @@ fn find_unique_owned_fbip_locals(
         .difference(&disqualified)
         .copied()
         .collect()
+}
+
+fn expr_uses_local(expr: &MirExpr, id: LocalId) -> bool {
+    match &expr.kind {
+        MirExprKind::Local(lid) => *lid == id,
+        MirExprKind::Unary { operand, .. } | MirExprKind::Try(operand) => {
+            expr_uses_local(operand, id)
+        }
+        MirExprKind::Binary { left, right, .. } => {
+            expr_uses_local(left, id) || expr_uses_local(right, id)
+        }
+        MirExprKind::Call { args, .. } => args.iter().any(|a| expr_uses_local(&a.expr, id)),
+        MirExprKind::Field { base, .. } => expr_uses_local(base, id),
+        MirExprKind::Index { base, index } => {
+            expr_uses_local(base, id) || expr_uses_local(index, id)
+        }
+        MirExprKind::Block(blk) => blk
+            .tail_expr
+            .as_ref()
+            .is_some_and(|t| expr_uses_local(t, id)),
+        _ => false,
+    }
+}
+
+fn unwrap_tail_expr(expr: &MirExpr) -> &MirExpr {
+    match &expr.kind {
+        MirExprKind::Block(blk) if blk.stmts.is_empty() => blk
+            .tail_expr
+            .as_deref()
+            .map(unwrap_tail_expr)
+            .unwrap_or(expr),
+        _ => expr,
+    }
+}
+
+/// Matches `alpha * x + y` (or any commutative arrangement) returning `(alpha_expr, swapped)`.
+fn match_scale_add_expr<'a>(
+    body: &'a MirExpr,
+    x_id: LocalId,
+    y_id: LocalId,
+) -> Option<(&'a MirExpr, bool)> {
+    let body = unwrap_tail_expr(body);
+    let MirExprKind::Binary {
+        op: BinaryOp::Add,
+        left,
+        right,
+    } = &body.kind
+    else {
+        return None;
+    };
+    let check_mul_and_other =
+        |mul_side: &'a MirExpr, add_side: &'a MirExpr| -> Option<(&'a MirExpr, bool)> {
+            let MirExprKind::Local(add_lid) = add_side.kind else {
+                return None;
+            };
+            let MirExprKind::Binary {
+                op: BinaryOp::Mul,
+                left: ml,
+                right: mr,
+            } = &mul_side.kind
+            else {
+                return None;
+            };
+            let (target_mul_id, swapped) = if add_lid == y_id {
+                (x_id, false)
+            } else if add_lid == x_id {
+                (y_id, true)
+            } else {
+                return None;
+            };
+            if matches!(mr.kind, MirExprKind::Local(lid) if lid == target_mul_id)
+                && !expr_uses_local(ml, x_id)
+                && !expr_uses_local(ml, y_id)
+            {
+                return Some((ml, swapped));
+            }
+            if matches!(ml.kind, MirExprKind::Local(lid) if lid == target_mul_id)
+                && !expr_uses_local(mr, x_id)
+                && !expr_uses_local(mr, y_id)
+            {
+                return Some((mr, swapped));
+            }
+            None
+        };
+    check_mul_and_other(left, right).or_else(|| check_mul_and_other(right, left))
+}
+
+/// Matches `x <op> y` returning `0:add, 1:sub, 2:mul, 3:div`.
+fn match_zip_binop_expr(body: &MirExpr, x_id: LocalId, y_id: LocalId) -> Option<i64> {
+    let body = unwrap_tail_expr(body);
+    let MirExprKind::Binary { op, left, right } = &body.kind else {
+        return None;
+    };
+    let (MirExprKind::Local(l), MirExprKind::Local(r)) = (&left.kind, &right.kind) else {
+        return None;
+    };
+    if *l == x_id && *r == y_id {
+        match op {
+            BinaryOp::Add => Some(0),
+            BinaryOp::Sub => Some(1),
+            BinaryOp::Mul => Some(2),
+            BinaryOp::Div => Some(3),
+            _ => None,
+        }
+    } else if *l == y_id && *r == x_id {
+        match op {
+            BinaryOp::Add => Some(0),
+            BinaryOp::Mul => Some(2),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// Matches `alpha * x + beta`, `alpha * x`, or `x + beta`.
+fn match_map_affine_expr(
+    body: &MirExpr,
+    x_id: LocalId,
+) -> Option<(Option<&MirExpr>, Option<&MirExpr>)> {
+    let body = unwrap_tail_expr(body);
+    match &body.kind {
+        MirExprKind::Binary {
+            op: BinaryOp::Mul,
+            left,
+            right,
+        } => {
+            if matches!(right.kind, MirExprKind::Local(lid) if lid == x_id)
+                && !expr_uses_local(left, x_id)
+            {
+                Some((Some(left), None))
+            } else if matches!(left.kind, MirExprKind::Local(lid) if lid == x_id)
+                && !expr_uses_local(right, x_id)
+            {
+                Some((Some(right), None))
+            } else {
+                None
+            }
+        }
+        MirExprKind::Binary {
+            op: BinaryOp::Add,
+            left,
+            right,
+        } => {
+            if matches!(left.kind, MirExprKind::Local(lid) if lid == x_id)
+                && !expr_uses_local(right, x_id)
+            {
+                return Some((None, Some(right)));
+            }
+            if matches!(right.kind, MirExprKind::Local(lid) if lid == x_id)
+                && !expr_uses_local(left, x_id)
+            {
+                return Some((None, Some(left)));
+            }
+            if let Some((alpha, None)) = match_map_affine_expr(left, x_id)
+                && !expr_uses_local(right, x_id)
+            {
+                return Some((alpha, Some(right)));
+            }
+            if let Some((alpha, None)) = match_map_affine_expr(right, x_id)
+                && !expr_uses_local(left, x_id)
+            {
+                return Some((alpha, Some(left)));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Matches `acc + x` or `x + acc`.
+fn match_reduce_add_expr(body: &MirExpr, acc_id: LocalId, x_id: LocalId) -> bool {
+    let body = unwrap_tail_expr(body);
+    matches!(
+        &body.kind,
+        MirExprKind::Binary {
+            op: BinaryOp::Add,
+            left,
+            right,
+        } if matches!(
+            (&left.kind, &right.kind),
+            (MirExprKind::Local(l), MirExprKind::Local(r))
+                if (*l == acc_id && *r == x_id) || (*l == x_id && *r == acc_id)
+        )
+    )
 }

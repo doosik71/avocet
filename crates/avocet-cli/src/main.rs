@@ -221,6 +221,13 @@ enum Commands {
         /// Run `avocet.assume` bounds-check elimination and lower to `scf` + `memref` + `arith`.
         #[arg(long)]
         lower_scf: bool,
+        /// Lower `std.par.*` data-parallel ops into fused target-independent `linalg.generic` IR.
+        #[arg(long)]
+        lower_linalg: bool,
+        /// Run full `linalg` -> One-Shot Bufferization -> `affine` -> `vector` SIMD lowering
+        /// targeting an ISA (`avx512`, `avx2`, `neon`, `rvv`, or `host`).
+        #[arg(long, value_name = "TARGET")]
+        simd: Option<String>,
         /// Lower all the way to MLIR `llvm` dialect with MVS `noalias` attributes.
         #[arg(long)]
         emit_llvm_dialect: bool,
@@ -316,6 +323,8 @@ fn main() -> ExitCode {
             output,
             pretty,
             lower_scf,
+            lower_linalg,
+            simd,
             emit_llvm_dialect,
             emit_llvm,
             verify,
@@ -325,6 +334,8 @@ fn main() -> ExitCode {
             output.as_deref(),
             pretty,
             lower_scf,
+            lower_linalg,
+            simd.as_deref(),
             emit_llvm_dialect,
             emit_llvm,
             verify,
@@ -1350,6 +1361,8 @@ fn run_emit_mlir(
     output: Option<&Path>,
     pretty: bool,
     lower_scf: bool,
+    lower_linalg: bool,
+    simd: Option<&str>,
     emit_llvm_dialect: bool,
     emit_llvm: bool,
     verify_opt: bool,
@@ -1389,8 +1402,25 @@ fn run_emit_mlir(
         avocet_codegen_mlir::MlirPrintMode::Generic
     };
 
+    let simd_target = match simd {
+        Some(spec) => match avocet_codegen_mlir::SimdTarget::parse(spec) {
+            Ok(t) => Some(t),
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
     let text = if emit_llvm || emit_llvm_dialect {
-        match avocet_codegen_mlir::emit_llvm_release(&mir.program, &opts) {
+        let rel_res = match simd_target {
+            Some(target) => {
+                avocet_codegen_mlir::emit_simd_llvm_release(&mir.program, &opts, target)
+            }
+            None => avocet_codegen_mlir::emit_llvm_release(&mir.program, &opts),
+        };
+        match rel_res {
             Ok(rel) => {
                 if verify_opt
                     && emit_llvm
@@ -1408,6 +1438,34 @@ fn run_emit_mlir(
             }
             Err(err) => {
                 eprintln!("error: MLIR->LLVM lowering failed: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else if let Some(target) = simd_target {
+        match avocet_codegen_mlir::emit_simd_mlir(&mir.program, &opts, target, mode) {
+            Ok((m, t, _, _)) => {
+                if verify_opt && let Err(err) = avocet_codegen_mlir::verify_mlir_module_full(&m) {
+                    eprintln!("error: mlir-opt verification failed: {err}");
+                    return ExitCode::from(1);
+                }
+                t
+            }
+            Err(err) => {
+                eprintln!("error: MLIR SIMD lowering/verification failed: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else if lower_linalg {
+        match avocet_codegen_mlir::emit_linalg_mlir(&mir.program, &opts, mode) {
+            Ok((m, t, _, _)) => {
+                if verify_opt && let Err(err) = avocet_codegen_mlir::verify_mlir_module_full(&m) {
+                    eprintln!("error: mlir-opt verification failed: {err}");
+                    return ExitCode::from(1);
+                }
+                t
+            }
+            Err(err) => {
+                eprintln!("error: MLIR linalg lowering/verification failed: {err}");
                 return ExitCode::from(1);
             }
         }
@@ -1459,6 +1517,8 @@ fn run_emit_mlir(
     _output: Option<&Path>,
     _pretty: bool,
     _lower_scf: bool,
+    _lower_linalg: bool,
+    _simd: Option<&str>,
     _emit_llvm_dialect: bool,
     _emit_llvm: bool,
     _verify_opt: bool,

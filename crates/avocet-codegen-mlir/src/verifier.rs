@@ -329,6 +329,73 @@ fn verify_mlir_func(func: &MlirFunc) -> Result<(), String> {
                     check_use(bb_idx, op_idx, yv, expected_ty, &body_scope)?;
                 }
             }
+            MlirOp::LinalgGeneric {
+                ins,
+                outs,
+                block_args,
+                body_ops,
+                yield_val,
+                ..
+            } => {
+                if block_args.len() != ins.len() + outs.len() {
+                    return Err(format!(
+                        "MLIR verify error in '@{func_name}': linalg.generic block_args ({}) must equal ins ({}) + outs ({})",
+                        block_args.len(),
+                        ins.len(),
+                        outs.len()
+                    ));
+                }
+                let mut body_scope = region_locals.clone();
+                for (arg_v, ty) in block_args {
+                    body_scope.insert(arg_v.0.clone(), ty.clone());
+                }
+                for inner in body_ops {
+                    verify_op_recursive(func_name, bb_idx, op_idx, inner, &body_scope, check_use)?;
+                    for (rv, rty) in op_results(inner) {
+                        body_scope.insert(rv.0.clone(), rty);
+                    }
+                }
+                check_use(bb_idx, op_idx, &yield_val.0, &yield_val.1, &body_scope)?;
+            }
+            MlirOp::AffineFor {
+                results,
+                iv,
+                iter_args,
+                body_ops,
+                yield_vals,
+                step,
+                ..
+            } => {
+                if *step <= 0 {
+                    return Err(format!(
+                        "MLIR verify error in '@{func_name}': affine.for step must be positive (got {step})"
+                    ));
+                }
+                if results.len() != iter_args.len() || yield_vals.len() != iter_args.len() {
+                    return Err(format!(
+                        "MLIR verify error in '@{func_name}': affine.for results/iter_args/yield arity mismatch"
+                    ));
+                }
+                let mut body_scope = region_locals.clone();
+                body_scope.insert(iv.0.clone(), MlirType::Index);
+                for (arg_v, _, ty) in iter_args {
+                    body_scope.insert(arg_v.0.clone(), ty.clone());
+                }
+                for inner in body_ops {
+                    verify_op_recursive(func_name, bb_idx, op_idx, inner, &body_scope, check_use)?;
+                    for (rv, rty) in op_results(inner) {
+                        body_scope.insert(rv.0.clone(), rty);
+                    }
+                }
+                for ((yv, yty), (_, _, expected_ty)) in yield_vals.iter().zip(iter_args.iter()) {
+                    if yty != expected_ty {
+                        return Err(format!(
+                            "MLIR verify error in '@{func_name}': affine.yield type '{yty}' does not match iter_arg type '{expected_ty}'"
+                        ));
+                    }
+                    check_use(bb_idx, op_idx, yv, expected_ty, &body_scope)?;
+                }
+            }
             _ => {}
         }
         Ok(())
@@ -384,9 +451,25 @@ fn op_results(op: &MlirOp) -> Vec<(&MlirValue, MlirType)> {
         MlirOp::ConstBool { result, .. }
         | MlirOp::CmpI { result, .. }
         | MlirOp::CmpF { result, .. } => vec![(result, MlirType::I1)],
-        MlirOp::ConstIndex { result, .. } | MlirOp::MemRefDim { result, .. } => {
+        MlirOp::ConstIndex { result, .. }
+        | MlirOp::MemRefDim { result, .. }
+        | MlirOp::TensorDim { result, .. }
+        | MlirOp::VectorVscale { result } => {
             vec![(result, MlirType::Index)]
         }
+        MlirOp::TensorEmpty {
+            result, elem_ty, ..
+        } => vec![(result, MlirType::TensorDyn(Box::new(elem_ty.clone())))],
+        MlirOp::LinalgGeneric { result, .. } => {
+            result.iter().map(|(v, t)| (v, t.clone())).collect()
+        }
+        MlirOp::AffineFor { results, .. } => results.iter().map(|(v, t)| (v, t.clone())).collect(),
+        MlirOp::VectorBroadcast { result, vec_ty, .. }
+        | MlirOp::VectorLoad { result, vec_ty, .. }
+        | MlirOp::VectorFma { result, vec_ty, .. } => vec![(result, vec_ty.clone())],
+        MlirOp::VectorReduction {
+            result, elem_ty, ..
+        } => vec![(result, elem_ty.clone())],
         MlirOp::IndexCast { result, to_ty, .. } => vec![(result, to_ty.clone())],
         MlirOp::MemRefAlloca {
             result, elem_ty, ..
@@ -422,6 +505,7 @@ fn op_results(op: &MlirOp) -> Vec<(&MlirValue, MlirType)> {
         | MlirOp::AvocetBoundsCheck { .. }
         | MlirOp::MemRefStore { .. }
         | MlirOp::MemRefDealloc { .. }
+        | MlirOp::VectorStore { .. }
         | MlirOp::ScfIf { .. } => Vec::new(),
     }
 }
@@ -432,7 +516,77 @@ fn op_operands(op: &MlirOp) -> Vec<(&MlirValue, MlirType)> {
         | MlirOp::ConstFloat { .. }
         | MlirOp::ConstBool { .. }
         | MlirOp::ConstIndex { .. }
-        | MlirOp::MemRefAlloca { .. } => Vec::new(),
+        | MlirOp::MemRefAlloca { .. }
+        | MlirOp::VectorVscale { .. } => Vec::new(),
+        MlirOp::TensorDim {
+            tensor,
+            dim_idx,
+            tensor_ty,
+            ..
+        } => vec![(tensor, tensor_ty.clone()), (dim_idx, MlirType::Index)],
+        MlirOp::TensorEmpty { size, .. } => vec![(size, MlirType::Index)],
+        MlirOp::LinalgGeneric { ins, outs, .. } => {
+            let mut ops = Vec::with_capacity(ins.len() + outs.len());
+            for (v, t) in ins {
+                ops.push((v, t.clone()));
+            }
+            for (v, t) in outs {
+                ops.push((v, t.clone()));
+            }
+            ops
+        }
+        MlirOp::AffineFor {
+            lower,
+            upper,
+            iter_args,
+            ..
+        } => {
+            let mut ops = vec![(lower, MlirType::Index), (upper, MlirType::Index)];
+            for (_, init_v, ty) in iter_args {
+                ops.push((init_v, ty.clone()));
+            }
+            ops
+        }
+        MlirOp::VectorBroadcast {
+            scalar, scalar_ty, ..
+        } => vec![(scalar, scalar_ty.clone())],
+        MlirOp::VectorLoad {
+            memref,
+            indices,
+            memref_ty,
+            ..
+        } => {
+            let mut ops = vec![(memref, memref_ty.clone())];
+            for idx in indices {
+                ops.push((idx, MlirType::Index));
+            }
+            ops
+        }
+        MlirOp::VectorStore {
+            value,
+            memref,
+            indices,
+            memref_ty,
+            vec_ty,
+        } => {
+            let mut ops = vec![(value, vec_ty.clone()), (memref, memref_ty.clone())];
+            for idx in indices {
+                ops.push((idx, MlirType::Index));
+            }
+            ops
+        }
+        MlirOp::VectorFma {
+            lhs,
+            rhs,
+            acc,
+            vec_ty,
+            ..
+        } => vec![
+            (lhs, vec_ty.clone()),
+            (rhs, vec_ty.clone()),
+            (acc, vec_ty.clone()),
+        ],
+        MlirOp::VectorReduction { vector, vec_ty, .. } => vec![(vector, vec_ty.clone())],
         MlirOp::IndexCast { value, from_ty, .. } => vec![(value, from_ty.clone())],
         MlirOp::MemRefAlloc { size, .. } => vec![(size, MlirType::Index)],
         MlirOp::MemRefDim {

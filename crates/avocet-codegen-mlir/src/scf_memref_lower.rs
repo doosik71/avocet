@@ -422,6 +422,7 @@ fn lower_func_to_scf_memref(func: &mut MlirFunc) -> ScfMemRefLowerStats {
                     inputs,
                     result_ty,
                     kernel_desc,
+                    kernel_body,
                 } => {
                     let buf_ret_ty = bufferize_ty(&result_ty);
                     let elem_ty = match &buf_ret_ty {
@@ -588,6 +589,7 @@ fn lower_func_to_scf_memref(func: &mut MlirFunc) -> ScfMemRefLowerStats {
                             inputs: buf_inputs,
                             result_ty: buf_ret_ty,
                             kernel_desc,
+                            kernel_body,
                         });
                     }
                 }
@@ -598,6 +600,7 @@ fn lower_func_to_scf_memref(func: &mut MlirFunc) -> ScfMemRefLowerStats {
                     init,
                     result_ty,
                     op_desc,
+                    kernel_body,
                 } => {
                     let arr_ty = bufferize_ty(&input.1);
                     let res_ty = bufferize_ty(&result_ty);
@@ -679,6 +682,7 @@ fn lower_func_to_scf_memref(func: &mut MlirFunc) -> ScfMemRefLowerStats {
                             init: (init.0, bufferize_ty(&init.1)),
                             result_ty: res_ty,
                             op_desc,
+                            kernel_body,
                         });
                     }
                 }

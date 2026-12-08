@@ -15,18 +15,19 @@
 //! the high-level `avocet` dialect stage. Read-only parameters and single-block temporaries
 //! use direct SSA values.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
-use avocet_hir::Ty;
+use avocet_hir::{HirLambdaParam, Ty};
 use avocet_mir::{
-    BlockId, ContractCheckKind, MirCfgBody, MirInst, MirOperand, MirPlace, MirProgram, MirRvalue,
-    MirTerminator, ParamOwnership, PromoteFnSpec, PromoteTypeKind,
+    BlockId, ContractCheckKind, MirBlock, MirCallee, MirCfgBody, MirExpr, MirExprKind, MirInst,
+    MirOperand, MirPlace, MirProgram, MirRvalue, MirStmt, MirTerminator, ParamOwnership,
+    PromoteFnSpec, PromoteTypeKind,
 };
 use avocet_parser::{AssignOp, BinaryOp, UnaryOp};
 
 use crate::dialect::{
     ArithFloatBinOp, ArithIntBinOp, CmpFPred, CmpIPred, MlirAttr, MlirBlock, MlirFunc, MlirModule,
-    MlirOp, MlirParam, MlirTerminator, MlirType, MlirValue,
+    MlirOp, MlirParam, MlirTerminator, MlirType, MlirValue, ParKernelRegion,
 };
 
 /// Options controlling MIR → `avocet` MLIR lowering.
@@ -65,18 +66,18 @@ pub fn lower_mir_to_mlir(program: &MirProgram, options: &MlirLowerOptions) -> Ml
     for f in &program.functions {
         // Skip uninstantiated generic templates? Keep them lowered with concrete placeholder
         // `!avocet.obj` so generic MLIR inspection also works cleanly.
-        functions.push(lower_cfg_body(&f.cfg, &fn_ret_tys, false));
+        functions.push(lower_cfg_body(&f.cfg, Some(&f.body), &fn_ret_tys, false));
     }
 
     for imp in &program.impls {
         for m in &imp.methods {
-            functions.push(lower_cfg_body(&m.cfg, &fn_ret_tys, false));
+            functions.push(lower_cfg_body(&m.cfg, Some(&m.body), &fn_ret_tys, false));
         }
     }
 
     if options.include_tests {
         for t in &program.tests {
-            functions.push(lower_cfg_body(&t.cfg, &fn_ret_tys, true));
+            functions.push(lower_cfg_body(&t.cfg, Some(&t.body), &fn_ret_tys, true));
         }
     }
 
@@ -144,12 +145,18 @@ struct FnLowerer<'a> {
     direct_ssa: HashMap<SlotKey, (MlirValue, MlirType)>,
     /// Lookup from local variable name -> LocalId index for contract condition lowering.
     name_to_local: HashMap<String, usize>,
+    /// Queued `std.par.*` lambda bodies extracted in source order from the structured `MirBlock`.
+    par_lambdas: HashMap<String, VecDeque<(Vec<HirLambdaParam>, MirExpr)>>,
     /// Extra dispatch blocks synthesized for multi-arm `SwitchMatch`.
     extra_blocks: Vec<MlirBlock>,
 }
 
 impl<'a> FnLowerer<'a> {
-    fn new(cfg: &'a MirCfgBody, fn_ret_tys: &'a HashMap<String, Option<MlirType>>) -> Self {
+    fn new(
+        cfg: &'a MirCfgBody,
+        body: Option<&MirBlock>,
+        fn_ret_tys: &'a HashMap<String, Option<MlirType>>,
+    ) -> Self {
         let mut local_tys = HashMap::new();
         let mut name_to_local = HashMap::new();
         for p in &cfg.params {
@@ -265,6 +272,12 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
+        let mut par_lambdas: HashMap<String, VecDeque<(Vec<HirLambdaParam>, MirExpr)>> =
+            HashMap::new();
+        if let Some(mir_body) = body {
+            collect_par_lambdas_in_block(mir_body, &mut par_lambdas);
+        }
+
         let return_ty = ty_to_mlir_ret(&cfg.return_type);
         let mut lowerer = Self {
             fn_ret_tys,
@@ -275,6 +288,7 @@ impl<'a> FnLowerer<'a> {
             slotted: HashMap::new(),
             direct_ssa: HashMap::new(),
             name_to_local,
+            par_lambdas,
             extra_blocks: Vec::new(),
         };
 
@@ -887,17 +901,25 @@ impl<'a> FnLowerer<'a> {
                     .map(|a| self.lower_operand(&a.operand, ops))
                     .collect();
 
-                // Dedicated `avocet` dialect calls (RFC-0003 §2):
+                // Dedicated `avocet` dialect calls (RFC-0003 §2 & §5.2):
                 if callee == "std.par.map" || callee == "std.par.zip_map" {
                     let res_ty = expected_ty
                         .cloned()
                         .unwrap_or_else(|| MlirType::TensorDyn(Box::new(MlirType::F32)));
+                    let kernel_body = self
+                        .par_lambdas
+                        .get_mut(callee)
+                        .and_then(VecDeque::pop_front)
+                        .map(|(lparams, lbody)| {
+                            self.lower_par_kernel_lambda(&lparams, &lbody, ops)
+                        });
                     let res = self.fresh_val();
                     ops.push(MlirOp::AvocetParMap {
                         result: res.clone(),
                         inputs: lowered_args,
                         result_ty: res_ty.clone(),
                         kernel_desc: callee.clone(),
+                        kernel_body,
                     });
                     return (res, res_ty);
                 }
@@ -911,6 +933,13 @@ impl<'a> FnLowerer<'a> {
                         let z = self.emit_default_value(&res_ty, ops);
                         (z, res_ty.clone())
                     });
+                    let kernel_body = self
+                        .par_lambdas
+                        .get_mut(callee)
+                        .and_then(VecDeque::pop_front)
+                        .map(|(lparams, lbody)| {
+                            self.lower_par_kernel_lambda(&lparams, &lbody, ops)
+                        });
                     let res = self.fresh_val();
                     ops.push(MlirOp::AvocetParReduce {
                         result: res.clone(),
@@ -918,6 +947,7 @@ impl<'a> FnLowerer<'a> {
                         init,
                         result_ty: res_ty.clone(),
                         op_desc: callee.clone(),
+                        kernel_body,
                     });
                     return (res, res_ty);
                 }
@@ -1222,14 +1252,365 @@ impl<'a> FnLowerer<'a> {
         }
         None
     }
+    /// Lowers a `std.par.*` lambda (`|x, y| alpha * x + y`) into a self-contained
+    /// [`ParKernelRegion`] whose captured outer variables are loaded in `outer_ops`.
+    fn lower_par_kernel_lambda(
+        &mut self,
+        lparams: &[HirLambdaParam],
+        lbody: &MirExpr,
+        outer_ops: &mut Vec<MlirOp>,
+    ) -> ParKernelRegion {
+        let mut param_map: HashMap<usize, (MlirValue, MlirType)> = HashMap::new();
+        let mut params = Vec::with_capacity(lparams.len());
+        for lp in lparams {
+            let mty = ty_to_mlir(&lp.ty);
+            let pname = self.fresh_val();
+            let pval = MlirValue(format!("{}_{}", lp.name, pname.0));
+            param_map.insert(lp.local_id.0, (pval.clone(), mty.clone()));
+            params.push((pval, mty));
+        }
+
+        let mut body_ops = Vec::new();
+        let mut captures: Vec<(MlirValue, MlirType)> = Vec::new();
+        let mut captured_map: HashMap<usize, (MlirValue, MlirType)> = HashMap::new();
+        let (yield_v, yield_ty) = self.lower_par_kernel_expr(
+            lbody,
+            &param_map,
+            &mut captured_map,
+            &mut captures,
+            outer_ops,
+            &mut body_ops,
+        );
+
+        ParKernelRegion {
+            params,
+            captures,
+            body_ops,
+            yield_val: Some((yield_v, yield_ty)),
+        }
+    }
+
+    fn lower_par_kernel_expr(
+        &mut self,
+        expr: &MirExpr,
+        param_map: &HashMap<usize, (MlirValue, MlirType)>,
+        captured_map: &mut HashMap<usize, (MlirValue, MlirType)>,
+        captures: &mut Vec<(MlirValue, MlirType)>,
+        outer_ops: &mut Vec<MlirOp>,
+        body_ops: &mut Vec<MlirOp>,
+    ) -> (MlirValue, MlirType) {
+        let mty = ty_to_mlir(&expr.ty);
+        match &expr.kind {
+            MirExprKind::Local(lid) => {
+                if let Some((v, t)) = param_map.get(&lid.0) {
+                    return (v.clone(), t.clone());
+                }
+                if let Some((v, t)) = captured_map.get(&lid.0) {
+                    return (v.clone(), t.clone());
+                }
+                let (v, t) = self.read_slot_key(SlotKey::Local(lid.0), outer_ops);
+                captured_map.insert(lid.0, (v.clone(), t.clone()));
+                captures.push((v.clone(), t.clone()));
+                (v, t)
+            }
+            MirExprKind::IntLit(raw) => {
+                let v = raw.replace('_', "").parse::<i64>().unwrap_or(0);
+                let res = self.fresh_val();
+                let ty = if matches!(mty, MlirType::F32 | MlirType::F64) {
+                    body_ops.push(MlirOp::ConstFloat {
+                        result: res.clone(),
+                        raw: format!("{v}.0"),
+                        ty: mty.clone(),
+                    });
+                    mty
+                } else {
+                    body_ops.push(MlirOp::ConstInt {
+                        result: res.clone(),
+                        value: v,
+                        ty: mty.clone(),
+                    });
+                    mty
+                };
+                (res, ty)
+            }
+            MirExprKind::FloatLit(raw) => {
+                let res = self.fresh_val();
+                let ty = if matches!(mty, MlirType::F32 | MlirType::F64) {
+                    mty
+                } else {
+                    MlirType::F64
+                };
+                body_ops.push(MlirOp::ConstFloat {
+                    result: res.clone(),
+                    raw: raw.clone(),
+                    ty: ty.clone(),
+                });
+                (res, ty)
+            }
+            MirExprKind::Unary {
+                op: UnaryOp::Neg,
+                operand,
+            } => {
+                let (ov, oty) = self.lower_par_kernel_expr(
+                    operand,
+                    param_map,
+                    captured_map,
+                    captures,
+                    outer_ops,
+                    body_ops,
+                );
+                let zero = self.fresh_val();
+                let res = self.fresh_val();
+                if matches!(oty, MlirType::F32 | MlirType::F64) {
+                    body_ops.push(MlirOp::ConstFloat {
+                        result: zero.clone(),
+                        raw: "0.0".to_string(),
+                        ty: oty.clone(),
+                    });
+                    body_ops.push(MlirOp::ArithFloatBin {
+                        result: res.clone(),
+                        op: ArithFloatBinOp::SubF,
+                        lhs: zero,
+                        rhs: ov,
+                        ty: oty.clone(),
+                    });
+                } else {
+                    body_ops.push(MlirOp::ConstInt {
+                        result: zero.clone(),
+                        value: 0,
+                        ty: oty.clone(),
+                    });
+                    body_ops.push(MlirOp::ArithIntBin {
+                        result: res.clone(),
+                        op: ArithIntBinOp::SubI,
+                        lhs: zero,
+                        rhs: ov,
+                        ty: oty.clone(),
+                    });
+                }
+                (res, oty)
+            }
+            MirExprKind::Binary { op, left, right } => {
+                let (lv, lty) = self.lower_par_kernel_expr(
+                    left,
+                    param_map,
+                    captured_map,
+                    captures,
+                    outer_ops,
+                    body_ops,
+                );
+                let (rv, _rty) = self.lower_par_kernel_expr(
+                    right,
+                    param_map,
+                    captured_map,
+                    captures,
+                    outer_ops,
+                    body_ops,
+                );
+                let res = self.fresh_val();
+                let ty = if matches!(lty, MlirType::F32 | MlirType::F64) {
+                    let fop = match op {
+                        BinaryOp::Add => ArithFloatBinOp::AddF,
+                        BinaryOp::Sub => ArithFloatBinOp::SubF,
+                        BinaryOp::Mul => ArithFloatBinOp::MulF,
+                        BinaryOp::Div => ArithFloatBinOp::DivF,
+                        _ => ArithFloatBinOp::AddF,
+                    };
+                    body_ops.push(MlirOp::ArithFloatBin {
+                        result: res.clone(),
+                        op: fop,
+                        lhs: lv,
+                        rhs: rv,
+                        ty: lty.clone(),
+                    });
+                    lty
+                } else {
+                    let iop = match op {
+                        BinaryOp::Add => ArithIntBinOp::AddI,
+                        BinaryOp::Sub => ArithIntBinOp::SubI,
+                        BinaryOp::Mul => ArithIntBinOp::MulI,
+                        BinaryOp::Div => ArithIntBinOp::DivSI,
+                        BinaryOp::Mod => ArithIntBinOp::RemSI,
+                        _ => ArithIntBinOp::AddI,
+                    };
+                    body_ops.push(MlirOp::ArithIntBin {
+                        result: res.clone(),
+                        op: iop,
+                        lhs: lv,
+                        rhs: rv,
+                        ty: lty.clone(),
+                    });
+                    lty
+                };
+                (res, ty)
+            }
+            MirExprKind::Call {
+                callee: MirCallee::BuiltinCast(target_ty),
+                args,
+            } if args.len() == 1 => {
+                let target_mlir = ty_to_mlir(target_ty);
+                if let MirExprKind::FloatLit(raw) = &args[0].expr.kind {
+                    let res = self.fresh_val();
+                    body_ops.push(MlirOp::ConstFloat {
+                        result: res.clone(),
+                        raw: raw.clone(),
+                        ty: target_mlir.clone(),
+                    });
+                    return (res, target_mlir);
+                }
+                self.lower_par_kernel_expr(
+                    &args[0].expr,
+                    param_map,
+                    captured_map,
+                    captures,
+                    outer_ops,
+                    body_ops,
+                )
+            }
+            MirExprKind::Block(blk) => {
+                if let Some(tail) = &blk.tail_expr {
+                    self.lower_par_kernel_expr(
+                        tail,
+                        param_map,
+                        captured_map,
+                        captures,
+                        outer_ops,
+                        body_ops,
+                    )
+                } else {
+                    let z = self.emit_default_value(&mty, body_ops);
+                    (z, mty)
+                }
+            }
+            _ => {
+                let z = self.emit_default_value(&mty, body_ops);
+                (z, mty)
+            }
+        }
+    }
+}
+
+fn collect_par_lambdas_in_block(
+    block: &MirBlock,
+    out: &mut HashMap<String, VecDeque<(Vec<HirLambdaParam>, MirExpr)>>,
+) {
+    for stmt in &block.stmts {
+        match stmt {
+            MirStmt::Let { value, .. }
+            | MirStmt::Assign { value, .. }
+            | MirStmt::Defer { body: value, .. }
+            | MirStmt::Expr(value) => collect_par_lambdas_in_expr(value, out),
+            MirStmt::Return { value: Some(v), .. } => collect_par_lambdas_in_expr(v, out),
+            MirStmt::Assert {
+                condition, message, ..
+            } => {
+                collect_par_lambdas_in_expr(condition, out);
+                if let Some(m) = message {
+                    collect_par_lambdas_in_expr(m, out);
+                }
+            }
+            MirStmt::While {
+                condition, body, ..
+            } => {
+                collect_par_lambdas_in_expr(condition, out);
+                collect_par_lambdas_in_block(body, out);
+            }
+            MirStmt::For { iterable, body, .. } => {
+                collect_par_lambdas_in_expr(iterable, out);
+                collect_par_lambdas_in_block(body, out);
+            }
+            MirStmt::Const(_) | MirStmt::Return { value: None, .. } => {}
+        }
+    }
+    if let Some(tail) = &block.tail_expr {
+        collect_par_lambdas_in_expr(tail, out);
+    }
+}
+
+fn collect_par_lambdas_in_expr(
+    expr: &MirExpr,
+    out: &mut HashMap<String, VecDeque<(Vec<HirLambdaParam>, MirExpr)>>,
+) {
+    match &expr.kind {
+        MirExprKind::Call { callee, args } => {
+            for a in args {
+                collect_par_lambdas_in_expr(&a.expr, out);
+            }
+            if let MirCallee::ImportedFunction { module, name } = callee
+                && module == "std.par"
+                && matches!(name.as_str(), "map" | "zip_map" | "reduce")
+            {
+                let key = format!("{module}.{name}");
+                let lambda_idx = if name == "map" { 1 } else { 2 };
+                if let Some(arg) = args.get(lambda_idx)
+                    && let MirExprKind::Lambda { params, body } = &arg.expr.kind
+                {
+                    out.entry(key)
+                        .or_default()
+                        .push_back((params.clone(), body.as_ref().clone()));
+                }
+            }
+            if let MirCallee::Method { receiver, .. } = callee {
+                collect_par_lambdas_in_expr(receiver, out);
+            } else if let MirCallee::Dynamic(inner) = callee {
+                collect_par_lambdas_in_expr(inner, out);
+            }
+        }
+        MirExprKind::Unary { operand, .. } | MirExprKind::Try(operand) => {
+            collect_par_lambdas_in_expr(operand, out);
+        }
+        MirExprKind::Binary { left, right, .. } => {
+            collect_par_lambdas_in_expr(left, out);
+            collect_par_lambdas_in_expr(right, out);
+        }
+        MirExprKind::Field { base, .. } => collect_par_lambdas_in_expr(base, out),
+        MirExprKind::Index { base, index } => {
+            collect_par_lambdas_in_expr(base, out);
+            collect_par_lambdas_in_expr(index, out);
+        }
+        MirExprKind::Block(blk) => collect_par_lambdas_in_block(blk, out),
+        MirExprKind::If {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            collect_par_lambdas_in_expr(condition, out);
+            collect_par_lambdas_in_block(then_branch, out);
+            if let Some(eb) = else_branch {
+                collect_par_lambdas_in_expr(eb, out);
+            }
+        }
+        MirExprKind::ListLit(xs) | MirExprKind::TupleLit(xs) => {
+            for x in xs {
+                collect_par_lambdas_in_expr(x, out);
+            }
+        }
+        MirExprKind::Match { scrutinee, arms } => {
+            collect_par_lambdas_in_expr(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_par_lambdas_in_expr(g, out);
+                }
+                collect_par_lambdas_in_expr(&arm.body, out);
+            }
+        }
+        MirExprKind::StructLit { fields, .. } => {
+            for f in fields {
+                collect_par_lambdas_in_expr(&f.value, out);
+            }
+        }
+        MirExprKind::Lambda { body, .. } => collect_par_lambdas_in_expr(body, out),
+        _ => {}
+    }
 }
 
 fn lower_cfg_body(
     cfg: &MirCfgBody,
+    body: Option<&MirBlock>,
     fn_ret_tys: &HashMap<String, Option<MlirType>>,
     is_private: bool,
 ) -> MlirFunc {
-    let mut lowerer = FnLowerer::new(cfg, fn_ret_tys);
+    let mut lowerer = FnLowerer::new(cfg, body, fn_ret_tys);
 
     // Build MLIR function parameters carrying MVS ownership & `noalias` attributes.
     let mut params = Vec::with_capacity(cfg.params.len());

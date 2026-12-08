@@ -176,6 +176,35 @@ pub(crate) unsafe fn list_elems_raw<'a>(list: *const u8) -> &'a [i64] {
     }
 }
 
+/// Allocates a Perceus heap list pre-sized to `len` elements (`len == cap == n`) with
+/// uninitialized backing storage for SIMD kernels and `std.par` bulk materialization.
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_par_alloc_list(len: usize) -> *mut u8 {
+    let payload = avocet_alloc(size_of::<AvocetList>(), align_of::<AvocetList>());
+    let data = if len > 0 {
+        let layout = Layout::array::<i64>(len).expect("avocet-rt: list capacity overflow");
+        let raw = unsafe { alloc(layout) as *mut i64 };
+        if raw.is_null() {
+            handle_alloc_error(layout);
+        }
+        raw
+    } else {
+        ptr::null_mut()
+    };
+    unsafe {
+        ptr::write(
+            payload as *mut AvocetList,
+            AvocetList {
+                len,
+                cap: len,
+                data,
+            },
+        );
+    }
+    crate::alloc::register_alloc_dtor(payload, drop_list_buffer);
+    payload
+}
+
 /// Allocates a new Perceus heap list with initial capacity `cap`.
 #[unsafe(no_mangle)]
 pub extern "C" fn avocet_list_new(cap: usize) -> *mut u8 {

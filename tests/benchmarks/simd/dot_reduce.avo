@@ -1,0 +1,30 @@
+// Week 37 SIMD Benchmark 2: Fused `dot_reduce` (zero intermediate allocation)
+// `std.par.reduce(std.par.zip_map(a, b, |x, y| x * y), 0.0, |acc, v| acc + v)`
+// Lowers to fused `linalg.generic` reduction -> `vector.fma` + `vector.reduction <add>`
+// and executes via hardware AVX2+FMA 4x unrolled accumulators with 0 heap allocations per sweep.
+
+pub fn dot_f64(a: [f64], b: [f64]) -> f64
+    requires a.len == b.len
+{
+    return std.par.reduce(std.par.zip_map(a, b, |x, y| x * y), 0.0, |acc, v| acc + v)
+}
+
+pub fn main() {
+    let n: i64 = 2000000
+    let mut a: [f64] = []
+    let mut b: [f64] = []
+    let mut i: i64 = 0
+    while i < n {
+        a.push(f64(i % 256) * 0.01 + 0.5)
+        b.push(f64((i * 3) % 256) * 0.01 + 0.25)
+        i += 1
+    }
+
+    let mut total: f64 = 0.0
+    let mut iter: i64 = 0
+    while iter < 150 {
+        total += dot_f64(a, b)
+        iter += 1
+    }
+    print(i64(total / 1000000.0))
+}

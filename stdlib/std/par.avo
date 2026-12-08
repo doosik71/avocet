@@ -1,0 +1,95 @@
+// Avocet Standard Library: `std.par` (RFC-0003 §4.1 & §5, Week 37)
+// Data-parallel array primitives lowered by the MLIR backend through:
+//   `avocet.par_map` / `avocet.par_reduce`
+//     -> `linalg.generic` (with producer-consumer loop fusion)
+//     -> One-Shot Bufferization (`tensor<?xT>` -> `memref<?xT>`)
+//     -> `affine.for` + `vector` SIMD (AVX-512, AVX2, ARM NEON, RISC-V RVV)
+//     -> LLVM IR vector instructions + hardware SIMD execution (`avocet-rt`).
+
+/// Applies pure elementwise transform `f` across `items` in data-parallel SIMD lanes.
+pub fn map<T, U>(items: [T], f: fn(T) -> U) -> [U]
+    ensures result.len == items.len
+{
+    let mut out: [U] = []
+    let mut i: i64 = 0
+    while i < items.len {
+        out.push(f(items[i]))
+        i += 1
+    }
+    return out
+}
+
+/// Applies pure elementwise binary transform `f` across equal-length arrays `a` and `b`.
+/// The `requires a.len == b.len` contract lowers to `avocet.assume`, eliminating
+/// inner-loop bounds checks before `linalg.generic` -> `vector` SIMD vectorization.
+pub fn zip_map<A, B, U>(a: [A], b: [B], f: fn(A, B) -> U) -> [U]
+    requires a.len == b.len
+    ensures result.len == a.len
+{
+    let mut out: [U] = []
+    let mut i: i64 = 0
+    while i < a.len {
+        out.push(f(a[i], b[i]))
+        i += 1
+    }
+    return out
+}
+
+/// Associative parallel reduction over `items` starting from identity `init`.
+/// Lowers to vectorized lane accumulation + `vector.reduction`.
+pub fn reduce<T>(items: [T], init: T, f: fn(T, T) -> T) -> T {
+    let mut acc = init
+    let mut i: i64 = 0
+    while i < items.len {
+        acc = f(acc, items[i])
+        i += 1
+    }
+    return acc
+}
+
+/// Canonical SAXPY kernel (`alpha * a[i] + b[i]` for `f32`) — lowers to `vector.fma`.
+pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
+    requires a.len == b.len
+    ensures result.len == a.len
+{
+    return std.par.zip_map(a, b, |x, y| alpha * x + y)
+}
+
+/// Canonical DAXPY kernel (`alpha * a[i] + b[i]` for `f64`) — lowers to `vector.fma`.
+pub fn scale_add_f64(a: [f64], b: [f64], alpha: f64) -> [f64]
+    requires a.len == b.len
+    ensures result.len == a.len
+{
+    return std.par.zip_map(a, b, |x, y| alpha * x + y)
+}
+
+/// Data-parallel `f32` dot product (fused `zip_map` + `reduce`).
+pub fn dot_f32(a: [f32], b: [f32]) -> f32
+    requires a.len == b.len
+{
+    let prods = std.par.zip_map(a, b, |x, y| x * y)
+    return std.par.reduce(prods, f32(0.0), |acc, v| acc + v)
+}
+
+/// Data-parallel `f64` dot product (fused `zip_map` + `reduce`).
+pub fn dot_f64(a: [f64], b: [f64]) -> f64
+    requires a.len == b.len
+{
+    let prods = std.par.zip_map(a, b, |x, y| x * y)
+    return std.par.reduce(prods, 0.0, |acc, v| acc + v)
+}
+
+/// Data-parallel `f32` sum reduction (`vector.reduction <add>`).
+pub fn sum_f32(xs: [f32]) -> f32 {
+    return std.par.reduce(xs, f32(0.0), |acc, x| acc + x)
+}
+
+/// Data-parallel `f64` sum reduction (`vector.reduction <add>`).
+pub fn sum_f64(xs: [f64]) -> f64 {
+    return std.par.reduce(xs, 0.0, |acc, x| acc + x)
+}
+
+/// Data-parallel `i64` sum reduction (`vector.reduction <add>`).
+pub fn sum_i64(xs: [i64]) -> i64 {
+    return std.par.reduce(xs, 0, |acc, x| acc + x)
+}

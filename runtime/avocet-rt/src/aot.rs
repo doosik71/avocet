@@ -17,10 +17,11 @@ use crate::arena::{
 };
 use crate::collections::{
     avocet_list_drop, avocet_list_get, avocet_list_len, avocet_list_new, avocet_list_push,
-    avocet_list_set, avocet_str_bytes, avocet_str_concat, avocet_str_contains, avocet_str_drop,
-    avocet_str_eq, avocet_str_from_bool, avocet_str_from_f64, avocet_str_from_i64, avocet_str_len,
-    avocet_str_new, avocet_str_starts_with, avocet_tagged_alloc, avocet_tagged_drop,
-    avocet_tagged_field, avocet_tagged_new1, avocet_tagged_tag,
+    avocet_list_set, avocet_par_alloc_list, avocet_str_bytes, avocet_str_concat,
+    avocet_str_contains, avocet_str_drop, avocet_str_eq, avocet_str_from_bool, avocet_str_from_f64,
+    avocet_str_from_i64, avocet_str_len, avocet_str_new, avocet_str_starts_with,
+    avocet_tagged_alloc, avocet_tagged_drop, avocet_tagged_field, avocet_tagged_new1,
+    avocet_tagged_tag,
 };
 use crate::deferred::{
     avocet_deferred_pending, avocet_drain_deferred, avocet_drain_deferred_all,
@@ -29,6 +30,11 @@ use crate::deferred::{
 use crate::promote::{
     avocet_promote_enqueue_child, avocet_promote_list, avocet_promote_list_shallow,
     avocet_promote_str, avocet_promote_tagged, avocet_promote_tree,
+};
+use crate::simd::{
+    avocet_par_dot_f64, avocet_par_map_affine_f64, avocet_par_reduce_sum_f32,
+    avocet_par_reduce_sum_f64, avocet_par_reduce_sum_i64, avocet_par_scale_add_f32,
+    avocet_par_scale_add_f64, avocet_par_zip_binop_f64,
 };
 use crate::task::{
     avocet_task_is_cancelled, avocet_task_scope_cancel, avocet_task_scope_enter,
@@ -163,5 +169,16 @@ pub fn force_link() {
         avocet_arena_clear as *const u8,
         avocet_arena_drop as *const u8,
     ];
-    black_box((syms, aot_syms));
+    let simd_syms: [*const u8; 9] = [
+        avocet_par_alloc_list as *const u8,
+        avocet_par_scale_add_f64 as *const u8,
+        avocet_par_scale_add_f32 as *const u8,
+        avocet_par_map_affine_f64 as *const u8,
+        avocet_par_zip_binop_f64 as *const u8,
+        avocet_par_reduce_sum_f64 as *const u8,
+        avocet_par_reduce_sum_f32 as *const u8,
+        avocet_par_reduce_sum_i64 as *const u8,
+        avocet_par_dot_f64 as *const u8,
+    ];
+    black_box((syms, aot_syms, simd_syms));
 }

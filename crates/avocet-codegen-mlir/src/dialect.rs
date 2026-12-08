@@ -61,6 +61,12 @@ pub enum MlirType {
     MemRef0D(Box<MlirType>),
     /// Dynamic 1D memory buffer (`memref<?xT>`) produced after bufferization.
     MemRefDyn(Box<MlirType>),
+    /// Hardware SIMD vector (`vector<NxT>` or scalable `vector<[N]xT>` for RISC-V RVV / SVE).
+    Vector {
+        lanes: usize,
+        scalable: bool,
+        elem: Box<MlirType>,
+    },
     /// Perceus heap-managed object pointer (`!avocet.obj`).
     AvocetObj,
     /// Perceus heap string (`!avocet.str`).
@@ -76,6 +82,15 @@ pub enum MlirType {
 }
 
 impl MlirType {
+    /// Constructs a fixed or scalable SIMD vector type (`vector<NxT>` / `vector<[N]xT>`).
+    pub fn vector(lanes: usize, scalable: bool, elem: MlirType) -> Self {
+        MlirType::Vector {
+            lanes,
+            scalable,
+            elem: Box::new(elem),
+        }
+    }
+
     /// Returns `true` if this type satisfies upstream MLIR's `MemRefElementTypeInterface`
     /// (signless integers, floats, and `index`).
     pub fn is_valid_memref_elem(&self) -> bool {
@@ -90,6 +105,17 @@ impl MlirType {
                 | MlirType::F64
                 | MlirType::Index
         )
+    }
+
+    /// Returns the scalar element type for a `TensorDyn`, `MemRefDyn`, `MemRef0D`, or `Vector`.
+    pub fn element_type(&self) -> Option<&MlirType> {
+        match self {
+            MlirType::TensorDyn(e)
+            | MlirType::MemRefDyn(e)
+            | MlirType::MemRef0D(e)
+            | MlirType::Vector { elem: e, .. } => Some(e.as_ref()),
+            _ => None,
+        }
     }
 }
 
@@ -107,6 +133,17 @@ impl fmt::Display for MlirType {
             MlirType::TensorDyn(elem) => write!(f, "tensor<?x{elem}>"),
             MlirType::MemRef0D(elem) => write!(f, "memref<{elem}>"),
             MlirType::MemRefDyn(elem) => write!(f, "memref<?x{elem}>"),
+            MlirType::Vector {
+                lanes,
+                scalable,
+                elem,
+            } => {
+                if *scalable {
+                    write!(f, "vector<[{lanes}]x{elem}>")
+                } else {
+                    write!(f, "vector<{lanes}x{elem}>")
+                }
+            }
             MlirType::AvocetObj => write!(f, "!avocet.obj"),
             MlirType::AvocetStr => write!(f, "!avocet.str"),
             MlirType::AvocetList => write!(f, "!avocet.list"),
@@ -242,6 +279,40 @@ impl fmt::Display for ArithFloatBinOp {
     }
 }
 
+/// Horizontal reduction combiner kind for `vector.reduction`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VectorReductionKind {
+    Add,
+    Mul,
+    Min,
+    Max,
+}
+
+impl fmt::Display for VectorReductionKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            VectorReductionKind::Add => write!(f, "add"),
+            VectorReductionKind::Mul => write!(f, "mul"),
+            VectorReductionKind::Min => write!(f, "minnumf"),
+            VectorReductionKind::Max => write!(f, "maxnumf"),
+        }
+    }
+}
+
+/// Captured scalar element-wise kernel body for `avocet.par_map` / `avocet.par_reduce`
+/// (Week 37, RFC-0003 §5.2).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParKernelRegion {
+    /// Element parameters bound inside the kernel (e.g. `(%x: f32, %y: f32)` or `(%acc: f32, %x: f32)`).
+    pub params: Vec<(MlirValue, MlirType)>,
+    /// Outer SSA values captured from the enclosing function (e.g. `%arg2: f32` for `alpha`).
+    pub captures: Vec<(MlirValue, MlirType)>,
+    /// Lowered arithmetic operations computing the output element.
+    pub body_ops: Vec<MlirOp>,
+    /// Yielded scalar result of the kernel body.
+    pub yield_val: Option<(MlirValue, MlirType)>,
+}
+
 /// A single SSA operation inside an [`MlirBlock`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MlirOp {
@@ -353,6 +424,87 @@ pub enum MlirOp {
         yield_vals: Vec<(MlirValue, MlirType)>,
     },
 
+    // --- Standard MLIR `tensor`, `linalg`, `affine`, `vector` Dialects (Week 37 SIMD) ---
+    /// `tensor.dim %t, %c0 : tensor<?xT>`
+    TensorDim {
+        result: MlirValue,
+        tensor: MlirValue,
+        dim_idx: MlirValue,
+        tensor_ty: MlirType,
+    },
+    /// `tensor.empty(%dim) : tensor<?xT>`
+    TensorEmpty {
+        result: MlirValue,
+        size: MlirValue,
+        elem_ty: MlirType,
+    },
+    /// `linalg.generic {indexing_maps = [...], iterator_types = [...]} ins(...) outs(...) { ^bb0(...): ... linalg.yield ... }`
+    /// Supports both tensor value semantics (`result: Some`) and post-bufferization memref semantics (`result: None`).
+    LinalgGeneric {
+        result: Option<(MlirValue, MlirType)>,
+        indexing_maps: Vec<String>,
+        iterator_types: Vec<String>,
+        ins: Vec<(MlirValue, MlirType)>,
+        outs: Vec<(MlirValue, MlirType)>,
+        block_args: Vec<(MlirValue, MlirType)>,
+        body_ops: Vec<MlirOp>,
+        yield_val: (MlirValue, MlirType),
+    },
+    /// `affine.for %iv = %lb to %ub step <W> [iter_args(...) -> (...)] { ... }`
+    AffineFor {
+        results: Vec<(MlirValue, MlirType)>,
+        iv: MlirValue,
+        lower: MlirValue,
+        upper: MlirValue,
+        step: i64,
+        iter_args: Vec<(MlirValue, MlirValue, MlirType)>,
+        body_ops: Vec<MlirOp>,
+        yield_vals: Vec<(MlirValue, MlirType)>,
+    },
+    /// `vector.broadcast %s : T to vector<NxT>`
+    VectorBroadcast {
+        result: MlirValue,
+        scalar: MlirValue,
+        scalar_ty: MlirType,
+        vec_ty: MlirType,
+    },
+    /// `vector.load %mem[%iv] : memref<?xT>, vector<NxT>`
+    VectorLoad {
+        result: MlirValue,
+        memref: MlirValue,
+        indices: Vec<MlirValue>,
+        memref_ty: MlirType,
+        vec_ty: MlirType,
+    },
+    /// `vector.store %v, %mem[%iv] : memref<?xT>, vector<NxT>`
+    VectorStore {
+        value: MlirValue,
+        memref: MlirValue,
+        indices: Vec<MlirValue>,
+        memref_ty: MlirType,
+        vec_ty: MlirType,
+    },
+    /// `vector.fma %lhs, %rhs, %acc : vector<NxT>`
+    VectorFma {
+        result: MlirValue,
+        lhs: MlirValue,
+        rhs: MlirValue,
+        acc: MlirValue,
+        vec_ty: MlirType,
+    },
+    /// `vector.reduction <add>, %v : vector<NxT> into T`
+    VectorReduction {
+        result: MlirValue,
+        kind: VectorReductionKind,
+        vector: MlirValue,
+        vec_ty: MlirType,
+        elem_ty: MlirType,
+    },
+    /// `vector.vscale : index` (scalable vector length multiplier for RISC-V RVV / ARM SVE)
+    VectorVscale {
+        result: MlirValue,
+    },
+
     // --- Standard MLIR `func` Dialect ---
     FuncCall {
         result: Option<(MlirValue, MlirType)>,
@@ -428,6 +580,8 @@ pub enum MlirOp {
         inputs: Vec<(MlirValue, MlirType)>,
         result_ty: MlirType,
         kernel_desc: String,
+        #[serde(default)]
+        kernel_body: Option<ParKernelRegion>,
     },
     /// `avocet.par_reduce`: High-level data-parallel reduction (`std.par.reduce`).
     AvocetParReduce {
@@ -436,6 +590,8 @@ pub enum MlirOp {
         init: (MlirValue, MlirType),
         result_ty: MlirType,
         op_desc: String,
+        #[serde(default)]
+        kernel_body: Option<ParKernelRegion>,
     },
     /// `avocet.task.scope`: Structured concurrency scope boundary.
     AvocetTaskScope {
@@ -523,6 +679,12 @@ pub struct DialectOpCounts {
     pub scf_for: usize,
     pub scf_if: usize,
     pub memref_ops: usize,
+    pub tensor_ops: usize,
+    pub linalg_generic: usize,
+    pub affine_for: usize,
+    pub vector_ops: usize,
+    pub vector_fma: usize,
+    pub vector_reduction: usize,
     pub par_map: usize,
     pub par_reduce: usize,
     pub task_scope: usize,
@@ -567,6 +729,31 @@ impl MlirModule {
                     MlirOp::ScfFor { body_ops, .. } => {
                         counts.scf_for += 1;
                         count_ops(body_ops, counts);
+                    }
+                    MlirOp::TensorDim { .. } | MlirOp::TensorEmpty { .. } => {
+                        counts.tensor_ops += 1;
+                    }
+                    MlirOp::LinalgGeneric { body_ops, .. } => {
+                        counts.linalg_generic += 1;
+                        count_ops(body_ops, counts);
+                    }
+                    MlirOp::AffineFor { body_ops, .. } => {
+                        counts.affine_for += 1;
+                        count_ops(body_ops, counts);
+                    }
+                    MlirOp::VectorBroadcast { .. }
+                    | MlirOp::VectorLoad { .. }
+                    | MlirOp::VectorStore { .. }
+                    | MlirOp::VectorVscale { .. } => {
+                        counts.vector_ops += 1;
+                    }
+                    MlirOp::VectorFma { .. } => {
+                        counts.vector_ops += 1;
+                        counts.vector_fma += 1;
+                    }
+                    MlirOp::VectorReduction { .. } => {
+                        counts.vector_ops += 1;
+                        counts.vector_reduction += 1;
                     }
                     _ => {}
                 }
@@ -847,6 +1034,238 @@ fn print_op(out: &mut String, op: &MlirOp, mode: MlirPrintMode, indent: usize) {
         } => {
             let _ = writeln!(out, "{result} = arith.cmpf {pred}, {lhs}, {rhs} : {ty}");
         }
+        MlirOp::TensorDim {
+            result,
+            tensor,
+            dim_idx,
+            tensor_ty,
+        } => {
+            let _ = writeln!(
+                out,
+                "{result} = tensor.dim {tensor}, {dim_idx} : {tensor_ty}"
+            );
+        }
+        MlirOp::TensorEmpty {
+            result,
+            size,
+            elem_ty,
+        } => {
+            let _ = writeln!(out, "{result} = tensor.empty({size}) : tensor<?x{elem_ty}>");
+        }
+        MlirOp::LinalgGeneric {
+            result,
+            indexing_maps,
+            iterator_types,
+            ins,
+            outs,
+            block_args,
+            body_ops,
+            yield_val,
+        } => {
+            if let Some((res, _)) = result {
+                let _ = write!(out, "{res} = ");
+            }
+            out.push_str("linalg.generic {\n");
+            for _ in 0..(indent + 2) {
+                out.push(' ');
+            }
+            let _ = writeln!(out, "indexing_maps = [{}],", indexing_maps.join(", "));
+            for _ in 0..(indent + 2) {
+                out.push(' ');
+            }
+            let iters: Vec<String> = iterator_types
+                .iter()
+                .map(|it| format!("\"{it}\""))
+                .collect();
+            let _ = writeln!(out, "iterator_types = [{}]", iters.join(", "));
+            for _ in 0..indent {
+                out.push(' ');
+            }
+            out.push_str("} ins(");
+            for (i, (v, _)) in ins.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{v}");
+            }
+            out.push_str(" : ");
+            for (i, (_, ty)) in ins.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{ty}");
+            }
+            out.push_str(") outs(");
+            for (i, (v, _)) in outs.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{v}");
+            }
+            out.push_str(" : ");
+            for (i, (_, ty)) in outs.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{ty}");
+            }
+            out.push_str(") {\n");
+            for _ in 0..indent {
+                out.push(' ');
+            }
+            out.push_str("^bb0(");
+            for (i, (arg, ty)) in block_args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{arg}: {ty}");
+            }
+            out.push_str("):\n");
+            for inner in body_ops {
+                print_op(out, inner, mode, indent + 2);
+            }
+            for _ in 0..(indent + 2) {
+                out.push(' ');
+            }
+            let _ = writeln!(out, "linalg.yield {} : {}", yield_val.0, yield_val.1);
+            for _ in 0..indent {
+                out.push(' ');
+            }
+            if let Some((_, rty)) = result {
+                let _ = writeln!(out, "}} -> {rty}");
+            } else {
+                out.push_str("}\n");
+            }
+        }
+        MlirOp::AffineFor {
+            results,
+            iv,
+            lower,
+            upper,
+            step,
+            iter_args,
+            body_ops,
+            yield_vals,
+        } => {
+            if !results.is_empty() {
+                for (i, (rv, _)) in results.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{rv}");
+                }
+                out.push_str(" = ");
+            }
+            let _ = write!(out, "affine.for {iv} = {lower} to {upper} step {step}");
+            if !iter_args.is_empty() {
+                out.push_str(" iter_args(");
+                for (i, (arg_v, init_v, _)) in iter_args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{arg_v} = {init_v}");
+                }
+                out.push_str(") -> (");
+                for (i, (_, _, ty)) in iter_args.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{ty}");
+                }
+                out.push(')');
+            }
+            out.push_str(" {\n");
+            for inner in body_ops {
+                print_op(out, inner, mode, indent + 2);
+            }
+            if !yield_vals.is_empty() {
+                for _ in 0..(indent + 2) {
+                    out.push(' ');
+                }
+                out.push_str("affine.yield ");
+                for (i, (yv, _)) in yield_vals.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{yv}");
+                }
+                out.push_str(" : ");
+                for (i, (_, ty)) in yield_vals.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{ty}");
+                }
+                out.push('\n');
+            }
+            for _ in 0..indent {
+                out.push(' ');
+            }
+            out.push_str("}\n");
+        }
+        MlirOp::VectorBroadcast {
+            result,
+            scalar,
+            scalar_ty,
+            vec_ty,
+        } => {
+            let _ = writeln!(
+                out,
+                "{result} = vector.broadcast {scalar} : {scalar_ty} to {vec_ty}"
+            );
+        }
+        MlirOp::VectorLoad {
+            result,
+            memref,
+            indices,
+            memref_ty,
+            vec_ty,
+        } => {
+            let idxs: Vec<String> = indices.iter().map(|v| format!("{v}")).collect();
+            let _ = writeln!(
+                out,
+                "{result} = vector.load {memref}[{}] : {memref_ty}, {vec_ty}",
+                idxs.join(", ")
+            );
+        }
+        MlirOp::VectorStore {
+            value,
+            memref,
+            indices,
+            memref_ty,
+            vec_ty,
+        } => {
+            let idxs: Vec<String> = indices.iter().map(|v| format!("{v}")).collect();
+            let _ = writeln!(
+                out,
+                "vector.store {value}, {memref}[{}] : {memref_ty}, {vec_ty}",
+                idxs.join(", ")
+            );
+        }
+        MlirOp::VectorFma {
+            result,
+            lhs,
+            rhs,
+            acc,
+            vec_ty,
+        } => {
+            let _ = writeln!(out, "{result} = vector.fma {lhs}, {rhs}, {acc} : {vec_ty}");
+        }
+        MlirOp::VectorReduction {
+            result,
+            kind,
+            vector,
+            vec_ty,
+            elem_ty,
+        } => {
+            let _ = writeln!(
+                out,
+                "{result} = vector.reduction <{kind}>, {vector} : {vec_ty} into {elem_ty}"
+            );
+        }
+        MlirOp::VectorVscale { result } => {
+            let _ = writeln!(out, "{result} = vector.vscale : index");
+        }
         MlirOp::FuncCall {
             result,
             callee,
@@ -1094,6 +1513,7 @@ fn print_op(out: &mut String, op: &MlirOp, mode: MlirPrintMode, indent: usize) {
             inputs,
             result_ty,
             kernel_desc,
+            ..
         } => match mode {
             MlirPrintMode::Generic => {
                 print_generic_op(
@@ -1117,6 +1537,7 @@ fn print_op(out: &mut String, op: &MlirOp, mode: MlirPrintMode, indent: usize) {
             init,
             result_ty,
             op_desc,
+            ..
         } => match mode {
             MlirPrintMode::Generic => {
                 print_generic_op(

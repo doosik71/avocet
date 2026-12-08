@@ -10,6 +10,7 @@
 pub mod contract_opt;
 pub mod dialect;
 pub mod hot_opt;
+pub mod linalg_vector_lower;
 pub mod llvm_lower;
 pub mod lower;
 pub mod noalias;
@@ -21,10 +22,14 @@ pub use contract_opt::{ContractOptStats, RangeEnv, SymTerm, run_contract_range_o
 pub use dialect::{
     ArithFloatBinOp, ArithIntBinOp, CmpFPred, CmpIPred, DialectOpCounts, MlirAttr, MlirBlock,
     MlirFunc, MlirModule, MlirOp, MlirParam, MlirPrintMode, MlirTerminator, MlirType, MlirValue,
-    format_mlir_sym,
+    ParKernelRegion, VectorReductionKind, format_mlir_sym,
 };
 pub use hot_opt::{
     HotLoopOptStats, MLIR_ALWAYSINLINE_MAX_OPS, MLIR_INLINEHINT_MAX_OPS, run_hot_loop_opt_pass,
+};
+pub use linalg_vector_lower::{
+    BufferizeStats, LinalgLowerStats, SimdPipelineStats, SimdTarget, VectorizeStats,
+    lower_linalg_to_affine_vector, lower_par_to_linalg, run_one_shot_bufferization,
 };
 pub use llvm_lower::{
     LlvmEmitReport, LlvmToolStatus, compile_llvm_ir_to_object, emit_llvm_dialect_mlir,
@@ -41,12 +46,14 @@ pub use verifier::{
 
 use avocet_mir::MirProgram;
 
-/// End-to-end summary of the Week 29 Release compilation pipeline
-/// (`avocet` MIR → `avocet` MLIR → `contract_opt` BCE → `scf`/`memref` → MVS `noalias` → LLVM IR).
+/// End-to-end summary of the Week 29–37 Release compilation pipeline
+/// (`avocet` MIR → `avocet` MLIR → `contract_opt` BCE → `linalg` → One-Shot Bufferization →
+/// `affine`/`vector` SIMD → `scf`/`memref` → MVS `noalias` → LLVM IR).
 #[derive(Clone, Debug)]
 pub struct ReleasePipelineReport {
     pub module: MlirModule,
     pub contract_opt: ContractOptStats,
+    pub simd: Option<SimdPipelineStats>,
     pub scf_memref: ScfMemRefLowerStats,
     pub hot_opt: HotLoopOptStats,
     pub llvm: LlvmEmitReport,
@@ -85,16 +92,71 @@ pub fn emit_scf_memref_mlir(
     Ok((module, text, opt_stats, lower_stats))
 }
 
-/// Full Week 29 Release lowering pipeline:
-/// `avocet` MIR → `avocet` MLIR → `contract_opt` (100% loop BCE) → `scf`+`memref`+`arith`
-/// → MVS `noalias` attributes → MLIR `llvm` dialect + verified opaque-pointer LLVM IR (`.ll`).
-pub fn emit_llvm_release(
+/// Week 37 Stage 1 pipeline: lowers `avocet.par_map` / `avocet.par_reduce` (with loop fusion)
+/// into target-independent `tensor` + `linalg.generic` MLIR (RFC-0003 §5.2).
+pub fn emit_linalg_mlir(
     program: &MirProgram,
     options: &MlirLowerOptions,
+    mode: MlirPrintMode,
+) -> Result<(MlirModule, String, ContractOptStats, LinalgLowerStats), String> {
+    let mut module = lower_mir_to_mlir(program, options);
+    verify_mlir_module(&module)?;
+    let opt_stats = run_contract_range_opt_pass(&mut module);
+    verify_mlir_module(&module)?;
+    let linalg_stats = lower_par_to_linalg(&mut module);
+    verify_mlir_module(&module)?;
+    let text = module.print(mode);
+    Ok((module, text, opt_stats, linalg_stats))
+}
+
+/// Week 37 Full SIMD pipeline (`linalg.generic` → One-Shot Bufferization → `affine` → `vector`
+/// targeting AVX-512, AVX2, ARM NEON, or RISC-V RVV).
+pub fn emit_simd_mlir(
+    program: &MirProgram,
+    options: &MlirLowerOptions,
+    target: SimdTarget,
+    mode: MlirPrintMode,
+) -> Result<(MlirModule, String, ContractOptStats, SimdPipelineStats), String> {
+    let mut module = lower_mir_to_mlir(program, options);
+    verify_mlir_module(&module)?;
+    let opt_stats = run_contract_range_opt_pass(&mut module);
+    verify_mlir_module(&module)?;
+    let linalg = lower_par_to_linalg(&mut module);
+    verify_mlir_module(&module)?;
+    let bufferize = run_one_shot_bufferization(&mut module);
+    verify_mlir_module(&module)?;
+    let vectorize = lower_linalg_to_affine_vector(&mut module, target);
+    verify_mlir_module(&module)?;
+    let text = module.print(mode);
+    Ok((
+        module,
+        text,
+        opt_stats,
+        SimdPipelineStats {
+            target,
+            linalg,
+            bufferize,
+            vectorize,
+        },
+    ))
+}
+
+/// Full Week 37 Release SIMD lowering pipeline targeting an explicit [`SimdTarget`]
+/// (AVX-512, AVX2, ARM NEON, or RISC-V RVV), lowering all the way to LLVM IR (`.ll`).
+pub fn emit_simd_llvm_release(
+    program: &MirProgram,
+    options: &MlirLowerOptions,
+    target: SimdTarget,
 ) -> Result<ReleasePipelineReport, String> {
     let mut module = lower_mir_to_mlir(program, options);
     verify_mlir_module(&module)?;
     let contract_opt = run_contract_range_opt_pass(&mut module);
+    verify_mlir_module(&module)?;
+    let linalg = lower_par_to_linalg(&mut module);
+    verify_mlir_module(&module)?;
+    let bufferize = run_one_shot_bufferization(&mut module);
+    verify_mlir_module(&module)?;
+    let vectorize = lower_linalg_to_affine_vector(&mut module, target);
     verify_mlir_module(&module)?;
     let scf_memref = lower_avocet_to_scf_memref(&mut module);
     verify_mlir_module(&module)?;
@@ -104,6 +166,58 @@ pub fn emit_llvm_release(
     Ok(ReleasePipelineReport {
         module,
         contract_opt,
+        simd: Some(SimdPipelineStats {
+            target,
+            linalg,
+            bufferize,
+            vectorize,
+        }),
+        scf_memref,
+        hot_opt,
+        llvm,
+    })
+}
+
+/// Full Week 29–37 Release lowering pipeline:
+/// `avocet` MIR → `avocet` MLIR → `contract_opt` (100% loop BCE) →
+/// (`linalg` → One-Shot Bufferization → `affine`+`vector` SIMD when `std.par.*` is present) →
+/// `scf`+`memref`+`arith` → MVS `noalias` attributes → MLIR `llvm` dialect + verified
+/// opaque-pointer LLVM IR (`.ll`).
+pub fn emit_llvm_release(
+    program: &MirProgram,
+    options: &MlirLowerOptions,
+) -> Result<ReleasePipelineReport, String> {
+    let mut module = lower_mir_to_mlir(program, options);
+    verify_mlir_module(&module)?;
+    let contract_opt = run_contract_range_opt_pass(&mut module);
+    verify_mlir_module(&module)?;
+    let counts = module.dialect_op_counts();
+    let simd = if counts.par_map > 0 || counts.par_reduce > 0 {
+        let target = SimdTarget::host();
+        let linalg = lower_par_to_linalg(&mut module);
+        verify_mlir_module(&module)?;
+        let bufferize = run_one_shot_bufferization(&mut module);
+        verify_mlir_module(&module)?;
+        let vectorize = lower_linalg_to_affine_vector(&mut module, target);
+        verify_mlir_module(&module)?;
+        Some(SimdPipelineStats {
+            target,
+            linalg,
+            bufferize,
+            vectorize,
+        })
+    } else {
+        None
+    };
+    let scf_memref = lower_avocet_to_scf_memref(&mut module);
+    verify_mlir_module(&module)?;
+    let hot_opt = run_hot_loop_opt_pass(&mut module);
+    verify_mlir_module(&module)?;
+    let llvm = lower_to_llvm_ir(&mut module)?;
+    Ok(ReleasePipelineReport {
+        module,
+        contract_opt,
+        simd,
         scf_memref,
         hot_opt,
         llvm,
