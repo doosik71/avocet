@@ -1,0 +1,193 @@
+---
+source: crates/avocet-mir/tests/ffi_safety_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 5,
+    "warnings": 0,
+    "auto_fixable": 3
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E6010",
+      "severity": "error",
+      "category": "ffi_view_escape",
+      "message": "Struct 'VersionCache' field 'raw' cannot store foreign view type 'ffi.View<str>'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_ffi/err_ffi_view_escape.avo",
+          "line": 5,
+          "col_start": 5,
+          "col_end": 27,
+          "snippet": "pub raw: ffi.View<str>",
+          "label": "'ffi.View<str>' borrows C/Python memory and cannot be stored"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_ffi/err_ffi_view_escape.avo",
+          "line": 4,
+          "col_start": 1,
+          "col_end": 26,
+          "label": "in struct 'VersionCache'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Store or return the owned type 'T' instead of 'ffi.View<T>'",
+          "strategy": "use_owned_value",
+          "confidence": 0.88,
+          "safe_auto_apply": false,
+          "hint": "Replace 'ffi.View<T>' with 'T' in the declaration and call '.to_owned()' where the view is created."
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E6010",
+      "severity": "error",
+      "category": "ffi_view_escape",
+      "message": "Function 'version_view' cannot return foreign view type 'ffi.View<str>'; return an owned value instead.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_ffi/err_ffi_view_escape.avo",
+          "line": 12,
+          "col_start": 8,
+          "col_end": 20,
+          "snippet": "pub fn version_view(p: ffi.Ptr<i8>) -> ffi.View<str> {",
+          "label": "'ffi.View<str>' cannot escape via function return (RFC-0004 rule 3)"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Store or return the owned type 'T' instead of 'ffi.View<T>'",
+          "strategy": "use_owned_value",
+          "confidence": 0.88,
+          "safe_auto_apply": false,
+          "hint": "Replace 'ffi.View<T>' with 'T' in the declaration and call '.to_owned()' where the view is created."
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E6010",
+      "severity": "error",
+      "category": "ffi_view_escape",
+      "message": "Cannot return foreign view 'ffi.View<str>': it borrows C/Python memory that is only valid inside this function.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_ffi/err_ffi_view_escape.avo",
+          "line": 19,
+          "col_start": 12,
+          "col_end": 16,
+          "snippet": "return view",
+          "label": "'ffi.View<str>' escapes via return (RFC-0004 rule 3)"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Copy the foreign view into Avocet memory with '.to_owned()'",
+          "strategy": "convert_to_owned",
+          "confidence": 0.96,
+          "safe_auto_apply": true,
+          "hint": "'ffi.View<T>' borrows memory owned by C/Python and is only valid inside the current scope (RFC-0004 rule 3).",
+          "edits": [
+            {
+              "file": "tests/ui/fail_ffi/err_ffi_view_escape.avo",
+              "line_start": 19,
+              "col_start": 12,
+              "line_end": 19,
+              "col_end": 16,
+              "replacement": "view.to_owned()"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_04",
+      "code": "E6010",
+      "severity": "error",
+      "category": "ffi_view_escape",
+      "message": "Cannot return foreign view 'ffi.View<str>': it borrows C/Python memory that is only valid inside this function.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_ffi/err_ffi_view_escape.avo",
+          "line": 24,
+          "col_start": 15,
+          "col_end": 34,
+          "snippet": "return Ok(ffi.c_str_view(raw))",
+          "label": "'ffi.View<str>' escapes via return (RFC-0004 rule 3)"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Copy the foreign view into Avocet memory with '.to_owned()'",
+          "strategy": "convert_to_owned",
+          "confidence": 0.96,
+          "safe_auto_apply": true,
+          "hint": "'ffi.View<T>' borrows memory owned by C/Python and is only valid inside the current scope (RFC-0004 rule 3).",
+          "edits": [
+            {
+              "file": "tests/ui/fail_ffi/err_ffi_view_escape.avo",
+              "line_start": 24,
+              "col_start": 15,
+              "line_end": 24,
+              "col_end": 34,
+              "replacement": "ffi.c_str_view(raw).to_owned()"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_05",
+      "code": "E6010",
+      "severity": "error",
+      "category": "ffi_view_escape",
+      "message": "Struct field 'text' cannot store foreign view 'ffi.View<str>'; copy it with '.to_owned()'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_ffi/err_ffi_view_escape.avo",
+          "line": 28,
+          "col_start": 26,
+          "col_end": 43,
+          "snippet": "return Owned { text: ffi.c_str_view(p) }",
+          "label": "'ffi.View<str>' would outlive the foreign memory it borrows"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Copy the foreign view into Avocet memory with '.to_owned()'",
+          "strategy": "convert_to_owned",
+          "confidence": 0.96,
+          "safe_auto_apply": true,
+          "hint": "'ffi.View<T>' borrows memory owned by C/Python and is only valid inside the current scope (RFC-0004 rule 3).",
+          "edits": [
+            {
+              "file": "tests/ui/fail_ffi/err_ffi_view_escape.avo",
+              "line_start": 28,
+              "col_start": 26,
+              "line_end": 28,
+              "col_end": 43,
+              "replacement": "ffi.c_str_view(p).to_owned()"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

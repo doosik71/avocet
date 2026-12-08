@@ -2,6 +2,7 @@
 
 pub mod ai_json;
 pub mod code;
+pub mod ffi_patches;
 pub mod patches;
 pub mod span;
 
@@ -10,6 +11,10 @@ pub use ai_json::{
     DiagnosticSpan, Patch, ReportStatus, Severity, SpanRole, Summary, TextEdit, validate_v1_schema,
 };
 pub use code::ErrorCode;
+pub use ffi_patches::{
+    NullGuardFallback, NullGuardSite, build_ffi_missing_defer, build_ffi_null_unchecked,
+    build_ffi_view_escape,
+};
 pub use patches::{
     ImmutableBindingPatchSite, MissingMatchArm, TypeMismatchFix, build_aliasing_violation,
     build_assertion_violation, build_contract_weakened_warning, build_immutability_violation,

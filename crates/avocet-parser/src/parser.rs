@@ -4,10 +4,10 @@ use avocet_lexer::{Token, TokenKind};
 use crate::ast::{
     AssertStmt, AssignOp, AssignStmt, BinaryOp, Block, ConstDecl, ContractClause, ContractKind,
     DeferStmt, ElseBranch, EnumDecl, EnumVariant, EnumVariantKind, Expr, ExprKind, FieldPattern,
-    FnDecl, FnSignature, ForStmt, GenericBound, Ident, ImplDecl, InvariantClause, Item,
-    LambdaParam, LetStmt, MapEntry, MatchArm, Param, Path, Pattern, PatternKind, Program,
-    ReturnStmt, Stmt, StringPart, StructDecl, StructField, StructLitField, TestDecl, TraitDecl,
-    TypeExpr, TypeKind, UnaryOp, UseDecl, WhileStmt,
+    FnDecl, FnSignature, ForStmt, ForeignLang, ForeignSource, GenericBound, Ident, ImplDecl,
+    InvariantClause, Item, LambdaParam, LetStmt, MapEntry, MatchArm, Param, Path, Pattern,
+    PatternKind, Program, ReturnStmt, Stmt, StringPart, StructDecl, StructField, StructLitField,
+    TestDecl, TraitDecl, TypeExpr, TypeKind, UnaryOp, UseDecl, WhileStmt,
 };
 
 pub(crate) struct Parser<'a> {
@@ -312,6 +312,53 @@ impl<'a> Parser<'a> {
 
     fn parse_use_decl(&mut self) -> Option<UseDecl> {
         let use_tok = self.expect(&TokenKind::Use, ErrorCode::E1020)?;
+
+        // RFC-0004 foreign import: `use c "sqlite3.h" [as alias]` / `use py "numpy" [as alias]`.
+        if let TokenKind::Ident(lang_name) = self.peek_kind().clone()
+            && matches!(lang_name.as_str(), "c" | "py")
+            && let TokenKind::StringLit(source) = self.peek_offset_kind(1).clone()
+        {
+            let lang_tok = self.bump();
+            let src_tok = self.bump();
+            let lang = if lang_name == "c" {
+                ForeignLang::C
+            } else {
+                ForeignLang::Py
+            };
+            let alias = if self.eat(&TokenKind::As).is_some() {
+                Some(self.parse_ident("alias identifier after 'as'")?)
+            } else {
+                None
+            };
+            // The path records the language keyword plus the default alias derived from the
+            // header stem / module tail, so non-FFI consumers still see a well-formed path.
+            let default_alias = foreign_default_alias(lang, &source);
+            let path = Path {
+                segments: vec![
+                    Ident {
+                        name: lang_name,
+                        span: lang_tok.span,
+                    },
+                    Ident {
+                        name: default_alias,
+                        span: src_tok.span,
+                    },
+                ],
+                span: lang_tok.span.merge(src_tok.span),
+            };
+            let end = alias.as_ref().map_or(src_tok.span, |a| a.span);
+            return Some(UseDecl {
+                path,
+                alias,
+                foreign: Some(ForeignSource {
+                    lang,
+                    source,
+                    source_span: src_tok.span,
+                }),
+                span: use_tok.span.merge(end),
+            });
+        }
+
         let path = self.parse_path()?;
         let alias = if self.eat(&TokenKind::As).is_some() {
             Some(self.parse_ident("alias identifier after 'as'")?)
@@ -322,6 +369,7 @@ impl<'a> Parser<'a> {
         Some(UseDecl {
             path,
             alias,
+            foreign: None,
             span: use_tok.span.merge(end),
         })
     }
@@ -1103,6 +1151,15 @@ impl<'a> Parser<'a> {
                     span: tok.span,
                 })
             }
+            // RFC-0004: the `ffi` keyword doubles as the built-in namespace head in paths
+            // (`ffi.Ptr<T>`, `ffi.View<str>`, `ffi.PinGuard<T>`).
+            TokenKind::Ffi if matches!(self.peek_offset_kind(1), TokenKind::Dot) => {
+                let tok = self.bump();
+                Some(Ident {
+                    name: "ffi".to_string(),
+                    span: tok.span,
+                })
+            }
             _ => {
                 let found = self.current().clone();
                 self.emit_error(
@@ -1201,7 +1258,11 @@ impl<'a> Parser<'a> {
                     span: start.merge(end),
                 }
             }
-            TokenKind::Ident(_) => {
+            // `ffi.Ptr<T>` / `ffi.View<T>`: `parse_path` accepts the `ffi` keyword as path head.
+            TokenKind::Ident(_) | TokenKind::Ffi
+                if !matches!(self.peek_kind(), TokenKind::Ffi)
+                    || matches!(self.peek_offset_kind(1), TokenKind::Dot) =>
+            {
                 let path = self.parse_path().expect("peeked Ident");
                 let mut generic_args = Vec::new();
                 let mut end = path.span;
@@ -1416,8 +1477,12 @@ impl<'a> Parser<'a> {
 
     fn parse_return_stmt(&mut self) -> ReturnStmt {
         let ret_tok = self.bump();
-        let has_value =
-            !self.is_eof() && !self.check(&TokenKind::RBrace) && !self.current().leading_newline;
+        let has_value = !self.is_eof()
+            && !self.check(&TokenKind::RBrace)
+            && !self.check(&TokenKind::RParen)
+            && !self.check(&TokenKind::RBracket)
+            && !self.check(&TokenKind::Comma)
+            && !self.current().leading_newline;
 
         let value = if has_value {
             Some(self.parse_expr())
@@ -1859,6 +1924,32 @@ impl<'a> Parser<'a> {
                 Expr {
                     kind: ExprKind::AsyncBlock(block),
                     span,
+                }
+            }
+            TokenKind::Ffi if matches!(self.peek_offset_kind(1), TokenKind::LBrace) => {
+                let ffi_tok = self.bump();
+                let block = self.parse_block();
+                let span = ffi_tok.span.merge(block.span);
+                Expr {
+                    kind: ExprKind::FfiBlock(block),
+                    span,
+                }
+            }
+            TokenKind::Ffi if matches!(self.peek_offset_kind(1), TokenKind::Dot) => {
+                let tok = self.bump();
+                Expr {
+                    kind: ExprKind::Ident(Ident {
+                        name: "ffi".to_string(),
+                        span: tok.span,
+                    }),
+                    span: tok.span,
+                }
+            }
+            TokenKind::Return => {
+                let ret = self.parse_return_stmt();
+                Expr {
+                    kind: ExprKind::Return(ret.value.map(Box::new)),
+                    span: ret.span,
                 }
             }
             TokenKind::PipePipe => self.parse_lambda_zero_args(),
@@ -2867,4 +2958,31 @@ fn find_top_level_colon(segment: &str) -> Option<usize> {
         }
     }
     None
+}
+
+/// Derives the default namespace alias of a foreign import: the header file stem for C
+/// (`"sqlite3.h"` → `sqlite3`, `"sys/stat.h"` → `stat`) and the last dotted segment for Python
+/// (`"numpy"` → `numpy`, `"torch.nn"` → `nn`). Non-identifier characters become `_`.
+pub fn foreign_default_alias(lang: ForeignLang, source: &str) -> String {
+    let tail = match lang {
+        ForeignLang::C => {
+            let file = source.rsplit(['/', '\\']).next().unwrap_or(source);
+            file.split('.').next().unwrap_or(file)
+        }
+        ForeignLang::Py => source.rsplit('.').next().unwrap_or(source),
+    };
+    let mut out: String = tail
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() || out.starts_with(|c: char| c.is_ascii_digit()) {
+        out.insert(0, '_');
+    }
+    out
 }

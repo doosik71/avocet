@@ -471,6 +471,12 @@ pub unsafe extern "C" fn avocet_drop_with_dtor(
     let hdr = unsafe { &*header_ptr_const(payload_ptr) };
     match hdr.drop_ref() {
         DropAction::Alive => false,
+        // RFC-0004 rule 2: foreign code may still read a pinned object; park it and let the
+        // final `avocet_pin_exit` run the destructor and free it.
+        DropAction::Free if hdr.is_pinned() => {
+            crate::pin::park_pinned_object(payload_ptr, payload_size, payload_align, dtor);
+            false
+        }
         DropAction::Free => {
             if let Some(f) = dtor {
                 unsafe { f(payload_ptr) };

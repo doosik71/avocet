@@ -132,7 +132,38 @@ pub struct Path {
 pub struct UseDecl {
     pub path: Path,
     pub alias: Option<Ident>,
+    /// RFC-0004 foreign import source (`use c "sqlite3.h"` / `use py "numpy"`); `None` for
+    /// ordinary Avocet module imports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign: Option<ForeignSource>,
     pub span: ByteSpan,
+}
+
+/// Foreign language of a `use c "..."` / `use py "..."` import (RFC-0004).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ForeignLang {
+    /// `use c "header.h"`: C header imported directly (zero-cost native ABI).
+    C,
+    /// `use py "module"`: CPython module bound in-process through the C-API.
+    Py,
+}
+
+impl ForeignLang {
+    pub const fn keyword(self) -> &'static str {
+        match self {
+            Self::C => "c",
+            Self::Py => "py",
+        }
+    }
+}
+
+/// Foreign import source string of a `use c "..."` / `use py "..."` declaration.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignSource {
+    pub lang: ForeignLang,
+    /// Header path (`sqlite3.h`) or Python module name (`numpy`).
+    pub source: String,
+    pub source_span: ByteSpan,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,6 +468,11 @@ pub enum ExprKind {
     },
     Block(Block),
     AsyncBlock(Block),
+    /// RFC-0004 `ffi { ... }` block: the only place raw C/Python calls run. Heap buffers passed
+    /// to foreign calls inside it are auto-pinned (`flags.pinned = 1`) for the call duration.
+    FfiBlock(Block),
+    /// Diverging `return [expr]` in expression position (e.g. `opt ?? return Err(e)`).
+    Return(Option<Box<Expr>>),
     Error,
 }
 

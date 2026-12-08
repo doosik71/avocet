@@ -43,6 +43,12 @@ pub fn needs_rc(ty: &Ty) -> bool {
         // Generational arena handle `std.arena.Id<T>` packs `(index: u32, generation: u32)`
         // into a 64-bit scalar register with zero heap allocation and zero RC overhead (RFC-0001 §5.1).
         Ty::Named { name, .. } if name == "std.arena.Id" => false,
+        // RFC-0004 FFI handles are raw machine words, never Perceus-managed: `ffi.Ptr<T>` and
+        // `ffi.View<T>` point at foreign-owned memory, `ffi.CStr` borrows a pinned `str`, and
+        // `ffi.PinGuard<T>` holds its +1 RC inside the runtime until `release()`.
+        Ty::Named { name, .. } if name.starts_with("ffi.") => false,
+        // Opaque C handles (`c:sqlite3.h.sqlite3`) are only ever reached through `ffi.Ptr`.
+        Ty::Named { name, .. } if avocet_ffi::is_foreign_module(name) => false,
         Ty::Str | Ty::List(_) | Ty::Map { .. } | Ty::Named { .. } | Ty::Fn { .. } => true,
         Ty::Optional(inner) => needs_rc(inner),
         Ty::Result { ok, err } => needs_rc(ok) || needs_rc(err),
@@ -724,7 +730,11 @@ fn collect_inst_uses(inst: &MirInst, vars: &BTreeMap<VarKey, VarMeta>, out: &mut
             collect_operand_uses(operand, vars, out);
         }
         MirInst::Eval { rvalue, .. } => collect_rvalue_uses(rvalue, vars, out),
-        MirInst::PromoteAtomic { place, .. } => collect_place_uses(place, vars, out),
+        // `ffi_pin` / `ffi_unpin` keep the pinned buffer live across the foreign call, so the
+        // Perceus `drop` (and any FBIP `drop_reuse`) lands after `ffi_unpin` (RFC-0004 rule 1).
+        MirInst::PromoteAtomic { place, .. }
+        | MirInst::FfiPin { place, .. }
+        | MirInst::FfiUnpin { place, .. } => collect_place_uses(place, vars, out),
         MirInst::StorageLive { .. }
         | MirInst::StorageDead { .. }
         | MirInst::ContractCheck { .. }

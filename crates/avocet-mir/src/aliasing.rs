@@ -237,6 +237,10 @@ pub fn find_second_class_ref_type(ty: &Ty) -> Option<String> {
 }
 
 fn is_second_class_ref_name(name: &str) -> bool {
+    // `ffi.View<T>` escapes are reported by the FFI safety pass as the more specific `E6010`.
+    if name == avocet_ffi::FFI_VIEW {
+        return false;
+    }
     let terminal = name.rsplit('.').next().unwrap_or(name);
     matches!(
         terminal,

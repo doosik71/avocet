@@ -1,0 +1,191 @@
+---
+source: crates/avocet-mir/tests/ffi_safety_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 4,
+    "warnings": 0,
+    "auto_fixable": 4
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E6022",
+      "severity": "error",
+      "category": "ffi_unchecked_null",
+      "message": "Nullable C pointer 'raw' (type 'ffi.Ptr<T>?') is used without a null check; unwrap it with '??' or '?' first.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_ffi/err_ffi_null_unchecked.avo",
+          "line": 12,
+          "col_start": 27,
+          "col_end": 30,
+          "snippet": "return ffi.c_str_view(raw).to_owned()",
+          "label": "'raw' may be NULL here and is dereferenced by 'ffi.c_str_view'"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_ffi/err_ffi_null_unchecked.avo",
+          "line": 11,
+          "col_start": 5,
+          "col_end": 48,
+          "label": "'raw' may be NULL: C pointer returns map to 'ffi.Ptr<T>?'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Guard the NULL case with '?? return none'",
+          "strategy": "insert_null_guard",
+          "confidence": 0.92,
+          "safe_auto_apply": true,
+          "hint": "C functions may return NULL; Avocet maps every 'T*' result to 'ffi.Ptr<T>?' so the null path is handled explicitly (RFC-0004 §2.1).",
+          "edits": [
+            {
+              "file": "tests/ui/fail_ffi/err_ffi_null_unchecked.avo",
+              "line_start": 11,
+              "col_start": 48,
+              "line_end": 11,
+              "col_end": 48,
+              "replacement": " ?? return none"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E6022",
+      "severity": "error",
+      "category": "ffi_unchecked_null",
+      "message": "Nullable C pointer 'msg' (type 'ffi.Ptr<T>?') is used without a null check; unwrap it with '??' or '?' first.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_ffi/err_ffi_null_unchecked.avo",
+          "line": 17,
+          "col_start": 30,
+          "col_end": 33,
+          "snippet": "return Ok(ffi.c_str_view(msg).to_owned())",
+          "label": "'msg' may be NULL here and is dereferenced by 'ffi.c_str_view'"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_ffi/err_ffi_null_unchecked.avo",
+          "line": 16,
+          "col_start": 5,
+          "col_end": 48,
+          "label": "'msg' may be NULL: C pointer returns map to 'ffi.Ptr<T>?'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Guard the NULL case with '?? return Err(DbError.Unknown)'",
+          "strategy": "insert_null_guard",
+          "confidence": 0.75,
+          "safe_auto_apply": false,
+          "hint": "C functions may return NULL; Avocet maps every 'T*' result to 'ffi.Ptr<T>?' so the null path is handled explicitly (RFC-0004 §2.1).",
+          "edits": [
+            {
+              "file": "tests/ui/fail_ffi/err_ffi_null_unchecked.avo",
+              "line_start": 16,
+              "col_start": 48,
+              "line_end": 16,
+              "col_end": 48,
+              "replacement": " ?? return Err(DbError.Unknown)"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E6022",
+      "severity": "error",
+      "category": "ffi_unchecked_null",
+      "message": "Nullable C pointer 'ver' (type 'ffi.Ptr<T>?') is used without a null check; unwrap it with '??' or '?' first.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_ffi/err_ffi_null_unchecked.avo",
+          "line": 26,
+          "col_start": 20,
+          "col_end": 23,
+          "snippet": "print(byte_len(ver))",
+          "label": "'ver' may be NULL here and is passed to a non-null 'ffi.Ptr<T>' parameter"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_ffi/err_ffi_null_unchecked.avo",
+          "line": 25,
+          "col_start": 5,
+          "col_end": 50,
+          "label": "'ver' may be NULL: C pointer returns map to 'ffi.Ptr<T>?'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Guard the NULL case with '?? return'",
+          "strategy": "insert_null_guard",
+          "confidence": 0.9,
+          "safe_auto_apply": true,
+          "hint": "C functions may return NULL; Avocet maps every 'T*' result to 'ffi.Ptr<T>?' so the null path is handled explicitly (RFC-0004 §2.1).",
+          "edits": [
+            {
+              "file": "tests/ui/fail_ffi/err_ffi_null_unchecked.avo",
+              "line_start": 25,
+              "col_start": 50,
+              "line_end": 25,
+              "col_end": 50,
+              "replacement": " ?? return"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_04",
+      "code": "E6022",
+      "severity": "error",
+      "category": "ffi_unchecked_null",
+      "message": "Nullable C pointer 'ffi { sqlite.sqlite3_libversion() }' (type 'ffi.Ptr<T>?') is used without a null check; unwrap it with '??' or '?' first.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_ffi/err_ffi_null_unchecked.avo",
+          "line": 27,
+          "col_start": 28,
+          "col_end": 63,
+          "snippet": "let n = ffi.c_str_view(ffi { sqlite.sqlite3_libversion() }).len()",
+          "label": "'ffi { sqlite.sqlite3_libversion() }' may be NULL here and is dereferenced by 'ffi.c_str_view'"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Guard the NULL case with '?? return'",
+          "strategy": "insert_null_guard",
+          "confidence": 0.9,
+          "safe_auto_apply": true,
+          "hint": "C functions may return NULL; Avocet maps every 'T*' result to 'ffi.Ptr<T>?' so the null path is handled explicitly (RFC-0004 §2.1).",
+          "edits": [
+            {
+              "file": "tests/ui/fail_ffi/err_ffi_null_unchecked.avo",
+              "line_start": 27,
+              "col_start": 28,
+              "line_end": 27,
+              "col_end": 63,
+              "replacement": "(ffi { sqlite.sqlite3_libversion() } ?? return)"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

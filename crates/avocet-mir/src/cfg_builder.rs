@@ -10,7 +10,7 @@ use avocet_hir::{
     FnSig, HirContract, HirEnum, HirExpr, HirExprKind, HirInvariant, HirPattern, HirPatternKind,
     HirStruct, LocalId, LocalInfo, StructId, Ty,
 };
-use avocet_parser::{AssignOp, ContractKind};
+use avocet_parser::{AssignOp, BinaryOp, ContractKind};
 
 use crate::cfg::{
     BasicBlock, BlockId, ContractCheckKind, InvariantPhase, MirCfgArg, MirCfgBody, MirCfgLocal,
@@ -158,6 +158,9 @@ struct CfgFnBuilder<'a> {
     scopes: Vec<ScopeFrame>,
     next_defer_index: usize,
     in_defer_unwind: bool,
+    /// `ffi.CStr` temps produced by `s.as_c_str()`, mapped to the borrowed `str` place that
+    /// must stay pinned while a foreign call reads it (RFC-0004 rule 1).
+    cstr_pin_sources: HashMap<TempId, MirPlace>,
 }
 
 impl<'a> CfgFnBuilder<'a> {
@@ -189,6 +192,7 @@ impl<'a> CfgFnBuilder<'a> {
             scopes: Vec::new(),
             next_defer_index: 0,
             in_defer_unwind: false,
+            cstr_pin_sources: HashMap::new(),
         }
     }
 
@@ -885,6 +889,29 @@ impl<'a> CfgFnBuilder<'a> {
                     expr.span,
                 )
             }
+            // `opt ?? return Err(e)`: a diverging fallback must only run on the `none` / `Err`
+            // path, so branch exactly like `?` instead of evaluating both operands eagerly.
+            MirExprKind::Binary {
+                op: BinaryOp::Coalesce,
+                left,
+                right,
+            } if expr_diverges(right) => {
+                let scrutinee = self.lower_expr(left);
+                if self.terminated {
+                    return MirOperand::ConstUnit;
+                }
+                let some_bb = self.new_block("coalesce.some");
+                let none_bb = self.new_block("coalesce.none");
+                self.set_terminator(MirTerminator::SwitchTry {
+                    scrutinee: scrutinee.clone(),
+                    ok_bb: some_bb,
+                    err_bb: none_bb,
+                });
+                self.switch_to(none_bb);
+                let _ = self.lower_expr(right);
+                self.switch_to(some_bb);
+                self.assign_temp(expr.ty.clone(), MirRvalue::UnwrapTry(scrutinee), expr.span)
+            }
             MirExprKind::Binary { op, left, right } => {
                 let lhs = self.lower_expr(left);
                 let rhs = self.lower_expr(right);
@@ -944,11 +971,39 @@ impl<'a> CfgFnBuilder<'a> {
                         pass_by_mut: arg.pass_by_mut,
                     });
                 }
+
+                // RFC-0004 rule 1: pin every heap buffer handed to a foreign call for exactly
+                // the duration of the call.
+                let pins = if avocet_ffi::is_foreign_callee(&callee_name) {
+                    self.foreign_call_pin_targets(&lowered_args)
+                } else {
+                    Vec::new()
+                };
+                for (place, ty) in &pins {
+                    self.push_inst(MirInst::FfiPin {
+                        place: place.clone(),
+                        ty: ty.clone(),
+                        callee: callee_name.clone(),
+                    });
+                }
+
+                // Remember `s.as_c_str()` temps so a later foreign call pins the source `str`.
+                let cstr_source = match (callee, lowered_args.first()) {
+                    (
+                        MirCallee::Method { method, .. },
+                        Some(MirCfgArg {
+                            operand: MirOperand::Place(recv),
+                            ..
+                        }),
+                    ) if method == "as_c_str" => Some(recv.clone()),
+                    _ => None,
+                };
+
                 let rvalue = MirRvalue::Call {
-                    callee: callee_name,
+                    callee: callee_name.clone(),
                     args: lowered_args,
                 };
-                if expr.ty == Ty::Unit {
+                let result = if expr.ty == Ty::Unit {
                     self.push_inst(MirInst::Eval {
                         rvalue,
                         span: expr.span,
@@ -956,7 +1011,19 @@ impl<'a> CfgFnBuilder<'a> {
                     MirOperand::ConstUnit
                 } else {
                     self.assign_temp(expr.ty.clone(), rvalue, expr.span)
+                };
+
+                if let (Some(src), MirOperand::Place(MirPlace::Temp(t))) = (cstr_source, &result) {
+                    self.cstr_pin_sources.insert(*t, src);
                 }
+                for (place, ty) in pins.into_iter().rev() {
+                    self.push_inst(MirInst::FfiUnpin {
+                        place,
+                        ty,
+                        callee: callee_name.clone(),
+                    });
+                }
+                result
             }
             MirExprKind::Field { base, field } => {
                 let base_place = self.lower_place(base);
@@ -1178,6 +1245,57 @@ impl<'a> CfgFnBuilder<'a> {
         self.locals
             .get(id.0)
             .map_or_else(|| format!("_local{}", id.0), |l| l.name.clone())
+    }
+
+    fn place_ty(&self, place: &MirPlace) -> Option<Ty> {
+        match place {
+            MirPlace::Local { id, .. } => self.locals.get(id.0).map(|l| l.ty.clone()),
+            MirPlace::Temp(t) => self.temps.get(t.0).map(|t| t.ty.clone()),
+            _ => None,
+        }
+    }
+
+    /// Collects the Perceus-managed buffers a foreign call can observe: RC-typed arguments
+    /// (`[f32]`, `str`, structs) and the source `str` of every `s.as_c_str()` argument.
+    fn foreign_call_pin_targets(&self, args: &[MirCfgArg]) -> Vec<(MirPlace, Ty)> {
+        let mut out: Vec<(MirPlace, Ty)> = Vec::new();
+        for arg in args {
+            let MirOperand::Place(place) = &arg.operand else {
+                continue;
+            };
+            let target = match place {
+                MirPlace::Temp(t) => self.cstr_pin_sources.get(t).cloned().or_else(|| {
+                    self.place_ty(place)
+                        .filter(crate::perceus::needs_rc)
+                        .map(|_| place.clone())
+                }),
+                MirPlace::Local { .. } => self
+                    .place_ty(place)
+                    .filter(crate::perceus::needs_rc)
+                    .map(|_| place.clone()),
+                _ => None,
+            };
+            if let Some(target) = target
+                && let Some(ty) = self.place_ty(&target)
+                && crate::perceus::needs_rc(&ty)
+                && !out.iter().any(|(p, _)| *p == target)
+            {
+                out.push((target, ty));
+            }
+        }
+        out
+    }
+}
+
+/// Returns `true` if evaluating `expr` never falls through (`return ...` in expression
+/// position, lowered from HIR as a block whose statements end in `return`).
+fn expr_diverges(expr: &MirExpr) -> bool {
+    match &expr.kind {
+        MirExprKind::Block(b) => {
+            b.stmts.iter().any(|s| matches!(s, MirStmt::Return { .. }))
+                || b.tail_expr.as_deref().is_some_and(expr_diverges)
+        }
+        _ => false,
     }
 }
 

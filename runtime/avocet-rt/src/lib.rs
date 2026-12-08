@@ -6,6 +6,8 @@
 //! - Heap allocator with `header_ptr == payload_ptr - 8` invariant and Perceus FBIP
 //!   (`drop_reuse` + `alloc_at`) primitives
 //! - FFI pinning bit (`flags.pinned`) and thread-local allocation telemetry
+//! - RFC-0004 pinning runtime: nested scope pins, parked frees / CoW of pinned buffers, and
+//!   `ffi.PinGuard` acquire/release (Week 41)
 
 // `avocet-rt` is the low-level heap allocator, RC header, and C-ABI runtime crate.
 #![allow(unsafe_code)]
@@ -16,6 +18,7 @@ pub mod arena;
 pub mod collections;
 pub mod deferred;
 pub mod header;
+pub mod pin;
 pub mod promote;
 pub mod simd;
 pub mod task;
@@ -51,6 +54,10 @@ pub use deferred::{
 pub use header::{
     DropAction, FLAG_DEBUG_INVARIANT, FLAG_PINNED, FLAGS_MASK, FLAGS_SHIFT, HeaderKind, KIND_MASK,
     KIND_SHIFT, ObjHeader, RC_MASK, RC_MAX,
+};
+pub use pin::{
+    PinGuard, PinStats, avocet_pin_depth, avocet_pin_enter, avocet_pin_exit,
+    avocet_pin_guard_acquire, avocet_pin_guard_release, pin_stats, reset_pin_stats,
 };
 pub use promote::{
     PromoteScanFn, PromoteStats, avocet_promote_enqueue_child, avocet_promote_list,

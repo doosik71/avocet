@@ -229,6 +229,25 @@ pub struct HirUse {
     pub path: Vec<String>,
     pub alias: String,
     pub span: ByteSpan,
+    /// RFC-0004 foreign import metadata (`use c "sqlite3.h"` / `use py "numpy"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign: Option<HirForeignImport>,
+}
+
+/// Resolved `use c "..."` / `use py "..."` import.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HirForeignImport {
+    pub lang: avocet_parser::ForeignLang,
+    /// Header path or Python module name exactly as written in the source.
+    pub source: String,
+    /// Module path recorded on calls (`c:sqlite3.h`, `py:numpy`).
+    pub module: String,
+    /// Absolute header path when `use c` resolved a header on disk (Week 41 scanner).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    /// Number of C function prototypes projected from the resolved header.
+    #[serde(default)]
+    pub projected_fns: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

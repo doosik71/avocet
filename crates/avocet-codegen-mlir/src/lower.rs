@@ -212,7 +212,9 @@ impl<'a> FnLowerer<'a> {
                     }
                     MirInst::Dup { place, .. }
                     | MirInst::Drop { place, .. }
-                    | MirInst::PromoteAtomic { place, .. } => {
+                    | MirInst::PromoteAtomic { place, .. }
+                    | MirInst::FfiPin { place, .. }
+                    | MirInst::FfiUnpin { place, .. } => {
                         if let Some(k) = place_root_slot(place) {
                             used_blocks.entry(k).or_default().insert(bb_idx);
                         }
@@ -1835,6 +1837,22 @@ fn lower_cfg_body(
                         value: v,
                         ty: mty,
                         promote_fn: promote_fn.clone(),
+                    });
+                }
+                // RFC-0004 rule 1: `avocet.ffi_pin` / `avocet.ffi_unpin` lower to
+                // `avocet_pin_enter` / `avocet_pin_exit` runtime calls around the foreign call.
+                MirInst::FfiPin { place, callee, .. } | MirInst::FfiUnpin { place, callee, .. } => {
+                    let op_name = if matches!(inst, MirInst::FfiPin { .. }) {
+                        "avocet.ffi_pin"
+                    } else {
+                        "avocet.ffi_unpin"
+                    };
+                    let (v, mty) = lowerer.lower_place_read(place, &mut ops);
+                    ops.push(MlirOp::AvocetGeneric {
+                        op_name: op_name.to_string(),
+                        result: None,
+                        operands: vec![(v, mty)],
+                        attrs: vec![("callee".to_string(), MlirAttr::Str(callee.clone()))],
                     });
                 }
             }

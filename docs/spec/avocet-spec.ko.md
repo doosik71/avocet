@@ -188,7 +188,9 @@ pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
 - **Null 체크 필수 (`E6022`):** C 포인터는 `ffi.Ptr<T>?`로 매핑되므로 `?` 또는 `??`로 검증해야 한다.
 - **외부 뷰 탈출 금지 (`E6010`):** `ffi.View<T>`는 구조체 저장·함수 반환이 불가하며, 장기 보관 시 `.to_owned()`로 복사한다.
 - **리소스 해제 경고 (`W6030`):** C 리소스 생성 함수(`*_open`, `*_create`, `malloc`)는 반드시 `defer ffi { ... }`와 짝지어야 한다.
-- **비동기·장기 포인터:** 호출 경계를 넘어 포인터가 유지될 때는 `let guard = ffi.pin(buf)` (`ffi.PinGuard<T>`)를 사용한다.
+- **비동기·장기 포인터:** 호출 경계를 넘어 포인터가 유지될 때는 `let guard = ffi.pin(buf)` (`ffi.PinGuard<T>`)를 사용한다. 해제는 `defer guard.release()`로 한다 (누락 시 `W6030`).
+- **Pinning 4대 규칙 (RFC-0004):** (1) 외부 호출 인자는 호출 동안 Pinning되며 `drop`은 호출 이후로 지연된다; (2) Pinning된 객체는 FBIP 재사용·제자리 해제가 금지되며, 재진입 변경 시 먼저 복사(CoW)하고 기존 버퍼는 마지막 unpin 시 해제한다; (3) `ffi.View<T>`는 2급 시민이다 (구조체 필드·반환·`Ok`/`Some` 페이로드 불가); (4) `ffi.pin` 가드는 `release()` 전까지 호출 경계를 넘어 유지된다.
+- **발산 `return` 식:** 값이 필요한 위치에 `return [expr]`을 쓸 수 있다. 예: `let p = ffi { c.getenv(k.as_c_str()) } ?? return none` — `E6022` 자동 패치가 정확히 이 가드를 삽입한다.
 
 ### 7.2. Python FFI (`use py`)
 

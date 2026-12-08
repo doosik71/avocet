@@ -161,10 +161,11 @@ fn promote_non_escaping_in_body(
                 MirInst::Eval { rvalue, .. } => {
                     check_rvalue_escapes(rvalue, callee_ownership, &mut escaped);
                 }
-                MirInst::PromoteAtomic { place, .. } => {
-                    // Objects crossing a `task.scope` / `s.spawn` thread boundary MUST stay on
-                    // the heap with their 8-byte Perceus `ObjHeader` so `00 -> 01` atomic RC
-                    // promotion is sound.
+                // Objects crossing a `task.scope` / `s.spawn` thread boundary MUST stay on the
+                // heap with their 8-byte Perceus `ObjHeader` so `00 -> 01` atomic RC promotion
+                // is sound. Likewise, FFI-pinned buffers need a real header for `flags.pinned`
+                // and are observed by foreign code (RFC-0004 rule 1).
+                MirInst::PromoteAtomic { place, .. } | MirInst::FfiPin { place, .. } => {
                     if let Some(k) = root_key(place) {
                         escaped.insert(k);
                     }

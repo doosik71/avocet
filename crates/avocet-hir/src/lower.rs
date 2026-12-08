@@ -16,6 +16,8 @@ use crate::infer::{classify_type_mismatch_fix, unify_branch_types};
 use crate::modules::ModuleRegistry;
 use crate::ty::Ty;
 
+mod ffi;
+
 #[derive(Clone, Debug)]
 struct ConstSymbol {
     ty: Ty,
@@ -95,6 +97,10 @@ pub(crate) struct Lowerer<'a> {
     type_methods: HashMap<String, Vec<MethodMeta>>,
     trait_impls: HashSet<(String, String)>,
     current_self_ty: Option<Ty>,
+    /// RFC-0004 scanned C headers keyed by foreign module path (`c:sqlite3.h`).
+    foreign_headers: HashMap<String, avocet_ffi::CHeader>,
+    /// Extra C include directories for `use c "header.h"` resolution.
+    c_include_dirs: Vec<std::path::PathBuf>,
     pub(crate) diagnostics: Vec<Diagnostic>,
 }
 
@@ -117,6 +123,8 @@ impl<'a> Lowerer<'a> {
             type_methods: HashMap::new(),
             trait_impls: HashSet::new(),
             current_self_ty: None,
+            foreign_headers: HashMap::new(),
+            c_include_dirs: Vec::new(),
             diagnostics: Vec::new(),
         }
     }
@@ -125,6 +133,10 @@ impl<'a> Lowerer<'a> {
         // Pass 0: process `use` imports first so qualified types resolve in Pass 1.
         for item in &program.items {
             if let ast::Item::Use(u) = item {
+                if let Some(foreign) = &u.foreign {
+                    self.lower_foreign_use(u, foreign);
+                    continue;
+                }
                 let segments: Vec<String> =
                     u.path.segments.iter().map(|s| s.name.clone()).collect();
                 let full_path = segments.join(".");
@@ -173,6 +185,7 @@ impl<'a> Lowerer<'a> {
                     path: segments,
                     alias,
                     span: u.span,
+                    foreign: None,
                 });
             }
         }
@@ -1087,6 +1100,9 @@ impl<'a> Lowerer<'a> {
                     .map(|s| s.name.as_str())
                     .collect::<Vec<_>>()
                     .join(".");
+                if let Some(ffi_ty) = self.resolve_ffi_type(&full_name, &args, ty.span) {
+                    return ffi_ty;
+                }
                 if args.is_empty()
                     && let Some(prim) = Ty::from_primitive_name(&full_name)
                 {
@@ -1344,6 +1360,9 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
 
     fn expect_assignable(&mut self, expected: &Ty, actual: &Ty, span: ByteSpan, context: &str) {
         if expected.is_assignable_from(actual) {
+            return;
+        }
+        if self.ffi_mismatch_deferred(expected, actual, context) {
             return;
         }
         let fix = classify_type_mismatch_fix(expected, actual, &self.return_type);
@@ -1947,6 +1966,20 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     ty,
                     span: expr.span,
                 }
+            }
+            // RFC-0004 `ffi { ... }`: typed like an ordinary block; foreign calls inside carry
+            // `c:` / `py:` module paths that the MIR pinning and FFI safety passes key on.
+            ast::ExprKind::FfiBlock(b) => {
+                let blk = self.check_block(b, expect_ty);
+                let ty = blk.ty.clone();
+                HirExpr {
+                    kind: HirExprKind::Block(blk),
+                    ty,
+                    span: expr.span,
+                }
+            }
+            ast::ExprKind::Return(value) => {
+                self.check_return_expr(value.as_deref(), expr.span, expect_ty)
             }
             ast::ExprKind::Error => HirExpr {
                 kind: HirExprKind::Error,
@@ -2961,6 +2994,11 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
 
         // Case 1: Qualified module call (`alias.func<T>(args)`) or method call (`recv.method<T>(args)`)
         if let ast::ExprKind::Field { base, field } = &callee.kind {
+            // 0. RFC-0004 built-in `ffi.*` namespace and `use c` / `use py` foreign calls.
+            if let Some(ffi_call) = self.try_check_ffi_call(base, field, args, span) {
+                return ffi_call;
+            }
+
             // 1a. Imported module function call (`alias.func(args)`)
             if let ast::ExprKind::Ident(mod_alias) = &base.kind
                 && self.lookup_local(&mod_alias.name).is_none()
@@ -3404,6 +3442,9 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
 
             if !is_local_enum && !is_imported_enum {
                 let checked_base = self.check_expr(base, None);
+                if let Some(sig) = Self::ffi_method_sig(&checked_base.ty, &field.name) {
+                    return self.finish_ffi_method_call(checked_base, field, sig, args, span);
+                }
                 // Built-in combinator methods on `Result<T, E>`, `Option<T>` (`T?`), and `TaskScope`
                 match &checked_base.ty {
                     Ty::Named {

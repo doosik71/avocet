@@ -11,11 +11,11 @@ members = [
     "crates/avocet-codegen-mlir",
     "crates/avocet-mcp",
     "crates/avocet-lsp",
+    "crates/avocet-ffi",
     "runtime/avocet-rt",
 ]
-# Phase 3B 전까지 FFI/HAL 크레이트는 기본 빌드에서 제외
+# avocet-hal은 Week 45(Fat Binary)에서 활성화될 때까지 기본 빌드에서 제외
 exclude = [
-    "crates/avocet-ffi",
     "runtime/avocet-hal",
 ]
 
@@ -36,6 +36,7 @@ avocet-codegen-cranelift = { path = "crates/avocet-codegen-cranelift" }
 avocet-codegen-mlir = { path = "crates/avocet-codegen-mlir" }
 avocet-lsp = { path = "crates/avocet-lsp" }
 avocet-mcp = { path = "crates/avocet-mcp" }
+avocet-ffi = { path = "crates/avocet-ffi" }
 avocet-rt = { path = "runtime/avocet-rt" }
 
 # External crates

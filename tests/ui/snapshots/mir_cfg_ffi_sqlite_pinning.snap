@@ -1,0 +1,133 @@
+---
+source: crates/avocet-mir/tests/ffi_safety_tests.rs
+expression: mir.program.dump_cfg()
+---
+fn query_version(db_path: str) -> Result<str, DbError> {
+  bb0 (entry):
+    StorageLive(db)
+    db = none
+    _t0 = .as_c_str(db_path)
+    _t1 = ffi.addr_of(mut db)
+    ffi_pin(db_path) // for c:sqlite3.h.sqlite3_open
+    _t2 = c:sqlite3.h.sqlite3_open(_t0, _t1)
+    ffi_unpin(db_path) // after c:sqlite3.h.sqlite3_open
+    StorageLive(rc)
+    rc = _t2
+    switch_try(db) -> [ok: bb1, err: bb2]
+  bb1 (coalesce.some):
+    _t5 = unwrap_try(db)
+    StorageLive(handle)
+    handle = _t5
+    _t6 = c:sqlite3.h.sqlite3_libversion()
+    switch_try(_t6) -> [ok: bb3, err: bb4]
+  bb2 (coalesce.none):
+    _t3 = DbError.OpenFailed(rc)
+    _t4 = Err(_t3)
+    _ret = _t4
+    StorageDead(rc)
+    StorageDead(db)
+    return _ret
+  bb3 (coalesce.some):
+    _t9 = unwrap_try(_t6)
+    StorageLive(raw_ver)
+    raw_ver = _t9
+    _t10 = ffi.c_str_view(raw_ver)
+    StorageLive(view)
+    view = _t10
+    _t11 = .to_owned(view)
+    _t12 = Ok(_t11)
+    _ret = _t12
+    defer_run[scope=0, #0]: ffi { sqlite.sqlite3_close(handle) }
+    _t13 = c:sqlite3.h.sqlite3_close(handle)
+    StorageDead(view)
+    StorageDead(raw_ver)
+    StorageDead(handle)
+    StorageDead(rc)
+    StorageDead(db)
+    return _ret
+  bb4 (coalesce.none):
+    _t7 = Err(DbError.Unknown)
+    _ret = _t7
+    defer_run[scope=0, #0]: ffi { sqlite.sqlite3_close(handle) }
+    _t8 = c:sqlite3.h.sqlite3_close(handle)
+    StorageDead(handle)
+    StorageDead(rc)
+    StorageDead(db)
+    return _ret
+}
+
+fn env_value(name: str) -> str? {
+  bb0 (entry):
+    _t0 = .as_c_str(name)
+    ffi_pin(name) // for c:avocet_demo_libc.h.getenv
+    _t1 = c:avocet_demo_libc.h.getenv(_t0)
+    ffi_unpin(name) // after c:avocet_demo_libc.h.getenv
+    switch_try(_t1) -> [ok: bb1, err: bb2]
+  bb1 (coalesce.some):
+    _t2 = unwrap_try(_t1)
+    StorageLive(raw)
+    raw = _t2
+    _t3 = ffi.c_str_view(raw)
+    _t4 = .to_owned(_t3)
+    _ret = _t4
+    StorageDead(raw)
+    return _ret
+  bb2 (coalesce.none):
+    _ret = none
+    return _ret
+}
+
+fn compress(data: [u8]) -> i64 {
+  bb0 (entry):
+    _t0 = [0, 0, 0, 0, 0, 0, 0, 0]
+    StorageLive(out)
+    out = _t0
+    _t1 = u64(data.len)
+    ffi_pin(out) // for c:avocet_demo_libc.h.compress_into
+    ffi_pin(data) // for c:avocet_demo_libc.h.compress_into
+    _t2 = c:avocet_demo_libc.h.compress_into(out, data, _t1)
+    ffi_unpin(data) // after c:avocet_demo_libc.h.compress_into
+    ffi_unpin(out) // after c:avocet_demo_libc.h.compress_into
+    drop(out)
+    StorageLive(written)
+    written = _t2
+    _ret = written
+    StorageDead(written)
+    StorageDead(out)
+    return _ret
+}
+
+fn submit_async(buf: [u8]) -> i32 {
+  bb0 (entry):
+    _t0 = ffi.pin(buf)
+    StorageLive(guard)
+    guard = _t0
+    _t1 = u64(buf.len)
+    ffi_pin(buf) // for c:avocet_demo_libc.h.io_submit_read
+    _t2 = c:avocet_demo_libc.h.io_submit_read(buf, _t1)
+    ffi_unpin(buf) // after c:avocet_demo_libc.h.io_submit_read
+    _ret = _t2
+    defer_run[scope=0, #0]: guard.release()
+    eval .release(guard)
+    StorageDead(guard)
+    return _ret
+}
+
+fn scratch(n: u64) -> i64 {
+  bb0 (entry):
+    _t0 = c:avocet_demo_libc.h.malloc(n)
+    switch_try(_t0) -> [ok: bb1, err: bb2]
+  bb1 (coalesce.some):
+    _t2 = unwrap_try(_t0)
+    StorageLive(mem)
+    mem = _t2
+    _ret = 0
+    defer_run[scope=0, #0]: ffi { c.free(mem) }
+    eval c:avocet_demo_libc.h.free(mem)
+    StorageDead(mem)
+    return _ret
+  bb2 (coalesce.none):
+    _t1 = Neg(1)
+    _ret = _t1
+    return _ret
+}

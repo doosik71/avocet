@@ -248,7 +248,11 @@ pub unsafe extern "C" fn avocet_list_push(list: *mut u8, val: i64) {
         }
         if l.cap > 0 && !l.data.is_null() {
             let old_layout = Layout::array::<i64>(l.cap).expect("valid old list layout");
-            unsafe { dealloc(l.data as *mut u8, old_layout) };
+            // RFC-0004 rule 2: foreign code may hold the old buffer address; park it until
+            // the final unpin instead of freeing it under the callee.
+            if !crate::pin::park_list_buffer_if_pinned(list, l.data, old_layout) {
+                unsafe { dealloc(l.data as *mut u8, old_layout) };
+            }
         }
         l.data = new_data;
         l.cap = new_cap;
@@ -301,6 +305,13 @@ pub unsafe extern "C" fn avocet_list_set(list: *mut u8, idx: i64, val: i64) {
     let u = idx as usize;
     if u >= l.len {
         return;
+    }
+    // RFC-0004 rule 2: never overwrite bytes a foreign callee is reading — copy the pinned
+    // buffer first (CoW slow path) and mutate the copy.
+    if let Some(fresh) =
+        unsafe { crate::pin::detach_list_buffer_if_pinned(list, l.data, l.len, l.cap) }
+    {
+        l.data = fresh;
     }
     unsafe {
         *l.data.add(u) = val;
@@ -399,4 +410,51 @@ pub unsafe extern "C" fn avocet_tagged_field(ptr: *const u8, field_idx: usize) -
 pub unsafe extern "C" fn avocet_tagged_drop(ptr: *mut u8, arity: usize) -> bool {
     let words = 1 + arity;
     unsafe { avocet_drop(ptr, words * size_of::<i64>(), align_of::<i64>()) }
+}
+
+#[cfg(test)]
+mod pin_cow_tests {
+    use super::*;
+    use crate::pin::{avocet_pin_enter, avocet_pin_exit, pin_stats, reset_pin_stats};
+
+    #[test]
+    fn pinned_list_set_and_grow_keep_foreign_view_stable() {
+        reset_pin_stats();
+        unsafe {
+            let list = avocet_list_new(2);
+            avocet_list_push(list, 10);
+            avocet_list_push(list, 20);
+            let l = &*(list as *const AvocetList);
+            let foreign_view = l.data as *const i64; // what a C callee received
+
+            avocet_pin_enter(list);
+            // Re-entrant mutation while pinned: CoW, the foreign buffer is untouched.
+            avocet_list_set(list, 0, 99);
+            assert_eq!(*foreign_view, 10, "pinned bytes must not change");
+            assert_eq!(avocet_list_get(list, 0), 99, "Avocet sees its own write");
+            // Growth while pinned: old buffer parked, not freed.
+            avocet_list_push(list, 30);
+            avocet_list_push(list, 40);
+            avocet_list_push(list, 50);
+            assert_eq!(*foreign_view.add(1), 20);
+            assert!(avocet_pin_exit(list));
+
+            assert_eq!(avocet_list_len(list), 5);
+            assert_eq!(avocet_list_get(list, 4), 50);
+            avocet_list_drop(list);
+        }
+        assert!(pin_stats().cow_detaches >= 2);
+    }
+
+    #[test]
+    fn unpinned_list_set_stays_in_place() {
+        unsafe {
+            let list = avocet_list_new(1);
+            avocet_list_push(list, 1);
+            let before = (*(list as *const AvocetList)).data;
+            avocet_list_set(list, 0, 2);
+            assert_eq!((*(list as *const AvocetList)).data, before);
+            avocet_list_drop(list);
+        }
+    }
 }

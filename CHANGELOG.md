@@ -3,6 +3,25 @@
 All notable changes to **Avocet (`.avo`)** are documented in this file.
 Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release Train defined in [`docs/milestone.md`](docs/milestone.md).
 
+## [Unreleased] — v0.1.0-beta.3 cycle
+
+### Added
+- **FFI Memory Pinning & Safety Diagnostics (Week 41: `avocet-ffi`, `avocet-parser`, `avocet-hir`, `avocet-mir`, `avocet-diag`, `runtime/avocet-rt`)**:
+  - New `avocet-ffi` crate: a C header prototype scanner that needs no libclang (`use c "x.h" [as a]`, resolved via the source dir, the include dirs, or `AVOCET_C_INCLUDE_PATH`), plus a C resource creator/releaser classifier.
+  - Parser support for `use c|py "src" [as alias]`, `ffi { ... }` call blocks, the `ffi.` builtin namespace in types and expressions, and diverging `return` in expression position (`x ?? return none`).
+  - HIR type projection: a C `T*` return becomes `ffi.Ptr<T>?`. Builtins: `ffi.addr_of`, `ffi.c_str_view`, `ffi.pin`, `ffi.is_null`; methods `str.as_c_str()`, `View.to_owned()`/`len()`, `PinGuard.release()`. Foreign C calls get arity and pointer checks.
+  - RFC-0004 pinning rules 1–4:
+    - New MIR `ffi_pin`/`ffi_unpin` instructions bracket each foreign call. Perceus places any `drop` after the unpin, and escape analysis keeps pinned places on the heap.
+    - The runtime pin table in `avocet-rt::pin` supports nested scope pins. It parks frees of pinned objects and buffers until the final unpin, applies CoW to re-entrant `list.set`/`push` on a pinned list, and provides the `PinGuard` acquire/release C ABI.
+  - New diagnostics, each with an AI-JSON patch:
+    - `E6010` (`ffi.View` escape) → `.to_owned()`.
+    - `E6022` (unchecked C null) → `?? return …`, with a fallback picked from the return type.
+    - `W6030` (missing `defer` release) → `defer ffi { lib.close(h) }` / `defer guard.release()`.
+  - Snapshot suite `tests/ui/fail_ffi/` + `tests/ui/pass/ffi_sqlite_pinning.avo` (`crates/avocet-mir/tests/ffi_safety_tests.rs`), including a self-healing loop check. Spec bumped to `0.4.1`.
+
+### Known limitations
+- The Cranelift JIT inline fast paths for `list.set`/`push` do not consult the pin table yet. Rule 2 CoW is enforced in the runtime primitives (`avocet_list_set`/`avocet_list_push`) and in `avocet_drop_reuse`. The MLIR backend emits `avocet.ffi_pin`/`ffi_unpin`; Cranelift does not lower them yet.
+
 ## [0.1.0-beta.2] - 2026-12-08
 
 Phase 3A completion release (Release 5, Weeks 33–40): complete AI-Native toolchain (`avocet mcp` full 5-tool / 3-resource / guardrail / Streamable HTTP spec + `avocet lsp` + VS Code/Cursor IDE extension & `.vsix` preview), 96.7% AI self-healing benchmark, MLIR `linalg` → One-Shot Bufferization → `affine` → `vector` SIMD auto-vectorization (AVX-512, AVX2, ARM NEON, RISC-V RVV) with hardware SIMD execution, WebAssembly (`wasm32-wasip2`) Component Model + automatic WIT generation with zero-wrapper Node.js/Python hosts, and ARM64/RISC-V 4-target cross-compilation & QEMU CI matrix.

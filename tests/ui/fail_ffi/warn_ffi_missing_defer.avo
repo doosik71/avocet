@@ -1,0 +1,32 @@
+// W6030 (ffi_missing_defer): native resources and pin guards must be released via `defer`.
+use c "sqlite3.h" as sqlite
+use c "avocet_demo_libc.h" as c
+
+pub fn open_without_close(path: str) -> i32 {
+    let mut db: ffi.Ptr<sqlite.sqlite3>? = none
+    let rc = ffi { sqlite.sqlite3_open(path.as_c_str(), ffi.addr_of(db)) }
+    return rc
+}
+
+pub fn scratch_buffer(n: u64) -> i64 {
+    let buf = ffi { c.malloc(n) } ?? return -1
+    if n > 1024 {
+        return 0
+    }
+    ffi { c.free(buf) }
+    return 1
+}
+
+pub fn submit_async(buf: [u8]) -> i32 {
+    let guard = ffi.pin(buf)
+    return ffi { c.io_submit_read(buf, u64(buf.len)) }
+}
+
+pub fn well_formed(path: str) -> i32 {
+    let mut db: ffi.Ptr<sqlite.sqlite3>? = none
+    let rc = ffi { sqlite.sqlite3_open(path.as_c_str(), ffi.addr_of(db)) }
+    defer ffi { sqlite.sqlite3_close(db) }
+    let guard = ffi.pin(path)
+    defer guard.release()
+    return rc
+}

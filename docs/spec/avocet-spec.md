@@ -186,7 +186,9 @@ Import C headers directly—no manual `extern "C"` wrappers required.
 - **Null check mandatory (`E6022`):** C pointers map to `ffi.Ptr<T>?`. Unwrap with `?` or `??`.
 - **Non-escaping views (`E6010`):** Foreign memory wrapped in `ffi.View<T>` cannot be stored in structs or returned. Call `.to_owned()` to copy into Avocet heap memory.
 - **Resource cleanup (`W6030`):** Always pair C handle creators (`*_open`, `*_create`, `malloc`) with `defer ffi { ... }`.
-- **Async/long-lived C pointers:** Use `let guard = ffi.pin(buf)` (`ffi.PinGuard<T>`) when C retains a pointer past the call boundary.
+- **Async/long-lived C pointers:** Use `let guard = ffi.pin(buf)` (`ffi.PinGuard<T>`) when C retains a pointer past the call boundary. Release it with `defer guard.release()` (`W6030` otherwise).
+- **Pinning rules (RFC-0004):** (1) arguments of a foreign call are pinned for the call and their `drop` is delayed until after it; (2) a pinned object is never FBIP-reused or freed in place — a re-entrant mutation copies it first (CoW) and the old buffer is freed at the final unpin; (3) `ffi.View<T>` is second-class (no struct field, return, or `Ok`/`Some` payload); (4) `ffi.pin` guards outlive the call until `release()`.
+- **Diverging `return` expression:** `return [expr]` may appear where a value is expected, e.g. `let p = ffi { c.getenv(k.as_c_str()) } ?? return none` — the `E6022` auto-patch emits exactly this guard.
 
 ```avocet
 use c "sqlite3.h" as sqlite

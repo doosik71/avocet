@@ -58,6 +58,23 @@ pub fn lower_and_check(source: &SourceFile, ast: &Program) -> HirResult {
     }
 }
 
+/// Like [`lower_and_check`], but resolves `use c "header.h"` imports against extra C include
+/// directories (searched after the importing file's own directory and before
+/// `AVOCET_C_INCLUDE_PATH`).
+pub fn lower_and_check_with_c_includes(
+    source: &SourceFile,
+    ast: &Program,
+    c_include_dirs: &[std::path::PathBuf],
+) -> HirResult {
+    let mut lowerer = lower::Lowerer::new(source, None);
+    lowerer.set_c_include_dirs(c_include_dirs.to_vec());
+    let program = lowerer.lower_program(ast);
+    HirResult {
+        program,
+        diagnostics: lowerer.diagnostics,
+    }
+}
+
 /// Lowers and checks a single module against a registry of imported modules.
 pub fn lower_with_registry(
     source: &SourceFile,

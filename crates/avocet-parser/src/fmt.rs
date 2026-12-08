@@ -100,7 +100,13 @@ impl Formatter {
     fn fmt_use(&mut self, u: &UseDecl) {
         self.write_indent();
         self.push("use ");
-        self.fmt_path(&u.path);
+        if let Some(foreign) = &u.foreign {
+            self.push(foreign.lang.keyword());
+            self.push_char(' ');
+            self.fmt_escaped_string(&foreign.source);
+        } else {
+            self.fmt_path(&u.path);
+        }
         if let Some(alias) = &u.alias {
             self.push(" as ");
             self.push(&alias.name);
@@ -779,6 +785,17 @@ impl Formatter {
             ExprKind::AsyncBlock(b) => {
                 self.push("async ");
                 self.fmt_block(b);
+            }
+            ExprKind::FfiBlock(b) => {
+                self.push("ffi ");
+                self.fmt_block(b);
+            }
+            ExprKind::Return(value) => {
+                self.push("return");
+                if let Some(v) = value {
+                    self.push_char(' ');
+                    self.fmt_expr(v);
+                }
             }
             ExprKind::Error => self.push("<error>"),
         }

@@ -8,6 +8,7 @@ use avocet_diag::{AiJsonReport, Diagnostic, SourceFile};
 
 pub use ast::*;
 pub use fmt::{format_program, format_source};
+pub use parser::foreign_default_alias;
 
 /// Output of lexing and parsing an Avocet source file.
 #[derive(Clone, Debug)]

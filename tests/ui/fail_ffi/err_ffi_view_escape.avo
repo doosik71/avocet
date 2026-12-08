@@ -1,0 +1,29 @@
+// E6010 (ffi_view_escape): `ffi.View<T>` borrows C memory and must not escape (RFC-0004 rule 3).
+use c "sqlite3.h" as sqlite
+
+pub struct VersionCache {
+    pub raw: ffi.View<str>
+}
+
+pub struct Owned {
+    pub text: str
+}
+
+pub fn version_view(p: ffi.Ptr<i8>) -> ffi.View<str> {
+    return ffi.c_str_view(p)
+}
+
+pub fn version_text() -> str {
+    let raw = ffi { sqlite.sqlite3_libversion() } ?? return "unknown"
+    let view = ffi.c_str_view(raw)
+    return view
+}
+
+pub fn version_result() -> Result<str, str> {
+    let raw = ffi { sqlite.sqlite3_libversion() } ?? return Err("no version")
+    return Ok(ffi.c_str_view(raw))
+}
+
+pub fn cache_version(p: ffi.Ptr<i8>) -> Owned {
+    return Owned { text: ffi.c_str_view(p) }
+}

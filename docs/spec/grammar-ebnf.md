@@ -11,7 +11,8 @@ Avocet의 문법은 **AI의 코드 생성·수정 정확도(AST 안정성)**와 
 Program        = { TopLevelDecl } ;
 TopLevelDecl   = UseDecl | FnDecl | StructDecl | EnumDecl | TraitDecl | ImplDecl | ConstDecl | TestDecl ;
 
-UseDecl        = "use" Path [ "as" IDENT ] ;
+UseDecl        = "use" Path [ "as" IDENT ]
+               | "use" ( "c" | "py" ) STRING [ "as" IDENT ] ;  (* 외부 헤더/모듈 임포트 (RFC-0004) *)
 ConstDecl      = [ "pub" ] "const" IDENT ":" Type "=" Expr ;
 TestDecl       = "test" STRING_LIT Block ;
 
@@ -88,7 +89,10 @@ IndexSuffix    = "[" Expr "]" ;
 FieldSuffix    = "." IDENT ;
 
 PrimaryExpr    = LITERAL | IDENT | Path | "(" Expr ")" | ListLit | MapLit
-               | StructLit | LambdaExpr | OldExpr ;
+               | StructLit | LambdaExpr | OldExpr
+               | FfiExpr | ReturnExpr ;
+FfiExpr        = "ffi" Block ;                          (* C/Python 호출 경계: 인자 자동 Pinning *)
+ReturnExpr     = "return" [ Expr ] ;                    (* 발산 식: `x ?? return none` *)
 OldExpr        = "old" "(" Expr ")" ;                   (* ensures 계약 내 이전 상태 참조 *)
 LambdaExpr     = "|" [ ParamList ] "|" ( Expr | Block ) ;
 

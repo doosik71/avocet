@@ -1,0 +1,137 @@
+---
+source: crates/avocet-mir/tests/ffi_safety_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "ok",
+  "summary": {
+    "errors": 0,
+    "warnings": 3,
+    "auto_fixable": 3
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "W6030",
+      "severity": "warning",
+      "category": "ffi_missing_defer",
+      "message": "C resource acquired by 'sqlite3_open' is not released with 'defer'; pair it with 'defer ffi { sqlite.sqlite3_close(...) }'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_ffi/warn_ffi_missing_defer.avo",
+          "line": 7,
+          "col_start": 20,
+          "col_end": 73,
+          "snippet": "let rc = ffi { sqlite.sqlite3_open(path.as_c_str(), ffi.addr_of(db)) }",
+          "label": "'sqlite3_open' acquires a native resource here"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Insert 'defer ffi { sqlite.sqlite3_close(db) }'",
+          "strategy": "insert_defer_release",
+          "confidence": 0.8,
+          "safe_auto_apply": false,
+          "hint": "Register the release with 'defer' right after acquiring the resource so it runs on normal return, '?' propagation, and task cancellation (RFC-0004 §4).",
+          "edits": [
+            {
+              "file": "tests/ui/fail_ffi/warn_ffi_missing_defer.avo",
+              "line_start": 7,
+              "col_start": 75,
+              "line_end": 7,
+              "col_end": 75,
+              "replacement": "\n    defer ffi { sqlite.sqlite3_close(db) }"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "W6030",
+      "severity": "warning",
+      "category": "ffi_missing_defer",
+      "message": "C resource acquired by 'malloc' is not released with 'defer'; pair it with 'defer ffi { c.free(...) }'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_ffi/warn_ffi_missing_defer.avo",
+          "line": 12,
+          "col_start": 21,
+          "col_end": 32,
+          "snippet": "let buf = ffi { c.malloc(n) } ?? return -1",
+          "label": "'malloc' acquires a native resource here"
+        },
+        {
+          "role": "secondary",
+          "file": "tests/ui/fail_ffi/warn_ffi_missing_defer.avo",
+          "line": 16,
+          "col_start": 11,
+          "col_end": 22,
+          "label": "released here without 'defer': early 'return' / '?' paths leak it"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Insert 'defer ffi { c.free(buf) }'",
+          "strategy": "insert_defer_release",
+          "confidence": 0.8,
+          "safe_auto_apply": false,
+          "hint": "Register the release with 'defer' right after acquiring the resource so it runs on normal return, '?' propagation, and task cancellation (RFC-0004 §4).",
+          "edits": [
+            {
+              "file": "tests/ui/fail_ffi/warn_ffi_missing_defer.avo",
+              "line_start": 12,
+              "col_start": 47,
+              "line_end": 12,
+              "col_end": 47,
+              "replacement": "\n    defer ffi { c.free(buf) }"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "W6030",
+      "severity": "warning",
+      "category": "ffi_missing_defer",
+      "message": "Pin guard 'guard' from 'ffi.pin' is never released with 'defer'; the buffer stays pinned (no FBIP reuse, no free) until 'release()' runs.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_ffi/warn_ffi_missing_defer.avo",
+          "line": 21,
+          "col_start": 17,
+          "col_end": 29,
+          "snippet": "let guard = ffi.pin(buf)",
+          "label": "'ffi.pin' acquires a long-lived pin here (RFC-0004 rule 4)"
+        }
+      ],
+      "patches": [
+        {
+          "patch_id": "p1",
+          "title": "Insert 'defer guard.release()'",
+          "strategy": "insert_defer_release",
+          "confidence": 0.92,
+          "safe_auto_apply": true,
+          "hint": "Register the release with 'defer' right after acquiring the resource so it runs on normal return, '?' propagation, and task cancellation (RFC-0004 §4).",
+          "edits": [
+            {
+              "file": "tests/ui/fail_ffi/warn_ffi_missing_defer.avo",
+              "line_start": 21,
+              "col_start": 29,
+              "line_end": 21,
+              "col_end": 29,
+              "replacement": "\n    defer guard.release()"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

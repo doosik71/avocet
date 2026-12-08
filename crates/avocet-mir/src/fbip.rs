@@ -463,9 +463,12 @@ fn inst_is_safe_for_rc_elision(
         | MirInst::StorageDead { .. }
         | MirInst::ContractCheck { .. }
         | MirInst::DeferCleanup { .. } => true,
+        // A pinned buffer is observed by foreign code: never elide RC pairs across the pin.
         MirInst::Dup { place, .. }
         | MirInst::Drop { place, .. }
-        | MirInst::PromoteAtomic { place, .. } => !touches_tracked(place),
+        | MirInst::PromoteAtomic { place, .. }
+        | MirInst::FfiPin { place, .. }
+        | MirInst::FfiUnpin { place, .. } => !touches_tracked(place),
         MirInst::CompoundAssign { place, .. } => !touches_tracked(place),
         MirInst::Assign { place, rvalue, .. } => {
             if touches_tracked(place) {

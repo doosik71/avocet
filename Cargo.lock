@@ -157,10 +157,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "avocet-ffi"
+version = "0.1.0-beta.2"
+dependencies = [
+ "serde",
+]
+
+[[package]]
 name = "avocet-hir"
 version = "0.1.0-beta.2"
 dependencies = [
  "avocet-diag",
+ "avocet-ffi",
  "avocet-parser",
  "insta",
  "salsa",
@@ -211,6 +219,7 @@ name = "avocet-mir"
 version = "0.1.0-beta.2"
 dependencies = [
  "avocet-diag",
+ "avocet-ffi",
  "avocet-hir",
  "avocet-parser",
  "avocet-rt",

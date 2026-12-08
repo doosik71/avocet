@@ -1,0 +1,47 @@
+// RFC-0004 zero-cost C FFI: header import, scope auto-pinning (rule 1), non-escaping views
+// (rule 3), explicit pin guards (rule 4), and `defer`-paired native resources.
+use c "sqlite3.h" as sqlite
+use c "avocet_demo_libc.h" as c
+
+pub enum DbError {
+    OpenFailed(i32)
+    Unknown
+}
+
+pub fn query_version(db_path: str) -> Result<str, DbError> {
+    let mut db: ffi.Ptr<sqlite.sqlite3>? = none
+
+    // `db_path` is pinned (flags.pinned = 1) only for the duration of the C call.
+    let rc = ffi { sqlite.sqlite3_open(db_path.as_c_str(), ffi.addr_of(db)) }
+    let handle = db ?? return Err(DbError.OpenFailed(rc))
+    defer ffi { sqlite.sqlite3_close(handle) }
+
+    let raw_ver = ffi { sqlite.sqlite3_libversion() } ?? return Err(DbError.Unknown)
+    let view: ffi.View<str> = ffi.c_str_view(raw_ver)
+    return Ok(view.to_owned())
+}
+
+pub fn env_value(name: str) -> str? {
+    let raw = ffi { c.getenv(name.as_c_str()) } ?? return none
+    return ffi.c_str_view(raw).to_owned()
+}
+
+pub fn compress(data: [u8]) -> i64 {
+    let out: [u8] = [0, 0, 0, 0, 0, 0, 0, 0]
+    // Both buffers are pinned across the call; `out` is dropped only after `ffi_unpin`.
+    let written = ffi { c.compress_into(out, data, u64(data.len)) }
+    return written
+}
+
+pub fn submit_async(buf: [u8]) -> i32 {
+    // The C side keeps `buf` past the call: hold an explicit pin until scope exit.
+    let guard = ffi.pin(buf)
+    defer guard.release()
+    return ffi { c.io_submit_read(buf, u64(buf.len)) }
+}
+
+pub fn scratch(n: u64) -> i64 {
+    let mem = ffi { c.malloc(n) } ?? return -1
+    defer ffi { c.free(mem) }
+    return 0
+}

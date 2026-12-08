@@ -7,6 +7,7 @@ pub mod cfg;
 mod cfg_builder;
 pub mod escape;
 pub mod fbip;
+pub mod ffi_safety;
 pub mod incremental;
 pub mod inline;
 pub mod mir;
@@ -28,6 +29,7 @@ pub use escape::{
     run_escape_analysis_pass_with_limit,
 };
 pub use fbip::run_fbip_and_elision_pass;
+pub use ffi_safety::run_ffi_safety_pass;
 pub use incremental::{
     CheckedMirModule, FnMirFingerprint, FnMirLoc, MirIncrementalStats,
     compute_program_fingerprints, hash_mir_fn, lower_module_mir, mir_incremental_stats,
@@ -67,6 +69,7 @@ pub fn lower_and_check(source: &SourceFile, hir: &HirProgram) -> MirResult {
     let mut program = builder.lower_and_verify(hir);
     inline::run_hot_inlining_pass(source, &mut program, true);
     async_lower::run_async_and_task_scope_pass(source, &mut program, &mut builder.diagnostics);
+    ffi_safety::run_ffi_safety_pass(source, &program, &mut builder.diagnostics);
     perceus::run_perceus_pass(&mut program);
     fbip::run_fbip_and_elision_pass(&mut program);
     promote::run_atomic_promotion_pass(&mut program);

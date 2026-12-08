@@ -10,3 +10,9 @@
   - `bank_alias.avo`: `transfer(acc, acc, 300)`에서 `E2041` (`primary` + `conflict` 스팬 및 `.clone()` 패치) 출력
   - `bank_contract.avo`: `withdraw(b, -100)`에서 `E3012` (`safe_auto_apply: true` 가드 패치) 출력
   - 문법 오류(`E1xxx`), 불변 변수 수정(`E2042`), 사후 조건 위반(`E3013`) 케이스
+- Week 41 FFI Pinning & 안전성 케이스 (RFC-0004, `crates/avocet-mir/tests/ffi_safety_tests.rs`):
+  - `include/`: 테스트 전용 C 헤더(`sqlite3.h`, `avocet_demo_libc.h`). `use c "..."` 해석 시 이 경로를 include 디렉터리로 사용합니다 (CLI에서는 `AVOCET_C_INCLUDE_PATH`).
+  - `pass/ffi_sqlite_pinning.avo`: 진단 0건 + `ffi_pin`/`ffi_unpin`이 외부 호출을 감싸고 `drop`이 unpin 이후에 오는지 CFG 덤프(`mir_cfg_ffi_sqlite_pinning`)로 검증
+  - `fail_ffi/err_ffi_view_escape.avo`: `E6010` ×5 (`.to_owned()` 패치)
+  - `fail_ffi/err_ffi_null_unchecked.avo`: `E6022` ×4 (`?? return ...` 가드 패치, 반환 타입별 안전성 판정)
+  - `fail_ffi/warn_ffi_missing_defer.avo`: `W6030` ×3 (`defer ffi { ...release(h) }` / `defer guard.release()` 패치)

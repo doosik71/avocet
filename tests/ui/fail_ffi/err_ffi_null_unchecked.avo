@@ -1,0 +1,29 @@
+// E6022 (ffi_unchecked_null): C `T*` results are `ffi.Ptr<T>?` and must be null-checked.
+use c "sqlite3.h" as sqlite
+use c "avocet_demo_libc.h" as c
+
+pub enum DbError {
+    OpenFailed(i32)
+    Unknown
+}
+
+pub fn env_value(name: str) -> str? {
+    let raw = ffi { c.getenv(name.as_c_str()) }
+    return ffi.c_str_view(raw).to_owned()
+}
+
+pub fn last_error(db: ffi.Ptr<sqlite.sqlite3>) -> Result<str, DbError> {
+    let msg = ffi { sqlite.sqlite3_errmsg(db) }
+    return Ok(ffi.c_str_view(msg).to_owned())
+}
+
+fn byte_len(p: ffi.Ptr<i8>) -> u64 {
+    return ffi { c.strlen(p) }
+}
+
+pub fn print_version_len() {
+    let ver = ffi { sqlite.sqlite3_libversion() }
+    print(byte_len(ver))
+    let n = ffi.c_str_view(ffi { sqlite.sqlite3_libversion() }).len()
+    print(n)
+}

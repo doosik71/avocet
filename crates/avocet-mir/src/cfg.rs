@@ -404,6 +404,21 @@ pub enum MirInst {
         ty: Ty,
         promote_fn: String,
     },
+    /// RFC-0004 pinning rule 1: sets `flags.pinned = 1` (nested pin count + 1) on a heap
+    /// buffer right before it is handed to a foreign (`c:` / `py:`) call.
+    FfiPin {
+        place: MirPlace,
+        ty: Ty,
+        callee: String,
+    },
+    /// Releases the scope pin taken by the matching [`MirInst::FfiPin`] right after the foreign
+    /// call returns. Perceus treats it as a use, so `drop` / `drop_reuse` of the pinned buffer
+    /// is always scheduled *after* the foreign call boundary.
+    FfiUnpin {
+        place: MirPlace,
+        ty: Ty,
+        callee: String,
+    },
 }
 
 impl fmt::Display for MirInst {
@@ -450,6 +465,10 @@ impl fmt::Display for MirInst {
             MirInst::PromoteAtomic {
                 place, promote_fn, ..
             } => write!(f, "promote_atomic({place}, {promote_fn})"),
+            MirInst::FfiPin { place, callee, .. } => write!(f, "ffi_pin({place}) // for {callee}"),
+            MirInst::FfiUnpin { place, callee, .. } => {
+                write!(f, "ffi_unpin({place}) // after {callee}")
+            }
         }
     }
 }
@@ -596,6 +615,8 @@ pub struct RcStats {
     pub elided_rc_pairs: usize,
     pub stack_promotions: usize,
     pub promote_atomic_count: usize,
+    /// RFC-0004 rule 1 scope pins (`ffi_pin`) inserted around foreign calls (Week 41).
+    pub ffi_pin_count: usize,
     pub borrowed_params: usize,
     pub owned_params: usize,
     pub mut_params: usize,
@@ -690,6 +711,7 @@ impl MirCfgBody {
                     MirInst::Dup { .. } => stats.dup_count += 1,
                     MirInst::Drop { .. } => stats.drop_count += 1,
                     MirInst::PromoteAtomic { .. } => stats.promote_atomic_count += 1,
+                    MirInst::FfiPin { .. } => stats.ffi_pin_count += 1,
                     MirInst::Assign {
                         rvalue: MirRvalue::DropReuse { .. },
                         ..
