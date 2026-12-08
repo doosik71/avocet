@@ -132,5 +132,8 @@
         }
       }
     }
+  },
+  "scripts": {
+    "package:vsix": "node package-vsix.mjs"
   }
 }

@@ -1,11 +1,12 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.3.0-ko
+spec_version: 0.4.0-ko
 language: avocet
 file_extension: .avo
 cli: avocet
 phase1_freeze: v0.1.0-alpha.2
 phase2_release: v0.1.0-beta.1
+phase3a_release: v0.1.0-beta.2
 target: AI Coding Agents (Vibe Coding / MCP)
 approx_tokens: ~3,050
 ---

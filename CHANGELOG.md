@@ -3,6 +3,30 @@
 All notable changes to **Avocet (`.avo`)** are documented in this file.
 Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release Train defined in [`docs/milestone.md`](docs/milestone.md).
 
+## [0.1.0-beta.2] - 2026-12-08
+
+Phase 3A completion release (Release 5, Weeks 33–40): complete AI-Native toolchain (`avocet mcp` full 5-tool / 3-resource / guardrail / Streamable HTTP spec + `avocet lsp` + VS Code/Cursor IDE extension & `.vsix` preview), 96.7% AI self-healing benchmark, MLIR `linalg` → One-Shot Bufferization → `affine` → `vector` SIMD auto-vectorization (AVX-512, AVX2, ARM NEON, RISC-V RVV) with hardware SIMD execution, WebAssembly (`wasm32-wasip2`) Component Model + automatic WIT generation with zero-wrapper Node.js/Python hosts, and ARM64/RISC-V 4-target cross-compilation & QEMU CI matrix.
+
+### Added
+- **Full MCP Spec, Guardrails & Streamable HTTP (Weeks 33–34 — `avocet-mcp`, `avocet-hir`, `avocet-diag`)**:
+  - Added `avocet_query_symbol` (signatures, contracts, invariants, call-site usages) and BFS token-budgeted `avocet_slice_context` backed by `salsa` incremental queries (`< 1 ms` Release response on 10k-line projects).
+  - Added `avocet://project/api-index` and `avocet://diagnostics/live` MCP resources, `W9001` contract-weakening detection (`requires`/`ensures`/`invariant` guardrails), repeat-error `escalation_recommended: true`, and zero-dependency Streamable HTTP transport (`avocet mcp --transport http --bind`).
+- **Built-in Language Server & VS Code/Cursor Extension (Weeks 35–36 — `avocet-lsp`, `tools/vscode-avocet/`, `tests/benchmarks/`)**:
+  - Activated `avocet-lsp` (`avocet lsp`) sharing `avocet-mcp`'s `salsa` database for live diagnostics, hover, go-to-definition, completion, AI-JSON Quick Fix code actions, inline `test` CodeLens (`avocet.runTest` via Cranelift JIT), document symbols, and `avocet fmt` formatting.
+  - Added zero-dependency VS Code / Cursor extension (`tools/vscode-avocet/`) with TextMate grammar, snippets, automatic `avocet lsp` & `avocet mcp` wiring, and OPC `.vsix` preview packager (`package-vsix.mjs`).
+  - Published 30-task AI Self-Healing Benchmark v1 (`tests/benchmarks/ai_self_healing_v1_report.md`): **29/30 (96.7%)** healed or guarded within ≤2 loops (`0.09 ms` avg latency, 100% guardrails).
+- **MLIR `linalg` → `affine` → `vector` SIMD & `std.par` (Week 37 — `avocet-codegen-mlir`, `stdlib/std/par.avo`, `runtime/avocet-rt`, `avocet-codegen-cranelift`)**:
+  - Added canonical `stdlib/std/par.avo` (`map`, `zip_map`, `reduce`, `scale_add`, `dot_f32`/`f64`, `sum_*`).
+  - Implemented producer-consumer loop fusion, `linalg.generic` lowering, One-Shot Bufferization with in-place FBIP reuse, FMA contraction (`vector.fma`), and `affine`/`vector` auto-vectorization for **AVX-512**, **AVX2**, **ARM NEON**, and **RISC-V RVV** (`vector.vscale`) with LLVM vector IR emission (`avocet emit-mlir --lower-linalg` / `--simd <target>`).
+  - Added hardware AVX2+FMA / ARM NEON runtime SIMD kernels (`runtime/avocet-rt/src/simd.rs`) and Cranelift `std.par` lowering; verified `scale_add` (**91.9%**, `11.52 GB/s`) and fused `dot_reduce` (**91.3%**, `38.44 GB/s`) parity vs manual C AVX2+FMA `<immintrin.h>` (`tests/benchmarks/simd_report.md`).
+- **WebAssembly (`wasm32-wasip2`) Component Backend & Auto WIT (Week 38 — `avocet-codegen-mlir`, `avocet-cli`, `tests/wasm/`)**:
+  - Added single-threaded non-atomic RC WASM lowering (100% elision of `avocet.promote_atomic` and `avocet_promote_*`, 0 atomic instructions) and lossless WASI 0.2 Component Model WIT auto-generator (`pub struct`/`enum`/`fn` → `record`/`enum`/`variant`/`func`).
+  - Built zero-dependency Core WebAssembly 1.0 (`.wasm`) and Component Model (`.component.wasm`) binary encoder with linear memory, `cabi_realloc`, embedded `avocet.wit` custom section, and runtime contract traps (`avocet build --target=wasm32-wasip2`).
+  - Verified zero-wrapper execution directly in Node.js V8 (`tests/wasm/host_node.mjs`) and added Python `wasmtime` host (`tests/wasm/host_python_wasmtime.py`).
+- **ARM64 & RISC-V Cross-Compilation & 4-Target CI Matrix (Weeks 39–40 — `avocet-codegen-mlir`, `avocet-codegen-cranelift`, `runtime/avocet-rt`, `.github/workflows/`)**:
+  - Enabled Cranelift `x86`, `arm64`, and `riscv64` native object cross-compilation (`avocet build --target=aarch64-unknown-linux-gnu|aarch64-apple-darwin|riscv64gc-unknown-linux-gnu|wasm32-wasip2`) and target-matched LLVM triples/datalayouts/SIMD ISAs (`avocet emit-mlir --target=...`).
+  - Hardened `avocet-rt` with ARM64 NEON intrinsics and RISC-V RVV-friendly unrolled kernels, added 4-target QEMU CI job (`cross-target-matrix`), and published [`docs/reports/phase3a-v0.1.0-beta.2.md`](docs/reports/phase3a-v0.1.0-beta.2.md).
+
 ## [0.1.0-beta.1] - 2026-12-08
 
 Phase 2 completion release (Release 4, Weeks 23–32): standalone Cranelift AOT native binaries (`avocet build`/`run`), fine-grained `salsa` incremental function-level caching (**2.67 ms** single-function edit on a 10k-line project), structured concurrency (`async`/`await`, `task.scope`, `E2044` orphan-task ban) with automatic multi-threaded atomic RC promotion and `std.arena.Pool<T>`/`Id<T>`, full `avocet` MLIR dialect → `avocet.assume` bounds-check elimination → MVS `noalias` LLVM IR Release pipeline (`avocet build --release`), package manager & multi-package workspaces (`avocet pkg`, `Avocet.toml`, `Avocet.lock`), Phase 2 CPU benchmark tuning, and cross-platform Release QA & packaging.

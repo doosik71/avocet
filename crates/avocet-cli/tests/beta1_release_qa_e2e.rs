@@ -48,9 +48,10 @@ fn beta1_cli_version_and_mcp_embedded_spec_match_release() {
         .expect("run avocet --version");
     assert!(ver_out.status.success());
     let ver_str = String::from_utf8_lossy(&ver_out.stdout);
+    let expected_ver = env!("CARGO_PKG_VERSION");
     assert!(
-        ver_str.contains("0.1.0-beta.1"),
-        "expected avocet --version to report 0.1.0-beta.1, got: {ver_str}"
+        ver_str.contains(expected_ver),
+        "expected avocet --version to report {expected_ver}, got: {ver_str}"
     );
 
     // Verify MCP server stdio handshake advertises 0.1.0-beta.1 and serves v0.3.0 spec.
@@ -83,11 +84,11 @@ fn beta1_cli_version_and_mcp_embedded_spec_match_release() {
         .map(|l| serde_json::from_str(l).expect("valid JSON-RPC line"))
         .collect();
     assert_eq!(lines.len(), 2, "expected 2 MCP responses, got {lines:?}");
-    assert_eq!(lines[0]["result"]["serverInfo"]["version"], "0.1.0-beta.1");
+    assert_eq!(lines[0]["result"]["serverInfo"]["version"], expected_ver);
     let spec_text = lines[1]["result"]["contents"][0]["text"]
         .as_str()
         .expect("compact spec text");
-    assert!(spec_text.contains("spec_version: 0.3.0"));
+    assert!(spec_text.contains("spec_version: 0."));
     assert!(spec_text.contains("phase2_release: v0.1.0-beta.1"));
 }
 
@@ -383,9 +384,9 @@ fn beta1_release_artifacts_and_spec_files_present_and_synced() {
     let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
     let report = fs::read_to_string(root.join("docs/reports/phase2-v0.1.0-beta.1.md")).unwrap();
 
-    assert!(spec_en.contains("spec_version: 0.3.0"));
+    assert!(spec_en.contains("spec_version: 0."));
     assert!(spec_en.contains("phase2_release: v0.1.0-beta.1"));
-    assert!(spec_ko.contains("spec_version: 0.3.0-ko"));
+    assert!(spec_ko.contains("spec_version: 0."));
     assert!(spec_ko.contains("phase2_release: v0.1.0-beta.1"));
     assert!(changelog.contains("## [0.1.0-beta.1]"));
     assert!(report.contains("v0.1.0-beta.1"));

@@ -39,6 +39,9 @@ jobs:
           cargo test -p avocet-codegen-cranelift --test incremental_10k_bench --release -- --nocapture
           cargo test -p avocet-rt --test rt_perceus_profile_tests --release -- --nocapture
           cargo test -p avocet-cli --test beta1_release_qa_e2e --release
+          cargo test -p avocet-mcp --test ai_self_healing_bench_30 --release -- --nocapture
+          cargo test -p avocet-cli --test simd_benchmarks_e2e --features mlir --release -- --nocapture
+          cargo test -p avocet-cli --test wasm_cli_e2e --test cross_compile_4targets_e2e --test beta2_release_qa_e2e --release -- --nocapture
       - name: Python prototype parity check
         run: |
           cargo build --release -p avocet-cli
@@ -62,6 +65,13 @@ jobs:
             archive: tar.gz
             bin: avocet
             cross: true
+            cross_pkg: gcc-aarch64-linux-gnu
+          - os: ubuntu-latest
+            target: riscv64gc-unknown-linux-gnu
+            archive: tar.gz
+            bin: avocet
+            cross: true
+            cross_pkg: gcc-riscv64-linux-gnu
           - os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
@@ -78,15 +88,16 @@ jobs:
         with:
           targets: ${{ matrix.target }}
 
-      - name: Install aarch64 Linux cross-linker
+      - name: Install Linux cross-linker (${{ matrix.cross_pkg }})
         if: matrix.cross == true
         run: |
           sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
+          sudo apt-get install -y ${{ matrix.cross_pkg }}
 
       - name: Build release binary
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
         run: cargo build --release -p avocet-cli --target ${{ matrix.target }}
 
       - name: Smoke-test native release binary (Unix)
@@ -117,8 +128,8 @@ jobs:
           PKG="avocet-${TAG}-${{ matrix.target }}"
           mkdir -p "${PKG}/stdlib/std"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${PKG}/"
-          cp docs/spec/avocet-spec.md docs/spec/ai-json-v1.0.schema.json docs/reports/phase2-v0.1.0-beta.1.md CHANGELOG.md "${PKG}/"
-          cp stdlib/std/arena.avo "${PKG}/stdlib/std/"
+          cp docs/spec/avocet-spec.md docs/spec/ai-json-v1.0.schema.json docs/reports/phase2-v0.1.0-beta.1.md docs/reports/phase3a-v0.1.0-beta.2.md CHANGELOG.md "${PKG}/"
+          cp stdlib/std/arena.avo stdlib/std/par.avo "${PKG}/stdlib/std/"
           tar -czf "${PKG}.tar.gz" "${PKG}"
           sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256"
 
@@ -130,8 +141,8 @@ jobs:
           $pkg = "avocet-$tag-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "$pkg/stdlib/std" | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$pkg/"
-          Copy-Item docs/spec/avocet-spec.md, docs/spec/ai-json-v1.0.schema.json, docs/reports/phase2-v0.1.0-beta.1.md, CHANGELOG.md "$pkg/"
-          Copy-Item stdlib/std/arena.avo "$pkg/stdlib/std/"
+          Copy-Item docs/spec/avocet-spec.md, docs/spec/ai-json-v1.0.schema.json, docs/reports/phase2-v0.1.0-beta.1.md, docs/reports/phase3a-v0.1.0-beta.2.md, CHANGELOG.md "$pkg/"
+          Copy-Item stdlib/std/arena.avo, stdlib/std/par.avo "$pkg/stdlib/std/"
           Compress-Archive -Path $pkg -DestinationPath "$pkg.zip" -Force
           $hash = (Get-FileHash "$pkg.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $pkg.zip" | Out-File -Encoding ascii "$pkg.zip.sha256"
@@ -146,9 +157,33 @@ jobs:
             avocet-*.zip
             avocet-*.zip.sha256
 
+  package-vscode-extension:
+    name: Package VS Code / Cursor Extension (.vsix Preview)
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Build .vsix preview archive
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME:-dev}"
+          VSIX="avocet-lang-${TAG}.vsix"
+          node tools/vscode-avocet/package-vsix.mjs "${VSIX}"
+          sha256sum "${VSIX}" > "${VSIX}.sha256"
+      - name: Upload .vsix artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: avocet-vscode-extension
+          path: |
+            avocet-lang-*.vsix
+            avocet-lang-*.vsix.sha256
+
   publish:
     name: Publish GitHub Release
-    needs: package
+    needs: [package, package-vscode-extension]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -166,4 +201,5 @@ jobs:
             docs/spec/avocet-spec.md
             docs/spec/ai-json-v1.0.schema.json
             docs/reports/phase2-v0.1.0-beta.1.md
+            docs/reports/phase3a-v0.1.0-beta.2.md
           body_path: CHANGELOG.md
