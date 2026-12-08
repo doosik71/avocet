@@ -1,0 +1,239 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Avocet",
+  "scopeName": "source.avocet",
+  "fileTypes": ["avo"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#declarations" },
+    { "include": "#contracts" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#constants" },
+    { "include": "#numbers" },
+    { "include": "#functions" },
+    { "include": "#forbidden" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.avocet",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.avocet",
+          "begin": "/\\*",
+          "end": "\\*/",
+          "patterns": [
+            { "include": "#comments" }
+          ]
+        }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.avocet",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.avocet",
+          "match": "\\\\([nrt0\"\\\\]|x[0-9A-Fa-f]{2}|u\\{[0-9A-Fa-f]+\\})"
+        },
+        {
+          "name": "constant.character.escape.brace.avocet",
+          "match": "\\{\\{|\\}\\}"
+        },
+        {
+          "name": "meta.interpolation.avocet",
+          "begin": "\\{",
+          "beginCaptures": {
+            "0": { "name": "punctuation.section.interpolation.begin.avocet" }
+          },
+          "end": "\\}",
+          "endCaptures": {
+            "0": { "name": "punctuation.section.interpolation.end.avocet" }
+          },
+          "patterns": [
+            {
+              "name": "constant.other.format-spec.avocet",
+              "match": ":[^}]+"
+            },
+            { "include": "#keywords" },
+            { "include": "#numbers" },
+            { "include": "#functions" },
+            { "include": "#operators" }
+          ]
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(fn)\\s+([a-zA-Z_][a-zA-Z0-9_]*)\\b",
+          "captures": {
+            "1": { "name": "keyword.declaration.function.avocet" },
+            "2": { "name": "entity.name.function.avocet" }
+          }
+        },
+        {
+          "match": "\\b(struct|enum|trait)\\s+([A-Z][a-zA-Z0-9_]*)\\b",
+          "captures": {
+            "1": { "name": "keyword.declaration.type.avocet" },
+            "2": { "name": "entity.name.type.avocet" }
+          }
+        },
+        {
+          "match": "\\b(const)\\s+([A-Z_][A-Z0-9_]*)\\b",
+          "captures": {
+            "1": { "name": "keyword.declaration.const.avocet" },
+            "2": { "name": "variable.other.constant.avocet" }
+          }
+        },
+        {
+          "match": "\\b(test)\\s+(\"[^\"]*\")",
+          "captures": {
+            "1": { "name": "keyword.control.test.avocet" },
+            "2": { "name": "string.quoted.double.test-name.avocet" }
+          }
+        }
+      ]
+    },
+    "contracts": {
+      "patterns": [
+        {
+          "name": "keyword.control.contract.avocet",
+          "match": "\\b(requires|ensures|invariant)\\b"
+        },
+        {
+          "name": "support.function.contract.avocet",
+          "match": "\\b(old|result)\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.avocet",
+          "match": "\\b(if|else|match|while|for|in|return|defer|await|assert)\\b"
+        },
+        {
+          "name": "keyword.operator.logical.avocet",
+          "match": "\\b(and|or|not)\\b"
+        },
+        {
+          "name": "storage.modifier.avocet",
+          "match": "\\b(pub|mut|async|ffi)\\b"
+        },
+        {
+          "name": "keyword.other.avocet",
+          "match": "\\b(let|const|fn|struct|enum|trait|impl|use|as|test)\\b"
+        },
+        {
+          "name": "variable.language.self.avocet",
+          "match": "\\b(self|Self)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.avocet",
+          "match": "\\b(i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|str)\\b"
+        },
+        {
+          "name": "support.type.builtin.avocet",
+          "match": "\\b(Option|Result)\\b"
+        },
+        {
+          "name": "entity.name.type.avocet",
+          "match": "\\b[A-Z][a-zA-Z0-9_]*\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.avocet",
+          "match": "\\b(true|false)\\b"
+        },
+        {
+          "name": "constant.language.none.avocet",
+          "match": "\\bnone\\b"
+        },
+        {
+          "name": "support.function.variant.avocet",
+          "match": "\\b(Ok|Err|Some)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.avocet",
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b"
+        },
+        {
+          "name": "constant.numeric.binary.avocet",
+          "match": "\\b0[bB][01_]+\\b"
+        },
+        {
+          "name": "constant.numeric.octal.avocet",
+          "match": "\\b0[oO][0-7_]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.avocet",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*([eE][+-]?[0-9_]+)?\\b"
+        },
+        {
+          "name": "constant.numeric.integer.avocet",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "match": "\\b([a-z_][a-zA-Z0-9_]*)\\s*(?=\\()",
+          "captures": {
+            "1": { "name": "entity.name.function.call.avocet" }
+          }
+        }
+      ]
+    },
+    "forbidden": {
+      "patterns": [
+        {
+          "name": "invalid.illegal.forbidden-syntax.avocet",
+          "match": "(;|::|&&|\\|\\|)"
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.arrow.avocet",
+          "match": "(->|=>)"
+        },
+        {
+          "name": "keyword.operator.coalesce.avocet",
+          "match": "(\\?\\?|\\?)"
+        },
+        {
+          "name": "keyword.operator.assignment.avocet",
+          "match": "(\\+=|-=|\\*=|/=|=)"
+        },
+        {
+          "name": "keyword.operator.comparison.avocet",
+          "match": "(==|!=|<=|>=|<|>)"
+        },
+        {
+          "name": "keyword.operator.arithmetic.avocet",
+          "match": "(\\+|-|\\*|/|%)"
+        }
+      ]
+    }
+  }
+}

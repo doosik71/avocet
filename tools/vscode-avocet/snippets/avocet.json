@@ -1,0 +1,54 @@
+{
+  "Function with Contracts": {
+    "prefix": "fnc",
+    "body": [
+      "pub fn ${1:name}(${2:x: i64}) -> ${3:i64}",
+      "    requires ${4:x > 0}",
+      "    ensures ${5:result >= 0}",
+      "{",
+      "    ${0:return x}",
+      "}"
+    ],
+    "description": "Avocet function declaration with requires/ensures contracts"
+  },
+  "Struct with Invariant": {
+    "prefix": "structi",
+    "body": [
+      "pub struct ${1:Name} {",
+      "    pub ${2:field}: ${3:i64}",
+      "    invariant ${4:field >= 0}",
+      "}"
+    ],
+    "description": "Avocet struct with compile/runtime invariant"
+  },
+  "Inline Test": {
+    "prefix": "test",
+    "body": [
+      "test \"${1:description}\" {",
+      "    assert ${0:true}",
+      "}"
+    ],
+    "description": "Inline Avocet test block executed via Cranelift JIT"
+  },
+  "Exhaustive Match": {
+    "prefix": "match",
+    "body": [
+      "match ${1:expr} {",
+      "    ${2:Pattern} => ${3:value}",
+      "    _ => ${0:fallback}",
+      "}"
+    ],
+    "description": "Exhaustive Avocet match expression"
+  },
+  "Structured Concurrency Scope": {
+    "prefix": "tscope",
+    "body": [
+      "await task.scope(|s| async {",
+      "    let t1 = s.spawn(|| ${1:work_a()})",
+      "    let t2 = s.spawn(|| ${2:work_b()})",
+      "    return (await t1, await t2)",
+      "})"
+    ],
+    "description": "Avocet structured concurrency task.scope block"
+  }
+}

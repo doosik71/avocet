@@ -1,0 +1,136 @@
+{
+  "name": "avocet-lang",
+  "displayName": "Avocet (.avo) Language Support",
+  "description": "Official VS Code and Cursor IDE extension for Avocet (.avo): TextMate syntax highlighting, built-in `avocet lsp` (diagnostics, hover, go-to-definition, completion, AI-JSON Quick Fix, inline test CodeLens, `avocet fmt`), and automatic `avocet mcp` integration.",
+  "version": "0.1.0-beta.2",
+  "publisher": "avocet-lang",
+  "license": "Apache-2.0 OR MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/avocet-lang/avocet"
+  },
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters",
+    "Testing"
+  ],
+  "keywords": [
+    "avocet",
+    "avo",
+    "lsp",
+    "mcp",
+    "ai-native",
+    "vibe-coding",
+    "perceus",
+    "mlir"
+  ],
+  "activationEvents": [
+    "onLanguage:avocet",
+    "workspaceContains:**/*.avo",
+    "workspaceContains:Avocet.toml"
+  ],
+  "main": "./src/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "avocet",
+        "aliases": [
+          "Avocet",
+          "avocet"
+        ],
+        "extensions": [
+          ".avo"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "avocet",
+        "scopeName": "source.avocet",
+        "path": "./syntaxes/avocet.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "avocet",
+        "path": "./snippets/avocet.json"
+      }
+    ],
+    "commands": [
+      {
+        "command": "avocet.runTest",
+        "title": "Avocet: Run Inline Test"
+      },
+      {
+        "command": "avocet.runFileTests",
+        "title": "Avocet: Run All Tests in Active File"
+      },
+      {
+        "command": "avocet.checkWorkspace",
+        "title": "Avocet: Check Current File / Workspace"
+      },
+      {
+        "command": "avocet.formatDocument",
+        "title": "Avocet: Format Document (avocet fmt)"
+      },
+      {
+        "command": "avocet.configureMcp",
+        "title": "Avocet: Configure MCP Server for VS Code / Cursor"
+      },
+      {
+        "command": "avocet.restartLsp",
+        "title": "Avocet: Restart Language Server (avocet lsp)"
+      }
+    ],
+    "mcpServerDefinitionProviders": [
+      {
+        "id": "avocet.mcp",
+        "label": "Avocet Compiler MCP Server"
+      }
+    ],
+    "configuration": {
+      "title": "Avocet",
+      "properties": {
+        "avocet.binaryPath": {
+          "type": "string",
+          "default": "avocet",
+          "description": "Path to the `avocet` compiler binary."
+        },
+        "avocet.lsp.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the built-in `avocet lsp` language server."
+        },
+        "avocet.mcp.autoRegister": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically expose `avocet mcp` to VS Code / Cursor AI coding agents."
+        },
+        "avocet.mcp.transport": {
+          "type": "string",
+          "enum": [
+            "stdio",
+            "http"
+          ],
+          "default": "stdio",
+          "description": "Transport used when launching `avocet mcp`."
+        },
+        "avocet.mcp.httpBind": {
+          "type": "string",
+          "default": "127.0.0.1:8765",
+          "description": "Bind address when `avocet.mcp.transport` is set to `http`."
+        },
+        "avocet.formatOnSave": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically format `.avo` files with `avocet fmt` on save."
+        }
+      }
+    }
+  }
+}
