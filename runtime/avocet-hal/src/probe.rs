@@ -61,8 +61,8 @@ fn probe(backend: Backend) -> Option<DeviceCaps> {
     match backend {
         #[cfg(any(target_os = "linux", target_os = "windows"))]
         Backend::Cuda => native::cuda(),
-        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-        Backend::Vulkan => native::vulkan(),
+        #[cfg(any(target_os = "linux", target_os = "windows"))]
+        Backend::Vulkan => crate::vulkan::Vulkan::probe(),
         #[cfg(target_os = "macos")]
         Backend::Metal => native::metal(),
         _ => None,
@@ -70,22 +70,22 @@ fn probe(backend: Backend) -> Option<DeviceCaps> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-mod native {
+pub(crate) mod native {
     use super::{Backend, DeviceCaps};
     use libloading::Library;
-    use std::ffi::{c_char, c_void};
-    use std::ptr::{null, null_mut};
+    #[cfg(target_os = "macos")]
+    use std::ffi::c_void;
 
     #[cfg(windows)]
-    unsafe fn open_driver(name: &str) -> Result<Library, libloading::Error> {
+    pub(crate) unsafe fn open_driver(name: &str) -> Result<Library, libloading::Error> {
         use libloading::os::windows::{LOAD_LIBRARY_SEARCH_SYSTEM32, Library as SystemLibrary};
         unsafe {
             SystemLibrary::load_with_flags(name, LOAD_LIBRARY_SEARCH_SYSTEM32).map(Into::into)
         }
     }
 
-    #[cfg(not(windows))]
-    unsafe fn open_driver(name: &str) -> Result<Library, libloading::Error> {
+    #[cfg(target_os = "linux")]
+    pub(crate) unsafe fn open_driver(name: &str) -> Result<Library, libloading::Error> {
         unsafe { Library::new(name) }
     }
 
@@ -138,100 +138,6 @@ mod native {
         }
     }
 
-    type VkHandle = *mut c_void;
-
-    #[repr(C)]
-    struct VkInstanceCreateInfo {
-        s_type: u32,
-        next: *const c_void,
-        flags: u32,
-        app: *const c_void,
-        layer_count: u32,
-        layers: *const *const c_char,
-        extension_count: u32,
-        extensions: *const *const c_char,
-    }
-
-    #[derive(Clone, Copy, Default)]
-    #[repr(C)]
-    struct VkQueueFamilyProperties {
-        flags: u32,
-        queue_count: u32,
-        timestamp_bits: u32,
-        transfer_granularity: [u32; 3],
-    }
-
-    pub(super) fn vulkan() -> Option<DeviceCaps> {
-        #[cfg(windows)]
-        let names = ["vulkan-1.dll"];
-        #[cfg(target_os = "linux")]
-        let names = ["libvulkan.so.1"];
-        #[cfg(target_os = "macos")]
-        let names = ["libvulkan.1.dylib", "libvulkan.dylib"];
-        // SAFETY: Vulkan loader symbols use the platform Vulkan ABI. All passed arrays
-        // match the reported counts and the temporary instance is destroyed before unload.
-        unsafe {
-            let driver = names.iter().find_map(|name| open_driver(name).ok())?;
-            let create = driver
-                .get::<unsafe extern "system" fn(
-                    *const VkInstanceCreateInfo,
-                    *const c_void,
-                    *mut VkHandle,
-                ) -> i32>(b"vkCreateInstance")
-                .ok()?;
-            let destroy = driver
-                .get::<unsafe extern "system" fn(VkHandle, *const c_void)>(b"vkDestroyInstance")
-                .ok()?;
-            let enumerate = driver
-                .get::<unsafe extern "system" fn(VkHandle, *mut u32, *mut VkHandle) -> i32>(
-                    b"vkEnumeratePhysicalDevices",
-                )
-                .ok()?;
-            let queues = driver
-                .get::<unsafe extern "system" fn(VkHandle, *mut u32, *mut VkQueueFamilyProperties)>(
-                    b"vkGetPhysicalDeviceQueueFamilyProperties",
-                )
-                .ok()?;
-            let info = VkInstanceCreateInfo {
-                s_type: 1,
-                next: null(),
-                flags: 0,
-                app: null(),
-                layer_count: 0,
-                layers: null(),
-                extension_count: 0,
-                extensions: null(),
-            };
-            let mut instance = null_mut();
-            if create(&info, null(), &mut instance) != 0 {
-                return None;
-            }
-            let mut count = 0;
-            let supported = if enumerate(instance, &mut count, null_mut()) == 0 && count > 0 {
-                let mut devices = vec![null_mut(); count as usize];
-                let status = enumerate(instance, &mut count, devices.as_mut_ptr());
-                (status == 0 || status == 5)
-                    && devices.into_iter().take(count as usize).any(|dev| {
-                        let mut count = 0;
-                        queues(dev, &mut count, null_mut());
-                        if count == 0 {
-                            return false;
-                        }
-                        let mut families = vec![VkQueueFamilyProperties::default(); count as usize];
-                        queues(dev, &mut count, families.as_mut_ptr());
-                        families
-                            .iter()
-                            .take(count as usize)
-                            .any(|q| q.queue_count > 0 && q.flags & 2 != 0)
-                    })
-            } else {
-                false
-            };
-            destroy(instance, null());
-            supported.then(|| DeviceCaps::new(Backend::Vulkan))
-        }
-    }
-
     #[cfg(target_os = "macos")]
     pub(super) fn metal() -> Option<DeviceCaps> {
         // SAFETY: use the Metal framework's device constructor and release its
@@ -240,10 +146,10 @@ mod native {
             let metal = Library::new("/System/Library/Frameworks/Metal.framework/Metal").ok()?;
             let objc = Library::new("/usr/lib/libobjc.A.dylib").ok()?;
             let create = metal
-                .get::<unsafe extern "C" fn() -> VkHandle>(b"MTLCreateSystemDefaultDevice")
+                .get::<unsafe extern "C" fn() -> *mut c_void>(b"MTLCreateSystemDefaultDevice")
                 .ok()?;
             let release = objc
-                .get::<unsafe extern "C" fn(VkHandle)>(b"objc_release")
+                .get::<unsafe extern "C" fn(*mut c_void)>(b"objc_release")
                 .ok()?;
             let dev = create();
             if dev.is_null() {

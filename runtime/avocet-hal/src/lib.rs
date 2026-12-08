@@ -2,9 +2,19 @@
 
 #![allow(unsafe_code)] // Platform driver probes and the C ABI backend operations.
 
+mod buffer;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod cuda;
+mod dispatch;
+#[cfg(target_os = "macos")]
+mod metal;
 mod probe;
 mod vtable;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod vulkan;
 
+pub use buffer::{HalBuffer, Residency};
+pub use dispatch::{HalError, dispatch, kernel_layout, strict_gpu};
 pub use probe::{Backend, DeviceCaps, device};
 pub use vtable::{CPU_BACKEND, CopyKind, CpuKernel, CpuModule, HalBackendVTable, HalStatus};
 
@@ -31,6 +41,16 @@ pub struct FatBinary {
     pub ptx: Vec<u8>,
     pub spirv: Vec<u8>,
     pub msl: Vec<u8>,
+    /// Compiler-side call sites indexed by the manifest's flattened kernel order.
+    pub sites: Vec<LaunchSite>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LaunchSite {
+    pub module: String,
+    pub start: usize,
+    pub end: usize,
+    pub captures: Vec<usize>,
 }
 
 impl FatBinary {
@@ -61,7 +81,6 @@ static EMBEDDED: OnceLock<EmbeddedSections> = OnceLock::new();
 /// Publishes the read-only sections from the generated executable entry point.
 pub fn initialize(sections: EmbeddedSections) {
     EMBEDDED.get_or_init(|| sections);
-    device();
 }
 
 pub fn embedded_sections() -> Option<&'static EmbeddedSections> {

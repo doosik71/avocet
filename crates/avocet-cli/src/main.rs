@@ -185,6 +185,9 @@ enum Commands {
         /// Embed device kernels and the HAL manifest in the native output.
         #[arg(long)]
         fat: bool,
+        /// Embed GPU kernels and report dispatch failures instead of falling back to the CPU.
+        #[arg(long)]
+        strict_gpu: bool,
         /// Optional path to also dump the verified LLVM IR (`.ll`) generated in `--release` or WASM mode.
         #[arg(long)]
         emit_llvm_ir: Option<PathBuf>,
@@ -208,6 +211,12 @@ enum Commands {
         /// Build and run using the Release optimization pipeline.
         #[arg(long)]
         release: bool,
+        /// Embed device kernels and try GPU dispatch.
+        #[arg(long)]
+        fat: bool,
+        /// Embed GPU kernels and report dispatch failures instead of falling back to the CPU.
+        #[arg(long)]
+        strict_gpu: bool,
         /// Diagnostic output format.
         #[arg(long, value_enum, default_value_t = ErrorFormat::Human)]
         error_format: ErrorFormat,
@@ -356,6 +365,7 @@ fn main() -> ExitCode {
             release,
             emit_obj,
             fat,
+            strict_gpu,
             emit_llvm_ir,
             emit_wit,
             error_format,
@@ -367,7 +377,7 @@ fn main() -> ExitCode {
             target.as_deref(),
             release,
             emit_obj,
-            fat,
+            GpuBuild { fat, strict_gpu },
             emit_llvm_ir.as_deref(),
             emit_wit.as_deref(),
             error_format,
@@ -377,6 +387,8 @@ fn main() -> ExitCode {
             manifest_path,
             package,
             release,
+            fat,
+            strict_gpu,
             error_format,
             args,
         } => run_aot_dispatch(
@@ -384,6 +396,7 @@ fn main() -> ExitCode {
             manifest_path.as_deref(),
             package.as_deref(),
             release,
+            GpuBuild { fat, strict_gpu },
             error_format,
             &args,
         ),
@@ -846,13 +859,13 @@ fn run_build_dispatch(
     target: Option<&str>,
     release: bool,
     emit_obj: bool,
-    fat: bool,
+    gpu: GpuBuild,
     emit_llvm_ir: Option<&Path>,
     emit_wit: Option<&Path>,
     error_format: ErrorFormat,
 ) -> ExitCode {
-    if fat && is_wasm_target(target) {
-        eprintln!("error: --fat requires a native target");
+    if gpu.enabled() && is_wasm_target(target) {
+        eprintln!("error: GPU fat builds require a native target");
         return ExitCode::from(2);
     }
     match resolve_target_input(file, manifest_path) {
@@ -873,7 +886,7 @@ fn run_build_dispatch(
                 cross_triple.as_deref(),
                 release,
                 emit_obj,
-                fat,
+                gpu,
                 emit_llvm_ir,
                 error_format,
             )
@@ -961,26 +974,7 @@ fn run_build_dispatch(
                 target_triple: cross_triple,
                 ffi: ffi_link_options(),
             };
-            let build = if fat {
-                let programs: Vec<_> = project_mirs
-                    .iter()
-                    .map(|(name, mir)| (name.as_str(), *mir))
-                    .collect();
-                emit_fat_binary(&programs).and_then(|package| {
-                    avocet_codegen_cranelift::build_fat_project_executable(
-                        &project_mirs,
-                        &entry_pkg.module_name,
-                        &opts,
-                        &package,
-                    )
-                })
-            } else {
-                avocet_codegen_cranelift::build_project_executable(
-                    &project_mirs,
-                    &entry_pkg.module_name,
-                    &opts,
-                )
-            };
+            let build = gpu.build_project(&project_mirs, &entry_pkg.module_name, &opts);
             match build {
                 Ok(report) => {
                     match error_format {
@@ -1020,11 +1014,12 @@ fn run_aot_dispatch(
     manifest_path: Option<&Path>,
     package: Option<&str>,
     release: bool,
+    gpu: GpuBuild,
     error_format: ErrorFormat,
     args: &[String],
 ) -> ExitCode {
     match resolve_target_input(file, manifest_path) {
-        Ok(TargetInput::SingleFile(p)) => run_aot(&p, release, error_format, args),
+        Ok(TargetInput::SingleFile(p)) => run_aot(&p, release, gpu, error_format, args),
         Ok(TargetInput::Workspace(mp)) => {
             let compiled = match compile_workspace_to_mir(&mp, error_format) {
                 Ok(c) => c,
@@ -1066,11 +1061,7 @@ fn run_aot_dispatch(
                 target_triple: None,
                 ffi: ffi_link_options(),
             };
-            if let Err(err) = avocet_codegen_cranelift::build_project_executable(
-                &project_mirs,
-                &entry_pkg.module_name,
-                &opts,
-            ) {
+            if let Err(err) = gpu.build_project(&project_mirs, &entry_pkg.module_name, &opts) {
                 eprintln!("error: workspace AOT build failed: {err}");
                 return ExitCode::from(2);
             }
@@ -1507,7 +1498,7 @@ fn run_build(
     target_triple: Option<&str>,
     release: bool,
     emit_obj: bool,
-    fat: bool,
+    gpu: GpuBuild,
     emit_llvm_ir: Option<&Path>,
     error_format: ErrorFormat,
 ) -> ExitCode {
@@ -1538,17 +1529,7 @@ fn run_build(
         ffi: ffi_link_options(),
     };
 
-    let build = if fat {
-        let name = path
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .unwrap_or("avocet");
-        emit_fat_binary(&[(name, &mir)]).and_then(|package| {
-            avocet_codegen_cranelift::build_fat_executable(&mir, &opts, &package)
-        })
-    } else {
-        avocet_codegen_cranelift::build_executable(&mir, &opts)
-    };
+    let build = gpu.build_source(path, &mir, &opts);
     match build {
         Ok(report) => {
             match error_format {
@@ -1579,17 +1560,64 @@ fn run_build(
     }
 }
 
-fn emit_fat_binary(
-    programs: &[(&str, &avocet_mir::MirProgram)],
-) -> Result<avocet_hal::FatBinary, String> {
-    #[cfg(feature = "mlir")]
-    {
-        avocet_codegen_mlir::emit_fat_binary(programs)
+#[derive(Copy, Clone)]
+struct GpuBuild {
+    fat: bool,
+    strict_gpu: bool,
+}
+
+impl GpuBuild {
+    fn enabled(self) -> bool {
+        self.fat || self.strict_gpu
     }
-    #[cfg(not(feature = "mlir"))]
-    {
-        let _ = programs;
-        Err("--fat requires the CLI's mlir feature".into())
+
+    fn package(
+        self,
+        programs: &[(&str, &avocet_mir::MirProgram)],
+    ) -> Result<avocet_hal::FatBinary, String> {
+        #[cfg(feature = "mlir")]
+        {
+            avocet_codegen_mlir::emit_fat_binary(programs, self.strict_gpu)
+        }
+        #[cfg(not(feature = "mlir"))]
+        {
+            let _ = programs;
+            Err("GPU fat builds require the CLI's mlir feature".into())
+        }
+    }
+
+    fn build_source(
+        self,
+        path: &Path,
+        mir: &avocet_mir::MirProgram,
+        opts: &BuildOptions,
+    ) -> Result<avocet_codegen_cranelift::BuildReport, String> {
+        if !self.enabled() {
+            return avocet_codegen_cranelift::build_executable(mir, opts);
+        }
+        let name = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or("avocet");
+        let package = self.package(&[(name, mir)])?;
+        avocet_codegen_cranelift::build_fat_executable(mir, opts, &package)
+    }
+
+    fn build_project(
+        self,
+        modules: &[(String, &avocet_mir::MirProgram)],
+        entry: &str,
+        opts: &BuildOptions,
+    ) -> Result<avocet_codegen_cranelift::BuildReport, String> {
+        if !self.enabled() {
+            return avocet_codegen_cranelift::build_project_executable(modules, entry, opts);
+        }
+        let programs: Vec<_> = modules
+            .iter()
+            .map(|(name, mir)| (name.as_str(), *mir))
+            .collect();
+        let package = self.package(&programs)?;
+        avocet_codegen_cranelift::build_fat_project_executable(modules, entry, opts, &package)
     }
 }
 
@@ -1644,7 +1672,13 @@ fn run_mlir_release_checks(
     )
 }
 
-fn run_aot(path: &Path, release: bool, error_format: ErrorFormat, args: &[String]) -> ExitCode {
+fn run_aot(
+    path: &Path,
+    release: bool,
+    gpu: GpuBuild,
+    error_format: ErrorFormat,
+    args: &[String],
+) -> ExitCode {
     let mir = match compile_to_mir_or_emit(path, error_format) {
         Ok(m) => m,
         Err(code) => return code,
@@ -1669,7 +1703,7 @@ fn run_aot(path: &Path, release: bool, error_format: ErrorFormat, args: &[String
         ffi: ffi_link_options(),
     };
 
-    if let Err(err) = avocet_codegen_cranelift::build_executable(&mir, &opts) {
+    if let Err(err) = gpu.build_source(path, &mir, &opts) {
         eprintln!("error: AOT build failed: {err}");
         return ExitCode::from(2);
     }

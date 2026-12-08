@@ -113,6 +113,23 @@ pub unsafe extern "C" fn avocet_par_scale_add_f64(
     b: *const u8,
     alpha: f64,
 ) -> *mut u8 {
+    unsafe { scale_add_f64::<true>(a, b, alpha) }
+}
+
+/// Non-contracting SIMD fallback for an outlined GPU kernel.
+///
+/// # Safety
+/// The arguments follow the corresponding SIMD runtime function ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_aot_par_scale_add_f64(
+    a: *const u8,
+    b: *const u8,
+    alpha: f64,
+) -> *mut u8 {
+    unsafe { scale_add_f64::<false>(a, b, alpha) }
+}
+
+unsafe fn scale_add_f64<const FUSED: bool>(a: *const u8, b: *const u8, alpha: f64) -> *mut u8 {
     let (ap, alen) = unsafe { list_parts_f64(a) };
     let (bp, blen) = unsafe { list_parts_f64(b) };
     let n = alen.min(blen);
@@ -126,20 +143,20 @@ pub unsafe extern "C" fn avocet_par_scale_add_f64(
     {
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
-            unsafe { scale_add_f64_avx2_fma(ap, bp, out_ptr, n, alpha) };
+            unsafe { scale_add_f64_avx2_fma::<FUSED>(ap, bp, out_ptr, n, alpha) };
             return out_list;
         }
     }
 
     #[cfg(target_arch = "aarch64")]
     {
-        unsafe { scale_add_f64_neon(ap, bp, out_ptr, n, alpha) };
+        unsafe { scale_add_f64_neon::<FUSED>(ap, bp, out_ptr, n, alpha) };
         return out_list;
     }
 
     #[allow(unreachable_code)]
     {
-        unsafe { scale_add_f64_scalar(ap, bp, out_ptr, n, alpha) };
+        unsafe { scale_add_f64_scalar::<FUSED>(ap, bp, out_ptr, n, alpha) };
         out_list
     }
 }
@@ -154,6 +171,23 @@ pub unsafe extern "C" fn avocet_par_scale_add_f32(
     b: *const u8,
     alpha: f32,
 ) -> *mut u8 {
+    unsafe { scale_add_f32::<true>(a, b, alpha) }
+}
+
+/// Non-contracting SIMD fallback for an outlined GPU kernel.
+///
+/// # Safety
+/// The arguments follow the corresponding SIMD runtime function ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_aot_par_scale_add_f32(
+    a: *const u8,
+    b: *const u8,
+    alpha: f32,
+) -> *mut u8 {
+    unsafe { scale_add_f32::<false>(a, b, alpha) }
+}
+
+unsafe fn scale_add_f32<const FUSED: bool>(a: *const u8, b: *const u8, alpha: f32) -> *mut u8 {
     let (ap, alen) = unsafe { list_parts_u64(a) };
     let (bp, blen) = unsafe { list_parts_u64(b) };
     let n = alen.min(blen);
@@ -167,25 +201,28 @@ pub unsafe extern "C" fn avocet_par_scale_add_f32(
     {
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
-            unsafe { scale_add_f32_avx2_fma(ap, bp, out_ptr, n, alpha) };
+            unsafe { scale_add_f32_avx2_fma::<FUSED>(ap, bp, out_ptr, n, alpha) };
             return out_list;
         }
     }
 
-    unsafe { scale_add_f32_scalar(ap, bp, out_ptr, n, alpha) };
+    unsafe { scale_add_f32_scalar::<FUSED>(ap, bp, out_ptr, n, alpha) };
     out_list
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn scale_add_f64_avx2_fma(
+unsafe fn scale_add_f64_avx2_fma<const FUSED: bool>(
     a: *const f64,
     b: *const f64,
     out: *mut f64,
     n: usize,
     alpha: f64,
 ) {
-    use std::arch::x86_64::{_mm256_fmadd_pd, _mm256_loadu_pd, _mm256_set1_pd, _mm256_storeu_pd};
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd,
+        _mm256_storeu_pd,
+    };
     let valpha = _mm256_set1_pd(alpha);
     let mut i = 0usize;
     while i + 16 <= n {
@@ -198,28 +235,71 @@ unsafe fn scale_add_f64_avx2_fma(
         let a3 = unsafe { _mm256_loadu_pd(a.add(i + 12)) };
         let b3 = unsafe { _mm256_loadu_pd(b.add(i + 12)) };
         unsafe {
-            _mm256_storeu_pd(out.add(i), _mm256_fmadd_pd(valpha, a0, b0));
-            _mm256_storeu_pd(out.add(i + 4), _mm256_fmadd_pd(valpha, a1, b1));
-            _mm256_storeu_pd(out.add(i + 8), _mm256_fmadd_pd(valpha, a2, b2));
-            _mm256_storeu_pd(out.add(i + 12), _mm256_fmadd_pd(valpha, a3, b3));
+            _mm256_storeu_pd(
+                out.add(i),
+                if FUSED {
+                    _mm256_fmadd_pd(valpha, a0, b0)
+                } else {
+                    _mm256_add_pd(_mm256_mul_pd(valpha, a0), b0)
+                },
+            );
+            _mm256_storeu_pd(
+                out.add(i + 4),
+                if FUSED {
+                    _mm256_fmadd_pd(valpha, a1, b1)
+                } else {
+                    _mm256_add_pd(_mm256_mul_pd(valpha, a1), b1)
+                },
+            );
+            _mm256_storeu_pd(
+                out.add(i + 8),
+                if FUSED {
+                    _mm256_fmadd_pd(valpha, a2, b2)
+                } else {
+                    _mm256_add_pd(_mm256_mul_pd(valpha, a2), b2)
+                },
+            );
+            _mm256_storeu_pd(
+                out.add(i + 12),
+                if FUSED {
+                    _mm256_fmadd_pd(valpha, a3, b3)
+                } else {
+                    _mm256_add_pd(_mm256_mul_pd(valpha, a3), b3)
+                },
+            );
         }
         i += 16;
     }
     while i + 4 <= n {
         let va = unsafe { _mm256_loadu_pd(a.add(i)) };
         let vb = unsafe { _mm256_loadu_pd(b.add(i)) };
-        unsafe { _mm256_storeu_pd(out.add(i), _mm256_fmadd_pd(valpha, va, vb)) };
+        unsafe {
+            _mm256_storeu_pd(
+                out.add(i),
+                if FUSED {
+                    _mm256_fmadd_pd(valpha, va, vb)
+                } else {
+                    _mm256_add_pd(_mm256_mul_pd(valpha, va), vb)
+                },
+            )
+        };
         i += 4;
     }
     while i < n {
-        unsafe { *out.add(i) = alpha.mul_add(*a.add(i), *b.add(i)) };
+        unsafe {
+            *out.add(i) = if FUSED {
+                alpha.mul_add(*a.add(i), *b.add(i))
+            } else {
+                alpha * *a.add(i) + *b.add(i)
+            }
+        };
         i += 1;
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn scale_add_f32_avx2_fma(
+unsafe fn scale_add_f32_avx2_fma<const FUSED: bool>(
     a: *const u64,
     b: *const u64,
     out: *mut u64,
@@ -227,9 +307,10 @@ unsafe fn scale_add_f32_avx2_fma(
     alpha: f32,
 ) {
     use std::arch::x86_64::{
-        __m256i, _mm256_castps_si256, _mm256_castsi256_ps, _mm256_castsi256_si128,
+        __m256i, _mm256_add_ps, _mm256_castps_si256, _mm256_castsi256_ps, _mm256_castsi256_si128,
         _mm256_cvtepu32_epi64, _mm256_extracti128_si256, _mm256_fmadd_ps, _mm256_loadu_si256,
-        _mm256_permute4x64_epi64, _mm256_set1_ps, _mm256_shuffle_ps, _mm256_storeu_si256,
+        _mm256_mul_ps, _mm256_permute4x64_epi64, _mm256_set1_ps, _mm256_shuffle_ps,
+        _mm256_storeu_si256,
     };
     let valpha = _mm256_set1_ps(alpha);
     let mut i = 0usize;
@@ -249,7 +330,11 @@ unsafe fn scale_add_f32_avx2_fma(
         let b_shuf = _mm256_shuffle_ps(b_lo, b_hi, 0x88);
         let vb = _mm256_castsi256_ps(_mm256_permute4x64_epi64(_mm256_castps_si256(b_shuf), 0xD8));
 
-        let vr = _mm256_fmadd_ps(valpha, va, vb);
+        let vr = if FUSED {
+            _mm256_fmadd_ps(valpha, va, vb)
+        } else {
+            _mm256_add_ps(_mm256_mul_ps(valpha, va), vb)
+        };
         let vr_i = _mm256_castps_si256(vr);
         let out_lo = _mm256_cvtepu32_epi64(_mm256_castsi256_si128(vr_i));
         let out_hi = _mm256_cvtepu32_epi64(_mm256_extracti128_si256(vr_i, 1));
@@ -262,15 +347,30 @@ unsafe fn scale_add_f32_avx2_fma(
     while i < n {
         let xa = f32::from_bits(unsafe { *a.add(i) } as u32);
         let yb = f32::from_bits(unsafe { *b.add(i) } as u32);
-        unsafe { *out.add(i) = u64::from(alpha.mul_add(xa, yb).to_bits()) };
+        unsafe {
+            *out.add(i) = u64::from(
+                (if FUSED {
+                    alpha.mul_add(xa, yb)
+                } else {
+                    alpha * xa + yb
+                })
+                .to_bits(),
+            )
+        };
         i += 1;
     }
 }
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn scale_add_f64_neon(a: *const f64, b: *const f64, out: *mut f64, n: usize, alpha: f64) {
-    use std::arch::aarch64::{vdupq_n_f64, vfmaq_f64, vld1q_f64, vst1q_f64};
+unsafe fn scale_add_f64_neon<const FUSED: bool>(
+    a: *const f64,
+    b: *const f64,
+    out: *mut f64,
+    n: usize,
+    alpha: f64,
+) {
+    use std::arch::aarch64::{vaddq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64, vmulq_f64, vst1q_f64};
     let valpha = vdupq_n_f64(alpha);
     let mut i = 0usize;
     while i + 4 <= n {
@@ -279,28 +379,75 @@ unsafe fn scale_add_f64_neon(a: *const f64, b: *const f64, out: *mut f64, n: usi
         let a1 = unsafe { vld1q_f64(a.add(i + 2)) };
         let b1 = unsafe { vld1q_f64(b.add(i + 2)) };
         unsafe {
-            vst1q_f64(out.add(i), vfmaq_f64(b0, a0, valpha));
-            vst1q_f64(out.add(i + 2), vfmaq_f64(b1, a1, valpha));
+            vst1q_f64(
+                out.add(i),
+                if FUSED {
+                    vfmaq_f64(b0, a0, valpha)
+                } else {
+                    vaddq_f64(vmulq_f64(a0, valpha), b0)
+                },
+            );
+            vst1q_f64(
+                out.add(i + 2),
+                if FUSED {
+                    vfmaq_f64(b1, a1, valpha)
+                } else {
+                    vaddq_f64(vmulq_f64(a1, valpha), b1)
+                },
+            );
         }
         i += 4;
     }
     while i < n {
-        unsafe { *out.add(i) = alpha.mul_add(*a.add(i), *b.add(i)) };
+        unsafe {
+            *out.add(i) = if FUSED {
+                alpha.mul_add(*a.add(i), *b.add(i))
+            } else {
+                alpha * *a.add(i) + *b.add(i)
+            }
+        };
         i += 1;
     }
 }
 
-unsafe fn scale_add_f64_scalar(a: *const f64, b: *const f64, out: *mut f64, n: usize, alpha: f64) {
+unsafe fn scale_add_f64_scalar<const FUSED: bool>(
+    a: *const f64,
+    b: *const f64,
+    out: *mut f64,
+    n: usize,
+    alpha: f64,
+) {
     for i in 0..n {
-        unsafe { *out.add(i) = alpha.mul_add(*a.add(i), *b.add(i)) };
+        unsafe {
+            *out.add(i) = if FUSED {
+                alpha.mul_add(*a.add(i), *b.add(i))
+            } else {
+                alpha * *a.add(i) + *b.add(i)
+            }
+        };
     }
 }
 
-unsafe fn scale_add_f32_scalar(a: *const u64, b: *const u64, out: *mut u64, n: usize, alpha: f32) {
+unsafe fn scale_add_f32_scalar<const FUSED: bool>(
+    a: *const u64,
+    b: *const u64,
+    out: *mut u64,
+    n: usize,
+    alpha: f32,
+) {
     for i in 0..n {
         let xa = f32::from_bits(unsafe { *a.add(i) } as u32);
         let yb = f32::from_bits(unsafe { *b.add(i) } as u32);
-        unsafe { *out.add(i) = u64::from(alpha.mul_add(xa, yb).to_bits()) };
+        unsafe {
+            *out.add(i) = u64::from(
+                (if FUSED {
+                    alpha.mul_add(xa, yb)
+                } else {
+                    alpha * xa + yb
+                })
+                .to_bits(),
+            )
+        };
     }
 }
 
@@ -318,6 +465,23 @@ pub unsafe extern "C" fn avocet_par_map_affine_f64(
     alpha: f64,
     beta: f64,
 ) -> *mut u8 {
+    unsafe { map_affine_f64::<true>(xs, alpha, beta) }
+}
+
+/// Non-contracting SIMD fallback for an outlined GPU kernel.
+///
+/// # Safety
+/// The arguments follow the corresponding SIMD runtime function ABI.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_aot_par_map_affine_f64(
+    xs: *const u8,
+    alpha: f64,
+    beta: f64,
+) -> *mut u8 {
+    unsafe { map_affine_f64::<false>(xs, alpha, beta) }
+}
+
+unsafe fn map_affine_f64<const FUSED: bool>(xs: *const u8, alpha: f64, beta: f64) -> *mut u8 {
     let (xp, n) = unsafe { list_parts_f64(xs) };
     let out_list = avocet_par_alloc_list(n);
     if n == 0 {
@@ -329,21 +493,27 @@ pub unsafe extern "C" fn avocet_par_map_affine_f64(
     {
         if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
         {
-            unsafe { map_affine_f64_avx2_fma(xp, out_ptr, n, alpha, beta) };
+            unsafe { map_affine_f64_avx2_fma::<FUSED>(xp, out_ptr, n, alpha, beta) };
             return out_list;
         }
     }
 
     #[cfg(target_arch = "aarch64")]
     {
-        unsafe { map_affine_f64_neon(xp, out_ptr, n, alpha, beta) };
+        unsafe { map_affine_f64_neon::<FUSED>(xp, out_ptr, n, alpha, beta) };
         return out_list;
     }
 
     #[allow(unreachable_code)]
     {
         for i in 0..n {
-            unsafe { *out_ptr.add(i) = alpha.mul_add(*xp.add(i), beta) };
+            unsafe {
+                *out_ptr.add(i) = if FUSED {
+                    alpha.mul_add(*xp.add(i), beta)
+                } else {
+                    alpha * *xp.add(i) + beta
+                }
+            };
         }
         out_list
     }
@@ -351,8 +521,14 @@ pub unsafe extern "C" fn avocet_par_map_affine_f64(
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn map_affine_f64_neon(xs: *const f64, out: *mut f64, n: usize, alpha: f64, beta: f64) {
-    use std::arch::aarch64::{vdupq_n_f64, vfmaq_f64, vld1q_f64, vst1q_f64};
+unsafe fn map_affine_f64_neon<const FUSED: bool>(
+    xs: *const f64,
+    out: *mut f64,
+    n: usize,
+    alpha: f64,
+    beta: f64,
+) {
+    use std::arch::aarch64::{vaddq_f64, vdupq_n_f64, vfmaq_f64, vld1q_f64, vmulq_f64, vst1q_f64};
     let va = vdupq_n_f64(alpha);
     let vb = vdupq_n_f64(beta);
     let mut i = 0usize;
@@ -360,21 +536,50 @@ unsafe fn map_affine_f64_neon(xs: *const f64, out: *mut f64, n: usize, alpha: f6
         let x0 = unsafe { vld1q_f64(xs.add(i)) };
         let x1 = unsafe { vld1q_f64(xs.add(i + 2)) };
         unsafe {
-            vst1q_f64(out.add(i), vfmaq_f64(vb, x0, va));
-            vst1q_f64(out.add(i + 2), vfmaq_f64(vb, x1, va));
+            vst1q_f64(
+                out.add(i),
+                if FUSED {
+                    vfmaq_f64(vb, x0, va)
+                } else {
+                    vaddq_f64(vmulq_f64(x0, va), vb)
+                },
+            );
+            vst1q_f64(
+                out.add(i + 2),
+                if FUSED {
+                    vfmaq_f64(vb, x1, va)
+                } else {
+                    vaddq_f64(vmulq_f64(x1, va), vb)
+                },
+            );
         }
         i += 4;
     }
     while i < n {
-        unsafe { *out.add(i) = alpha.mul_add(*xs.add(i), beta) };
+        unsafe {
+            *out.add(i) = if FUSED {
+                alpha.mul_add(*xs.add(i), beta)
+            } else {
+                alpha * *xs.add(i) + beta
+            }
+        };
         i += 1;
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn map_affine_f64_avx2_fma(xs: *const f64, out: *mut f64, n: usize, alpha: f64, beta: f64) {
-    use std::arch::x86_64::{_mm256_fmadd_pd, _mm256_loadu_pd, _mm256_set1_pd, _mm256_storeu_pd};
+unsafe fn map_affine_f64_avx2_fma<const FUSED: bool>(
+    xs: *const f64,
+    out: *mut f64,
+    n: usize,
+    alpha: f64,
+    beta: f64,
+) {
+    use std::arch::x86_64::{
+        _mm256_add_pd, _mm256_fmadd_pd, _mm256_loadu_pd, _mm256_mul_pd, _mm256_set1_pd,
+        _mm256_storeu_pd,
+    };
     let va = _mm256_set1_pd(alpha);
     let vb = _mm256_set1_pd(beta);
     let mut i = 0usize;
@@ -382,18 +587,47 @@ unsafe fn map_affine_f64_avx2_fma(xs: *const f64, out: *mut f64, n: usize, alpha
         let x0 = unsafe { _mm256_loadu_pd(xs.add(i)) };
         let x1 = unsafe { _mm256_loadu_pd(xs.add(i + 4)) };
         unsafe {
-            _mm256_storeu_pd(out.add(i), _mm256_fmadd_pd(va, x0, vb));
-            _mm256_storeu_pd(out.add(i + 4), _mm256_fmadd_pd(va, x1, vb));
+            _mm256_storeu_pd(
+                out.add(i),
+                if FUSED {
+                    _mm256_fmadd_pd(va, x0, vb)
+                } else {
+                    _mm256_add_pd(_mm256_mul_pd(va, x0), vb)
+                },
+            );
+            _mm256_storeu_pd(
+                out.add(i + 4),
+                if FUSED {
+                    _mm256_fmadd_pd(va, x1, vb)
+                } else {
+                    _mm256_add_pd(_mm256_mul_pd(va, x1), vb)
+                },
+            );
         }
         i += 8;
     }
     while i + 4 <= n {
         let x0 = unsafe { _mm256_loadu_pd(xs.add(i)) };
-        unsafe { _mm256_storeu_pd(out.add(i), _mm256_fmadd_pd(va, x0, vb)) };
+        unsafe {
+            _mm256_storeu_pd(
+                out.add(i),
+                if FUSED {
+                    _mm256_fmadd_pd(va, x0, vb)
+                } else {
+                    _mm256_add_pd(_mm256_mul_pd(va, x0), vb)
+                },
+            )
+        };
         i += 4;
     }
     while i < n {
-        unsafe { *out.add(i) = alpha.mul_add(*xs.add(i), beta) };
+        unsafe {
+            *out.add(i) = if FUSED {
+                alpha.mul_add(*xs.add(i), beta)
+            } else {
+                alpha * *xs.add(i) + beta
+            }
+        };
         i += 1;
     }
 }

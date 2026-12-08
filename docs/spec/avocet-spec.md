@@ -1,6 +1,6 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.4.5
+spec_version: 0.4.6
 language: avocet
 file_extension: .avo
 cli: avocet
@@ -185,7 +185,7 @@ pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
 
 ---
 
-- **Native fat binary (Week 45):** `avocet build --fat <file-or-project>` embeds the outlined PTX, SPIR-V, and available MSL alongside the CPU program. The HAL probes drivers at runtime. `AVOCET_BACKEND=cpu` skips GPU driver probing. Execution currently uses the CPU path while GPU dispatch and buffer routing are under development.
+- **Native fat binary.** `avocet build --fat <file-or-project>` embeds the outlined PTX, SPIR-V, and available MSL alongside the CPU program. `avocet run --fat` builds and runs it. The HAL can route eligible element-wise kernels to a GPU at 64 KiB of input and output on discrete devices or 16 KiB on unified devices. Driver errors and GPU OOM fall back to CPU execution. Set `AVOCET_BACKEND=cpu` to use the CPU directly. `--strict-gpu` attempts eligible, nonempty kernels regardless of size and reports dispatch failure with exit status `102`.
 
 ## 7. Zero-Cost C & Python FFI
 

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
-use avocet_diag::SourceFile;
+use avocet_diag::{ByteSpan, SourceFile};
 use avocet_hir::{
     EnumId, FnId, HirCallee, HirContract, HirEnum, HirEnumVariantKind, HirExpr, HirExprKind,
     HirPattern, HirPatternKind, HirStruct, LocalId, LocalInfo, StructId, Ty,
@@ -80,6 +80,10 @@ pub(crate) struct RtFuncs {
     tagged_tag: FuncId,
     tagged_field: FuncId,
     par_alloc_list: FuncId,
+    gpu_dispatch: Option<FuncId>,
+    gpu_scale_add_f64: Option<FuncId>,
+    gpu_scale_add_f32: Option<FuncId>,
+    gpu_map_affine_f64: Option<FuncId>,
     par_scale_add_f64: FuncId,
     par_scale_add_f32: FuncId,
     par_map_affine_f64: FuncId,
@@ -142,6 +146,10 @@ struct LocalRtRefs {
     tagged_tag: FuncRef,
     tagged_field: FuncRef,
     par_alloc_list: FuncRef,
+    gpu_dispatch: Option<FuncRef>,
+    gpu_scale_add_f64: Option<FuncRef>,
+    gpu_scale_add_f32: Option<FuncRef>,
+    gpu_map_affine_f64: Option<FuncRef>,
     par_scale_add_f64: FuncRef,
     par_scale_add_f32: FuncRef,
     par_map_affine_f64: FuncRef,
@@ -214,6 +222,18 @@ impl RtFuncs {
             tagged_tag: module.declare_func_in_func(self.tagged_tag, func),
             tagged_field: module.declare_func_in_func(self.tagged_field, func),
             par_alloc_list: module.declare_func_in_func(self.par_alloc_list, func),
+            gpu_dispatch: self
+                .gpu_dispatch
+                .map(|id| module.declare_func_in_func(id, func)),
+            gpu_scale_add_f64: self
+                .gpu_scale_add_f64
+                .map(|id| module.declare_func_in_func(id, func)),
+            gpu_scale_add_f32: self
+                .gpu_scale_add_f32
+                .map(|id| module.declare_func_in_func(id, func)),
+            gpu_map_affine_f64: self
+                .gpu_map_affine_f64
+                .map(|id| module.declare_func_in_func(id, func)),
             par_scale_add_f64: module.declare_func_in_func(self.par_scale_add_f64, func),
             par_scale_add_f32: module.declare_func_in_func(self.par_scale_add_f32, func),
             par_map_affine_f64: module.declare_func_in_func(self.par_map_affine_f64, func),
@@ -338,6 +358,7 @@ pub(crate) enum ConstVal {
 
 /// Metadata table for struct/enum layouts and compiled impl methods shared across the module.
 pub(crate) struct ProgramMeta<'a> {
+    pub(crate) gpu_sites: HashMap<ByteSpan, (usize, &'a [usize])>,
     pub(crate) structs: &'a [HirStruct],
     pub(crate) struct_by_name: HashMap<String, usize>,
     pub(crate) enums: &'a [HirEnum],
@@ -526,7 +547,7 @@ pub(crate) fn compile_and_run_tests(
 
     let mut module = JITModule::new(jit_builder);
     let ptr_ty = module.target_config().pointer_type();
-    let rt_funcs = declare_runtime_funcs(&mut module, false)?;
+    let rt_funcs = declare_runtime_funcs(&mut module, false, false)?;
     let foreign_fns = declare_foreign_fns(&mut module, &mir, ptr_ty)?;
 
     // Evaluate top-level compile-time constants
@@ -597,6 +618,7 @@ pub(crate) fn compile_and_run_tests(
     }
 
     let meta = ProgramMeta {
+        gpu_sites: HashMap::new(),
         structs: &mir.structs,
         struct_by_name,
         enums: &mir.enums,
@@ -794,7 +816,7 @@ pub(crate) fn compile_and_run_project_tests(
 
     let mut jit_mod = JITModule::new(jit_builder);
     let ptr_ty = jit_mod.target_config().pointer_type();
-    let rt_funcs = declare_runtime_funcs(&mut jit_mod, false)?;
+    let rt_funcs = declare_runtime_funcs(&mut jit_mod, false, false)?;
 
     struct DeclaredModule<'a> {
         mod_name: &'a str,
@@ -929,6 +951,7 @@ pub(crate) fn compile_and_run_project_tests(
         let _ = decl.mod_name;
         traps.set_current_module(m_idx);
         let meta = ProgramMeta {
+            gpu_sites: HashMap::new(),
             structs: &mir.structs,
             struct_by_name: decl.struct_by_name,
             enums: &mir.enums,
@@ -1178,6 +1201,7 @@ fn declare_import<M: Module>(
 pub(crate) fn declare_runtime_funcs<M: Module>(
     module: &mut M,
     is_aot: bool,
+    enable_gpu: bool,
 ) -> Result<RtFuncs, String> {
     let i64t = types::I64;
     let f64t = types::F64;
@@ -1262,6 +1286,46 @@ pub(crate) fn declare_runtime_funcs<M: Module>(
         tagged_tag: declare_import(module, "avocet_tagged_tag", &[i64t], Some(i64t))?,
         tagged_field: declare_import(module, "avocet_tagged_field", &[i64t, i64t], Some(i64t))?,
         par_alloc_list: declare_import(module, "avocet_par_alloc_list", &[i64t], Some(i64t))?,
+        gpu_dispatch: if enable_gpu {
+            Some(declare_import(
+                module,
+                "avocet_aot_gpu_dispatch",
+                &[i64t; 4],
+                Some(i64t),
+            )?)
+        } else {
+            None
+        },
+        gpu_scale_add_f64: enable_gpu
+            .then(|| {
+                declare_import(
+                    module,
+                    "avocet_aot_par_scale_add_f64",
+                    &[i64t, i64t, f64t],
+                    Some(i64t),
+                )
+            })
+            .transpose()?,
+        gpu_scale_add_f32: enable_gpu
+            .then(|| {
+                declare_import(
+                    module,
+                    "avocet_aot_par_scale_add_f32",
+                    &[i64t, i64t, types::F32],
+                    Some(i64t),
+                )
+            })
+            .transpose()?,
+        gpu_map_affine_f64: enable_gpu
+            .then(|| {
+                declare_import(
+                    module,
+                    "avocet_aot_par_map_affine_f64",
+                    &[i64t, f64t, f64t],
+                    Some(i64t),
+                )
+            })
+            .transpose()?,
         par_scale_add_f64: declare_import(
             module,
             "avocet_par_scale_add_f64",
@@ -5007,7 +5071,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     return Ok(v);
                 }
                 if avocet_mir::kernel_safety::kernel_arg_index(module, name).is_some() {
-                    return self.translate_std_par_call(name, args, _ret_ty);
+                    return self.translate_std_par_call(name, args, _ret_ty, call_span);
                 }
                 let Some(&func_ref) = self.imported_fn_refs.get(&(module.clone(), name.clone()))
                 else {
@@ -5049,11 +5113,73 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
     /// Lowers `std.par.map`, `std.par.zip_map`, and `std.par.reduce` to hardware SIMD kernels
     /// (`avocet-rt::simd` AVX2+FMA / NEON) for canonical numerical patterns, with a zero-growth
     /// inline native loop fallback for arbitrary lambdas (Week 37).
+    fn begin_gpu_dispatch(&mut self, span: ByteSpan, a: Value, b: Option<Value>) -> Option<Block> {
+        let (id, captures) = *self.meta.gpu_sites.get(&span)?;
+        let dispatch = self.rt.gpu_dispatch?;
+        let null = self.builder.ins().iconst(self.ptr_ty, 0);
+        let ptr = if captures.is_empty() {
+            null
+        } else {
+            let slot = self.builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                (captures.len() * 8) as u32,
+                3,
+            ));
+            for (idx, &local) in captures.iter().enumerate() {
+                let value = self.load_local(LocalId(local));
+                let value = match self.builder.func.dfg.value_type(value) {
+                    types::F32 => {
+                        let bits = self
+                            .builder
+                            .ins()
+                            .bitcast(types::I32, MemFlags::new(), value);
+                        self.builder.ins().uextend(types::I64, bits)
+                    }
+                    types::F64 => self
+                        .builder
+                        .ins()
+                        .bitcast(types::I64, MemFlags::new(), value),
+                    _ => value,
+                };
+                self.builder
+                    .ins()
+                    .stack_store(value, slot, (idx * 8) as i32);
+            }
+            self.builder.ins().stack_addr(self.ptr_ty, slot, 0)
+        };
+        let id = self.builder.ins().iconst(types::I64, id as i64);
+        let call = self
+            .builder
+            .ins()
+            .call(dispatch, &[id, a, b.unwrap_or(null), ptr]);
+        let result = self.builder.inst_results(call)[0];
+        let gpu_succeeded = self.builder.ins().icmp_imm(IntCC::NotEqual, result, 0);
+        let cpu = self.builder.create_block();
+        let join = self.builder.create_block();
+        self.builder.append_block_param(join, self.ptr_ty);
+        self.builder
+            .ins()
+            .brif(gpu_succeeded, join, &[result], cpu, &[]);
+        self.builder.switch_to_block(cpu);
+        Some(join)
+    }
+
+    fn finish_gpu_dispatch(&mut self, join: Option<Block>, result: Value) -> Value {
+        if let Some(join) = join {
+            self.builder.ins().jump(join, &[result]);
+            self.builder.switch_to_block(join);
+            self.builder.block_params(join)[0]
+        } else {
+            result
+        }
+    }
+
     fn translate_std_par_call(
         &mut self,
         name: &str,
         args: &[MirCallArg],
         ret_ty: &Ty,
+        span: ByteSpan,
     ) -> Result<Value, String> {
         match name {
             "zip_map" => {
@@ -5091,6 +5217,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     Ty::List(e) => e.as_ref().clone(),
                     _ => a_elem.clone(),
                 };
+                let gpu = self.begin_gpu_dispatch(span, a_ptr, Some(b_ptr));
 
                 // SIMD Fast-Path 1: `scale_add` (`alpha * x + y` on `[f64]` or `[f32]`)
                 if a_elem == b_elem
@@ -5107,13 +5234,14 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     } else {
                         (a_ptr, b_ptr)
                     };
-                    let func = if a_elem == Ty::F64 {
-                        self.rt.par_scale_add_f64
-                    } else {
-                        self.rt.par_scale_add_f32
+                    let func = match (a_elem, gpu.is_some()) {
+                        (Ty::F64, true) => self.rt.gpu_scale_add_f64.expect("fat AOT"),
+                        (Ty::F64, false) => self.rt.par_scale_add_f64,
+                        (_, true) => self.rt.gpu_scale_add_f32.expect("fat AOT"),
+                        (_, false) => self.rt.par_scale_add_f32,
                     };
                     let call = self.builder.ins().call(func, &[first, second, alpha_val]);
-                    return Ok(self.builder.inst_results(call)[0]);
+                    return Ok(self.finish_gpu_dispatch(gpu, self.builder.inst_results(call)[0]));
                 }
 
                 // SIMD Fast-Path 2: `zip_map(a, b, |x, y| x <op> y)` on `[f64]`
@@ -5127,7 +5255,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                         .builder
                         .ins()
                         .call(self.rt.par_zip_binop_f64, &[a_ptr, b_ptr, op_v]);
-                    return Ok(self.builder.inst_results(call)[0]);
+                    return Ok(self.finish_gpu_dispatch(gpu, self.builder.inst_results(call)[0]));
                 }
 
                 // General zero-growth inline loop fallback for any lambda `|x, y| body`
@@ -5182,7 +5310,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
 
                 self.builder.switch_to_block(exit_bb);
                 self.terminated = false;
-                Ok(out_ptr)
+                Ok(self.finish_gpu_dispatch(gpu, out_ptr))
             }
             "map" => {
                 if args.len() != 2 {
@@ -5210,11 +5338,13 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     Ty::List(e) => e.as_ref().clone(),
                     _ => in_elem.clone(),
                 };
+                let gpu = self.begin_gpu_dispatch(span, xs_ptr, None);
 
                 // SIMD Fast-Path: affine map `alpha * x + beta` on `[f64]`
                 if in_elem == Ty::F64
                     && out_elem == Ty::F64
                     && let Some((alpha_opt, beta_opt)) = match_map_affine_expr(body, x_id)
+                    && (gpu.is_none() || (alpha_opt.is_some() && beta_opt.is_some()))
                 {
                     let alpha_v = match alpha_opt {
                         Some(ae) => self.translate_expr(ae)?,
@@ -5230,11 +5360,13 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     if self.terminated {
                         return Ok(Value::from_u32(0));
                     }
-                    let call = self
-                        .builder
-                        .ins()
-                        .call(self.rt.par_map_affine_f64, &[xs_ptr, alpha_v, beta_v]);
-                    return Ok(self.builder.inst_results(call)[0]);
+                    let func = if gpu.is_some() {
+                        self.rt.gpu_map_affine_f64.expect("fat AOT")
+                    } else {
+                        self.rt.par_map_affine_f64
+                    };
+                    let call = self.builder.ins().call(func, &[xs_ptr, alpha_v, beta_v]);
+                    return Ok(self.finish_gpu_dispatch(gpu, self.builder.inst_results(call)[0]));
                 }
 
                 // General zero-growth inline loop fallback for any lambda `|x| body`
@@ -5278,7 +5410,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
 
                 self.builder.switch_to_block(exit_bb);
                 self.terminated = false;
-                Ok(out_ptr)
+                Ok(self.finish_gpu_dispatch(gpu, out_ptr))
             }
             "reduce" => {
                 if args.len() != 3 {

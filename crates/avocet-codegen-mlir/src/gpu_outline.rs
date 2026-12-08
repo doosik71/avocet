@@ -4,7 +4,7 @@
 //! `gpu.module @avocet_kernels` as a `gpu.func ... kernel`: one GPU thread per element
 //! (`gid = block_id.x * block_dim.x + thread_id.x`), guarded by `gid < n`, loading the input
 //! elements from `memref<?xT>` buffers, running the scalar `arith` body, and storing the result.
-//! The host op is replaced by `avocet.gpu.launch` for future HAL dispatch, and
+//! The host op is replaced by `avocet.gpu.launch` for HAL dispatch, and
 //! the now-dead `avocet.closure` object and its `avocet.drop` disappear from the host code.
 //!
 //! The dialect-level `E5010` check ([`GpuKernelSafetyError`]) is defense in depth behind the
@@ -75,6 +75,10 @@ impl GpuScalar {
 /// One outlined element-wise kernel: `out[gid] = body(in0[gid], in1[gid], ..., captures...)`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct GpuKernel {
+    #[serde(skip)]
+    pub site: Option<avocet_diag::ByteSpan>,
+    #[serde(skip)]
+    pub capture_locals: Vec<usize>,
     /// Kernel symbol inside `gpu.module @avocet_kernels` (e.g. `scale_add_kernel_0`).
     pub name: String,
     /// Host function the kernel was outlined from.
@@ -469,6 +473,8 @@ fn plan_kernel(
         body_ops.push(mapped);
     }
     Ok(Ok(GpuKernel {
+        site: kernel.site,
+        capture_locals: kernel.capture_locals.clone(),
         name: name.to_string(),
         host_func: host_func.to_string(),
         source: source.to_string(),

@@ -1,13 +1,16 @@
 # `avocet-hal`
 
-Avocet HAL(Hardware Abstraction Layer)은 실행 파일에 내장된 GPU 커널을 노출하고 호스트의 **CUDA · Metal · Vulkan** 장치를 탐색하는 런타임입니다.
+Avocet HAL(Hardware Abstraction Layer)은 실행 파일에 내장된 GPU 커널을 **CUDA · Vulkan**(Windows·Linux)과 **Metal**(macOS)에서 실행합니다.
 
-## Week 45
+## 빌드와 실행
 
 - `avocet build --fat`은 네이티브 실행 파일에 CPU 코드, 매니페스트, PTX, SPIR-V, 생성 가능한 MSL을 묶습니다. `--emit-obj`를 추가하면 같은 데이터를 포함한 네이티브 오브젝트를 생성합니다.
-- 프로세스 시작 시 시스템 드라이버를 동적 로딩합니다. 탐색 순서는 CUDA, Metal, Vulkan이며 가능한 장치가 없으면 CPU를 선택합니다. `AVOCET_BACKEND=cuda|metal|vulkan`은 지정한 드라이버만 탐색하고, `AVOCET_BACKEND=cpu`는 탐색을 생략합니다.
-- `HalBackendVTable`은 장치 탐색, 메모리 할당·해제·복사, 모듈 로드, 커널 조회·실행, 스트림 동기화의 C ABI를 정의합니다. CPU 구현이 제공됩니다.
-- 빌드한 프로그램은 현재 기존 CPU SIMD 경로로 연산합니다. GPU 실행 연결, `HalBuffer` 상주 상태, 전송 비용에 따른 라우팅은 후속 작업입니다.
+- `avocet run --fat`은 빌드 후 즉시 실행합니다. 실행 파일은 첫 디스패치에서 시스템 드라이버를 CUDA, Metal, Vulkan 순서로 동적 로딩합니다. `AVOCET_BACKEND=cuda|metal|vulkan`을 지정하면 해당 드라이버를 탐색하며, `AVOCET_BACKEND=cpu`는 탐색을 생략합니다.
+- GPU로 하강할 수 있는 `std.par.map`·`zip_map`은 입출력 합계가 이산 GPU에서 64 KiB, 통합 메모리에서 16 KiB 이상이면 GPU를 사용합니다. 입력이 비어 있거나 전송량이 작거나 장치에서 오류가 발생하면 CPU로 실행합니다.
+- `avocet build --strict-gpu`와 `avocet run --strict-gpu`는 Fat Binary를 활성화하고 비어 있지 않은 지원 커널을 크기와 관계없이 GPU에서 시도합니다. GPU를 사용할 수 없거나 디스패치가 실패하면 진단을 출력하고 종료 코드 `102`를 반환합니다. 리덕션, 정수 나눗셈·나머지, 32비트 정수 결과 커널은 CPU 경로를 사용합니다.
+- `HalBuffer`는 `HostOnly`, `DeviceOnly`, `Synced`, `Unified` 상태를 추적합니다. 크기를 2의 거듭제곱으로 올린 VRAM 할당을 재사용하며, 첫 입력이 Perceus 단독 소유 상태이고 Pinning되지 않았으면 호환되는 출력의 디바이스 저장 공간으로 재사용합니다. 결과는 호출마다 호스트 리스트에 구체화합니다.
+
+## 실행 파일 섹션
 
 | 내용 | ELF | Windows PE/COFF | macOS Mach-O (`__TEXT`) |
 | --- | --- | --- | --- |

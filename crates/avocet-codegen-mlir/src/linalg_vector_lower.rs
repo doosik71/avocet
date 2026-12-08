@@ -620,6 +620,7 @@ fn compose_map_into_map(
             body_ops,
             yield_val,
             unsupported,
+            ..Default::default()
         },
     )
 }

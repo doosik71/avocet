@@ -1,6 +1,6 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.4.5-ko
+spec_version: 0.4.6-ko
 language: avocet
 file_extension: .avo
 cli: avocet
@@ -187,7 +187,7 @@ pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
 
 ---
 
-- **네이티브 Fat Binary (Week 45)**. `avocet build --fat <파일 또는 프로젝트>`는 CPU 프로그램과 함께 PTX, SPIR-V, 생성 가능한 MSL을 내장한다. HAL은 실행 시점에 드라이버를 탐색한다. `AVOCET_BACKEND=cpu`를 지정하면 GPU 드라이버 탐색을 생략한다. 현재 연산은 CPU 경로로 실행되며, GPU 디스패치와 버퍼 라우팅은 후속 단계에서 연결한다.
+- **네이티브 Fat Binary.** `avocet build --fat <파일 또는 프로젝트>`는 CPU 프로그램과 함께 PTX, SPIR-V, 생성 가능한 MSL을 내장한다. `avocet run --fat`은 빌드 후 실행한다. 지원되는 원소별 커널의 입출력 합계가 이산 GPU에서 64 KiB, 통합 메모리에서 16 KiB 이상이면 GPU에서 실행한다. 드라이버 오류나 GPU 메모리 부족 시 CPU로 전환한다. `AVOCET_BACKEND=cpu`는 CPU 경로를 지정한다. `--strict-gpu`는 비어 있지 않은 지원 커널을 크기와 관계없이 GPU에서 시도하며, 디스패치 실패 시 종료 코드 `102`를 반환한다.
 
 ## 7. 제로 코스트 C / Python FFI
 

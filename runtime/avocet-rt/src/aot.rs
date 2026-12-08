@@ -136,6 +136,74 @@ pub unsafe extern "C" fn avocet_aot_hal_init(
     }));
 }
 
+/// Tries a compiled element-wise GPU kernel and returns a materialized Avocet list.
+/// A null result asks the generated caller to execute its CPU fallback.
+///
+/// # Safety
+/// Inputs must be live Avocet lists (or null for an absent second input). The
+/// capture array must contain the boxed scalars recorded for the kernel ID.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_aot_gpu_dispatch(
+    id: usize,
+    a: *const u8,
+    b: *const u8,
+    captures: *const u64,
+) -> *mut u8 {
+    use crate::collections::{AvocetList, list_elems_raw};
+    use avocet_hal::{HalBuffer, HalError};
+    use std::ptr::null_mut;
+
+    let outcome = (|| {
+        let layout = avocet_hal::kernel_layout(id).ok_or(HalError::InvalidKernel)?;
+        let a_values = unsafe { list_elems_raw(a) };
+        let b_values = if layout.inputs.len() == 2 {
+            Some(unsafe { list_elems_raw(b) })
+        } else {
+            None
+        };
+        let n = b_values.map_or(a_values.len(), |b| a_values.len().min(b.len()));
+        let captures = if layout.captures.is_empty() {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(captures, layout.captures.len()) }
+        };
+        let reuse = n != 0 && unsafe { crate::avocet_is_unique(a) && !crate::avocet_is_pinned(a) };
+        let output = avocet_hal::dispatch(id, n, captures, reuse, |layout| {
+            [Some(a_values), b_values]
+                .into_iter()
+                .flatten()
+                .zip(&layout.inputs)
+                .map(|(values, ty)| {
+                    let width = ty.bytes();
+                    let mut packed = Vec::with_capacity(n * width);
+                    for value in &values[..n] {
+                        packed.extend_from_slice(&value.to_le_bytes()[..width]);
+                    }
+                    HalBuffer::from_host(packed)
+                })
+                .collect()
+        })?;
+        Ok::<_, HalError>(output.map(|output| {
+            let list = avocet_par_alloc_list(n);
+            let data = unsafe { (*list.cast::<AvocetList>()).data };
+            for (index, element) in output.chunks_exact(layout.output.bytes()).enumerate() {
+                let mut boxed = [0; 8];
+                boxed[..element.len()].copy_from_slice(element);
+                unsafe { data.add(index).write(i64::from_le_bytes(boxed)) };
+            }
+            list
+        }))
+    })();
+    match outcome {
+        Ok(Some(list)) => list,
+        Err(err) if avocet_hal::strict_gpu() => {
+            eprintln!("avocet GPU error: {err}");
+            process::exit(102);
+        }
+        _ => null_mut(),
+    }
+}
+
 /// Retains every C-ABI runtime symbol in the link unit so object files linked alongside
 /// `avocet-rt` (`rlib` or `staticlib`) resolve all `avocet_*` references reliably.
 #[inline(never)]

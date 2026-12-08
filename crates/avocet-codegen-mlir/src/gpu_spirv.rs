@@ -790,13 +790,21 @@ pub fn emit_msl(module: &GpuModule) -> (String, Vec<(String, String)>) {
                         ArithIntBinOp::OrI => "|",
                         ArithIntBinOp::XorI => "^",
                     };
-                    format!(
-                        "const {} {} = {} {sym} {};",
-                        msl_ty(t),
-                        msl_val(result),
-                        msl_val(lhs),
-                        msl_val(rhs)
-                    )
+                    let lhs = msl_val(lhs);
+                    let rhs = msl_val(rhs);
+                    let expression = if matches!(
+                        op,
+                        ArithIntBinOp::AddI | ArithIntBinOp::SubI | ArithIntBinOp::MulI
+                    ) {
+                        let unsigned = if t.is_64bit() { "ulong" } else { "uint" };
+                        format!(
+                            "as_type<{}>(as_type<{unsigned}>({lhs}) {sym} as_type<{unsigned}>({rhs}))",
+                            msl_ty(t)
+                        )
+                    } else {
+                        format!("{lhs} {sym} {rhs}")
+                    };
+                    format!("const {} {} = {expression};", msl_ty(t), msl_val(result),)
                 }
                 _ => "// unsupported op".to_string(),
             };

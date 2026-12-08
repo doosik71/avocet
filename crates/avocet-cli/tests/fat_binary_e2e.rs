@@ -135,3 +135,56 @@ fn fat_object_sections_follow_the_target_format() {
         fs::remove_file(output).unwrap();
     }
 }
+
+#[test]
+fn strict_gpu_propagates_failure_and_can_require_a_real_device() {
+    let input = output_path("dispatch", ".avo");
+    fs::write(
+        &input,
+        r#"
+pub fn scale(a: [f32], b: [f32], alpha: f32) -> [f32] {
+    return std.par.zip_map(a, b, |x, y| alpha * x + y)
+}
+pub fn shift(a: [f32], beta: f32) -> [f32] {
+    return std.par.map(a, |x| beta + x)
+}
+pub fn main() {
+    let rounded = scale([4097.0], [-16785408.0], 4097.0)
+    let shifted = shift(rounded, 7.0)
+    print(shifted[0])
+}
+"#,
+    )
+    .unwrap();
+    let run = |flags: &[&str], backend: &str| {
+        Command::new(env!("CARGO_BIN_EXE_avocet"))
+            .arg("run")
+            .args(flags)
+            .arg(&input)
+            .env("AVOCET_BACKEND", backend)
+            .output()
+            .unwrap()
+    };
+    let cpu = run(&["--fat"], "cpu");
+    assert!(
+        cpu.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cpu.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&cpu.stdout).trim(), "7");
+    let unavailable = run(&["--strict-gpu"], "cpu");
+    assert_eq!(unavailable.status.code(), Some(102));
+    assert!(String::from_utf8_lossy(&unavailable.stderr).contains("avocet GPU error"));
+    if let Ok(backends) = std::env::var("AVOCET_TEST_GPU") {
+        for backend in backends.split(',') {
+            let gpu = run(&["--strict-gpu"], backend);
+            assert!(
+                gpu.status.success(),
+                "{backend}: {}",
+                String::from_utf8_lossy(&gpu.stderr)
+            );
+            assert_eq!(gpu.stdout, cpu.stdout, "{backend}");
+        }
+    }
+    fs::remove_file(input).unwrap();
+}

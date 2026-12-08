@@ -221,6 +221,7 @@ fn dialect_level_e5010_rejects_rc_inside_a_kernel() {
                         }],
                         yield_val: Some((v("x"), MlirType::F32)),
                         unsupported: Vec::new(),
+                        ..Default::default()
                     }),
                 }],
                 terminator: MlirTerminator::Return { value: None },

@@ -120,7 +120,7 @@ pub(crate) fn compile_to_object(
 
     let mut module = ObjectModule::new(obj_builder);
     let ptr_ty = module.target_config().pointer_type();
-    let rt_funcs = declare_runtime_funcs(&mut module, true)?;
+    let rt_funcs = declare_runtime_funcs(&mut module, true, fat.is_some())?;
 
     let const_values = eval_consts(&mir)?;
 
@@ -219,6 +219,7 @@ pub(crate) fn compile_to_object(
     }
 
     let meta = ProgramMeta {
+        gpu_sites: gpu_sites(fat, None),
         structs: &mir.structs,
         struct_by_name,
         enums: &mir.enums,
@@ -372,7 +373,7 @@ pub(crate) fn compile_module_object(
 
     let mut module = ObjectModule::new(obj_builder);
     let ptr_ty = module.target_config().pointer_type();
-    let rt_funcs = declare_runtime_funcs(&mut module, true)?;
+    let rt_funcs = declare_runtime_funcs(&mut module, true, fat.is_some())?;
     let const_values = eval_consts(&mir)?;
     let string_data_ids = emit_rodata_strings(&mut module, &mir, &const_values)?;
 
@@ -497,6 +498,7 @@ pub(crate) fn compile_module_object(
     }
 
     let meta = ProgramMeta {
+        gpu_sites: gpu_sites(fat, Some(module_name)),
         structs: &mir.structs,
         struct_by_name,
         enums: &mir.enums,
@@ -563,7 +565,7 @@ pub(crate) fn compile_module_object(
         )?;
     }
 
-    let hal_data = emit_hal_sections(&mut module, fat)?;
+    let hal_data = emit_hal_sections(&mut module, if is_entry { fat } else { None })?;
     let has_main = main_fn_entry.is_some();
     if let Some((main_fid, main_fn)) = main_fn_entry {
         let user_main_id = emit_user_main_wrapper(
@@ -643,7 +645,7 @@ pub(crate) fn compile_single_unit_object(
 
     let mut module = ObjectModule::new(obj_builder);
     let ptr_ty = module.target_config().pointer_type();
-    let rt_funcs = declare_runtime_funcs(&mut module, true)?;
+    let rt_funcs = declare_runtime_funcs(&mut module, true, false)?;
     let const_values = eval_consts(&mir)?;
 
     // Collect strings ONLY for the single target function/method + consts/struct defaults.
@@ -775,6 +777,7 @@ pub(crate) fn compile_single_unit_object(
     }
 
     let meta = ProgramMeta {
+        gpu_sites: HashMap::new(),
         structs: &mir.structs,
         struct_by_name,
         enums: &mir.enums,
@@ -868,6 +871,21 @@ fn emit_rodata_strings_for_fn(
 }
 
 type HalSections = [Option<(DataId, usize)>; 4];
+
+fn gpu_sites<'a>(
+    fat: Option<&'a avocet_hal::FatBinary>,
+    module: Option<&str>,
+) -> HashMap<avocet_diag::ByteSpan, (usize, &'a [usize])> {
+    fat.into_iter()
+        .flat_map(|fat| fat.sites.iter().enumerate())
+        .filter_map(|(id, site)| {
+            (site.start < site.end && module.is_none_or(|name| name == site.module)).then_some((
+                avocet_diag::ByteSpan::new(site.start, site.end),
+                (id, site.captures.as_slice()),
+            ))
+        })
+        .collect()
+}
 
 fn emit_hal_sections(
     module: &mut ObjectModule,

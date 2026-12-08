@@ -303,6 +303,10 @@ impl fmt::Display for VectorReductionKind {
 /// (Week 37, RFC-0003 §5.2).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParKernelRegion {
+    #[serde(skip)]
+    pub site: Option<avocet_diag::ByteSpan>,
+    #[serde(skip)]
+    pub capture_locals: Vec<usize>,
     /// Element parameters bound inside the kernel (e.g. `(%x: f32, %y: f32)` or `(%acc: f32, %x: f32)`).
     pub params: Vec<(MlirValue, MlirType)>,
     /// Outer SSA values captured from the enclosing function (e.g. `%arg2: f32` for `alpha`).

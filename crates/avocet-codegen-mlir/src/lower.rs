@@ -15,8 +15,9 @@
 //! the high-level `avocet` dialect stage. Read-only parameters and single-block temporaries
 //! use direct SSA values.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 
+use avocet_diag::ByteSpan;
 use avocet_hir::{HirLambdaParam, Ty};
 use avocet_mir::{
     BlockId, ContractCheckKind, MirBlock, MirCallee, MirCfgBody, MirExpr, MirExprKind, MirInst,
@@ -184,7 +185,7 @@ struct FnLowerer<'a> {
     /// Lookup from local variable name -> LocalId index for contract condition lowering.
     name_to_local: HashMap<String, usize>,
     /// Queued `std.par.*` lambda bodies extracted in source order from the structured `MirBlock`.
-    par_lambdas: HashMap<String, VecDeque<(Vec<HirLambdaParam>, MirExpr)>>,
+    par_lambdas: HashMap<ByteSpan, (Vec<HirLambdaParam>, MirExpr)>,
     /// Extra dispatch blocks synthesized for multi-arm `SwitchMatch`.
     extra_blocks: Vec<MlirBlock>,
     /// Kernel constructs of the current `std.par` lambda that have no scalar MLIR lowering yet.
@@ -319,8 +320,7 @@ impl<'a> FnLowerer<'a> {
             }
         }
 
-        let mut par_lambdas: HashMap<String, VecDeque<(Vec<HirLambdaParam>, MirExpr)>> =
-            HashMap::new();
+        let mut par_lambdas = HashMap::new();
         if let Some(mir_body) = body {
             collect_par_lambdas_in_block(mir_body, &mut par_lambdas);
         }
@@ -686,6 +686,7 @@ impl<'a> FnLowerer<'a> {
         &mut self,
         rvalue: &MirRvalue,
         expected_ty: Option<&MlirType>,
+        span: ByteSpan,
         ops: &mut Vec<MlirOp>,
     ) -> (MlirValue, MlirType) {
         match rvalue {
@@ -975,13 +976,13 @@ impl<'a> FnLowerer<'a> {
                     let res_ty = expected_ty
                         .cloned()
                         .unwrap_or_else(|| MlirType::TensorDyn(Box::new(MlirType::F32)));
-                    let kernel_body = self
-                        .par_lambdas
-                        .get_mut(callee)
-                        .and_then(VecDeque::pop_front)
-                        .map(|(lparams, lbody)| {
-                            self.lower_par_kernel_lambda(&lparams, &lbody, ops)
-                        });
+                    let kernel_body =
+                        self.par_lambdas
+                            .get(&span)
+                            .cloned()
+                            .map(|(lparams, lbody)| {
+                                self.lower_par_kernel_lambda(&lparams, &lbody, span, ops)
+                            });
                     let res = self.fresh_val();
                     ops.push(MlirOp::AvocetParMap {
                         result: res.clone(),
@@ -1002,13 +1003,13 @@ impl<'a> FnLowerer<'a> {
                         let z = self.emit_default_value(&res_ty, ops);
                         (z, res_ty.clone())
                     });
-                    let kernel_body = self
-                        .par_lambdas
-                        .get_mut(callee)
-                        .and_then(VecDeque::pop_front)
-                        .map(|(lparams, lbody)| {
-                            self.lower_par_kernel_lambda(&lparams, &lbody, ops)
-                        });
+                    let kernel_body =
+                        self.par_lambdas
+                            .get(&span)
+                            .cloned()
+                            .map(|(lparams, lbody)| {
+                                self.lower_par_kernel_lambda(&lparams, &lbody, span, ops)
+                            });
                     let res = self.fresh_val();
                     ops.push(MlirOp::AvocetParReduce {
                         result: res.clone(),
@@ -1327,6 +1328,7 @@ impl<'a> FnLowerer<'a> {
         &mut self,
         lparams: &[HirLambdaParam],
         lbody: &MirExpr,
+        span: ByteSpan,
         outer_ops: &mut Vec<MlirOp>,
     ) -> ParKernelRegion {
         let mut param_map: HashMap<usize, (MlirValue, MlirType)> = HashMap::new();
@@ -1341,7 +1343,7 @@ impl<'a> FnLowerer<'a> {
 
         self.par_unsupported.clear();
         let mut body_ops = Vec::new();
-        let mut captures: Vec<(MlirValue, MlirType)> = Vec::new();
+        let mut captures = Vec::new();
         let mut captured_map: HashMap<usize, (MlirValue, MlirType)> = HashMap::new();
         let (yield_v, yield_ty) = self.lower_par_kernel_expr(
             lbody,
@@ -1352,7 +1354,10 @@ impl<'a> FnLowerer<'a> {
             &mut body_ops,
         );
 
+        let (capture_locals, captures) = captures.into_iter().unzip();
         ParKernelRegion {
+            site: Some(span),
+            capture_locals,
             params,
             captures,
             body_ops,
@@ -1366,7 +1371,7 @@ impl<'a> FnLowerer<'a> {
         expr: &MirExpr,
         param_map: &HashMap<usize, (MlirValue, MlirType)>,
         captured_map: &mut HashMap<usize, (MlirValue, MlirType)>,
-        captures: &mut Vec<(MlirValue, MlirType)>,
+        captures: &mut Vec<(usize, (MlirValue, MlirType))>,
         outer_ops: &mut Vec<MlirOp>,
         body_ops: &mut Vec<MlirOp>,
     ) -> (MlirValue, MlirType) {
@@ -1381,7 +1386,7 @@ impl<'a> FnLowerer<'a> {
                 }
                 let (v, t) = self.read_slot_key(SlotKey::Local(lid.0), outer_ops);
                 captured_map.insert(lid.0, (v.clone(), t.clone()));
-                captures.push((v.clone(), t.clone()));
+                captures.push((lid.0, (v.clone(), t.clone())));
                 (v, t)
             }
             MirExprKind::IntLit(raw) => {
@@ -1582,7 +1587,7 @@ impl<'a> FnLowerer<'a> {
 
 fn collect_par_lambdas_in_block(
     block: &MirBlock,
-    out: &mut HashMap<String, VecDeque<(Vec<HirLambdaParam>, MirExpr)>>,
+    out: &mut HashMap<ByteSpan, (Vec<HirLambdaParam>, MirExpr)>,
 ) {
     for stmt in &block.stmts {
         match stmt {
@@ -1619,7 +1624,7 @@ fn collect_par_lambdas_in_block(
 
 fn collect_par_lambdas_in_expr(
     expr: &MirExpr,
-    out: &mut HashMap<String, VecDeque<(Vec<HirLambdaParam>, MirExpr)>>,
+    out: &mut HashMap<ByteSpan, (Vec<HirLambdaParam>, MirExpr)>,
 ) {
     match &expr.kind {
         MirExprKind::Call { callee, args } => {
@@ -1630,14 +1635,11 @@ fn collect_par_lambdas_in_expr(
                 && module == "std.par"
                 && matches!(name.as_str(), "map" | "zip_map" | "reduce")
             {
-                let key = format!("{module}.{name}");
                 let lambda_idx = if name == "map" { 1 } else { 2 };
                 if let Some(arg) = args.get(lambda_idx)
                     && let MirExprKind::Lambda { params, body } = &arg.expr.kind
                 {
-                    out.entry(key)
-                        .or_default()
-                        .push_back((params.clone(), body.as_ref().clone()));
+                    out.insert(expr.span, (params.clone(), body.as_ref().clone()));
                 }
             }
             if let MirCallee::Method { receiver, .. } = callee {
@@ -1817,9 +1819,14 @@ fn lower_cfg_body(
         for inst in &bb.insts {
             match inst {
                 MirInst::StorageLive { .. } | MirInst::StorageDead { .. } => {}
-                MirInst::Assign { place, rvalue, .. } => {
+                MirInst::Assign {
+                    place,
+                    rvalue,
+                    span,
+                } => {
                     let expected = place_root_slot(place).map(|k| lowerer.slot_ty(k));
-                    let (val, val_ty) = lowerer.lower_rvalue(rvalue, expected.as_ref(), &mut ops);
+                    let (val, val_ty) =
+                        lowerer.lower_rvalue(rvalue, expected.as_ref(), *span, &mut ops);
                     lowerer.write_place(place, val, val_ty, &mut ops);
                 }
                 MirInst::CompoundAssign {
@@ -1899,8 +1906,8 @@ fn lower_cfg_body(
                         ],
                     });
                 }
-                MirInst::Eval { rvalue, .. } => {
-                    let _ = lowerer.lower_rvalue(rvalue, None, &mut ops);
+                MirInst::Eval { rvalue, span } => {
+                    let _ = lowerer.lower_rvalue(rvalue, None, *span, &mut ops);
                 }
                 MirInst::Dup { place, ty } => {
                     let (v, mty) = lowerer.lower_place_read(place, &mut ops);

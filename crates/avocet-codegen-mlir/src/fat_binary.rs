@@ -1,14 +1,18 @@
 //! Packages Week 44 device code and its launch metadata into native HAL sections.
 
-use avocet_hal::{BlobRange, FatBinary};
+use avocet_hal::{BlobRange, FatBinary, LaunchSite};
 use avocet_mir::MirProgram;
 use serde::Serialize;
 
-use crate::{GPU_BLOCK_SIZE, GpuParam, MlirLowerOptions, MlirOp, MlirPrintMode, emit_gpu_kernels};
+use crate::{
+    ArithIntBinOp, GPU_BLOCK_SIZE, GpuParam, MlirLowerOptions, MlirOp, MlirPrintMode,
+    emit_gpu_kernels,
+};
 
 #[derive(Serialize)]
 struct Manifest<'a> {
     version: u32,
+    strict_gpu: bool,
     modules: Vec<Module<'a>>,
 }
 
@@ -36,10 +40,14 @@ struct Kernel {
 
 /// Packs each compiler module's PTX and MSL separately so duplicate kernel names in
 /// different packages and repeated device-language headers remain valid.
-pub fn emit_fat_binary(programs: &[(&str, &MirProgram)]) -> Result<FatBinary, String> {
+pub fn emit_fat_binary(
+    programs: &[(&str, &MirProgram)],
+    strict_gpu: bool,
+) -> Result<FatBinary, String> {
     let mut output = FatBinary::default();
     let mut manifest = Manifest {
         version: 1,
+        strict_gpu,
         modules: Vec::new(),
     };
     for &(name, program) in programs {
@@ -62,29 +70,50 @@ pub fn emit_fat_binary(programs: &[(&str, &MirProgram)]) -> Result<FatBinary, St
             .kernels
             .into_iter()
             .zip(report.spirv)
-            .map(|(kernel, spirv)| Kernel {
-                parameters: kernel.abi_params(),
-                block_size: GPU_BLOCK_SIZE,
-                float_ops_per_element: kernel
-                    .body_ops
-                    .iter()
-                    .filter(|op| matches!(op, MlirOp::ArithFloatBin { .. }))
-                    .count(),
-                bytes_per_element: kernel.output.size_bytes()
-                    + kernel
-                        .inputs
+            .map(|(kernel, spirv)| {
+                let site = kernel.site.filter(|_| {
+                    kernel.output != crate::GpuScalar::I32
+                        && !kernel.body_ops.iter().any(|op| {
+                            matches!(
+                                op,
+                                MlirOp::ArithIntBin {
+                                    op: ArithIntBinOp::DivSI | ArithIntBinOp::RemSI,
+                                    ..
+                                }
+                            )
+                        })
+                });
+                let (start, end) = site.map_or((0, 0), |span| (span.start, span.end));
+                output.sites.push(LaunchSite {
+                    module: name.to_owned(),
+                    start,
+                    end,
+                    captures: kernel.capture_locals.clone(),
+                });
+                Kernel {
+                    parameters: kernel.abi_params(),
+                    block_size: GPU_BLOCK_SIZE,
+                    float_ops_per_element: kernel
+                        .body_ops
                         .iter()
-                        .map(|(_, ty)| ty.size_bytes())
-                        .sum::<u32>(),
-                spirv: append(&mut output.spirv, &spirv.to_bytes()),
-                spirv_push_constant_size: spirv.push_constant_size,
-                spirv_bindings: spirv.bindings,
-                metal: !report
-                    .msl_skipped
-                    .iter()
-                    .any(|(name, _)| name == &kernel.name),
-                name: kernel.name,
-                host_function: kernel.host_func,
+                        .filter(|op| matches!(op, MlirOp::ArithFloatBin { .. }))
+                        .count(),
+                    bytes_per_element: kernel.output.size_bytes()
+                        + kernel
+                            .inputs
+                            .iter()
+                            .map(|(_, ty)| ty.size_bytes())
+                            .sum::<u32>(),
+                    spirv: append(&mut output.spirv, &spirv.to_bytes()),
+                    spirv_push_constant_size: spirv.push_constant_size,
+                    spirv_bindings: spirv.bindings,
+                    metal: !report
+                        .msl_skipped
+                        .iter()
+                        .any(|(name, _)| name == &kernel.name),
+                    name: kernel.name,
+                    host_function: kernel.host_func,
+                }
             })
             .collect();
         manifest.modules.push(Module {

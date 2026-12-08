@@ -95,6 +95,11 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
   - SIMD bufferization updates bounds-check operand types alongside the buffers, so `scale_add` also builds with `--release --fat`.
   - Workspace AOT compilation uses the same CPU lowering for `std.par` intrinsics as single-file builds.
   - Spec bumped to `0.4.5`.
+- **HAL buffer residency and GPU dispatch (Week 46)**
+  - Fat binaries route eligible element-wise kernels to CUDA, Vulkan, or Metal using the discrete and unified memory thresholds. AOT entry points preserve CPU SIMD fallback, including non-contracting scale-add arithmetic for outlined kernels.
+  - Runtime buffers track host, device, synced, and unified residency. Dispatch pools power-of-two allocations and can reuse an unpinned, uniquely owned first input's device allocation for equal-type output.
+  - `avocet run --fat` builds and runs a fat binary. `--strict-gpu` enables GPU dispatch and reports failure with exit code `102`.
+  - Spec bumped to `0.4.6`.
 
 ### Known limitations
 - The Cranelift JIT inline fast paths for `list.set`/`push` do not consult the pin table yet. Rule 2 CoW is enforced in the runtime primitives (`avocet_list_set` / `avocet_list_push`) and in `avocet_drop_reuse`.
@@ -104,7 +109,7 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
 - GPU outlining covers element-wise `std.par.map` / `zip_map` over `i32` / `i64` / `f32` / `f64`, with arithmetic, negation, literals, and captured scalars.
   - Reductions, branching kernels, casts, and calls to scalar helpers still run on the CPU SIMD path.
   - Producer-consumer fusion is applied to the CPU `linalg` path only; each GPU kernel is outlined separately.
-  - Native fat binaries embed device kernels and probe drivers. Host lowering to GPU launch and device buffer routing remain pending.
+  - Native lists are materialized on the host after each GPU call. Integer division, remainder, and 32-bit integer outputs use CPU lowering to preserve existing integer behavior.
   - Verification on this machine:
     - SPIR-V: naga validation only; it was not run on a Vulkan driver.
     - MSL: not compiled, since no Metal compiler is available here.

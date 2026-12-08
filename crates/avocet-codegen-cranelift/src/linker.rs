@@ -266,7 +266,7 @@ pub(crate) fn build_project_native(
                 emit_c_main: is_entry && prefer_direct_cc,
                 target_triple: opts.target_triple.clone(),
             },
-            if is_entry { fat } else { None },
+            fat,
         )?;
         total_obj_bytes += obj.bytes.len();
         total_compile_ms += obj.compile_ms;
