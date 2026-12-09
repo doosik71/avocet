@@ -499,7 +499,26 @@ impl<'a> CfgFnBuilder<'a> {
 
     fn lower_scoped_block(&mut self, block: &MirBlock) -> Option<MirOperand> {
         self.push_scope();
-        let tail = self.lower_block_contents(block);
+        let mut tail = self.lower_block_contents(block);
+        // A tail that reads a binding of this block (`{ let out = []; ...; out }`) moves it
+        // into a temp before the binding's `StorageDead`, so Perceus sees the value leave the
+        // scope instead of dropping it there and reading it afterwards.
+        if let (Some(MirOperand::Place(place)), Some(frame), Some(expr)) =
+            (&tail, self.scopes.last(), block.tail_expr.as_deref())
+            && !self.terminated
+            && frame
+                .locals
+                .iter()
+                .any(|(id, _)| crate::perceus::place_root_is_local(place, *id))
+        {
+            let temp = self.new_temp(expr.ty.clone());
+            self.push_inst(MirInst::Assign {
+                place: MirPlace::Temp(temp),
+                rvalue: MirRvalue::Use(MirOperand::Place(place.clone())),
+                span: expr.span,
+            });
+            tail = Some(MirOperand::Place(MirPlace::Temp(temp)));
+        }
         self.pop_scope_normal();
         tail
     }

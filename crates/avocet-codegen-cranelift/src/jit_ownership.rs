@@ -143,7 +143,8 @@ pub(super) fn user_method_key(
 pub(super) fn widen_int_types(cfg: &mut avocet_mir::MirCfgBody) {
     fn widen(ty: &mut Ty) {
         match ty {
-            Ty::I8 | Ty::I16 | Ty::I32 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 => *ty = Ty::I64,
+            // `u64` keeps its own formatting and ordering (`__fmt`, `__sorted_u64`).
+            Ty::I8 | Ty::I16 | Ty::I32 | Ty::U8 | Ty::U16 | Ty::U32 => *ty = Ty::I64,
             Ty::List(elem) | Ty::Optional(elem) => widen(elem),
             Ty::Tuple(elems) => elems.iter_mut().for_each(widen),
             Ty::Result { ok, err } => {
@@ -157,6 +158,17 @@ pub(super) fn widen_int_types(cfg: &mut avocet_mir::MirCfgBody) {
     cfg.params.iter_mut().for_each(|p| widen(&mut p.ty));
     cfg.locals.iter_mut().for_each(|l| widen(&mut l.ty));
     cfg.temps.iter_mut().for_each(|t| widen(&mut t.ty));
+}
+
+/// The result type of a numeric conversion call (`f64(n)`, `i32(x)`) on the native path. Every
+/// integer width is a 64-bit word there (see `widen_int_types`), so integer targets are `i64`;
+/// `u64` keeps its own type and stays on the tree path.
+pub(super) fn numeric_cast(callee: &str) -> Option<Ty> {
+    match callee {
+        "f64" => Some(Ty::F64),
+        "i64" | "i32" | "i16" | "i8" | "u32" | "u16" | "u8" => Some(Ty::I64),
+        _ => None,
+    }
 }
 
 fn scalar_only_fn(f: &MirFn) -> bool {
@@ -223,9 +235,10 @@ fn cfg_body_supported(
     }
     fn place_supported(place: &MirPlace) -> bool {
         match place {
-            // A path of fields from a binding, such as `r.size.x`.
+            // A path of fields from a binding or a list element, such as `r.size.x` or
+            // `xs[i].name`.
             MirPlace::Field { base, .. } => match base.as_ref() {
-                MirPlace::Field { .. } => place_supported(base),
+                MirPlace::Field { .. } | MirPlace::Index { .. } => place_supported(base),
                 other => simple_place(other),
             },
             // Out-of-range reads yield 0 on both paths (`avocet_list_get`).
@@ -271,7 +284,13 @@ fn cfg_body_supported(
             path.push(field);
             root = base;
         }
-        let mut ty = binding_ty(root)?;
+        let mut ty = match root {
+            MirPlace::Index { base, .. } => match binding_ty(base)? {
+                Ty::List(elem) => *elem,
+                _ => return None,
+            },
+            _ => binding_ty(root)?,
+        };
         for step in path.into_iter().rev() {
             ty = meta
                 .struct_field_index(&target_type_name(&ty), step)
@@ -409,15 +428,29 @@ fn cfg_body_supported(
     {
         return false;
     }
-    let has_stack_list = cfg.blocks.iter().flat_map(|bb| &bb.insts).any(|inst| {
-        matches!(
-            inst,
-            MirInst::Assign {
-                rvalue: MirRvalue::StackListInit(_),
-                ..
+    // Bindings that may hold a stack-promoted list: its definition, and every binding a
+    // stack list moves into.
+    let stack_lists = {
+        let mut set: HashSet<String> = HashSet::new();
+        loop {
+            let before = set.len();
+            for inst in cfg.blocks.iter().flat_map(|bb| &bb.insts) {
+                if let MirInst::Assign { place, rvalue, .. } = inst {
+                    let holds = match rvalue {
+                        MirRvalue::StackListInit(_) => true,
+                        MirRvalue::Use(MirOperand::Place(src)) => set.contains(&format!("{src:?}")),
+                        _ => false,
+                    };
+                    if holds {
+                        set.insert(format!("{place:?}"));
+                    }
+                }
             }
-        )
-    });
+            if set.len() == before {
+                break set;
+            }
+        }
+    };
     // CFG MIR evaluates both operands of `and`/`or` before combining them. That matches the
     // source only when evaluating the right operand early cannot be observed: no output, no
     // user call (which may trap on a contract) and no in-place list mutation.
@@ -442,6 +475,13 @@ fn cfg_body_supported(
             return matches!(args, [arg]
                 if op_supported(&arg.operand)
                     && matches!(operand_ty(&arg.operand), Some(Ty::Str | Ty::I64 | Ty::F64 | Ty::Bool)));
+        }
+        if numeric_cast(callee).is_some() {
+            return !discarded
+                && matches!(args, [arg]
+                    if !arg.pass_by_mut
+                        && op_supported(&arg.operand)
+                        && matches!(operand_ty(&arg.operand), Some(Ty::I64 | Ty::F64)));
         }
         if let Some((_, payloads)) = enum_ctor(callee) {
             // Perceus treats the arguments as borrowed; the emitter duplicates heap payloads.
@@ -471,8 +511,8 @@ fn cfg_body_supported(
             };
             // `push` grows the list in place, which a stack-promoted list cannot do.
             let receiver_ok = if kind == NativeMethod::ListPush {
-                matches!(receiver.operand, MirOperand::Place(MirPlace::Local { .. }))
-                    && !has_stack_list
+                matches!(&receiver.operand, MirOperand::Place(place @ MirPlace::Local { .. })
+                    if !stack_lists.contains(&format!("{place:?}")))
             } else {
                 !receiver.pass_by_mut && op_supported(&receiver.operand)
             };
@@ -488,6 +528,7 @@ fn cfg_body_supported(
                         MethodArg::Str => Some(Ty::Str),
                         MethodArg::Int => Some(Ty::I64),
                         MethodArg::Element => elem.clone(),
+                        MethodArg::Same => Some(recv_ty.clone()),
                     };
                     !arg.pass_by_mut
                         && op_supported(&arg.operand)
@@ -590,8 +631,10 @@ fn cfg_body_supported(
                     && operand_ty(op) == operand_ty(&MirOperand::Place(place.clone()))
                     && op_supported(op)
             }
-            // Value elements of a list change in place; out-of-range writes do nothing on
-            // both paths (`avocet_list_set`).
+            // Elements of a list change in place; out-of-range writes do nothing on both
+            // paths (`avocet_list_set`). A heap element takes a value Perceus made owned and
+            // releases the one it displaces (`avocet_list_replace`); string literals are
+            // shared constants, so a heap element comes from a binding.
             MirInst::Assign {
                 place: place @ MirPlace::Index { base, .. },
                 rvalue: MirRvalue::Use(op),
@@ -599,7 +642,13 @@ fn cfg_body_supported(
             } => {
                 place_supported(place)
                     && matches!(**base, MirPlace::Local { .. })
-                    && matches!(binding_ty(base), Some(Ty::List(elem)) if value(&elem))
+                    && match binding_ty(base) {
+                        Some(Ty::List(elem)) if value(&elem) => true,
+                        Some(Ty::List(elem)) => {
+                            supported_ty(&Ty::List(elem)) && matches!(op, MirOperand::Place(_))
+                        }
+                        _ => false,
+                    }
                     && operand_ty(op) == operand_ty(&MirOperand::Place(place.clone()))
                     && op_supported(op)
             }
@@ -821,6 +870,19 @@ fn cfg_body_supported(
                         op_supported(left)
                             && op_supported(right)
                             && match (operand_ty(left), operand_ty(right)) {
+                                // `x == none` tests for the null optional.
+                                (Some(Ty::Optional(_)), _)
+                                    if matches!(right, MirOperand::ConstNone) =>
+                                {
+                                    matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+                                }
+                                // Optionals, results and lists compare by variant, payload and
+                                // element, as in the tree translator.
+                                (Some(lhs), Some(rhs))
+                                    if lhs == rhs && super::needs_structural_eq(&lhs) =>
+                                {
+                                    matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+                                }
                                 (Some(Ty::Str), Some(Ty::Str)) => {
                                     matches!(op, BinaryOp::Add | BinaryOp::Eq | BinaryOp::Ne)
                                 }
@@ -1005,7 +1067,23 @@ pub(super) enum NativeMethod {
     ListPush,
     /// A `std.core` runtime function (see `avocet_rt::CORE_FNS`).
     Core(&'static str),
+    /// A `std.collections` runtime function returning a new list that holds the receiver's
+    /// element words; heap elements then take a reference for the new list.
+    CoreShared(&'static str),
 }
+
+/// Receiver types whose runtime methods a native body may call; `compile_native_cfg_body`
+/// imports the runtime symbol of each.
+pub(super) static CORE_RECEIVERS: std::sync::LazyLock<Vec<Ty>> = std::sync::LazyLock::new(|| {
+    vec![
+        Ty::Str,
+        Ty::I64,
+        Ty::F64,
+        Ty::List(Box::new(Ty::I64)),
+        Ty::List(Box::new(Ty::F64)),
+        Ty::List(Box::new(Ty::Str)),
+    ]
+});
 
 /// Argument kinds of a builtin method after its receiver.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1013,6 +1091,8 @@ pub(super) enum MethodArg {
     Str,
     Int,
     Element,
+    /// A value of the receiver's own type (`a.concat(b)`).
+    Same,
 }
 
 /// Builtin methods the native CFG path lowers, with their extra arguments and result type.
@@ -1023,8 +1103,9 @@ pub(super) fn native_method(
     recv: &Ty,
     method: &str,
 ) -> Option<(NativeMethod, &'static [MethodArg], Ty)> {
-    use MethodArg::{Element, Int, Str};
-    use NativeMethod::{Core, ListLen, ListPush, StrContains, StrLen, StrStartsWith};
+    use MethodArg::{Element, Int, Same, Str};
+    use NativeMethod::{Core, CoreShared, ListLen, ListPush, StrContains, StrLen, StrStartsWith};
+    let str_list = || Ty::List(Box::new(Ty::Str));
     Some(match (recv, method) {
         (Ty::Str, "len") => (StrLen, &[], Ty::I64),
         (Ty::Str, "contains") => (StrContains, &[Str], Ty::Bool),
@@ -1041,7 +1122,33 @@ pub(super) fn native_method(
         (Ty::Str, "slice") => (Core("avocet_str_slice"), &[Int, Int], Ty::Str),
         (Ty::Str, "pad_left") => (Core("avocet_str_pad_left"), &[Int, Str], Ty::Str),
         (Ty::Str, "pad_right") => (Core("avocet_str_pad_right"), &[Int, Str], Ty::Str),
-        (Ty::Str, "chars") => (Core("avocet_str_chars"), &[], Ty::List(Box::new(Ty::Str))),
+        (Ty::Str, "chars") => (Core("avocet_str_chars"), &[], str_list()),
+        (Ty::Str, "split") => (Core("avocet_str_split"), &[Str], str_list()),
+        (Ty::Str, "lines") => (Core("avocet_str_lines"), &[], str_list()),
+        (Ty::Str, "__find") => (Core("avocet_str_find"), &[Str], Ty::I64),
+        (Ty::Str, "__is_int") => (Core("avocet_str_is_int"), &[], Ty::Bool),
+        (Ty::Str, "__to_int") => (Core("avocet_str_to_int"), &[], Ty::I64),
+        (Ty::Str, "__is_float") => (Core("avocet_str_is_float"), &[], Ty::Bool),
+        (Ty::Str, "__to_float") => (Core("avocet_str_to_float"), &[], Ty::F64),
+        (Ty::Str, "__fmt") => (Core("avocet_fmt_str"), &[Str], Ty::Str),
+        (Ty::I64, "__fmt") => (Core("avocet_fmt_i64"), &[Str], Ty::Str),
+        (Ty::F64, "__fmt") => (Core("avocet_fmt_f64"), &[Str], Ty::Str),
+        (Ty::F64, "__to_fixed") => (Core("avocet_f64_to_fixed"), &[Int], Ty::Str),
+        (Ty::List(elem), "__join") if **elem == Ty::Str => {
+            (Core("avocet_str_join"), &[Str], Ty::Str)
+        }
+        (Ty::List(_), "__reversed") => (CoreShared("avocet_list_reversed"), &[], recv.clone()),
+        (Ty::List(_), "__slice") => (CoreShared("avocet_list_slice"), &[Int, Int], recv.clone()),
+        (Ty::List(_), "__concat") => (CoreShared("avocet_list_concat"), &[Same], recv.clone()),
+        (Ty::List(elem), "__sorted_i64") if **elem == Ty::I64 => {
+            (Core("avocet_list_sorted_i64"), &[], recv.clone())
+        }
+        (Ty::List(elem), "__sorted_f64") if **elem == Ty::F64 => {
+            (Core("avocet_list_sorted_f64"), &[], recv.clone())
+        }
+        (Ty::List(elem), "__sorted_str") if **elem == Ty::Str => {
+            (CoreShared("avocet_list_sorted_str"), &[], recv.clone())
+        }
         // The receiver's element type is one `cfg_body_supported` accepts.
         (Ty::List(_), "len") => (ListLen, &[], Ty::I64),
         // `f64` elements travel through the list runtime as their bit pattern; a heap element

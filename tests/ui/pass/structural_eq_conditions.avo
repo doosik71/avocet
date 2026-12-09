@@ -1,0 +1,49 @@
+// `==` on optionals, results and lists compares structurally when it decides a branch, as
+// it does as a value. Each function has an `f32` binding, which keeps it on the tree MIR path.
+
+fn same_opt(a: i64, b: i64) -> bool {
+    let w: f32 = 1.0
+    let x: i64? = Some(a)
+    let y: i64? = Some(b)
+    if x == y {
+        return true
+    }
+    return false
+}
+
+fn same_name(i: i64) -> bool {
+    let w: f32 = 1.0
+    let names = ["0", "x"]
+    if names.first() == Some("{i}") {
+        return true
+    }
+    return false
+}
+
+fn same_list(n: i64) -> bool {
+    let w: f32 = 1.0
+    if [1, 2, n] == [1, 2, 3] {
+        return true
+    }
+    return false
+}
+
+fn not_ok(n: i64) -> bool {
+    let w: f32 = 1.0
+    let r: Result<i64, str> = Ok(n)
+    if r != Ok(5) {
+        return true
+    }
+    return false
+}
+
+test "structural equality decides branches" {
+    assert same_opt(4, 4)
+    assert same_opt(4, 5) == false
+    assert same_name(0)
+    assert same_name(1) == false
+    assert same_list(3)
+    assert same_list(4) == false
+    assert not_ok(4)
+    assert not_ok(5) == false
+}

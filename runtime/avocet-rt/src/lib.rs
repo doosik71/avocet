@@ -44,12 +44,12 @@ pub use arena::{
 };
 pub use collections::{
     avocet_c_strlen, avocet_list_drop, avocet_list_drop_boxed, avocet_list_drop_str,
-    avocet_list_get, avocet_list_len, avocet_list_new, avocet_list_push, avocet_list_set,
-    avocet_par_alloc_list, avocet_str_as_c_str, avocet_str_bytes, avocet_str_concat,
-    avocet_str_contains, avocet_str_drop, avocet_str_eq, avocet_str_from_bool, avocet_str_from_c,
-    avocet_str_from_f64, avocet_str_from_i64, avocet_str_len, avocet_str_new,
-    avocet_str_starts_with, avocet_tagged_alloc, avocet_tagged_drop, avocet_tagged_field,
-    avocet_tagged_new1, avocet_tagged_tag,
+    avocet_list_dup_elems, avocet_list_get, avocet_list_len, avocet_list_new, avocet_list_push,
+    avocet_list_replace, avocet_list_set, avocet_par_alloc_list, avocet_str_as_c_str,
+    avocet_str_bytes, avocet_str_concat, avocet_str_contains, avocet_str_drop, avocet_str_eq,
+    avocet_str_from_bool, avocet_str_from_c, avocet_str_from_f64, avocet_str_from_i64,
+    avocet_str_len, avocet_str_new, avocet_str_starts_with, avocet_tagged_alloc,
+    avocet_tagged_drop, avocet_tagged_field, avocet_tagged_new1, avocet_tagged_tag,
 };
 pub use deferred::{
     ChildScanFn, DeferredDropStats, avocet_deferred_pending, avocet_drain_deferred,

@@ -567,9 +567,12 @@ impl BodyChecker<'_, '_> {
     }
 
     fn tmp(&mut self, name: &str, ty: &Ty, is_mut: bool, span: ByteSpan) -> LocalId {
-        // `$` cannot start an Avocet identifier, so these never shadow user names.
+        // `$` cannot start an Avocet identifier, so these never shadow user names. The local's
+        // index makes each name unique in its body: a method call names its receiver by name
+        // (`$out.push`), and Perceus and the JIT find the receiver binding by that name.
+        let unique = format!("${name}{}", self.locals.len());
         self.add_local(
-            format!("${name}"),
+            unique,
             is_mut,
             ty.clone(),
             span,

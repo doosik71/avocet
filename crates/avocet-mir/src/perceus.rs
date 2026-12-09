@@ -268,7 +268,7 @@ fn operand_reads_field_of(op: &MirOperand, id: LocalId) -> bool {
     }
 }
 
-fn place_root_is_local(place: &MirPlace, id: LocalId) -> bool {
+pub(crate) fn place_root_is_local(place: &MirPlace, id: LocalId) -> bool {
     match place {
         MirPlace::Local { id: lid, .. } => *lid == id,
         MirPlace::Field { base, .. } | MirPlace::Index { base, .. } => {

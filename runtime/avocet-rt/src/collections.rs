@@ -404,6 +404,30 @@ pub unsafe extern "C" fn avocet_list_set(list: *mut u8, idx: i64, val: i64) {
     }
 }
 
+/// Writes `val` at `idx` in `list` and returns the element it displaces, which the caller
+/// owns. An out-of-range or null write stores nothing and returns `val` itself, so the
+/// caller releases the returned word either way.
+///
+/// # Safety
+/// `list` must be null or a valid pointer returned by [`avocet_list_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_list_replace(list: *mut u8, idx: i64, val: i64) -> i64 {
+    if list.is_null() || idx < 0 {
+        return val;
+    }
+    let l = unsafe { &mut *(list as *mut AvocetList) };
+    let u = idx as usize;
+    if u >= l.len {
+        return val;
+    }
+    if let Some(fresh) =
+        unsafe { crate::pin::detach_list_buffer_if_pinned(list, l.data, l.len, l.cap) }
+    {
+        l.data = fresh;
+    }
+    unsafe { std::mem::replace(&mut *l.data.add(u), val) }
+}
+
 unsafe extern "C" fn drop_list_buffer(payload: *mut u8) {
     let l = unsafe { &mut *(payload as *mut AvocetList) };
     if l.cap > 0 && !l.data.is_null() {
@@ -454,6 +478,24 @@ pub unsafe extern "C" fn avocet_list_drop_str(list: *mut u8) -> bool {
             align_of::<AvocetList>(),
             Some(drop_str_list_buffer),
         )
+    }
+}
+
+/// Takes one more reference to every element of `list`. The `std.collections` runtime copies
+/// element words into a new list (`reversed`, `slice`, `concat`, `sorted`); a list of heap
+/// values then shares its elements, and each needs a reference of its own.
+///
+/// # Safety
+/// `list` must be null or a valid pointer returned by [`avocet_list_new`] whose elements are
+/// all null or live Avocet payloads.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_list_dup_elems(list: *mut u8) {
+    if list.is_null() {
+        return;
+    }
+    let l = unsafe { &*(list as *const AvocetList) };
+    for i in 0..l.len {
+        unsafe { crate::alloc::avocet_dup(*l.data.add(i) as *mut u8) };
     }
 }
 
