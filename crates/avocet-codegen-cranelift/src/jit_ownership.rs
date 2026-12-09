@@ -3,7 +3,7 @@ use super::{
     InstBuilder, MemFlags, MirFn, MirInst, MirOperand, MirPlace, MirRvalue, MirTerminator, Module,
     ProgramMeta, RtFuncs, StackSlotData, StackSlotKind, Ty, Type, Value, target_type_name, types,
 };
-use avocet_mir::{ContractCheckKind, ParamOwnership};
+use avocet_mir::{ContractCheckKind, InvariantPhase, ParamOwnership};
 use cranelift_codegen::ir::condcodes::IntCC;
 use std::collections::{HashMap, HashSet};
 
@@ -15,64 +15,124 @@ use std::collections::{HashMap, HashSet};
 /// functions or FBIP CFG functions. This is the greatest fixed point: mutually recursive
 /// candidates stay selected unless one of them calls an unsupported function.
 pub(super) fn owned_cfg_functions(
-    functions: &[MirFn],
+    candidates: &[(String, FuncId, &MirFn)],
     meta: &ProgramMeta<'_>,
-) -> (HashSet<usize>, HashMap<String, usize>) {
-    // Generic templates keep CFGs typed by their parameters; `lower_and_check` rebuilt each
-    // specialization's CFG with concrete types before Perceus, so instances are candidates.
-    let mut by_name: HashMap<String, usize> = HashMap::new();
-    let mut ambiguous = HashSet::new();
-    for (idx, f) in functions.iter().enumerate() {
-        if meta.fn_ids.get(idx).copied().flatten().is_none() || !f.sig.generic_params.is_empty() {
-            continue;
-        }
-        if by_name.insert(f.sig.name.clone(), idx).is_some() {
-            ambiguous.insert(f.sig.name.clone());
-        }
-    }
-    for name in ambiguous {
-        by_name.remove(&name);
-    }
-
-    let fbip: HashSet<usize> = by_name
-        .values()
-        .copied()
-        .filter(|&idx| super::use_fbip_cfg_path(&functions[idx]))
+) -> (HashSet<FuncId>, HashMap<String, (FuncId, Ty)>) {
+    let fbip: HashSet<usize> = (0..candidates.len())
+        .filter(|&idx| super::use_fbip_cfg_path(candidates[idx].2))
         .collect();
     // Functions that never hold a heap value stay on the tree path, where they need no
     // reference counting; native callers may still call them, since nothing heap-owned
     // crosses the call in either direction.
-    let scalar_only: HashSet<usize> = by_name
-        .values()
-        .copied()
-        .filter(|&idx| !fbip.contains(&idx) && scalar_only_fn(&functions[idx]))
+    let scalar_only: HashSet<usize> = (0..candidates.len())
+        .filter(|&idx| !fbip.contains(&idx) && scalar_only_fn(candidates[idx].2))
         .collect();
-    let mut selected: HashSet<usize> = by_name
-        .values()
-        .copied()
+    let mut selected: HashSet<usize> = (0..candidates.len())
         .filter(|idx| !fbip.contains(idx))
         .collect();
+    let callable = |selected: &HashSet<usize>, idx: usize| {
+        selected.contains(&idx) || fbip.contains(&idx) || scalar_only.contains(&idx)
+    };
     loop {
-        let callees: HashMap<String, Ty> = by_name
-            .iter()
-            .filter(|(_, idx)| {
-                selected.contains(idx) || fbip.contains(idx) || scalar_only.contains(idx)
+        let callees: HashMap<String, Ty> = (0..candidates.len())
+            .filter(|&idx| callable(&selected, idx))
+            .map(|idx| {
+                (
+                    candidates[idx].0.clone(),
+                    candidates[idx].2.sig.return_type.clone(),
+                )
             })
-            .map(|(name, &idx)| (name.clone(), functions[idx].sig.return_type.clone()))
             .collect();
         let before = selected.len();
-        selected.retain(|&idx| use_owned_cfg_path(&functions[idx], meta, &callees));
+        selected.retain(|&idx| use_owned_cfg_path(candidates[idx].2, meta, &callees));
         if selected.len() == before {
             break;
         }
     }
-    let callees = by_name
-        .into_iter()
-        .filter(|(_, idx)| {
-            selected.contains(idx) || fbip.contains(idx) || scalar_only.contains(idx)
+    let callees = (0..candidates.len())
+        .filter(|&idx| callable(&selected, idx))
+        .map(|idx| {
+            let (name, id, f) = &candidates[idx];
+            (name.clone(), (*id, f.sig.return_type.clone()))
         })
         .collect();
+    let selected = selected.into_iter().map(|idx| candidates[idx].1).collect();
     (selected, callees)
+}
+
+/// Whether every `invariant` of `def` is a condition the native emitter evaluates (see
+/// `emit_invariant_condition`): field reads, literals, `-`, `not`, `and`, `or`, `+`, `-`, `*`,
+/// comparisons of numbers and `bool`, `==`/`!=` on `str`, and `.len()` of a `str` field.
+pub(super) fn native_invariants(def: &HirStruct) -> bool {
+    fn supported(expr: &avocet_hir::HirExpr, def: &HirStruct) -> bool {
+        use avocet_hir::HirExprKind as K;
+        let number = |ty: &Ty| matches!(ty, Ty::I64 | Ty::F64);
+        match &expr.kind {
+            K::Local(id) => def
+                .fields
+                .get(id.0)
+                .is_some_and(|f| matches!(f.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Str)),
+            K::IntLit(_) | K::BoolLit(_) | K::StringLit(_) => true,
+            K::FloatLit(_) => expr.ty == Ty::F64,
+            K::Unary { op, operand } => {
+                supported(operand, def)
+                    && match op {
+                        avocet_parser::UnaryOp::Neg => number(&operand.ty),
+                        avocet_parser::UnaryOp::Not => operand.ty == Ty::Bool,
+                        avocet_parser::UnaryOp::Await => false,
+                    }
+            }
+            K::Binary { op, left, right } => {
+                use avocet_parser::BinaryOp as B;
+                supported(left, def)
+                    && supported(right, def)
+                    && left.ty == right.ty
+                    && match op {
+                        B::And | B::Or => left.ty == Ty::Bool,
+                        B::Add | B::Sub | B::Mul => number(&left.ty),
+                        B::Eq | B::Ne => number(&left.ty) || matches!(left.ty, Ty::Bool | Ty::Str),
+                        B::Lt | B::Le | B::Gt | B::Ge => number(&left.ty),
+                        B::Div | B::Mod | B::Coalesce => false,
+                    }
+            }
+            K::Field { base, field, .. } => {
+                field == "len" && base.ty == Ty::Str && supported(base, def)
+            }
+            _ => false,
+        }
+    }
+    def.invariants
+        .iter()
+        .all(|inv| supported(&inv.condition, def))
+}
+
+/// The callee name a native body uses for method `method` of type `type_name`. No callee
+/// string in CFG MIR contains `::`, so these names never collide with functions.
+pub(super) fn method_key(type_name: &str, method: &str) -> String {
+    format!("{type_name}::{method}")
+}
+
+/// The [`method_key`] of a user method call `.m(recv, ...)` whose receiver is a local or
+/// temporary of a non-generic named type, when `known` accepts it.
+pub(super) fn user_method_key(
+    cfg: &avocet_mir::MirCfgBody,
+    callee: &str,
+    args: &[avocet_mir::MirCfgArg],
+    known: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let method = callee.strip_prefix('.')?;
+    let ty = match &args.first()?.operand {
+        MirOperand::Place(MirPlace::Local { id, .. }) => {
+            &cfg.locals.iter().find(|l| l.id == *id)?.ty
+        }
+        MirOperand::Place(MirPlace::Temp(id)) => &cfg.temps.get(id.0)?.ty,
+        _ => return None,
+    };
+    let Ty::Named { name, args } = ty else {
+        return None;
+    };
+    let key = method_key(name, method);
+    (args.is_empty() && known(&key)).then_some(key)
 }
 
 /// A synchronous function whose parameters, return value, locals and temporaries are all
@@ -275,6 +335,15 @@ fn cfg_body_supported(
                         && operand_ty(&arg.operand).as_ref() == Some(ty)
                 });
         }
+        if let Some(key) = user_method_key(cfg, callee, args, |k| callees.contains_key(k)) {
+            // A `mut self` receiver would need the caller's slot address.
+            return callees
+                .get(&key)
+                .is_some_and(|ret| !(discarded && !value(ret)))
+                && args
+                    .iter()
+                    .all(|arg| !arg.pass_by_mut && op_supported(&arg.operand));
+        }
         if !callees.contains_key(callee) {
             let Some((method, receiver, rest)) = method_call(cfg, meta, callee, args) else {
                 return false;
@@ -324,8 +393,7 @@ fn cfg_body_supported(
     let mut owned_definitions = HashSet::new();
     let struct_supported = |name: &str, fields: &[(String, MirOperand)]| {
         meta.struct_by_name.get(name).is_some_and(|&id| {
-            // Struct `invariant` checks run only in the tree-MIR translator.
-            meta.structs[id].invariants.is_empty()
+            native_invariants(&meta.structs[id])
                 && fields.len() == meta.structs[id].fields.len()
                 && fields.iter().all(|(_, op)| op_supported(op))
         })
@@ -343,6 +411,31 @@ fn cfg_body_supported(
                 operand: Some(condition),
                 ..
             } => op_supported(condition) && operand_ty(condition) == Some(Ty::Bool),
+            // The tree translator checks `invariant` where a value is built or a field is
+            // assigned; it does not check parameters on entry or values on exit.
+            MirInst::ContractCheck {
+                kind:
+                    ContractCheckKind::Invariant {
+                        phase: InvariantPhase::Entry | InvariantPhase::Exit,
+                        ..
+                    },
+                ..
+            } => true,
+            MirInst::ContractCheck {
+                kind:
+                    ContractCheckKind::Invariant {
+                        struct_name,
+                        phase: InvariantPhase::Construct,
+                    },
+                target: Some(target),
+                ..
+            } => {
+                target.starts_with("_t")
+                    && meta
+                        .struct_by_name
+                        .get(struct_name)
+                        .is_some_and(|&id| native_invariants(&meta.structs[id]))
+            }
             MirInst::Drop { place, .. } | MirInst::Dup { place, .. } => place_supported(place),
             MirInst::CompoundAssign {
                 place, op, operand, ..
@@ -642,6 +735,9 @@ pub(super) fn native_call_parts(
     callee: &str,
     args: &[avocet_mir::MirCfgArg],
 ) -> (String, Vec<avocet_mir::MirCfgArg>) {
+    if let Some(key) = user_method_key(cfg, callee, args, |k| meta.cfg_callees.contains_key(k)) {
+        return (key, args.to_vec());
+    }
     if callee != "print"
         && !meta.cfg_callees.contains_key(callee)
         && let Some((method, receiver, rest)) = method_call(cfg, meta, callee, args)

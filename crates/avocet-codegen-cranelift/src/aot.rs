@@ -273,7 +273,7 @@ pub(crate) fn compile_to_object(
         owned_cfg_fns: HashSet::new(),
         cfg_callees: HashMap::new(),
     };
-    meta.select_owned_cfg(&mir.functions);
+    meta.select_owned_cfg(&mir.functions, &mir.impls);
 
     let mut traps = TrapTable::default();
     let mut builder_ctx = FunctionBuilderContext::new();
@@ -575,7 +575,7 @@ pub(crate) fn compile_module_object(
         owned_cfg_fns: HashSet::new(),
         cfg_callees: HashMap::new(),
     };
-    meta.select_owned_cfg(&mir.functions);
+    meta.select_owned_cfg(&mir.functions, &mir.impls);
 
     let mut traps = TrapTable::default();
     let mut builder_ctx = FunctionBuilderContext::new();
@@ -858,7 +858,7 @@ pub(crate) fn compile_single_unit_object(
         owned_cfg_fns: HashSet::new(),
         cfg_callees: HashMap::new(),
     };
-    meta.select_owned_cfg(&mir.functions);
+    meta.select_owned_cfg(&mir.functions, &mir.impls);
 
     let mut traps = TrapTable::default();
     let mut builder_ctx = FunctionBuilderContext::new();

@@ -1,0 +1,71 @@
+pub trait Describe {
+    fn describe(self) -> str
+}
+
+pub struct Account {
+    owner: str
+    balance: i64
+    invariant balance >= 0
+}
+
+pub struct Receipt {
+    owner: str
+    balance: i64
+    invariant balance >= 0
+}
+
+impl Receipt {
+    pub fn tag(self) -> str {
+        return "{self.owner}:{self.balance}"
+    }
+}
+
+pub struct Gauge {
+    label: str
+    level: f64
+    invariant level >= 0.0 and level <= 100.0
+}
+
+impl Account {
+    pub fn deposit(self, amount: i64) -> Receipt {
+        return Receipt { owner: "{self.owner}+", balance: self.balance + amount }
+    }
+}
+
+impl Describe for Gauge {
+    fn describe(self) -> str {
+        return "{self.label}={self.level}"
+    }
+}
+
+fn render<T: Describe>(item: T) -> str {
+    return item.describe()
+}
+
+fn round(i: i64) -> i64 {
+    let account = Account { owner: "acct-{i % 10}", balance: i % 50 }
+    let next = account.deposit(i % 7)
+    let gauge = Gauge { label: "g{i % 3}", level: 12.5 }
+    return next.tag().len() + render(gauge).len() + next.balance
+}
+
+fn churn(rounds: i64) -> i64 {
+    let mut i = 0
+    let mut total = 0
+    while i < rounds {
+        total += round(i)
+        i += 1
+    }
+    return total
+}
+
+pub fn main() {
+    print(churn(1000000))
+}
+
+test "methods, trait calls and invariants release their values" {
+    let account = Account { owner: "ann", balance: 5 }
+    assert account.deposit(3).tag() == "ann+:8"
+    assert render(Gauge { label: "g", level: 1.5 }) == "g=1.5"
+    assert churn(4) == 76
+}

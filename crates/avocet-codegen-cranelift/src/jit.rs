@@ -431,17 +431,56 @@ pub(crate) struct ProgramMeta<'a> {
 }
 
 impl<'a> ProgramMeta<'a> {
-    /// Chooses which concrete functions take the native ownership-lowering CFG path.
-    pub(crate) fn select_owned_cfg(&mut self, functions: &[MirFn]) {
-        let (selected, callees) = jit_ownership::owned_cfg_functions(functions, self);
-        self.owned_cfg_fns = selected.iter().filter_map(|&i| self.fn_ids[i]).collect();
-        self.cfg_callees = callees
-            .into_iter()
-            .filter_map(|(name, idx)| {
-                let id = self.fn_ids[idx]?;
-                Some((name, (id, functions[idx].sig.return_type.clone())))
-            })
-            .collect();
+    /// Chooses which concrete functions and impl methods take the native ownership-lowering
+    /// CFG path. Generic templates keep CFGs typed by their parameters; `lower_and_check`
+    /// rebuilt each specialization's CFG with concrete types before Perceus, so instances are
+    /// candidates. Overloaded names are left out because a callee name must pick one body.
+    pub(crate) fn select_owned_cfg(&mut self, functions: &[MirFn], impls: &[avocet_mir::MirImpl]) {
+        let mut candidates: Vec<(String, FuncId, &MirFn)> = Vec::new();
+        for (idx, f) in functions.iter().enumerate() {
+            if let Some(id) = self.fn_ids.get(idx).copied().flatten()
+                && f.sig.generic_params.is_empty()
+            {
+                candidates.push((f.sig.name.clone(), id, f));
+            }
+        }
+        // Perceus gives every `.m(...)` call site the parameter modes of the first method
+        // named `m`; a method whose own modes differ would be called with the wrong protocol.
+        let mut call_modes: HashMap<&str, Vec<avocet_mir::ParamOwnership>> = HashMap::new();
+        for m in impls.iter().flat_map(|imp| &imp.methods) {
+            call_modes
+                .entry(m.sig.name.as_str())
+                .or_insert_with(|| m.cfg.params.iter().map(|p| p.ownership).collect());
+        }
+        for imp in impls.iter().filter(|imp| imp.generic_params.is_empty()) {
+            let tname = target_type_name(&imp.target_type);
+            for m in imp
+                .methods
+                .iter()
+                .filter(|m| m.sig.generic_params.is_empty())
+            {
+                let modes: Vec<_> = m.cfg.params.iter().map(|p| p.ownership).collect();
+                if call_modes.get(m.sig.name.as_str()) != Some(&modes) {
+                    continue;
+                }
+                if let Some(&(id, ..)) = self.methods.get(&(tname.clone(), m.sig.name.clone())) {
+                    candidates.push((jit_ownership::method_key(&tname, &m.sig.name), id, m));
+                }
+            }
+        }
+        let mut seen = HashMap::new();
+        for (name, ..) in &candidates {
+            *seen.entry(name.clone()).or_insert(0) += 1;
+        }
+        // Two trait impls on one type share a `methods` entry; skip such names too.
+        let mut ids = HashMap::new();
+        for (_, id, _) in &candidates {
+            *ids.entry(*id).or_insert(0) += 1;
+        }
+        candidates.retain(|(name, id, _)| seen[name] == 1 && ids[id] == 1);
+        let (selected, callees) = jit_ownership::owned_cfg_functions(&candidates, self);
+        self.owned_cfg_fns = selected;
+        self.cfg_callees = callees;
     }
 
     fn struct_def(&self, ty: &Ty) -> Option<&'a HirStruct> {
@@ -700,7 +739,7 @@ pub(crate) fn compile_and_run_tests(
         owned_cfg_fns: HashSet::new(),
         cfg_callees: HashMap::new(),
     };
-    meta.select_owned_cfg(&mir.functions);
+    meta.select_owned_cfg(&mir.functions, &mir.impls);
 
     // Select matching tests
     let selected_tests: Vec<(usize, &MirTest)> = mir
@@ -1054,7 +1093,7 @@ pub(crate) fn compile_and_run_project_tests(
             owned_cfg_fns: HashSet::new(),
             cfg_callees: HashMap::new(),
         };
-        meta.select_owned_cfg(&mir.functions);
+        meta.select_owned_cfg(&mir.functions, &mir.impls);
 
         for (idx, f) in mir.functions.iter().enumerate() {
             let Some(func_id) = meta.fn_ids[idx] else {
@@ -2017,7 +2056,58 @@ fn compile_native_cfg_body<M: Module>(
         .unwrap_or("<function>");
     let is_aot_src = matches!(string_src, StringSource::Aot(_));
     let mut assert_traps: HashMap<*const MirInst, i64> = HashMap::new();
+    // A violated `invariant` names the struct literal that built the value, like the tree
+    // translator's `construct` traps.
+    let mut invariant_checks: HashMap<
+        *const MirInst,
+        (i64, &HirStruct, &avocet_hir::HirInvariant),
+    > = HashMap::new();
+    let mut struct_sites: HashMap<String, ByteSpan> = HashMap::new();
     for inst in cfg.blocks.iter().flat_map(|bb| &bb.insts) {
+        if let MirInst::Assign {
+            place,
+            rvalue: MirRvalue::StructInit { .. } | MirRvalue::StackStructInit { .. },
+            span,
+        } = inst
+        {
+            struct_sites.insert(place.to_string(), *span);
+        }
+        if let MirInst::ContractCheck {
+            kind:
+                avocet_mir::ContractCheckKind::Invariant {
+                    struct_name,
+                    phase: avocet_mir::InvariantPhase::Construct,
+                },
+            target: Some(target),
+            span,
+            ..
+        } = inst
+        {
+            let def = meta
+                .struct_by_name
+                .get(struct_name)
+                .and_then(|&idx| meta.structs.get(idx))
+                .ok_or_else(|| format!("unknown struct '{struct_name}' in invariant"))?;
+            let inv = def
+                .invariants
+                .iter()
+                .find(|inv| inv.span == *span)
+                .ok_or_else(|| format!("unknown invariant of '{struct_name}'"))?;
+            let site = struct_sites.get(target).copied().unwrap_or(*span);
+            let trap_id = traps.register_invariant(
+                def.name.clone(),
+                inv.raw_text.clone(),
+                inv.span,
+                site,
+                "construct".to_string(),
+            );
+            let operand = if is_aot_src {
+                traps.aot_operand(trap_id)
+            } else {
+                i64::from(trap_id)
+            };
+            invariant_checks.insert(inst as *const MirInst, (operand, def, inv));
+        }
         if let MirInst::ContractCheck {
             kind: avocet_mir::ContractCheckKind::Assert,
             message,
@@ -2099,7 +2189,7 @@ fn compile_native_cfg_body<M: Module>(
             .map(|id| module.declare_func_in_func(id, &mut ctx.func));
         tagged_layouts.insert(key, (scanner, variants, matches!(ty, Ty::Named { .. })));
     }
-    let mut callee_refs: HashMap<&str, FuncRef> = HashMap::new();
+    let mut callee_refs: HashMap<String, FuncRef> = HashMap::new();
     let mut core_refs: HashMap<&'static str, FuncRef> = HashMap::new();
     for inst in cfg.blocks.iter().flat_map(|bb| &bb.insts) {
         let (MirInst::Assign {
@@ -2124,10 +2214,11 @@ fn compile_native_cfg_body<M: Module>(
                 let id = rt_funcs.core[idx];
                 core_refs.insert(symbol, module.declare_func_in_func(id, &mut ctx.func));
             }
-        } else if let Some(&(id, _)) = meta.cfg_callees.get(callee)
-            && !callee_refs.contains_key(callee.as_str())
+        } else if let Some(&(id, _)) = meta.cfg_callees.get(&normalized)
+            && !callee_refs.contains_key(&normalized)
         {
-            callee_refs.insert(callee, module.declare_func_in_func(id, &mut ctx.func));
+            let func_ref = module.declare_func_in_func(id, &mut ctx.func);
+            callee_refs.insert(normalized, func_ref);
         }
     }
 
@@ -2453,6 +2544,46 @@ fn compile_native_cfg_body<M: Module>(
                             &temp_vars,
                         )?;
                         let operand = assert_traps[&(inst as *const MirInst)];
+                        let pass = builder.create_block();
+                        let fail = builder.create_block();
+                        builder.set_cold_block(fail);
+                        builder.ins().brif(cond, pass, &[], fail, &[]);
+                        builder.switch_to_block(fail);
+                        let id = builder.ins().iconst(types::I64, operand);
+                        builder.ins().call(rt.trap, &[id]);
+                        let zero = zero_value(&mut builder, ret_clif_ty);
+                        builder.ins().return_(&[zero]);
+                        builder.switch_to_block(pass);
+                    }
+                    MirInst::ContractCheck {
+                        target: Some(target),
+                        ..
+                    } if invariant_checks.contains_key(&(inst as *const MirInst)) => {
+                        let (operand, def, inv) = invariant_checks[&(inst as *const MirInst)];
+                        let temp: usize = target
+                            .strip_prefix("_t")
+                            .and_then(|n| n.parse().ok())
+                            .ok_or_else(|| format!("invariant target '{target}' is not a temp"))?;
+                        let ptr = builder.use_var(temp_vars[&temp].0);
+                        let fields: Vec<(Value, Ty)> = def
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .map(|(i, f)| {
+                                let ty = clif_val_ty(&f.ty);
+                                let value =
+                                    builder.ins().load(ty, MemFlags::new(), ptr, (i * 8) as i32);
+                                (value, f.ty.clone())
+                            })
+                            .collect();
+                        let (cond, _) = emit_invariant_condition(
+                            &mut builder,
+                            &inv.condition,
+                            &fields,
+                            &rt,
+                            &mut local_strings,
+                            ptr_ty,
+                        )?;
                         let pass = builder.create_block();
                         let fail = builder.create_block();
                         builder.set_cold_block(fail);
@@ -3204,6 +3335,76 @@ fn compile_native_cfg_body<M: Module>(
     module
         .define_function(func_id, ctx)
         .map_err(|e| format!("failed to compile native CFG function '{}': {e}", cfg.name))
+}
+
+/// Evaluates a struct `invariant` condition in a native body; `fields` are the struct's field
+/// values in declaration order. [`jit_ownership::native_invariants`] admits the conditions.
+fn emit_invariant_condition(
+    builder: &mut FunctionBuilder<'_>,
+    expr: &HirExpr,
+    fields: &[(Value, Ty)],
+    rt: &LocalRtRefs,
+    strings: &mut LocalStringSource<'_>,
+    ptr_ty: Type,
+) -> Result<(Value, Ty), String> {
+    let mut eval = |e: &HirExpr| emit_invariant_condition(builder, e, fields, rt, strings, ptr_ty);
+    Ok(match &expr.kind {
+        HirExprKind::Local(id) => fields
+            .get(id.0)
+            .cloned()
+            .ok_or_else(|| format!("invariant field #{} out of range", id.0))?,
+        HirExprKind::IntLit(s) => (
+            builder.ins().iconst(types::I64, parse_int_literal(s)?),
+            Ty::I64,
+        ),
+        HirExprKind::FloatLit(s) => (builder.ins().f64const(parse_float_literal(s)?), Ty::F64),
+        HirExprKind::BoolLit(b) => (builder.ins().iconst(types::I64, i64::from(*b)), Ty::Bool),
+        HirExprKind::StringLit(s) => (strings.emit_static_string(builder, ptr_ty, s)?, Ty::Str),
+        HirExprKind::Unary { op, operand } => {
+            let (value, ty) = eval(operand)?;
+            let value = match op {
+                UnaryOp::Neg if ty == Ty::F64 => builder.ins().fneg(value),
+                UnaryOp::Neg => builder.ins().ineg(value),
+                UnaryOp::Not => builder.ins().bxor_imm(value, 1),
+                UnaryOp::Await => return Err("'await' in invariant".to_string()),
+            };
+            (value, ty)
+        }
+        HirExprKind::Binary { op, left, right } => {
+            let (lv, lty) = eval(left)?;
+            let (rv, _) = eval(right)?;
+            let comparison = matches!(
+                op,
+                BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
+            );
+            let value = match op {
+                BinaryOp::And => builder.ins().band(lv, rv),
+                BinaryOp::Or => builder.ins().bor(lv, rv),
+                _ if lty == Ty::Str => {
+                    let call = builder.ins().call(rt.str_eq, &[lv, rv]);
+                    let eq = builder.inst_results(call)[0];
+                    match op {
+                        BinaryOp::Eq => eq,
+                        BinaryOp::Ne => builder.ins().bxor_imm(eq, 1),
+                        _ => return Err("unsupported string operator in invariant".to_string()),
+                    }
+                }
+                _ => emit_cfg_binop(builder, *op, lv, rv, lty == Ty::F64)?,
+            };
+            (value, if comparison { Ty::Bool } else { lty })
+        }
+        HirExprKind::Field { base, field, .. } if field == "len" => {
+            let (value, _) = eval(base)?;
+            let call = builder.ins().call(rt.str_len, &[value]);
+            (builder.inst_results(call)[0], Ty::I64)
+        }
+        _ => return Err("unsupported invariant expression in native CFG".to_string()),
+    })
 }
 
 /// The zero of a Cranelift value type: what an aborted or valueless return yields.
