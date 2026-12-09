@@ -250,7 +250,7 @@ fn cfg_body_supported(
     let supported_ty = |ty: &Ty| {
         value(ty)
             || *ty == Ty::Str
-            || matches!(ty, Ty::List(elem) if value(elem))
+            || matches!(ty, Ty::List(elem) if value(elem) || **elem == Ty::Str)
             || meta.struct_def(optional_inner(ty)).is_some_and(|s| {
                 s.generic_params.is_empty()
                     && s.fields.iter().all(|f| {
@@ -283,6 +283,39 @@ fn cfg_body_supported(
             avocet_hir::HirEnumVariantKind::Struct(_) => None,
         }
     };
+    // FBIP reuse tokens (`u64`), defined only by `drop_reuse`.
+    let reuse_tokens: HashSet<usize> = cfg
+        .blocks
+        .iter()
+        .flat_map(|bb| &bb.insts)
+        .filter_map(|inst| match inst {
+            MirInst::Assign {
+                place: MirPlace::Temp(id),
+                rvalue: MirRvalue::DropReuse { .. },
+                ..
+            } => Some(id.0),
+            _ => None,
+        })
+        .collect();
+    // Reuse keeps the old record's fields, so it is limited to records without heap fields,
+    // and to bodies without stack values, whose headers `drop_reuse` must never inspect.
+    let has_stack_values = cfg.blocks.iter().flat_map(|bb| &bb.insts).any(|inst| {
+        matches!(
+            inst,
+            MirInst::Assign {
+                rvalue: MirRvalue::StackStructInit { .. } | MirRvalue::StackListInit(_),
+                ..
+            }
+        )
+    });
+    let reusable = |type_name: &str| {
+        !has_stack_values
+            && meta.struct_by_name.get(type_name).is_some_and(|&id| {
+                let def = &meta.structs[id];
+                def.generic_params.is_empty() && def.fields.iter().all(|f| value(&f.ty))
+            })
+    };
+    let token = |op: &MirOperand| matches!(op, MirOperand::Place(MirPlace::Temp(id)) if reuse_tokens.contains(&id.0));
     // Heap parameters must be borrowed: a tree-MIR caller neither duplicates an argument
     // nor stops using it, so a callee that consumed its argument could free live memory.
     // `requires`/`ensures` run in a tree-MIR wrapper around the native body (`compile_user_fn`).
@@ -298,7 +331,10 @@ fn cfg_body_supported(
                     }
         })
         || cfg.locals.iter().any(|l| !supported_ty(&l.ty))
-        || cfg.temps.iter().any(|t| !supported_ty(&t.ty))
+        || cfg
+            .temps
+            .iter()
+            .any(|t| !supported_ty(&t.ty) && !reuse_tokens.contains(&t.id.0))
         || (scalar(&cfg.return_type)
             && cfg.locals.iter().all(|l| scalar(&l.ty))
             && cfg.temps.iter().all(|t| scalar(&t.ty)))
@@ -509,7 +545,7 @@ fn cfg_body_supported(
                         value(&ty)
                             || matches!(place, MirPlace::ReturnSlot)
                             || matches!(place, MirPlace::Temp(_))
-                                && matches!(rvalue, MirRvalue::Use(_))
+                                && matches!(rvalue, MirRvalue::Use(_) | MirRvalue::AllocAt { .. })
                             || owned_definitions.insert(format!("{place:?}"))
                             || matches!(place, MirPlace::Local { .. })
                                 && matches!(
@@ -562,6 +598,36 @@ fn cfg_body_supported(
                                         || operand_ty(op)
                                             .is_some_and(|t| tagged_variants(meta, &t).is_some()))
                             })
+                    }
+                    MirRvalue::DropReuse {
+                        place: old,
+                        type_name,
+                    } => {
+                        matches!(place, MirPlace::Temp(_))
+                            && matches!(old, MirPlace::Local { .. } | MirPlace::Temp(_))
+                            && reusable(type_name)
+                    }
+                    // `fbip.fast` stores the changed fields into the reused record and keeps the
+                    // preserved ones; `fbip.cow` allocates and stores every field. The native
+                    // emitter fills no field defaults, so the stored fields must be complete.
+                    MirRvalue::AllocAt {
+                        token: tok,
+                        type_name,
+                        fields,
+                        preserved_fields,
+                        ..
+                    } => {
+                        tok.as_ref().is_none_or(token)
+                            && reusable(type_name)
+                            && meta
+                                .struct_by_name
+                                .get(type_name.as_str())
+                                .is_some_and(|&id| {
+                                    native_invariants(&meta.structs[id])
+                                        && fields.len() + preserved_fields.len()
+                                            == meta.structs[id].fields.len()
+                                        && fields.iter().all(|(_, op)| op_supported(op))
+                                })
                     }
                     // Pattern tests read the tag of a non-null enum box.
                     MirRvalue::VariantTag(op) => {
@@ -708,6 +774,7 @@ fn cfg_body_supported(
             MirTerminator::Goto { .. } | MirTerminator::Unreachable => true,
             MirTerminator::Return { value } => value.as_ref().is_none_or(op_supported),
             MirTerminator::SwitchBool { cond, .. } => op_supported(cond),
+            MirTerminator::SwitchReuse { token: tok, .. } => token(tok),
             MirTerminator::SwitchTry { scrutinee, .. } => {
                 op_supported(scrutinee) && unwrapped_ty(scrutinee).is_some()
             }
@@ -846,11 +913,11 @@ pub(super) fn native_method(
         (Ty::Str, "slice") => (Core("avocet_str_slice"), &[Int, Int], Ty::Str),
         (Ty::Str, "pad_left") => (Core("avocet_str_pad_left"), &[Int, Str], Ty::Str),
         (Ty::Str, "pad_right") => (Core("avocet_str_pad_right"), &[Int, Str], Ty::Str),
-        (Ty::List(elem), "len") if matches!(**elem, Ty::I64 | Ty::F64 | Ty::Bool) => {
+        (Ty::List(elem), "len") if matches!(**elem, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Str) => {
             (ListLen, &[], Ty::I64)
         }
         // `f64` elements travel through the list runtime as their bit pattern.
-        (Ty::List(elem), "push") if matches!(**elem, Ty::I64 | Ty::F64 | Ty::Bool) => {
+        (Ty::List(elem), "push") if matches!(**elem, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Str) => {
             (ListPush, &[Element], Ty::Unit)
         }
         _ => return None,
@@ -930,6 +997,10 @@ fn rvalue_roots(rvalue: &MirRvalue, out: &mut Vec<Root>) {
 /// after a loop overwrites it, so the same frame slot can be reused.
 fn stack_values_stay_in_block(cfg: &avocet_mir::MirCfgBody) -> bool {
     cfg.blocks.iter().enumerate().all(|(bb_idx, bb)| {
+        // A block outside every cycle runs at most once, so its slots are never reused.
+        if !on_cycle(cfg, bb_idx) {
+            return true;
+        }
         bb.insts.iter().enumerate().all(|(def_idx, inst)| {
             let MirInst::Assign {
                 place,
@@ -1010,6 +1081,27 @@ fn stack_values_stay_in_block(cfg: &avocet_mir::MirCfgBody) -> bool {
                 })
         })
     })
+}
+
+/// Whether block `start` can reach itself again.
+fn on_cycle(cfg: &avocet_mir::MirCfgBody, start: usize) -> bool {
+    let mut seen = vec![false; cfg.blocks.len()];
+    let mut stack: Vec<usize> = cfg.blocks[start]
+        .terminator
+        .successors()
+        .iter()
+        .map(|b| b.0)
+        .collect();
+    while let Some(bb) = stack.pop() {
+        if bb == start {
+            return true;
+        }
+        if bb >= seen.len() || std::mem::replace(&mut seen[bb], true) {
+            continue;
+        }
+        stack.extend(cfg.blocks[bb].terminator.successors().iter().map(|b| b.0));
+    }
+    false
 }
 
 pub(super) fn optional_inner(ty: &Ty) -> &Ty {

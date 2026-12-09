@@ -16,8 +16,8 @@ use crate::arena::{
     avocet_arena_insert, avocet_arena_len, avocet_arena_new, avocet_arena_remove, avocet_arena_set,
 };
 use crate::collections::{
-    avocet_c_strlen, avocet_list_drop, avocet_list_get, avocet_list_len, avocet_list_new,
-    avocet_list_push, avocet_list_set, avocet_par_alloc_list, avocet_str_as_c_str,
+    avocet_c_strlen, avocet_list_drop, avocet_list_drop_str, avocet_list_get, avocet_list_len,
+    avocet_list_new, avocet_list_push, avocet_list_set, avocet_par_alloc_list, avocet_str_as_c_str,
     avocet_str_bytes, avocet_str_concat, avocet_str_contains, avocet_str_drop, avocet_str_eq,
     avocet_str_from_bool, avocet_str_from_c, avocet_str_from_f64, avocet_str_from_i64,
     avocet_str_len, avocet_str_new, avocet_str_starts_with, avocet_tagged_alloc,
@@ -240,7 +240,7 @@ pub unsafe extern "C" fn avocet_aot_gpu_dispatch(
 /// `avocet-rt` (`rlib` or `staticlib`) resolve all `avocet_*` references reliably.
 #[inline(never)]
 pub fn force_link() {
-    let syms: [*const u8; 35] = [
+    let syms: [*const u8; 36] = [
         avocet_alloc as *const u8,
         avocet_free as *const u8,
         avocet_dup as *const u8,
@@ -266,6 +266,7 @@ pub fn force_link() {
         avocet_list_get as *const u8,
         avocet_list_set as *const u8,
         avocet_list_drop as *const u8,
+        avocet_list_drop_str as *const u8,
         avocet_tagged_alloc as *const u8,
         avocet_tagged_new1 as *const u8,
         avocet_tagged_tag as *const u8,

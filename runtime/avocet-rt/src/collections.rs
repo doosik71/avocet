@@ -431,6 +431,32 @@ pub unsafe extern "C" fn avocet_list_drop(list: *mut u8) -> bool {
     }
 }
 
+unsafe extern "C" fn drop_str_list_buffer(payload: *mut u8) {
+    let l = unsafe { &*(payload as *const AvocetList) };
+    for i in 0..l.len {
+        unsafe { avocet_str_drop(*l.data.add(i) as *mut u8) };
+    }
+    unsafe { drop_list_buffer(payload) };
+}
+
+/// Drops a Perceus heap list of `str` elements: when the last owner drops, every element
+/// string is released before the backing buffer is freed.
+///
+/// # Safety
+/// `list` must be null or a valid pointer returned by [`avocet_list_new`] whose elements are
+/// all `str` payload pointers the list owns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_list_drop_str(list: *mut u8) -> bool {
+    unsafe {
+        avocet_drop_with_dtor(
+            list,
+            size_of::<AvocetList>(),
+            align_of::<AvocetList>(),
+            Some(drop_str_list_buffer),
+        )
+    }
+}
+
 // ============================================================================
 // 3. Uniform Tagged Union Boxes (`enum`, `Option<T>`, `Result<T, E>`)
 //    Layout: `[ObjHeader (8B) | tag: i64 (8B) | field_0: i64 ... field_{k-1}: i64]`

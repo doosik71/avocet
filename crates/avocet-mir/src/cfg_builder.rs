@@ -669,6 +669,19 @@ impl<'a> CfgFnBuilder<'a> {
                 self.switch_to(exit_bb);
             }
             MirStmt::For {
+                pattern,
+                iterable,
+                body,
+                span,
+            } if matches!(iterable.ty, Ty::List(_))
+                && matches!(
+                    pattern.kind,
+                    HirPatternKind::Binding(_) | HirPatternKind::Wildcard
+                ) =>
+            {
+                self.lower_list_for(pattern, iterable, body, *span);
+            }
+            MirStmt::For {
                 iterable,
                 body,
                 span,
@@ -732,6 +745,84 @@ impl<'a> CfgFnBuilder<'a> {
                 let _ = self.lower_expr(expr);
             }
         }
+    }
+
+    /// `for x in xs` over a list, as the tree translator runs it: the list and its length are
+    /// read once, then each pass binds element `idx` and advances `idx` before the body.
+    fn lower_list_for(
+        &mut self,
+        pattern: &HirPattern,
+        iterable: &MirExpr,
+        body: &MirBlock,
+        span: ByteSpan,
+    ) {
+        let iter_op = self.lower_expr(iterable);
+        if self.terminated {
+            return;
+        }
+        let list = self.new_temp(iterable.ty.clone());
+        self.push_inst(MirInst::Assign {
+            place: MirPlace::Temp(list),
+            rvalue: MirRvalue::Use(iter_op),
+            span,
+        });
+        let len = self.assign_temp(
+            Ty::I64,
+            MirRvalue::Use(MirOperand::Place(MirPlace::Field {
+                base: Box::new(MirPlace::Temp(list)),
+                field: "len".to_string(),
+            })),
+            span,
+        );
+        let idx = self.new_temp(Ty::I64);
+        self.push_inst(MirInst::Assign {
+            place: MirPlace::Temp(idx),
+            rvalue: MirRvalue::Use(MirOperand::ConstInt("0".to_string())),
+            span,
+        });
+        let header_bb = self.new_block("for.header");
+        let body_bb = self.new_block("for.body");
+        let exit_bb = self.new_block("for.exit");
+        self.set_terminator(MirTerminator::Goto { target: header_bb });
+
+        self.switch_to(header_bb);
+        let more = self.assign_temp(
+            Ty::Bool,
+            MirRvalue::Binary {
+                op: BinaryOp::Lt,
+                left: MirOperand::Place(MirPlace::Temp(idx)),
+                right: len,
+            },
+            span,
+        );
+        self.set_terminator(MirTerminator::SwitchBool {
+            cond: more,
+            then_bb: body_bb,
+            else_bb: exit_bb,
+        });
+
+        self.switch_to(body_bb);
+        if let HirPatternKind::Binding(id) = pattern.kind {
+            let elem = MirOperand::Place(MirPlace::Index {
+                base: Box::new(MirPlace::Temp(list)),
+                index: Box::new(MirOperand::Place(MirPlace::Temp(idx))),
+            });
+            self.bind_pattern_local(id, MirRvalue::Use(elem), span);
+        }
+        self.push_inst(MirInst::Assign {
+            place: MirPlace::Temp(idx),
+            rvalue: MirRvalue::Binary {
+                op: BinaryOp::Add,
+                left: MirOperand::Place(MirPlace::Temp(idx)),
+                right: MirOperand::ConstInt("1".to_string()),
+            },
+            span,
+        });
+        let _ = self.lower_scoped_block(body);
+        if !self.terminated {
+            self.set_terminator(MirTerminator::Goto { target: header_bb });
+        }
+        self.switch_to(exit_bb);
     }
 
     fn lower_place(&mut self, expr: &MirExpr) -> MirPlace {

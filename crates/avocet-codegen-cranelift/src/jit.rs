@@ -67,6 +67,7 @@ pub(crate) struct RtFuncs {
     drop: FuncId,
     str_drop: FuncId,
     list_drop: FuncId,
+    list_drop_str: FuncId,
     drop_deferred: FuncId,
     enqueue_deferred_child: FuncId,
     drop_reuse: FuncId,
@@ -142,6 +143,7 @@ struct LocalRtRefs {
     drop: FuncRef,
     str_drop: FuncRef,
     list_drop: FuncRef,
+    list_drop_str: FuncRef,
     drop_deferred: FuncRef,
     drop_reuse: FuncRef,
     alloc_at: FuncRef,
@@ -235,6 +237,7 @@ impl RtFuncs {
             drop: module.declare_func_in_func(self.drop, func),
             str_drop: module.declare_func_in_func(self.str_drop, func),
             list_drop: module.declare_func_in_func(self.list_drop, func),
+            list_drop_str: module.declare_func_in_func(self.list_drop_str, func),
             drop_deferred: module.declare_func_in_func(self.drop_deferred, func),
             drop_reuse: module.declare_func_in_func(self.drop_reuse, func),
             alloc_at: module.declare_func_in_func(self.alloc_at, func),
@@ -1208,6 +1211,10 @@ fn register_runtime_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol("avocet_str_drop", avocet_rt::avocet_str_drop as *const u8);
     jit_builder.symbol("avocet_list_drop", avocet_rt::avocet_list_drop as *const u8);
     jit_builder.symbol(
+        "avocet_list_drop_str",
+        avocet_rt::avocet_list_drop_str as *const u8,
+    );
+    jit_builder.symbol(
         "avocet_drop_deferred",
         avocet_rt::avocet_drop_deferred as *const u8,
     );
@@ -1413,6 +1420,7 @@ pub(crate) fn declare_runtime_funcs<M: Module>(
         drop: declare_import(module, "avocet_drop", &[i64t, i64t, i64t], Some(types::I8))?,
         str_drop: declare_import(module, "avocet_str_drop", &[i64t], Some(types::I8))?,
         list_drop: declare_import(module, "avocet_list_drop", &[i64t], Some(types::I8))?,
+        list_drop_str: declare_import(module, "avocet_list_drop_str", &[i64t], Some(types::I8))?,
         drop_deferred: declare_import(
             module,
             "avocet_drop_deferred",
@@ -2138,7 +2146,24 @@ fn compile_native_cfg_body<M: Module>(
     let is_aot = matches!(string_src, StringSource::Aot(_));
     let mut local_strings = string_src.bind_in_func(module, &mut ctx.func);
     let mut struct_scanners = HashMap::new();
-    let use_scanners = cfg.rc_stats().reuse_sites == 0;
+    // Reusing a record in place keeps its children; release them through scanners only
+    // when no reused type has heap fields.
+    let use_scanners = cfg
+        .blocks
+        .iter()
+        .flat_map(|bb| &bb.insts)
+        .all(|inst| match inst {
+            MirInst::Assign {
+                rvalue: MirRvalue::DropReuse { type_name, .. },
+                ..
+            } => meta.struct_by_name.get(type_name).is_some_and(|&idx| {
+                meta.structs[idx]
+                    .fields
+                    .iter()
+                    .all(|f| !avocet_mir::needs_rc(&f.ty))
+            }),
+            _ => true,
+        });
     for inst in cfg
         .blocks
         .iter()
@@ -2466,6 +2491,12 @@ fn compile_native_cfg_body<M: Module>(
                         .get(symbol)
                         .ok_or_else(|| format!("runtime symbol '{symbol}' was not imported"))?,
                 };
+                // A list keeps its own reference to a pushed string; the caller's stays its own.
+                if kind == NativeMethod::ListPush
+                    && let [_, (element, Ty::Str)] = args
+                {
+                    builder.ins().call(rt.dup, &[*element]);
+                }
                 // Runtime helpers take every argument as a 64-bit word.
                 let values: Vec<Value> = args
                     .iter()
@@ -2625,10 +2656,10 @@ fn compile_native_cfg_body<M: Module>(
                             continue;
                         }
                         if *ty == Ty::Str || matches!(ty, Ty::List(_)) {
-                            let drop = if *ty == Ty::Str {
-                                rt.str_drop
-                            } else {
-                                rt.list_drop
+                            let drop = match ty {
+                                Ty::Str => rt.str_drop,
+                                Ty::List(elem) if **elem == Ty::Str => rt.list_drop_str,
+                                _ => rt.list_drop,
                             };
                             builder.ins().call(drop, &[val]);
                             continue;
@@ -3246,6 +3277,9 @@ fn compile_native_cfg_body<M: Module>(
                                 };
                                 // In `fbip.fast`, `fields` contains ONLY changed fields (preserved
                                 // fields stay untouched in-place!). In `fbip.cow`, `fields` has all fields.
+                                // Every operand is read before any store: on `fbip.fast` an operand
+                                // may read a field of the record being overwritten.
+                                let mut values = Vec::with_capacity(fields.len());
                                 for (fname, fop) in fields {
                                     let (fval, _) = eval_op(
                                         &mut builder,
@@ -3254,6 +3288,9 @@ fn compile_native_cfg_body<M: Module>(
                                         &local_vars,
                                         &temp_vars,
                                     )?;
+                                    values.push((fname, fval));
+                                }
+                                for (fname, fval) in values {
                                     if let Some((fidx, _)) =
                                         meta.struct_field_index(type_name, fname)
                                     {

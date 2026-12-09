@@ -61,6 +61,11 @@ fn mut_arguments_and_defer_bodies_are_released() {
     verify_memory_program("remediation_r2_mut", "26000000");
 }
 
+#[test]
+fn list_loops_and_reused_records_are_released() {
+    verify_memory_program("remediation_r2_loops", "38333306");
+}
+
 /// A violated contract or invariant in a natively lowered function must still fail: the
 /// inline test reports the diagnostic and the native executable exits with status 101.
 #[test]
