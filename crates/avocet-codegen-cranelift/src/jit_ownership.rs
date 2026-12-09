@@ -896,6 +896,43 @@ fn cfg_body_supported(
             }
         }
     };
+    // Bindings that may hold a stack-promoted record, which releases none of its fields.
+    let stack_records: HashSet<String> = cfg
+        .blocks
+        .iter()
+        .flat_map(|bb| &bb.insts)
+        .filter_map(|inst| match inst {
+            MirInst::Assign {
+                place,
+                rvalue: MirRvalue::StackStructInit { .. },
+                ..
+            } => Some(place),
+            _ => None,
+        })
+        .flat_map(|place| {
+            let mut set = vec![format!("{place:?}")];
+            // Every binding a stack record moves into.
+            let mut changed = true;
+            while changed {
+                changed = false;
+                for inst in cfg.blocks.iter().flat_map(|bb| &bb.insts) {
+                    if let MirInst::Assign {
+                        place: dst,
+                        rvalue: MirRvalue::Use(MirOperand::Place(src)),
+                        ..
+                    } = inst
+                    {
+                        let (src, dst) = (format!("{src:?}"), format!("{dst:?}"));
+                        if set.contains(&src) && !set.contains(&dst) {
+                            set.push(dst);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            set
+        })
+        .collect();
     // CFG MIR evaluates both operands of `and`/`or` before combining them. That matches the
     // source only when evaluating the right operand early cannot be observed: no output, no
     // user call (which may trap on a contract) and no in-place list mutation.
@@ -1104,18 +1141,34 @@ fn cfg_body_supported(
                         .is_some_and(|&id| native_invariants(&meta.structs[id]))
             }
             MirInst::Drop { place, .. } | MirInst::Dup { place, .. } => place_supported(place),
+            // MVS copy-on-write of a record, tuple, list or pool binding before an update writes
+            // into it (`jit_cow`).
+            MirInst::MakeUnique { place, .. } => {
+                matches!(place, MirPlace::Local { .. } | MirPlace::Temp(_))
+                    && binding_ty(place)
+                        .is_some_and(|ty| supported_ty(&ty) && super::jit_cow::copyable(meta, &ty))
+            }
             // CFG MIR lowers each `defer` body inline after this marker.
             MirInst::DeferCleanup { .. } => true,
-            // Scalar fields of a heap record change in place, as in the tree translator.
+            // Fields of a heap record change in place, as in the tree translator. A heap field
+            // takes a value Perceus made owned (from a binding: string literals are shared
+            // constants) and releases the one it displaces; escape analysis keeps a record that
+            // takes one on the heap, whose release reaches it.
             MirInst::Assign {
                 place: place @ MirPlace::Field { base, .. },
                 rvalue: MirRvalue::Use(op),
                 ..
             } => {
+                let field_ty = operand_ty(&MirOperand::Place(place.clone()));
                 matches!(**base, MirPlace::Local { .. })
                     && binding_ty(base).is_some_and(|ty| meta.struct_def(&ty).is_some())
-                    && operand_ty(&MirOperand::Place(place.clone())).is_some_and(|ty| value(&ty))
-                    && operand_ty(op) == operand_ty(&MirOperand::Place(place.clone()))
+                    && field_ty.as_ref().is_some_and(|ty| {
+                        value(ty)
+                            || supported_ty(ty)
+                                && matches!(op, MirOperand::Place(_))
+                                && !stack_records.contains(&format!("{base:?}"))
+                    })
+                    && operand_ty(op) == field_ty
                     && op_supported(op)
             }
             // Elements of a list change in place; out-of-range writes do nothing on both
@@ -1571,6 +1624,29 @@ pub(super) fn native_call_parts(
     (callee.to_string(), args.to_vec())
 }
 
+/// The type of the value in `place`: a binding of `cfg` or a path of fields and elements from
+/// one.
+pub(super) fn cfg_place_ty(
+    cfg: &avocet_mir::MirCfgBody,
+    meta: &ProgramMeta<'_>,
+    place: &MirPlace,
+) -> Option<Ty> {
+    match place {
+        MirPlace::Field { base, field } => match cfg_place_ty(cfg, meta, base)? {
+            Ty::Tuple(elems) => elems.get(field.parse::<usize>().ok()?).cloned(),
+            ty => meta
+                .struct_field_index(&target_type_name(&ty), field)
+                .map(|(_, ty)| ty.clone()),
+        },
+        MirPlace::Index { base, .. } => match cfg_place_ty(cfg, meta, base)? {
+            Ty::List(elem) => Some(*elem),
+            _ => None,
+        },
+        MirPlace::ReturnSlot => Some(cfg.return_type.clone()),
+        _ => cfg_binding_ty(cfg, place),
+    }
+}
+
 /// The type of a binding of `cfg`.
 fn cfg_binding_ty(cfg: &avocet_mir::MirCfgBody, place: &MirPlace) -> Option<Ty> {
     match place {
@@ -1954,7 +2030,9 @@ fn operand_roots(op: &MirOperand, out: &mut Vec<Root>) {
 fn inst_roots(inst: &MirInst) -> Vec<Root> {
     let mut out = Vec::new();
     match inst {
-        MirInst::Drop { place, .. } | MirInst::Dup { place, .. } => place_roots(place, &mut out),
+        MirInst::Drop { place, .. }
+        | MirInst::Dup { place, .. }
+        | MirInst::MakeUnique { place, .. } => place_roots(place, &mut out),
         MirInst::CompoundAssign { place, operand, .. } => {
             place_roots(place, &mut out);
             operand_roots(operand, &mut out);

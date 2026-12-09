@@ -1,0 +1,102 @@
+// Copy-on-write under Perceus, on the native path: a shared record or list is copied before
+// an in-place update and the copy releases its references; a unique one is updated in place;
+// a record that stores itself holds its old value (no cycle), and a replaced heap field is
+// released. A hundred thousand rounds must run in bounded memory and leave nothing behind
+// (`AVOCET_STRICT_ALLOC_AUDIT=1`).
+struct Point {
+    x: i64
+    y: i64
+}
+
+struct Node {
+    val: i64
+    next: Node?
+}
+
+struct Bag {
+    label: str
+    items: [i64]
+}
+
+// Two bindings share one record; the update copies it (copy-on-write).
+fn shared_record(n: i64) -> i64 {
+    let a = Point { x: n, y: 2 }
+    let mut b = a
+    b.x = n + 10
+    return a.x * 1000 + b.x
+}
+
+// A unique record is updated in place: no copy.
+fn unique_record(n: i64) -> i64 {
+    let mut a = Point { x: n, y: 2 }
+    a.x = a.x + 1
+    a.y = a.y + 1
+    return a.x + a.y
+}
+
+// A shared list: the element write copies it.
+fn shared_list(n: i64) -> i64 {
+    let xs = [n, 2, 3]
+    let mut ys = xs
+    ys[0] = 100
+    return xs[0] * 1000 + ys[0]
+}
+
+// A shared list: `push` copies it.
+fn shared_push(n: i64) -> i64 {
+    let xs = [n]
+    let mut ys = xs
+    ys.push(5)
+    return xs.len() * 10 + ys.len()
+}
+
+// A record that stores itself holds the old value: no pointer cycle.
+fn self_reference(n: i64) -> i64 {
+    let mut a = Node { val: n, next: none }
+    a.next = Some(a)
+    a.val = n + 1
+    return a.val
+}
+
+// Replacing a heap field releases the displaced value.
+fn replace_heap_field(n: i64) -> i64 {
+    let mut b = Bag { label: "bag", items: [1, 2, 3] }
+    let fresh = [n, n]
+    b.items = fresh
+    return b.items.len()
+}
+
+// A shared heap field: the record copy takes a reference to the list.
+fn shared_heap_field(n: i64) -> i64 {
+    let a = Bag { label: "a", items: [n] }
+    let mut b = a
+    let other = [1, 2]
+    b.items = other
+    return a.items.len() * 10 + b.items.len()
+}
+
+fn churn(rounds: i64) -> i64 {
+    let mut total = 0
+    let mut i = 0
+    while i < rounds {
+        total += shared_record(i) + unique_record(i) + shared_list(i) + shared_push(i)
+        total += self_reference(i) + replace_heap_field(i) + shared_heap_field(i)
+        i += 1
+    }
+    return total
+}
+
+pub fn main() {
+    print(churn(100000))
+}
+
+test "copy-on-write keeps values independent and releases every copy" {
+    assert shared_record(7) == 7017
+    assert unique_record(7) == 11
+    assert shared_list(7) == 7100
+    assert shared_push(7) == 12
+    assert self_reference(7) == 8
+    assert replace_heap_field(7) == 2
+    assert shared_heap_field(7) == 12
+    assert churn(1000) > 0
+}

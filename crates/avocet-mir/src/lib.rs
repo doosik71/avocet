@@ -17,6 +17,7 @@ pub mod monomorph;
 mod mvs;
 pub mod perceus;
 pub mod promote;
+pub mod uniqueness;
 
 use avocet_diag::{AiJsonReport, Diagnostic, Severity, SourceFile};
 use avocet_hir::HirProgram;
@@ -32,7 +33,7 @@ pub use escape::{
     run_escape_analysis_pass_with_limit,
 };
 pub use fbip::run_fbip_and_elision_pass;
-pub use ffi_safety::run_ffi_safety_pass;
+pub use ffi_safety::{run_ffi_safety_pass, visit_block_exprs, visit_block_stmts};
 pub use incremental::{
     CheckedMirModule, FnMirFingerprint, FnMirLoc, MirIncrementalStats,
     compute_program_fingerprints, hash_mir_fn, lower_module_mir, mir_incremental_stats,
@@ -47,6 +48,7 @@ pub use promote::{
     PromoteFieldStep, PromoteFnSpec, PromoteTypeKind, PromoteVariantStep, PromotedCapture,
     SpawnBoundaryPromotion, promote_fn_name_for_ty, run_atomic_promotion_pass,
 };
+pub use uniqueness::run_make_unique_pass;
 
 /// Output of lowering typed HIR into MIR and verifying MVS memory safety rules.
 #[derive(Clone, Debug)]
@@ -81,6 +83,7 @@ pub fn lower_and_check(source: &SourceFile, hir: &HirProgram) -> MirResult {
     fbip::run_fbip_and_elision_pass(&mut program);
     promote::run_atomic_promotion_pass(&mut program);
     escape::run_escape_analysis_pass(&mut program);
+    uniqueness::run_make_unique_pass(&mut program);
     MirResult {
         program,
         diagnostics: builder.diagnostics,

@@ -553,6 +553,50 @@ pub unsafe extern "C" fn avocet_arena_clear(arena: *mut u8) {
     crate::deferred::avocet_drain_deferred(usize::MAX);
 }
 
+/// A new pool holding the values of `arena` under the same handles, for MVS copy-on-write: an
+/// update of a shared pool goes to a copy of its own. A pool that owns its values gives the
+/// copy a reference to each.
+///
+/// # Safety
+/// `arena` must be a valid pointer returned by [`avocet_arena_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_arena_clone(arena: *const u8) -> *mut u8 {
+    let copy = avocet_arena_new(0);
+    if arena.is_null() {
+        return copy;
+    }
+    let src = unsafe { &*(arena as *const AvocetArenaBox) };
+    let dst = unsafe { &mut *(copy as *mut AvocetArenaBox) };
+    dst.pool = src.pool.clone();
+    dst.release = src.release;
+    if src.release.kind != RELEASE_NONE {
+        for (_, &value) in src.pool.iter() {
+            unsafe { crate::alloc::avocet_dup(value as *mut u8) };
+        }
+    }
+    copy
+}
+
+/// MVS copy-on-write of a pool, for generated code without a pool layout of its own: `arena`
+/// itself if it is unique, otherwise a copy ([`avocet_arena_clone`]), after releasing the
+/// caller's reference to the original, which keeps its other owners.
+///
+/// # Safety
+/// `arena` must be null or a valid pointer returned by [`avocet_arena_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_cow_pool(arena: *mut u8) -> *mut u8 {
+    if arena.is_null() {
+        return arena;
+    }
+    let hdr = unsafe { &*crate::alloc::header_ptr_const(arena) };
+    if hdr.is_unique() {
+        return arena;
+    }
+    let copy = unsafe { avocet_arena_clone(arena) };
+    let _ = hdr.drop_ref();
+    copy
+}
+
 /// Drops a Perceus-managed `std.arena.Pool`, freeing its backing slots when the last owner drops.
 ///
 /// # Safety

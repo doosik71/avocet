@@ -312,6 +312,51 @@ pub extern "C" fn avocet_list_new(cap: usize) -> *mut u8 {
     payload
 }
 
+/// A new heap list holding the elements of `list`, for MVS copy-on-write: an update of a
+/// shared list goes to a copy of its own. Elements are copied as words, so a list of heap values
+/// shares them with `list`; the caller then takes a reference to each
+/// ([`avocet_list_dup_elems`]).
+///
+/// # Safety
+/// `list` must be null or a valid list (a heap list or a stack list of the same layout).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_list_copy(list: *const u8) -> *mut u8 {
+    let len = unsafe { avocet_list_len(list) } as usize;
+    let copy = avocet_list_new(len);
+    if len > 0 {
+        let src = unsafe { &*(list as *const AvocetList) };
+        let dst = unsafe { &mut *(copy as *mut AvocetList) };
+        unsafe { ptr::copy_nonoverlapping(src.data, dst.data, len) };
+        dst.len = len;
+    }
+    copy
+}
+
+/// MVS copy-on-write of a list, for generated code without a list layout of its own (the LLVM
+/// IR of the MLIR pipeline): `list` itself if it is unique, otherwise a copy
+/// ([`avocet_list_copy`]) that takes a reference to each element when `elem_rc` is non-zero,
+/// after releasing the caller's reference to the original, which keeps its other owners.
+///
+/// # Safety
+/// `list` must be null or a valid list whose elements, when `elem_rc != 0`, are null or live
+/// Avocet payloads.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_cow_list(list: *mut u8, elem_rc: i64) -> *mut u8 {
+    if list.is_null() {
+        return list;
+    }
+    let hdr = unsafe { &*crate::alloc::header_ptr_const(list) };
+    if hdr.is_unique() {
+        return list;
+    }
+    let copy = unsafe { avocet_list_copy(list) };
+    if elem_rc != 0 {
+        unsafe { avocet_list_dup_elems(copy) };
+    }
+    let _ = hdr.drop_ref();
+    copy
+}
+
 /// Appends a 64-bit value to `list`, growing its backing buffer if necessary.
 ///
 /// # Safety

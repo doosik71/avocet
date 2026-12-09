@@ -155,9 +155,29 @@ impl FnTranslator<'_, '_, '_> {
             Ty::Named { args, .. } => args.first().cloned().unwrap_or(Ty::I64),
             _ => Ty::I64,
         };
-        let Some(vals) = self.translate_operands(receiver, args)? else {
+        // `insert`, `set`, `remove` and `clear` update the pool in place: MVS copy-on-write
+        // first. A stored value takes a reference (`translate_stored`).
+        let updates = matches!(method, "insert" | "set" | "remove" | "clear");
+        let mut vals = Vec::with_capacity(args.len() + 1);
+        vals.push(if updates {
+            self.unique_path(receiver)?
+        } else {
+            self.translate_expr(receiver)?
+        });
+        for (i, arg) in args.iter().enumerate() {
+            if self.terminated {
+                return Ok(Value::from_u32(0));
+            }
+            let stored = matches!((method, i), ("insert", 0) | ("set", 1));
+            vals.push(if stored {
+                self.translate_stored(&arg.expr)?
+            } else {
+                self.translate_expr(&arg.expr)?
+            });
+        }
+        if self.terminated {
             return Ok(Value::from_u32(0));
-        };
+        }
         let pool = vals[0];
         match method {
             "insert" => {

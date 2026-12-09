@@ -12,6 +12,7 @@ use avocet_hir::Ty;
 use crate::cfg::{MirCfgBody, MirInst, MirOperand, MirPlace, MirRvalue, ParamOwnership};
 use crate::mir::MirProgram;
 use crate::perceus::needs_rc;
+use crate::uniqueness::{StructFields, place_ty, struct_fields};
 
 /// Default maximum number of elements in a literal `[e0, ..., ek]` eligible for stack promotion.
 pub const MAX_STACK_LIST_ELEMS: usize = 16;
@@ -50,22 +51,40 @@ pub fn run_escape_analysis_pass_with_limit(program: &mut MirProgram, max_stack_l
         }
     }
 
+    let records = program.structs.clone();
+    let structs = struct_fields(&records);
     for f in &mut program.functions {
-        promote_non_escaping_in_body(&mut f.cfg, &callee_ownership, max_stack_list_elems);
+        promote_non_escaping_in_body(
+            &mut f.cfg,
+            &callee_ownership,
+            &structs,
+            max_stack_list_elems,
+        );
     }
     for imp in &mut program.impls {
         for m in &mut imp.methods {
-            promote_non_escaping_in_body(&mut m.cfg, &callee_ownership, max_stack_list_elems);
+            promote_non_escaping_in_body(
+                &mut m.cfg,
+                &callee_ownership,
+                &structs,
+                max_stack_list_elems,
+            );
         }
     }
     for t in &mut program.tests {
-        promote_non_escaping_in_body(&mut t.cfg, &callee_ownership, max_stack_list_elems);
+        promote_non_escaping_in_body(
+            &mut t.cfg,
+            &callee_ownership,
+            &structs,
+            max_stack_list_elems,
+        );
     }
 }
 
 fn promote_non_escaping_in_body(
     body: &mut MirCfgBody,
     callee_ownership: &HashMap<String, Vec<ParamOwnership>>,
+    structs: &StructFields<'_>,
     max_stack_list_elems: usize,
 ) {
     // 1. Collect variable types and mark parameters as non-promotable (caller-owned/borrowed).
@@ -247,6 +266,16 @@ fn promote_non_escaping_in_body(
         }
     }
 
+    keep_updated_shared_values_on_heap(
+        body,
+        structs,
+        &var_types,
+        &copy_edges,
+        &alias_edges,
+        &alloc_children,
+        &mut escaped,
+    );
+
     // 4. Fixed-point propagation:
     //    (a) Copy/alias edges (`a = b`): if either escapes, both escape.
     //    (b) Stored into an escaped/non-promotable aggregate (`StructInit`/`ListInit`): stored value escapes.
@@ -423,6 +452,367 @@ fn promote_non_escaping_in_body(
 /// reallocates its element buffer, which a fixed-size stack object cannot provide, so the
 /// receiver stays on the heap. Same-named locals in different scopes are all kept on the
 /// heap, which only forgoes a promotion.
+/// MVS on the stack. A stack object counts no references, so code generation cannot tell when
+/// an in-place update (`a.x = 1`, `xs[i] = v`) writes into an object that another binding also
+/// sees; it leaves stack bindings out of copy-on-write (`uniqueness.rs`). So a value that is
+/// both updated in place and shared stays on the heap, where its reference count decides:
+///
+/// - *updated*: the root of a field or element assignment, or an object stored in an updated
+///   object (an update of `o.inner.x` writes into what `o.inner` holds);
+/// - *shared*: copied out of a named binding (`b = a`), stored into another object while a named
+///   binding (or a field of one) still holds it, or read out of by a binding that may point into
+///   it (`s = a.inner`).
+///
+/// Values that are updated but never shared, the common case, stay on the stack.
+#[allow(clippy::too_many_arguments)]
+fn keep_updated_shared_values_on_heap(
+    body: &MirCfgBody,
+    structs: &StructFields<'_>,
+    var_types: &HashMap<VarKey, Ty>,
+    copy_edges: &[(VarKey, VarKey)],
+    alias_edges: &[(VarKey, VarKey)],
+    alloc_children: &HashMap<VarKey, Vec<MirOperand>>,
+    escaped: &mut HashSet<VarKey>,
+) {
+    // Bindings joined by copies hold the same object: one group each.
+    let mut parent: HashMap<VarKey, VarKey> = HashMap::new();
+    fn find(parent: &mut HashMap<VarKey, VarKey>, k: VarKey) -> VarKey {
+        let p = *parent.get(&k).unwrap_or(&k);
+        if p == k {
+            return k;
+        }
+        let root = find(parent, p);
+        parent.insert(k, root);
+        root
+    }
+    for &(dst, src) in copy_edges {
+        let (a, b) = (find(&mut parent, dst), find(&mut parent, src));
+        if a != b {
+            parent.insert(a, b);
+        }
+    }
+    let shareable = |ty: &Ty| needs_rc(ty) && *ty != Ty::Str;
+
+    let mut updated: HashSet<VarKey> = HashSet::new();
+    let mut shared: HashSet<VarKey> = HashSet::new();
+    // Groups whose objects take a heap value in place: a stack object releases no field or
+    // element, so it would keep that value alive forever.
+    let mut takes_heap: HashSet<VarKey> = HashSet::new();
+    // `(group, operand)`: the operand is stored into an object of the group.
+    let mut children: Vec<(VarKey, MirOperand)> = Vec::new();
+    for (&root, ops) in alloc_children {
+        let group = find(&mut parent, root);
+        children.extend(ops.iter().map(|op| (group, op.clone())));
+    }
+    for bb in &body.blocks {
+        for inst in &bb.insts {
+            let (place, stored) = match inst {
+                MirInst::Assign { place, rvalue, .. } => (
+                    place,
+                    match rvalue {
+                        MirRvalue::Use(op) => Some(op),
+                        _ => None,
+                    },
+                ),
+                MirInst::CompoundAssign { place, .. } => (place, None),
+                _ => continue,
+            };
+            if !matches!(place, MirPlace::Field { .. } | MirPlace::Index { .. }) {
+                continue;
+            }
+            let Some(root) = root_key(place) else {
+                continue;
+            };
+            let group = find(&mut parent, root);
+            updated.insert(group);
+            if let Some(op) = stored {
+                if place_ty(body, structs, place).is_none_or(|ty| needs_rc(&ty)) {
+                    takes_heap.insert(group);
+                }
+                children.push((group, op.clone()));
+            }
+        }
+    }
+    // A copy out of a named binding shares its object, unless the copy is a temporary that
+    // only reads through it (`for x in xs` copies `xs` into a temporary it indexes) and is dead
+    // wherever the object is updated.
+    let readers = read_only_copies(body, copy_edges);
+    let live_readers = live_at_updates(body, &readers);
+    for &(dst, src) in copy_edges {
+        if matches!(src, VarKey::Local(_))
+            && (!readers.contains(&dst) || live_readers.contains(&dst))
+        {
+            shared.insert(find(&mut parent, src));
+        }
+    }
+    for &(dst, src) in alias_edges {
+        if var_types.get(&dst).is_some_and(shareable) {
+            shared.insert(find(&mut parent, src));
+        }
+    }
+    for (group, op) in &children {
+        let MirOperand::Place(p) = op else {
+            continue;
+        };
+        match exact_key(p) {
+            Some(k @ VarKey::Local(_)) => {
+                shared.insert(find(&mut parent, k));
+            }
+            Some(VarKey::Temp(_)) => {}
+            None => {
+                if let Some(root) = root_key(p)
+                    && place_ty(body, structs, p).is_none_or(|ty| shareable(&ty))
+                {
+                    shared.insert(find(&mut parent, root));
+                    shared.insert(*group);
+                }
+            }
+        }
+    }
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for (group, op) in &children {
+            if updated.contains(group)
+                && let MirOperand::Place(p) = op
+                && let Some(k) = exact_key(p)
+            {
+                let child = find(&mut parent, k);
+                grew |= updated.insert(child);
+            }
+        }
+    }
+    let keys: Vec<VarKey> = var_types.keys().copied().collect();
+    for k in keys {
+        let group = find(&mut parent, k);
+        if updated.contains(&group) && shared.contains(&group) || takes_heap.contains(&group) {
+            escaped.insert(k);
+        }
+    }
+}
+
+/// Temporaries copied out of a named binding (`_t = xs`) whose every use reads through them: an
+/// element, a field or the length, or their release. None of them gives the object to another
+/// holder.
+fn read_only_copies(body: &MirCfgBody, copy_edges: &[(VarKey, VarKey)]) -> HashSet<VarKey> {
+    let mut candidates: HashSet<VarKey> = copy_edges
+        .iter()
+        .filter(|(dst, src)| matches!(dst, VarKey::Temp(_)) && matches!(src, VarKey::Local(_)))
+        .map(|&(dst, _)| dst)
+        .collect();
+    // A whole use: the temporary itself as an operand, or named as a method receiver.
+    let whole_use = |op: &MirOperand, candidates: &mut HashSet<VarKey>| {
+        if let MirOperand::Place(p) = op
+            && let Some(k) = exact_key(p)
+        {
+            candidates.remove(&k);
+        }
+    };
+    let receiver_named = |callee: &str, candidates: &mut HashSet<VarKey>| {
+        candidates.retain(|k| match k {
+            VarKey::Temp(t) => !callee.starts_with(&format!("_t{t}.")),
+            VarKey::Local(_) => true,
+        });
+    };
+    for bb in &body.blocks {
+        for inst in &bb.insts {
+            let rvalue = match inst {
+                MirInst::Assign { place, rvalue, .. } => {
+                    // The defining copy itself is not a use.
+                    if exact_key(place).is_some_and(|k| candidates.contains(&k))
+                        && matches!(rvalue, MirRvalue::Use(MirOperand::Place(src)) if exact_key(src).is_some())
+                    {
+                        continue;
+                    }
+                    rvalue
+                }
+                MirInst::Eval { rvalue, .. } => rvalue,
+                MirInst::CompoundAssign { operand, .. } => {
+                    whole_use(operand, &mut candidates);
+                    continue;
+                }
+                MirInst::ContractCheck {
+                    operand: Some(op), ..
+                } => {
+                    whole_use(op, &mut candidates);
+                    continue;
+                }
+                MirInst::PromoteAtomic { place, .. }
+                | MirInst::FfiPin { place, .. }
+                | MirInst::FfiUnpin { place, .. } => {
+                    if let Some(k) = root_key(place) {
+                        candidates.remove(&k);
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            let mut ops: Vec<&MirOperand> = Vec::new();
+            match rvalue {
+                MirRvalue::Use(op)
+                | MirRvalue::Unary { operand: op, .. }
+                | MirRvalue::UnwrapTry(op)
+                | MirRvalue::PropagateTry(op)
+                | MirRvalue::IterNext(op)
+                | MirRvalue::VariantTag(op)
+                | MirRvalue::VariantField { operand: op, .. } => ops.push(op),
+                MirRvalue::Binary { left, right, .. } => ops.extend([left, right]),
+                MirRvalue::StructInit { fields, .. }
+                | MirRvalue::StackStructInit { fields, .. }
+                | MirRvalue::AllocAt { fields, .. } => ops.extend(fields.iter().map(|(_, op)| op)),
+                MirRvalue::ListInit(items)
+                | MirRvalue::StackListInit(items)
+                | MirRvalue::TupleInit(items)
+                | MirRvalue::StringInterp { parts: items, .. } => ops.extend(items),
+                MirRvalue::MapInit(entries) => {
+                    ops.extend(entries.iter().flat_map(|(k, v)| [k, v]));
+                }
+                MirRvalue::Call { callee, args } => {
+                    receiver_named(callee, &mut candidates);
+                    ops.extend(args.iter().map(|a| &a.operand));
+                }
+                MirRvalue::DropReuse { place, .. } => {
+                    if let Some(k) = root_key(place) {
+                        candidates.remove(&k);
+                    }
+                }
+                MirRvalue::Lambda { .. } | MirRvalue::OldSnapshot(_) | MirRvalue::AsyncSpawn(_) => {
+                }
+            }
+            for op in ops {
+                whole_use(op, &mut candidates);
+            }
+        }
+        match &bb.terminator {
+            crate::cfg::MirTerminator::SwitchBool { cond: op, .. }
+            | crate::cfg::MirTerminator::SwitchTry { scrutinee: op, .. }
+            | crate::cfg::MirTerminator::SwitchReuse { token: op, .. }
+            | crate::cfg::MirTerminator::SwitchMatch { scrutinee: op, .. }
+            | crate::cfg::MirTerminator::Return { value: Some(op) } => {
+                whole_use(op, &mut candidates)
+            }
+            _ => {}
+        }
+    }
+    candidates
+}
+
+/// The temporaries of `tracked` that are live right after some in-place update (a field or
+/// element assignment): a later instruction still reads the object through them.
+fn live_at_updates(body: &MirCfgBody, tracked: &HashSet<VarKey>) -> HashSet<VarKey> {
+    if tracked.is_empty() {
+        return HashSet::new();
+    }
+    // Every tracked temporary an instruction or terminator names.
+    let uses = |inst: &MirInst| -> Vec<VarKey> {
+        let mut out = HashSet::new();
+        match inst {
+            MirInst::Assign { place, rvalue, .. } => {
+                if !matches!(place, MirPlace::Local { .. } | MirPlace::Temp(_))
+                    && let Some(k) = root_key(place)
+                {
+                    out.insert(k);
+                }
+                mark_rvalue_vars(rvalue, &mut out);
+            }
+            MirInst::Eval { rvalue, .. } => mark_rvalue_vars(rvalue, &mut out),
+            MirInst::CompoundAssign { place, operand, .. } => {
+                out.extend(root_key(place));
+                mark_operand_var(operand, &mut out);
+            }
+            MirInst::Dup { place, .. }
+            | MirInst::Drop { place, .. }
+            | MirInst::MakeUnique { place, .. }
+            | MirInst::PromoteAtomic { place, .. }
+            | MirInst::FfiPin { place, .. }
+            | MirInst::FfiUnpin { place, .. } => out.extend(root_key(place)),
+            MirInst::ContractCheck {
+                operand: Some(op), ..
+            } => {
+                mark_operand_var(op, &mut out);
+            }
+            _ => {}
+        }
+        out.into_iter().filter(|k| tracked.contains(k)).collect()
+    };
+    let def = |inst: &MirInst| match inst {
+        MirInst::Assign { place, .. } => exact_key(place).filter(|k| tracked.contains(k)),
+        _ => None,
+    };
+    let term_uses = |term: &crate::cfg::MirTerminator| -> Vec<VarKey> {
+        let mut out = HashSet::new();
+        match term {
+            crate::cfg::MirTerminator::SwitchBool { cond: op, .. }
+            | crate::cfg::MirTerminator::SwitchTry { scrutinee: op, .. }
+            | crate::cfg::MirTerminator::SwitchReuse { token: op, .. }
+            | crate::cfg::MirTerminator::SwitchMatch { scrutinee: op, .. }
+            | crate::cfg::MirTerminator::Return { value: Some(op) } => {
+                mark_operand_var(op, &mut out);
+            }
+            _ => {}
+        }
+        out.into_iter().filter(|k| tracked.contains(k)).collect()
+    };
+    let n = body.blocks.len();
+    let mut live_in: Vec<HashSet<VarKey>> = vec![HashSet::new(); n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for idx in (0..n).rev() {
+            let bb = &body.blocks[idx];
+            let mut live: HashSet<VarKey> = bb
+                .terminator
+                .successors()
+                .iter()
+                .filter(|s| s.0 < n)
+                .flat_map(|s| live_in[s.0].iter().copied())
+                .collect();
+            live.extend(term_uses(&bb.terminator));
+            for inst in bb.insts.iter().rev() {
+                if let Some(k) = def(inst) {
+                    live.remove(&k);
+                }
+                live.extend(uses(inst));
+            }
+            if live != live_in[idx] {
+                live_in[idx] = live;
+                changed = true;
+            }
+        }
+    }
+    let mut out = HashSet::new();
+    for bb in &body.blocks {
+        let mut live: HashSet<VarKey> = bb
+            .terminator
+            .successors()
+            .iter()
+            .filter(|s| s.0 < n)
+            .flat_map(|s| live_in[s.0].iter().copied())
+            .collect();
+        live.extend(term_uses(&bb.terminator));
+        for inst in bb.insts.iter().rev() {
+            let updates = matches!(
+                inst,
+                MirInst::Assign {
+                    place: MirPlace::Field { .. } | MirPlace::Index { .. },
+                    ..
+                } | MirInst::CompoundAssign {
+                    place: MirPlace::Field { .. } | MirPlace::Index { .. },
+                    ..
+                }
+            );
+            if updates {
+                out.extend(live.iter().copied());
+            }
+            if let Some(k) = def(inst) {
+                live.remove(&k);
+            }
+            live.extend(uses(inst));
+        }
+    }
+    out
+}
+
 fn mark_mutated_receiver(rvalue: &MirRvalue, body: &MirCfgBody, escaped: &mut HashSet<VarKey>) {
     const MUTATING: [&str; 5] = ["push", "insert", "remove", "clear", "set"];
     let MirRvalue::Call { callee, .. } = rvalue else {

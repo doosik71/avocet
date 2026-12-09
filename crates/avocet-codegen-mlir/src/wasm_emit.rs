@@ -389,7 +389,7 @@ fn encode_avocet_rc_inc_body() -> Vec<u8> {
     write_u32_leb(&mut b, 0);
     b.push(0x41);
     write_i32_leb(&mut b, 8);
-    b.push(0x4D); // i32.ge_u (valid heap ptr >= 8)
+    b.push(0x4F); // i32.ge_u (valid heap ptr >= 8)
     b.push(0x04); // if void
     b.push(0x40);
     // addr = payload_ptr - 8
@@ -430,7 +430,7 @@ fn encode_avocet_rc_dec_body() -> Vec<u8> {
     write_u32_leb(&mut b, 0);
     b.push(0x41);
     write_i32_leb(&mut b, 8);
-    b.push(0x4D); // i32.ge_u
+    b.push(0x4F); // i32.ge_u
     b.push(0x04); // if void
     b.push(0x40);
 
@@ -1115,6 +1115,71 @@ impl<'a> WasmFnCompiler<'a> {
                         self.emit_get(base, WasmValType::I32);
                         self.emit_wasm_load(wt, offset);
                         self.emit_set(res, wt);
+                    }
+                }
+                // MVS copy-on-write of a record or tuple: the object itself when its header is
+                // `0` (unique), otherwise a copy whose heap words take a reference, after the
+                // update releases its reference to the shared original.
+                "avocet.make_unique" => {
+                    let attr_int = |name: &str| {
+                        attrs.iter().find_map(|(k, v)| match v {
+                            MlirAttr::Int(n) if k == name => Some(*n),
+                            _ => None,
+                        })
+                    };
+                    let kind = attrs.iter().find_map(|(k, v)| match v {
+                        MlirAttr::Str(s) if k == "kind" => Some(s.as_str()),
+                        _ => None,
+                    });
+                    match (result, operands.first(), kind) {
+                        (Some((res, _)), Some((v, _)), Some("record" | "tuple")) => {
+                            let words = attr_int("words").unwrap_or(1).max(1) as u32;
+                            let mask = attr_int("heap_mask").unwrap_or(0) as u64;
+                            self.emit_get(v, WasmValType::I32);
+                            self.emit_set(res, WasmValType::I32);
+                            // if v >= 8 (a heap payload) and its header is not 0
+                            self.emit_get(v, WasmValType::I32);
+                            self.code.push(0x41);
+                            write_i32_leb(&mut self.code, 8);
+                            self.code.push(0x4F); // i32.ge_u
+                            self.code.push(0x04); // if void
+                            self.code.push(0x40);
+                            self.emit_get(v, WasmValType::I32);
+                            self.code.push(0x41);
+                            write_i32_leb(&mut self.code, 8);
+                            self.code.push(0x6B); // i32.sub
+                            self.emit_wasm_load(WasmValType::I64, 0);
+                            self.code.push(0x42);
+                            write_i64_leb(&mut self.code, 0);
+                            self.code.push(0x52); // i64.ne
+                            self.code.push(0x04); // if void
+                            self.code.push(0x40);
+                            self.code.push(0x41);
+                            write_i32_leb(&mut self.code, (words * 8) as i32);
+                            self.code.push(0x10); // call 1 (__avocet_alloc)
+                            write_u32_leb(&mut self.code, 1);
+                            self.emit_set(res, WasmValType::I32);
+                            for i in 0..words {
+                                self.emit_get(res, WasmValType::I32);
+                                self.emit_get(v, WasmValType::I32);
+                                self.emit_wasm_load(WasmValType::I64, i * 8);
+                                self.emit_wasm_store(WasmValType::I64, i * 8);
+                                if i < 64 && mask & (1 << i) != 0 {
+                                    self.emit_get(res, WasmValType::I32);
+                                    self.emit_wasm_load(WasmValType::I32, i * 8);
+                                    self.code.push(0x10); // call 2 (__avocet_rc_inc)
+                                    write_u32_leb(&mut self.code, 2);
+                                }
+                            }
+                            self.emit_get(v, WasmValType::I32);
+                            self.code.push(0x10); // call 3 (__avocet_rc_dec)
+                            write_u32_leb(&mut self.code, 3);
+                            self.code.push(0x0B); // end if
+                            self.code.push(0x0B); // end if
+                        }
+                        _ => self
+                            .unsupported
+                            .push("copy-on-write of a list or pool".to_string()),
                     }
                 }
                 "avocet.field_set" => {

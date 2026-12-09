@@ -1,0 +1,237 @@
+// Mutable value semantics: every binding owns an independent value. An in-place update (a
+// field or element assignment, `push`, a pool update, a `mut` argument) reaches only the
+// binding it names, however the value was shared: a copy, a nested record, a list element, an
+// enum or optional payload, a call result, a `mut` parameter. A record that stores itself
+// holds its old value, so no pointer cycle forms.
+use std.arena
+
+struct P {
+    x: i64
+    name: str
+}
+
+struct Node {
+    val: i64
+    next: Node?
+}
+
+struct In {
+    x: i64
+    items: [i64]
+}
+
+struct Out {
+    inner: In
+    tag: str
+}
+
+struct Item {
+    w: i64
+}
+
+enum Shape {
+    Circle(In)
+    Empty
+}
+
+fn scalar_field() -> i64 {
+    let mut a = P { x: 1, name: "a" }
+    let b = a
+    a.x = 2
+    return b.x * 10 + a.x
+}
+
+fn string_field() -> str {
+    let mut a = P { x: 1, name: "a" }
+    let b = a
+    a.name = "z"
+    return "{b.name}{a.name}"
+}
+
+fn list_element() -> i64 {
+    let mut xs = [1, 2]
+    let ys = xs
+    xs[0] = 9
+    return ys[0] * 10 + xs[0]
+}
+
+fn optional_payload() -> i64 {
+    let mut a = Node { val: 1, next: none }
+    let w = Some(a)
+    a.val = 5
+    let inner = w ?? Node { val: 0, next: none }
+    return inner.val * 10 + a.val
+}
+
+fn nested_field() -> i64 {
+    let mut o = Out { inner: In { x: 1, items: [1, 2] }, tag: "t" }
+    let saved = o
+    o.inner.x = 5
+    return saved.inner.x * 10 + o.inner.x
+}
+
+fn nested_element() -> i64 {
+    let mut o = Out { inner: In { x: 1, items: [1, 2] }, tag: "t" }
+    let saved = o.inner
+    o.inner.items[0] = 9
+    return saved.items[0] * 10 + o.inner.items[0]
+}
+
+fn element_field() -> i64 {
+    let mut xs = [In { x: 1, items: [] }, In { x: 2, items: [] }]
+    let first = xs[0]
+    xs[0].x = 7
+    return first.x * 10 + xs[0].x
+}
+
+fn push_shared() -> i64 {
+    let mut xs = [1, 2]
+    let ys = xs
+    xs.push(3)
+    return ys.len() * 10 + xs.len()
+}
+
+fn bump(p: mut In) {
+    p.x += 100
+}
+
+fn mut_argument() -> i64 {
+    let mut a = In { x: 1, items: [] }
+    let b = a
+    bump(a)
+    return b.x * 1000 + a.x
+}
+
+fn pool_shared() -> i64 {
+    let mut p: Pool<Item> = std.arena.Pool.new<Item>()
+    let a = p.insert(Item { w: 1 })
+    let mut q = p
+    let _b = q.insert(Item { w: 2 })
+    let _s = q.set(a, Item { w: 50 })
+    let pw = match p.get(a) {
+        Some(n) => n.w
+        none => 0
+    }
+    let qw = match q.get(a) {
+        Some(n) => n.w
+        none => 0
+    }
+    return p.len() * 1000 + q.len() * 100 + pw + qw
+}
+
+fn same(v: In) -> In {
+    return v
+}
+
+fn call_result() -> i64 {
+    let a = In { x: 4, items: [1, 2, 3] }
+    let mut r = same(a)
+    r.items[0] = 9
+    r.x = 7
+    return a.items[0] * 1000 + a.x * 100 + r.items[0] * 10 + r.x
+}
+
+fn tuple_element() -> i64 {
+    let t = (1, [10, 20])
+    let mut u = t
+    u.1[0] = 99
+    return t.1[0] * 1000 + u.1[0]
+}
+
+fn enum_payload() -> i64 {
+    let b = In { x: 0, items: [1] }
+    let s = Shape.Circle(b)
+    let mut c = b
+    c.items[0] = 8
+    let inner = match s {
+        Shape.Circle(v) => v.items[0]
+        Shape.Empty => 0
+    }
+    return inner * 10 + c.items[0]
+}
+
+fn loop_snapshots() -> i64 {
+    let mut xs = [0, 0, 0]
+    let mut snaps: [[i64]] = []
+    let mut i = 0
+    while i < 3 {
+        xs[i] = i + 1
+        snaps.push(xs)
+        i += 1
+    }
+    return snaps[0][0] * 100 + snaps[0][1] * 10 + snaps[2][2] + snaps[1][1] * 1000
+}
+
+fn depth(n: Node) -> i64 {
+    let mut d = 1
+    let mut cur = n.next
+    while d < 10 {
+        match cur {
+            Some(m) => {
+                d += 1
+                cur = m.next
+            }
+            none => {
+                return d
+            }
+        }
+    }
+    return d
+}
+
+// `a.next = Some(a)` stores the value `a` had: a chain of two, not a cycle.
+fn self_reference() -> i64 {
+    let mut a = Node { val: 1, next: none }
+    a.next = Some(a)
+    a.val = 2
+    let inner = a.next ?? Node { val: 0, next: none }
+    return depth(a) * 100 + inner.val * 10 + a.val
+}
+
+fn self_reference_twice() -> i64 {
+    let mut a = Node { val: 1, next: none }
+    a.next = Some(a)
+    a.next = Some(a)
+    return depth(a)
+}
+
+pub fn main() {
+    print(scalar_field())
+    print(string_field())
+    print(list_element())
+    print(optional_payload())
+    print(nested_field())
+    print(nested_element())
+    print(element_field())
+    print(push_shared())
+    print(mut_argument())
+    print(pool_shared())
+    print(call_result())
+    print(tuple_element())
+    print(enum_payload())
+    print(loop_snapshots())
+    print(self_reference())
+    print(self_reference_twice())
+}
+
+test "an update reaches only the binding it names" {
+    assert scalar_field() == 12
+    assert string_field() == "az"
+    assert list_element() == 19
+    assert optional_payload() == 15
+    assert nested_field() == 15
+    assert nested_element() == 19
+    assert element_field() == 17
+    assert push_shared() == 23
+    assert mut_argument() == 1101
+    assert pool_shared() == 1251
+    assert call_result() == 1497
+    assert tuple_element() == 10099
+    assert enum_payload() == 18
+    assert loop_snapshots() == 2103
+}
+
+test "a record that stores itself holds its old value" {
+    assert self_reference() == 212
+    assert self_reference_twice() == 3
+}

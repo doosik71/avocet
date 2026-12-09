@@ -33,6 +33,8 @@ use cranelift_module::{DataId, FuncId, Linkage, Module};
 
 #[path = "jit_core.rs"]
 mod jit_core;
+#[path = "jit_cow.rs"]
+mod jit_cow;
 #[path = "jit_ffi.rs"]
 pub mod jit_ffi;
 #[path = "jit_ownership.rs"]
@@ -2717,6 +2719,10 @@ fn compile_native_cfg_body<M: Module>(
             .ok_or("runtime symbol 'avocet_list_eq' is not in CORE_FNS")?;
         module.declare_func_in_func(rt_funcs.core[idx], &mut ctx.func)
     };
+    let cow = jit_cow::CowRefs::from_core(|symbol| {
+        let idx = avocet_rt::core_fn_index(symbol)?;
+        Some(module.declare_func_in_func(rt_funcs.core[idx], &mut ctx.func))
+    })?;
     for inst in cfg.blocks.iter().flat_map(|bb| &bb.insts) {
         let (MirInst::Assign {
             rvalue: MirRvalue::Call { callee, args },
@@ -3143,6 +3149,54 @@ fn compile_native_cfg_body<M: Module>(
             }
         };
 
+        // MVS copy-on-write: before an in-place update writes into the record, tuple, list or
+        // pool in `place`, a shared one is replaced by a copy of its own
+        // (`avocet_mir::uniqueness`).
+        let emit_make_unique = |builder: &mut FunctionBuilder<'_>,
+                                place: &MirPlace,
+                                local_vars: &HashMap<usize, (Variable, Type, Ty)>,
+                                temp_vars: &HashMap<usize, (Variable, Type, Ty)>|
+         -> Result<(), String> {
+            let (old, ty) = eval_place(builder, place, local_vars, temp_vars)?;
+            let (_, done) = jit_cow::branch_if_shared(builder, old);
+            let copy = jit_cow::copy_value(builder, &rt, &cow, meta, old, &ty)?;
+            emit_value_drop(builder, old, &ty);
+            match place {
+                MirPlace::Local { id, .. } => builder.def_var(local_vars[&id.0].0, copy),
+                MirPlace::Temp(id) => builder.def_var(temp_vars[&id.0].0, copy),
+                MirPlace::Field { base, field } => {
+                    let (record, record_ty) = eval_place(builder, base, local_vars, temp_vars)?;
+                    let index = match &record_ty {
+                        Ty::Tuple(_) => field.parse::<usize>().ok(),
+                        _ => meta
+                            .struct_field_index(&target_type_name(&record_ty), field)
+                            .map(|(i, _)| i),
+                    }
+                    .ok_or_else(|| format!("unknown field '{field}' of {record_ty}"))?;
+                    builder
+                        .ins()
+                        .store(MemFlags::new(), copy, record, (index * 8) as i32);
+                }
+                MirPlace::Index { base, index } => {
+                    let (list, _) = eval_place(builder, base, local_vars, temp_vars)?;
+                    let index = match index.as_ref() {
+                        MirOperand::ConstInt(raw) => {
+                            builder.ins().iconst(types::I64, parse_int_literal(raw)?)
+                        }
+                        MirOperand::Place(p) => eval_place(builder, p, local_vars, temp_vars)?.0,
+                        other => return Err(format!("unsupported copy-on-write index {other}")),
+                    };
+                    builder.ins().call(rt.list_set, &[list, index, copy]);
+                }
+                MirPlace::ReturnSlot => {
+                    return Err("copy-on-write of the return slot".to_string());
+                }
+            }
+            builder.ins().jump(done, &[]);
+            builder.switch_to_block(done);
+            Ok(())
+        };
+
         // Callees borrow heap arguments and return an owned result (see `owned_cfg_functions`),
         // so the surrounding `dup`/`drop` instructions already balance every call.
         // In the JIT a callee reports a contract violation through the trap state; unwind
@@ -3533,6 +3587,9 @@ fn compile_native_cfg_body<M: Module>(
                         let (val, _) = eval_place(&mut builder, place, &local_vars, &temp_vars)?;
                         emit_value_drop(&mut builder, val, ty);
                     }
+                    MirInst::MakeUnique { place, .. } => {
+                        emit_make_unique(&mut builder, place, &local_vars, &temp_vars)?;
+                    }
                     MirInst::CompoundAssign {
                         place:
                             MirPlace::Field {
@@ -3655,6 +3712,15 @@ fn compile_native_cfg_body<M: Module>(
                     } => {
                         let (callee, args) =
                             jit_ownership::native_call_parts(cfg, meta, callee, args);
+                        if let Some(receiver) = jit_cow::updated_receiver(
+                            &callee,
+                            |p| jit_ownership::cfg_place_ty(cfg, meta, p),
+                            &args,
+                        ) {
+                            for step in jit_cow::place_path(receiver) {
+                                emit_make_unique(&mut builder, step, &local_vars, &temp_vars)?;
+                            }
+                        }
                         let mut values = Vec::with_capacity(args.len());
                         for arg in &args {
                             values.push(eval_op(
@@ -3993,6 +4059,20 @@ fn compile_native_cfg_body<M: Module>(
                             MirRvalue::Call { callee, args } => {
                                 let (callee, args) =
                                     jit_ownership::native_call_parts(cfg, meta, callee, args);
+                                if let Some(receiver) = jit_cow::updated_receiver(
+                                    &callee,
+                                    |p| jit_ownership::cfg_place_ty(cfg, meta, p),
+                                    &args,
+                                ) {
+                                    for step in jit_cow::place_path(receiver) {
+                                        emit_make_unique(
+                                            &mut builder,
+                                            step,
+                                            &local_vars,
+                                            &temp_vars,
+                                        )?;
+                                    }
+                                }
                                 let mut values = Vec::with_capacity(args.len());
                                 for arg in &args {
                                     values.push(eval_op(
@@ -4361,21 +4441,26 @@ fn compile_native_cfg_body<M: Module>(
                             MirPlace::ReturnSlot => {
                                 builder.def_var(ret_var, val);
                             }
-                            // A scalar field of a heap record (see `cfg_body_supported`).
+                            // A field of a heap record (see `cfg_body_supported`): a heap field
+                            // takes the owned value and releases the one it displaces.
                             MirPlace::Field { base, field } => {
                                 let (base_ptr, base_ty) =
                                     eval_place(&mut builder, base, &local_vars, &temp_vars)?;
-                                let (idx, _) = meta
+                                let (idx, field_ty) = meta
                                     .struct_field_index(&target_type_name(&base_ty), field)
                                     .ok_or_else(|| {
                                         format!("unknown field '{field}' of {base_ty}")
                                     })?;
-                                builder.ins().store(
-                                    MemFlags::new(),
-                                    val,
-                                    base_ptr,
-                                    (idx * 8) as i32,
-                                );
+                                let offset = (idx * 8) as i32;
+                                let displaced = avocet_mir::needs_rc(field_ty).then(|| {
+                                    builder
+                                        .ins()
+                                        .load(ptr_ty, MemFlags::new(), base_ptr, offset)
+                                });
+                                builder.ins().store(MemFlags::new(), val, base_ptr, offset);
+                                if let Some(old) = displaced {
+                                    emit_value_drop(&mut builder, old, field_ty);
+                                }
                             }
                             // An element of a list (see `cfg_body_supported`).
                             MirPlace::Index { base, index } => {
@@ -4935,7 +5020,11 @@ pub(crate) fn compile_tree_fn<M: Module>(
             }
         }
 
-        let cached_list_params = hoist_stable_list_params(&mut builder, mir_fn, &storage, ptr_ty);
+        let cow = jit_cow::CowRefs::from_core(|symbol| {
+            avocet_rt::core_fn_index(symbol).map(|idx| core_rt[idx])
+        })?;
+        let cached_list_params =
+            hoist_stable_list_params(&mut builder, mir_fn, &storage, ptr_ty, (&rt, &cow, meta))?;
 
         let (non_neg_locals, list_le_len, list_lt_len, entry_in_bounds) =
             extract_contract_bce_facts(mir_fn, &cached_list_params);
@@ -4958,6 +5047,7 @@ pub(crate) fn compile_tree_fn<M: Module>(
             foreign_fn_refs: local_foreign_refs,
             meta,
             rt,
+            cow,
             core_rt,
             const_values: const_values.clone(),
             traps,
@@ -5023,7 +5113,16 @@ pub(crate) fn compile_tree_fn<M: Module>(
             let call = tr.builder.ins().call(body, &entry_params);
             Some(tr.builder.inst_results(call)[0])
         } else {
-            tr.translate_block(&mir_fn.body)?
+            let value = tr.translate_block(&mir_fn.body)?;
+            // The result is stored by the caller: it takes a reference (`translate_stored`).
+            if let (Some(value), Some(tail)) = (value, &mir_fn.body.tail_expr)
+                && !tr.terminated
+                && tr.shareable(&tail.ty)
+                && !fresh_value(tail)
+            {
+                tr.builder.ins().call(tr.rt.dup, &[value]);
+            }
+            value
         };
         if !tr.terminated {
             let ret_v = body_val.unwrap_or_else(|| tr.zero_val(tr.ret_clif_ty));
@@ -5202,6 +5301,9 @@ fn compile_test_body(
             ptr_ty,
             &mut next_var,
         );
+        let cow = jit_cow::CowRefs::from_core(|symbol| {
+            avocet_rt::core_fn_index(symbol).map(|idx| core_rt[idx])
+        })?;
 
         let mut tr = FnTranslator {
             builder,
@@ -5215,6 +5317,7 @@ fn compile_test_body(
             foreign_fn_refs: local_foreign_refs,
             meta,
             rt,
+            cow,
             core_rt,
             const_values: const_values.clone(),
             traps,
@@ -5471,31 +5574,38 @@ fn collect_old_exprs<'a>(expr: &'a HirExpr, out: &mut Vec<&'a HirExpr>) {
 /// never reassigned, never `.push(...)`-ed, and never forwarded as `mut` arguments) into
 /// entry-block SSA registers so tight sorting/parsing/numerical loops avoid reloading
 /// `AvocetList` header fields on every element access.
+///
+/// A cached list whose elements the body assigns is made unique once, at entry (MVS
+/// copy-on-write), so its element writes need no check of their own. It is cached only if the
+/// body never hands the list itself on (to a binding, a call or a field): no other binding can
+/// then come to share it.
 fn hoist_stable_list_params(
     builder: &mut FunctionBuilder<'_>,
     mir_fn: &MirFn,
     storage: &[LocalStorage],
     ptr_ty: Type,
-) -> HashMap<usize, (Value, Value)> {
-    let mut candidate_ids: HashSet<usize> = HashSet::new();
+    (rt, cow, meta): (&LocalRtRefs, &jit_cow::CowRefs, &ProgramMeta<'_>),
+) -> Result<HashMap<usize, (Value, Value)>, String> {
+    let mut candidate_ids: HashMap<usize, Ty> = HashMap::new();
     for p in &mir_fn.sig.params {
         if matches!(p.ty, Ty::List(_)) {
-            candidate_ids.insert(p.local_id.0);
+            candidate_ids.insert(p.local_id.0, p.ty.clone());
         }
     }
     if candidate_ids.is_empty() {
-        return HashMap::new();
+        return Ok(HashMap::new());
     }
 
     let mut invalidated: HashSet<usize> = HashSet::new();
     find_invalidated_lists_in_block(&mir_fn.body, &mut invalidated);
+    let (written, handed_on) = list_param_uses(&mir_fn.body);
 
     let mut cached = HashMap::new();
-    for id in candidate_ids {
-        if invalidated.contains(&id) {
+    for (id, ty) in candidate_ids {
+        if invalidated.contains(&id) || written.contains(&id) && handed_on.contains(&id) {
             continue;
         }
-        let list_ptr = match storage[id] {
+        let load = |builder: &mut FunctionBuilder<'_>| match storage[id] {
             LocalStorage::Reg(var, _) => builder.use_var(var),
             LocalStorage::Slot(slot, ty) => builder.ins().stack_load(ty, slot, 0),
             LocalStorage::MutPtr(var, ty) => {
@@ -5503,11 +5613,109 @@ fn hoist_stable_list_params(
                 builder.ins().load(ty, MemFlags::new(), p, 0)
             }
         };
+        let mut list_ptr = load(builder);
+        if written.contains(&id) {
+            let (_, done) = jit_cow::branch_if_shared(builder, list_ptr);
+            let copy = jit_cow::copy_value(builder, rt, cow, meta, list_ptr, &ty)?;
+            jit_cow::release_shared(builder, rt, meta, list_ptr, &ty);
+            match storage[id] {
+                LocalStorage::Reg(var, _) => builder.def_var(var, copy),
+                LocalStorage::Slot(slot, _) => {
+                    builder.ins().stack_store(copy, slot, 0);
+                }
+                LocalStorage::MutPtr(var, _) => {
+                    let p = builder.use_var(var);
+                    builder.ins().store(MemFlags::new(), copy, p, 0);
+                }
+            }
+            builder.ins().jump(done, &[]);
+            builder.switch_to_block(done);
+            list_ptr = load(builder);
+        }
         let len = builder.ins().load(types::I64, MemFlags::new(), list_ptr, 0);
         let data = builder.ins().load(ptr_ty, MemFlags::new(), list_ptr, 16);
         cached.insert(id, (len, data));
     }
-    cached
+    Ok(cached)
+}
+
+/// `(written, handed_on)` locals of a body: those an element assignment writes into
+/// (`xs[i] = v`), and those used as a value other than the list an element or the length is
+/// read from.
+fn list_param_uses(body: &MirBlock) -> (HashSet<usize>, HashSet<usize>) {
+    let mut written = HashSet::new();
+    let mut all: HashMap<usize, usize> = HashMap::new();
+    let mut read_through: HashMap<usize, usize> = HashMap::new();
+    fn path_root(expr: &MirExpr) -> Option<usize> {
+        match &expr.kind {
+            MirExprKind::Local(id) => Some(id.0),
+            MirExprKind::Field { base, .. } | MirExprKind::Index { base, .. } => path_root(base),
+            _ => None,
+        }
+    }
+    // An update below the list (`xs[i] = v`, `xs[i].x = v`) may replace it by a copy.
+    avocet_mir::visit_block_stmts(body, &mut |stmt| {
+        if let MirStmt::Assign { target, .. } = stmt
+            && matches!(
+                target.kind,
+                MirExprKind::Index { .. } | MirExprKind::Field { .. }
+            )
+            && let Some(id) = path_root(target)
+        {
+            written.insert(id);
+        }
+    });
+    avocet_mir::visit_block_exprs(body, &mut |e| {
+        if let MirExprKind::Call {
+            callee: MirCallee::Method { receiver, .. },
+            ..
+        } = &e.kind
+            && let Some(id) = path_root(receiver)
+        {
+            written.insert(id);
+        }
+    });
+    avocet_mir::visit_block_exprs(body, &mut |e| {
+        let base = match &e.kind {
+            MirExprKind::Local(id) => {
+                *all.entry(id.0).or_default() += 1;
+                return;
+            }
+            MirExprKind::Index { base, .. } | MirExprKind::Field { base, .. } => base,
+            MirExprKind::Call {
+                callee:
+                    MirCallee::Method {
+                        receiver, method, ..
+                    },
+                ..
+            } if method == "len" => receiver,
+            _ => return,
+        };
+        if let MirExprKind::Local(id) = base.kind {
+            *read_through.entry(id.0).or_default() += 1;
+        }
+    });
+    let handed_on = all
+        .into_iter()
+        .filter(|(id, n)| read_through.get(id).copied().unwrap_or(0) < *n)
+        .map(|(id, _)| id)
+        .collect();
+    (written, handed_on)
+}
+
+/// A value no binding holds yet: a construction, or the result of a call (which returns a
+/// value of its own: see `translate_stored`).
+fn fresh_value(expr: &MirExpr) -> bool {
+    matches!(
+        expr.kind,
+        MirExprKind::StructLit { .. }
+            | MirExprKind::ListLit(_)
+            | MirExprKind::TupleLit(_)
+            | MirExprKind::Call {
+                callee: MirCallee::Function(_) | MirCallee::ImportedFunction { .. },
+                ..
+            }
+    )
 }
 
 fn find_invalidated_lists_in_block(block: &MirBlock, out: &mut HashSet<usize>) {
@@ -5658,6 +5866,8 @@ struct FnTranslator<'a, 'b, 'c> {
     rt: LocalRtRefs,
     /// Per-function refs to `avocet_rt::CORE_FNS` (Week 49 `std.core` / `std.collections`).
     core_rt: Vec<FuncRef>,
+    /// The runtime copies of MVS copy-on-write (see [`FnTranslator::unique_path`]).
+    cow: jit_cow::CowRefs,
     const_values: HashMap<String, ConstVal>,
     traps: &'b mut TrapTable,
     strings: LocalStringSource<'b>,
@@ -5993,6 +6203,113 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
         }
     }
 
+    /// Whether a value of type `ty` is a record, tuple, list or pool: an object an in-place
+    /// update may write into, which MVS copy-on-write must see shared when it is.
+    fn shareable(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::List(_))
+            || matches!(ty, Ty::Tuple(elems) if !elems.is_empty())
+            || self.meta.struct_def(ty).is_some()
+            || jit_ownership::pool_elem(ty).is_some()
+    }
+
+    /// Translates a value that is stored: in a binding, a field, an element, a constructor or
+    /// the result. The tree translator counts no other references, so a stored value that some
+    /// other binding may also hold (anything but a fresh construction or a call result) takes a
+    /// reference here, and copy-on-write ([`Self::unique_path`]) sees it shared.
+    fn translate_stored(&mut self, expr: &MirExpr) -> Result<Value, String> {
+        let value = self.translate_expr(expr)?;
+        if !self.terminated && self.shareable(&expr.ty) && !fresh_value(expr) {
+            self.builder.ins().call(self.rt.dup, &[value]);
+        }
+        Ok(value)
+    }
+
+    /// MVS copy-on-write of the target of an in-place update: makes each record, tuple, list or
+    /// pool on the path of `expr` unique, root first (`o`, `o.inner`, `o.inner.items` for
+    /// `o.inner.items[i] = v`). A shared one is replaced, where the path holds it, by a copy of
+    /// its own. Returns the value of `expr`, each sub-expression evaluated once.
+    fn unique_path(&mut self, expr: &MirExpr) -> Result<Value, String> {
+        match &expr.kind {
+            MirExprKind::Local(id) => {
+                let id = *id;
+                let value = self.load_local(id);
+                if !self.shareable(&expr.ty) {
+                    return Ok(value);
+                }
+                let (copy, done) = self.begin_copy(value, &expr.ty)?;
+                self.store_local(id, copy);
+                self.finish_copy(done);
+                Ok(self.load_local(id))
+            }
+            MirExprKind::Field { base, field } => {
+                let record = self.unique_path(base)?;
+                if self.terminated {
+                    return Ok(Value::from_u32(0));
+                }
+                let index = match &base.ty {
+                    Ty::Tuple(_) => field.parse::<usize>().ok(),
+                    ty => self
+                        .meta
+                        .struct_field_index(&target_type_name(ty), field)
+                        .map(|(i, _)| i),
+                }
+                .ok_or_else(|| format!("unknown field '{field}' of {}", base.ty))?;
+                let offset = (index * 8) as i32;
+                let clif = clif_val_ty(&expr.ty);
+                let value = self
+                    .builder
+                    .ins()
+                    .load(clif, MemFlags::new(), record, offset);
+                if !self.shareable(&expr.ty) {
+                    return Ok(value);
+                }
+                let (copy, done) = self.begin_copy(value, &expr.ty)?;
+                self.builder
+                    .ins()
+                    .store(MemFlags::new(), copy, record, offset);
+                self.finish_copy(done);
+                Ok(self
+                    .builder
+                    .ins()
+                    .load(clif, MemFlags::new(), record, offset))
+            }
+            MirExprKind::Index { base, index } => {
+                let list = self.unique_path(base)?;
+                if self.terminated {
+                    return Ok(Value::from_u32(0));
+                }
+                let idx = self.translate_expr(index)?;
+                if self.terminated {
+                    return Ok(Value::from_u32(0));
+                }
+                let raw = self.emit_list_get_inline(list, idx);
+                if !self.shareable(&expr.ty) {
+                    return Ok(self.unbox_from_i64(raw, &expr.ty));
+                }
+                let (copy, done) = self.begin_copy(raw, &expr.ty)?;
+                self.emit_list_set_inline(list, idx, copy);
+                self.finish_copy(done);
+                Ok(self.emit_list_get_inline(list, idx))
+            }
+            _ => self.translate_expr(expr),
+        }
+    }
+
+    /// Starts the copy of `value` if it is shared: returns the copy, in a block that the caller
+    /// ends by storing the copy where `value` was and calling [`Self::finish_copy`].
+    fn begin_copy(&mut self, value: Value, ty: &Ty) -> Result<(Value, Block), String> {
+        let (_, done) = jit_cow::branch_if_shared(&mut self.builder, value);
+        let copy =
+            jit_cow::copy_value(&mut self.builder, &self.rt, &self.cow, self.meta, value, ty)?;
+        jit_cow::release_shared(&mut self.builder, &self.rt, self.meta, value, ty);
+        Ok((copy, done))
+    }
+
+    fn finish_copy(&mut self, done: Block) {
+        self.builder.ins().jump(done, &[]);
+        self.builder.switch_to_block(done);
+    }
+
     fn addr_of_local(&mut self, id: LocalId) -> Value {
         match self.storage[id.0] {
             LocalStorage::Slot(slot, _) => self.builder.ins().stack_addr(self.ptr_ty, slot, 0),
@@ -6210,7 +6527,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
             MirStmt::Let {
                 local_id, value, ..
             } => {
-                let val = self.translate_expr(value)?;
+                let val = self.translate_stored(value)?;
                 if !self.terminated {
                     if matches!(value.kind, MirExprKind::BoolLit(true)) {
                         self.known_true_flags.insert(local_id.0);
@@ -6246,7 +6563,11 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                         self.known_true_flags.remove(&local_id.0);
                     }
                 }
-                let rhs = self.translate_expr(value)?;
+                let rhs = if *op == AssignOp::Assign {
+                    self.translate_stored(value)?
+                } else {
+                    self.translate_expr(value)?
+                };
                 if self.terminated {
                     return Ok(());
                 }
@@ -6266,7 +6587,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                         self.store_local(*local_id, new_val);
                     }
                     MirExprKind::Field { base, field } => {
-                        let base_ptr = self.translate_expr(base)?;
+                        let base_ptr = self.unique_path(base)?;
                         if self.terminated {
                             return Ok(());
                         }
@@ -6300,7 +6621,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                         let list_ptr = if cached.is_some() {
                             Value::from_u32(0)
                         } else {
-                            let lp = self.translate_expr(base)?;
+                            let lp = self.unique_path(base)?;
                             if self.terminated {
                                 return Ok(());
                             }
@@ -6356,7 +6677,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
             }
             MirStmt::Return { value, .. } => {
                 let val = match value {
-                    Some(expr) => self.translate_expr(expr)?,
+                    Some(expr) => self.translate_stored(expr)?,
                     None => self.zero_val(self.ret_clif_ty),
                 };
                 if !self.terminated {
@@ -6686,7 +7007,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                         .call(self.rt.tagged_alloc, &[tag_v, ar_v]);
                     let ptr = self.builder.inst_results(call)[0];
                     for f in fields {
-                        let fval = self.translate_expr(&f.value)?;
+                        let fval = self.translate_stored(&f.value)?;
                         if self.terminated {
                             return Ok(Value::from_u32(0));
                         }
@@ -6723,7 +7044,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     fields.iter().map(|f| (f.name.as_str(), &f.value)).collect();
                 for (fidx, fdef) in sdef.fields.iter().enumerate() {
                     let fval = if let Some(val_expr) = provided.get(fdef.name.as_str()) {
-                        self.translate_expr(val_expr)?
+                        self.translate_stored(val_expr)?
                     } else if let Some(def_hir) = &fdef.default {
                         self.translate_hir_expr(def_hir)?
                     } else {
@@ -6768,7 +7089,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 let call = self.builder.ins().call(self.rt.list_new, &[cap_v]);
                 let list_ptr = self.builder.inst_results(call)[0];
                 for e in elems {
-                    let v = self.translate_expr(e)?;
+                    let v = self.translate_stored(e)?;
                     if self.terminated {
                         return Ok(Value::from_u32(0));
                     }
@@ -6790,7 +7111,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 let call = self.builder.ins().call(self.rt.alloc, &[sz_v, al_v]);
                 let ptr = self.builder.inst_results(call)[0];
                 for (i, e) in elems.iter().enumerate() {
-                    let v = self.translate_expr(e)?;
+                    let v = self.translate_stored(e)?;
                     if self.terminated {
                         return Ok(Value::from_u32(0));
                     }
@@ -7695,7 +8016,12 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     }
                 }
                 if let Ty::List(elem_ty) = &receiver.ty {
-                    let recv_val = self.translate_expr(receiver)?;
+                    // `push` updates the list in place: MVS copy-on-write first.
+                    let recv_val = if method == "push" {
+                        self.unique_path(receiver)?
+                    } else {
+                        self.translate_expr(receiver)?
+                    };
                     if self.terminated {
                         return Ok(Value::from_u32(0));
                     }
@@ -7704,7 +8030,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                             return Ok(self.emit_list_len_inline(recv_val));
                         }
                         "push" => {
-                            let v = self.translate_expr(&args[0].expr)?;
+                            let v = self.translate_stored(&args[0].expr)?;
                             let boxed = self.box_to_i64(v, elem_ty);
                             self.emit_list_push_inline(recv_val, boxed);
                             return Ok(self.builder.ins().iconst(types::I64, 0));
@@ -7831,7 +8157,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 Ok(self.builder.ins().iconst(types::I64, 0))
             }
             MirCallee::BuiltinOk => {
-                let v = self.translate_expr(&args[0].expr)?;
+                let v = self.translate_stored(&args[0].expr)?;
                 if self.terminated {
                     return Ok(Value::from_u32(0));
                 }
@@ -7841,7 +8167,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 Ok(self.builder.inst_results(c)[0])
             }
             MirCallee::BuiltinErr => {
-                let v = self.translate_expr(&args[0].expr)?;
+                let v = self.translate_stored(&args[0].expr)?;
                 if self.terminated {
                     return Ok(Value::from_u32(0));
                 }
@@ -7851,7 +8177,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 Ok(self.builder.inst_results(c)[0])
             }
             MirCallee::BuiltinSome => {
-                let v = self.translate_expr(&args[0].expr)?;
+                let v = self.translate_stored(&args[0].expr)?;
                 if self.terminated {
                     return Ok(Value::from_u32(0));
                 }
@@ -7885,7 +8211,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                         .call(self.rt.tagged_alloc, &[tag_v, ar_v]);
                     let ptr = self.builder.inst_results(call)[0];
                     for (i, arg) in args.iter().enumerate() {
-                        let v = self.translate_expr(&arg.expr)?;
+                        let v = self.translate_stored(&arg.expr)?;
                         if self.terminated {
                             return Ok(Value::from_u32(0));
                         }

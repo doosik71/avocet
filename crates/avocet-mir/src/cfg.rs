@@ -423,6 +423,13 @@ pub enum MirInst {
         place: MirPlace,
         ty: Ty,
     },
+    /// MVS copy-on-write before an in-place update (`uniqueness.rs`): if the record, tuple or
+    /// list in `place` is shared, `place` takes a copy of its own (holding a reference to each
+    /// child) and releases the shared object. A unique object is left as it is.
+    MakeUnique {
+        place: MirPlace,
+        ty: Ty,
+    },
     /// Thread-boundary atomic RC promotion (`kind = 00 -> 01`, RFC-0001 §4.2) inserted right
     /// before `task.scope` / `s.spawn` / `task.timeout` for captured RC-managed object trees.
     PromoteAtomic {
@@ -488,6 +495,7 @@ impl fmt::Display for MirInst {
             MirInst::Eval { rvalue, .. } => write!(f, "eval {rvalue}"),
             MirInst::Dup { place, .. } => write!(f, "dup({place})"),
             MirInst::Drop { place, .. } => write!(f, "drop({place})"),
+            MirInst::MakeUnique { place, .. } => write!(f, "make_unique({place})"),
             MirInst::PromoteAtomic {
                 place, promote_fn, ..
             } => write!(f, "promote_atomic({place}, {promote_fn})"),

@@ -29,27 +29,30 @@ pub mod task;
 pub use self::core::{CORE_FNS, CoreAbi, CoreFnDesc, core_fn_index};
 pub use alloc::{
     AllocStats, AuditReport, AuditScope, DropFn, JitAllocScope, StaticBox, alloc_at_typed,
-    alloc_stats, alloc_typed, avocet_alloc, avocet_alloc_at, avocet_drop, avocet_drop_reuse,
-    avocet_drop_with_dtor, avocet_dup, avocet_free, avocet_header_raw, avocet_is_pinned,
-    avocet_is_unique, avocet_pin, avocet_promote_atomic, avocet_unpin, drop_reuse_typed,
-    drop_typed, dup_typed, header_ptr_const, header_ptr_mut, object_layout, reset_alloc_stats,
+    alloc_stats, alloc_typed, avocet_alloc, avocet_alloc_at, avocet_cow_record, avocet_drop,
+    avocet_drop_reuse, avocet_drop_with_dtor, avocet_dup, avocet_free, avocet_header_raw,
+    avocet_is_pinned, avocet_is_unique, avocet_pin, avocet_promote_atomic, avocet_unpin,
+    drop_reuse_typed, drop_typed, dup_typed, header_ptr_const, header_ptr_mut, object_layout,
+    reset_alloc_stats,
 };
 pub use aot::{
     avocet_aot_has_trap, avocet_aot_print_bool, avocet_aot_print_f64, avocet_aot_print_i64,
     avocet_aot_print_str, avocet_aot_set_call_site, avocet_aot_trap, force_link,
 };
 pub use arena::{
-    Id, Pool, avocet_arena_clear, avocet_arena_contains, avocet_arena_drop, avocet_arena_get,
-    avocet_arena_insert, avocet_arena_len, avocet_arena_new, avocet_arena_remove, avocet_arena_set,
+    Id, Pool, avocet_arena_clear, avocet_arena_clone, avocet_arena_contains, avocet_arena_drop,
+    avocet_arena_get, avocet_arena_insert, avocet_arena_len, avocet_arena_new, avocet_arena_remove,
+    avocet_arena_set, avocet_cow_pool,
 };
 pub use collections::{
-    avocet_c_strlen, avocet_list_drop, avocet_list_drop_boxed, avocet_list_drop_str,
-    avocet_list_dup_elems, avocet_list_get, avocet_list_len, avocet_list_new, avocet_list_push,
-    avocet_list_replace, avocet_list_set, avocet_par_alloc_list, avocet_str_as_c_str,
-    avocet_str_bytes, avocet_str_concat, avocet_str_contains, avocet_str_drop, avocet_str_eq,
-    avocet_str_from_bool, avocet_str_from_c, avocet_str_from_f64, avocet_str_from_i64,
-    avocet_str_len, avocet_str_new, avocet_str_starts_with, avocet_tagged_alloc,
-    avocet_tagged_drop, avocet_tagged_field, avocet_tagged_new1, avocet_tagged_tag,
+    avocet_c_strlen, avocet_cow_list, avocet_list_copy, avocet_list_drop, avocet_list_drop_boxed,
+    avocet_list_drop_str, avocet_list_dup_elems, avocet_list_get, avocet_list_len, avocet_list_new,
+    avocet_list_push, avocet_list_replace, avocet_list_set, avocet_par_alloc_list,
+    avocet_str_as_c_str, avocet_str_bytes, avocet_str_concat, avocet_str_contains, avocet_str_drop,
+    avocet_str_eq, avocet_str_from_bool, avocet_str_from_c, avocet_str_from_f64,
+    avocet_str_from_i64, avocet_str_len, avocet_str_new, avocet_str_starts_with,
+    avocet_tagged_alloc, avocet_tagged_drop, avocet_tagged_field, avocet_tagged_new1,
+    avocet_tagged_tag,
 };
 pub use deferred::{
     ChildScanFn, DeferredDropStats, avocet_deferred_pending, avocet_drain_deferred,

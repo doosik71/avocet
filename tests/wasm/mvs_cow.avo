@@ -1,0 +1,21 @@
+// Mutable value semantics in WebAssembly: a shared record is copied before an in-place update
+// (copy-on-write over the single-threaded, non-atomic Perceus header), a unique one is updated
+// in place.
+
+pub struct Pair {
+    pub x: i64
+    pub y: i64
+}
+
+pub fn shared_update(n: i64) -> i64 {
+    let a = Pair { x: n, y: 2 }
+    let mut b = a
+    b.x = 10
+    return a.x * 100 + b.x
+}
+
+pub fn unique_update(n: i64) -> i64 {
+    let mut a = Pair { x: n, y: 2 }
+    a.x = a.x + 1
+    return a.x * 10 + a.y
+}

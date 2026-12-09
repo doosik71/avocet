@@ -7,6 +7,11 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
 
 ### Fixed
 
+- **Mutable value semantics under in-place updates.** Assignment shares one object, but field and element assignments, `push` and pool updates wrote into the shared object. So `let b = a; a.x = 2` changed `b.x`, and `a.next = Some(a)` built a pointer cycle that reference counting could never reclaim. An update now copies each shared record, tuple, list or pool on its path first (copy-on-write: MIR `make_unique`, and the runtime `avocet_cow_record`/`avocet_cow_list`/`avocet_cow_pool`). A unique value is still updated in place. The fix covers every execution path: JIT, AOT, `--release` and WebAssembly. Supporting changes:
+  - The `dup`/`drop` pair elision no longer cancels a pair across `push` on an alias.
+  - Escape analysis keeps updated-and-shared values, and records that take heap fields, on the heap. No existing stack promotion is lost.
+  - Native code assigns heap fields of a record and releases the displaced value.
+  - WebAssembly's non-atomic `rc_inc`/`rc_dec` now count real objects: they compared the pointer with `i32.le_u` instead of `i32.ge_u`.
 - Native `for` binds destructured patterns and iterates Unicode string characters. Native division and remainder report `E3020` for a zero divisor, and struct construction and direct field assignment report `E3014` on invariant failure.
 - Native `check` reports `E4017` for unsupported executable constructs and `E4018` for `await` outside async code. Core WebAssembly builds fail on unsupported operations.
 - `fmt` preserves comments. CPU scale-add and affine maps round each operation separately, consistent with their GPU counterparts.

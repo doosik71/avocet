@@ -420,6 +420,44 @@ pub unsafe extern "C" fn avocet_free(
     record_free(layout.size());
 }
 
+/// MVS copy-on-write of a record or tuple of `words` 8-byte words, for generated code that has
+/// no layout of its own (the LLVM IR of the MLIR pipeline). Returns `payload_ptr` itself if it
+/// is unique; otherwise a copy that takes a reference to each heap word (bit `i` of
+/// `heap_mask` marks word `i`), after releasing the caller's reference to the original, which
+/// keeps its other owners.
+///
+/// # Safety
+/// `payload_ptr` must be null or a live record payload of at least `words` words whose marked
+/// words are null or live Avocet payloads.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_cow_record(
+    payload_ptr: *mut u8,
+    words: usize,
+    heap_mask: u64,
+) -> *mut u8 {
+    if payload_ptr.is_null() {
+        return payload_ptr;
+    }
+    // SAFETY: the caller passes a live payload.
+    let hdr = unsafe { &*header_ptr_const(payload_ptr) };
+    if hdr.is_unique() {
+        return payload_ptr;
+    }
+    let size = words.max(1) * 8;
+    let copy = avocet_alloc(size, 8);
+    // SAFETY: both payloads span `size` bytes and do not overlap.
+    unsafe { ptr::copy_nonoverlapping(payload_ptr, copy, size) };
+    for i in 0..words.min(64) {
+        if heap_mask & (1u64 << i) != 0 {
+            // SAFETY: a marked word is null or a live payload.
+            unsafe { avocet_dup(*(copy as *const *mut u8).add(i)) };
+        }
+    }
+    // Not unique: another owner remains, so this never frees.
+    let _ = hdr.drop_ref();
+    copy
+}
+
 /// Increments the reference count of `payload_ptr` (`Perceus dup`).
 ///
 /// - Null pointer or `StaticConst` (`kind = 10`): no-op.

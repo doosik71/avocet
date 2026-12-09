@@ -40,6 +40,7 @@ fn Temperature.adjust(self: mut Temperature, delta: f64, step: Result<f64, str>)
   bb2 (if.else):
     goto -> bb3
   bb3 (if.merge):
+    make_unique(self)
     self.celsius += delta
     check_invariant[Temperature@field_assign](self: celsius >= -273.15)
     _t2 = Ok(self.celsius)
@@ -54,6 +55,7 @@ fn Temperature.adjust(self: mut Temperature, delta: f64, step: Result<f64, str>)
     _t1 = unwrap_try(step)
     StorageLive(extra)
     extra = _t1
+    make_unique(self)
     self.celsius += extra
     check_invariant[Temperature@field_assign](self: celsius >= -273.15)
     defer_run[scope=1, #1]: log_negative()

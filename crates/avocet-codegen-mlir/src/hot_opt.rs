@@ -111,6 +111,7 @@ fn analyze_ops(ops: &[MlirOp], summary: &mut FuncSummary) {
                         | "avocet.alloc_list"
                         | "avocet.field_set"
                         | "avocet.index_set"
+                        | "avocet.make_unique"
                 ) {
                     summary.has_mem_writes = true;
                 }

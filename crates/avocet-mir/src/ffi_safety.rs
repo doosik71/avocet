@@ -777,6 +777,29 @@ fn visit_expr(expr: &MirExpr, f: &mut dyn FnMut(&MirExpr)) {
     visit_children(expr, &mut |child| visit_expr(child, f));
 }
 
+/// Calls `f` on every expression of `block`, nested ones included.
+pub fn visit_block_exprs(block: &MirBlock, f: &mut dyn FnMut(&MirExpr)) {
+    visit_block_children(block, &mut |e| visit_expr(e, f));
+}
+
+/// Calls `f` on every statement of `block` and of the blocks nested in it.
+pub fn visit_block_stmts(block: &MirBlock, f: &mut dyn FnMut(&MirStmt)) {
+    fn in_block(block: &MirBlock, f: &mut dyn FnMut(&MirStmt)) {
+        for stmt in &block.stmts {
+            f(stmt);
+            if let MirStmt::While { body, .. } | MirStmt::For { body, .. } = stmt {
+                in_block(body, f);
+            }
+        }
+    }
+    in_block(block, f);
+    visit_block_exprs(block, &mut |e| match &e.kind {
+        MirExprKind::Block(b) | MirExprKind::AsyncBlock(b) => in_block(b, f),
+        MirExprKind::If { then_branch, .. } => in_block(then_branch, f),
+        _ => {}
+    });
+}
+
 fn visit_block_children(block: &MirBlock, f: &mut dyn FnMut(&MirExpr)) {
     for stmt in &block.stmts {
         match stmt {

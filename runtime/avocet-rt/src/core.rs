@@ -16,16 +16,19 @@
 //! [`CORE_FNS`] is the single table the code generators use to register (JIT) or import (AOT)
 //! these symbols; [`crate::aot::force_link`] keeps every entry in the static runtime.
 
+use crate::alloc::avocet_cow_record;
 use std::cmp::Ordering;
 use std::ptr;
 
 use crate::arena::{
-    avocet_arena_clear, avocet_arena_contains, avocet_arena_drop, avocet_arena_get,
-    avocet_arena_insert, avocet_arena_len, avocet_arena_new, avocet_arena_new_owned,
-    avocet_arena_owns, avocet_arena_remove, avocet_arena_replace, avocet_arena_set,
+    avocet_arena_clear, avocet_arena_clone, avocet_arena_contains, avocet_arena_drop,
+    avocet_arena_get, avocet_arena_insert, avocet_arena_len, avocet_arena_new,
+    avocet_arena_new_owned, avocet_arena_owns, avocet_arena_remove, avocet_arena_replace,
+    avocet_arena_set, avocet_cow_pool,
 };
 use crate::collections::{
-    AvocetList, avocet_par_alloc_list, avocet_str_bytes, avocet_str_new, list_elems_raw,
+    AvocetList, avocet_cow_list, avocet_list_copy, avocet_par_alloc_list, avocet_str_bytes,
+    avocet_str_new, list_elems_raw,
 };
 use crate::sys::{
     avocet_duration_fmt, avocet_fs_append_text, avocet_fs_copy, avocet_fs_create_dir,
@@ -130,6 +133,11 @@ core_fns! {
     avocet_arena_replace(I64, I64, I64) -> I64;
     avocet_arena_drop(I64);
     avocet_arena_owns(I64) -> I64;
+    avocet_arena_clone(I64) -> I64;
+    avocet_list_copy(I64) -> I64;
+    avocet_cow_record(I64, I64, I64) -> I64;
+    avocet_cow_list(I64, I64) -> I64;
+    avocet_cow_pool(I64) -> I64;
     // Week 50 `std.fs` / `std.path` / `std.time` (`crate::sys`).
     avocet_fs_read_text(I64) -> I64;
     avocet_fs_read_lines(I64) -> I64;

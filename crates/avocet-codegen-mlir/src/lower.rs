@@ -169,7 +169,8 @@ fn ty_to_mlir_ret(ty: &Ty) -> Option<MlirType> {
 }
 
 /// Struct name -> field name -> field type.
-type StructFieldTys = HashMap<String, HashMap<String, Ty>>;
+/// Field names and types of each record, in declaration (layout) order.
+type StructFieldTys = HashMap<String, Vec<(String, Ty)>>;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 enum SlotKey {
@@ -262,6 +263,14 @@ impl<'a> FnLowerer<'a> {
                             used_blocks.entry(k).or_default().insert(bb_idx);
                         }
                         collect_operand_slot_uses(operand, bb_idx, &mut used_blocks);
+                    }
+                    // Copy-on-write may store a copy back into the place it reads.
+                    MirInst::MakeUnique { place, .. } => {
+                        if let Some(k) = place_root_slot(place) {
+                            *write_counts.entry(k).or_insert(0) += 2;
+                            written_outside_entry.insert(k);
+                            used_blocks.entry(k).or_default().insert(bb_idx);
+                        }
                     }
                     MirInst::Eval { rvalue, .. } => {
                         collect_rvalue_slot_uses(rvalue, bb_idx, &mut used_blocks);
@@ -366,6 +375,46 @@ impl<'a> FnLowerer<'a> {
         lowerer
     }
 
+    /// Layout attributes of `avocet.make_unique` for a value of type `ty`: its `kind`
+    /// (`record`, `tuple`, `list` or `pool`), and for a record or tuple its `words` and the
+    /// `heap_mask` of the words that hold heap values (word `i` is bit `i`); for a list whether
+    /// its elements are heap values (`elem_rc`).
+    fn make_unique_attrs(&self, ty: &Ty) -> Vec<(String, MlirAttr)> {
+        let mut attrs = vec![("ty".to_string(), MlirAttr::Str(ty.to_string()))];
+        let words: Option<Vec<Ty>> = match ty {
+            Ty::Tuple(elems) => Some(elems.clone()),
+            Ty::Named { name, .. } => self
+                .struct_fields
+                .get(name)
+                .map(|fields| fields.iter().map(|(_, t)| t.clone()).collect()),
+            _ => None,
+        };
+        let kind = match (ty, &words) {
+            (Ty::List(elem), _) => {
+                attrs.push((
+                    "elem_rc".to_string(),
+                    MlirAttr::Bool(avocet_mir::needs_rc(elem)),
+                ));
+                "list"
+            }
+            (Ty::Tuple(_), Some(_)) => "tuple",
+            (_, Some(_)) => "record",
+            _ => "pool",
+        };
+        if let Some(words) = words {
+            let mask = words
+                .iter()
+                .take(64)
+                .enumerate()
+                .filter(|(_, t)| avocet_mir::needs_rc(t))
+                .fold(0u64, |m, (i, _)| m | (1 << i));
+            attrs.push(("words".to_string(), MlirAttr::Int(words.len() as i64)));
+            attrs.push(("heap_mask".to_string(), MlirAttr::Int(mask as i64)));
+        }
+        attrs.push(("kind".to_string(), MlirAttr::Str(kind.to_string())));
+        attrs
+    }
+
     fn fresh_val(&mut self) -> MlirValue {
         let id = self.next_ssa;
         self.next_ssa += 1;
@@ -416,7 +465,12 @@ impl<'a> FnLowerer<'a> {
             MirPlace::Temp(t) => self.avo_tys.get(&SlotKey::Temp(t.0)).cloned(),
             MirPlace::ReturnSlot => None,
             MirPlace::Field { base, field } => match self.place_avo_ty(base)? {
-                Ty::Named { name, .. } => self.struct_fields.get(&name)?.get(field).cloned(),
+                Ty::Named { name, .. } => self
+                    .struct_fields
+                    .get(&name)?
+                    .iter()
+                    .find(|(n, _)| n == field)
+                    .map(|(_, ty)| ty.clone()),
                 _ => None,
             },
             MirPlace::Index { base, .. } => match self.place_avo_ty(base)? {
@@ -1957,6 +2011,21 @@ fn lower_cfg_body(
                         ty: mty,
                         avocet_ty: ty.to_string(),
                     });
+                }
+                // MVS copy-on-write: `avocet.make_unique` yields the object itself when it is
+                // unique, or a copy holding its own references to the heap children, which the
+                // place then holds.
+                MirInst::MakeUnique { place, ty } => {
+                    let (v, mty) = lowerer.lower_place_read(place, &mut ops);
+                    let attrs = lowerer.make_unique_attrs(ty);
+                    let res = lowerer.fresh_val();
+                    ops.push(MlirOp::AvocetGeneric {
+                        op_name: "avocet.make_unique".to_string(),
+                        result: Some((res.clone(), mty.clone())),
+                        operands: vec![(v, mty.clone())],
+                        attrs,
+                    });
+                    lowerer.write_place(place, res, mty, &mut ops);
                 }
                 MirInst::PromoteAtomic {
                     place, promote_fn, ..

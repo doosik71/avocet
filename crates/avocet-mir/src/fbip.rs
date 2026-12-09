@@ -466,6 +466,7 @@ fn inst_is_safe_for_rc_elision(
         // A pinned buffer is observed by foreign code: never elide RC pairs across the pin.
         MirInst::Dup { place, .. }
         | MirInst::Drop { place, .. }
+        | MirInst::MakeUnique { place, .. }
         | MirInst::PromoteAtomic { place, .. }
         | MirInst::FfiPin { place, .. }
         | MirInst::FfiUnpin { place, .. } => !touches_tracked(place),
@@ -528,6 +529,25 @@ fn rvalue_is_safe_for_rc_elision(
         // Calls are safe ONLY if every tracked place passed is passed to a `Borrowed` (non-mut, non-owned) param!
         MirRvalue::Call { callee, args } => {
             let is_owning_ctor = matches!(callee.as_str(), "Ok" | "Err" | "Some");
+            // A builtin method that updates its receiver in place (list `push`, pool `insert`,
+            // `set`, `remove`, `clear`) takes no `mut` argument, but its copy-on-write must see
+            // the receiver shared while the pair's reference is held. The receiver is the first
+            // argument (`.push`) or the binding the callee names (`ys.push`, `o.items.push`).
+            if let Some((receiver, method)) = callee.rsplit_once('.')
+                && matches!(method, "push" | "insert" | "set" | "remove" | "clear")
+            {
+                let updates_tracked = if receiver.is_empty() {
+                    args.first().is_some_and(|a| op_touches(&a.operand))
+                } else {
+                    let root = receiver.split(['.', '[']).next().unwrap_or(receiver);
+                    std::iter::once(target)
+                        .chain(aliases)
+                        .any(|p| binding_name(root_place(p)).is_some_and(|n| n == root))
+                };
+                if updates_tracked {
+                    return false;
+                }
+            }
             let modes = callee_ownership.get(callee);
             for (i, a) in args.iter().enumerate() {
                 if op_touches(&a.operand) {
@@ -543,6 +563,15 @@ fn rvalue_is_safe_for_rc_elision(
             }
             true
         }
+    }
+}
+
+/// The name a callee spells a binding by: its source name, or `_tN` for a temporary.
+fn binding_name(place: &MirPlace) -> Option<String> {
+    match place {
+        MirPlace::Local { name, .. } => Some(name.clone()),
+        MirPlace::Temp(id) => Some(format!("_t{}", id.0)),
+        _ => None,
     }
 }
 

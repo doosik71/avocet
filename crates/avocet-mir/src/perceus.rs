@@ -850,6 +850,7 @@ fn collect_inst_uses(inst: &MirInst, vars: &BTreeMap<VarKey, VarMeta>, out: &mut
         // `ffi_pin` / `ffi_unpin` keep the pinned buffer live across the foreign call, so the
         // Perceus `drop` (and any FBIP `drop_reuse`) lands after `ffi_unpin` (RFC-0004 rule 1).
         MirInst::PromoteAtomic { place, .. }
+        | MirInst::MakeUnique { place, .. }
         | MirInst::FfiPin { place, .. }
         | MirInst::FfiUnpin { place, .. } => collect_place_uses(place, vars, out),
         MirInst::StorageLive { .. }

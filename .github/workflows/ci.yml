@@ -90,7 +90,7 @@ jobs:
           cargo build -p avocet-rt
           probe_dir=$(mktemp -d)
           trap 'rm -rf "$probe_dir"' EXIT
-          for name in memory calls methods contracts results match generics impls mut loops updates tuples checked nested widths collections sys patterns arena ensures receivers; do
+          for name in memory calls methods contracts results match generics impls mut loops updates tuples checked nested widths collections sys patterns arena ensures receivers cow; do
             fixture="tests/ui/pass/remediation_r2_${name}.avo"
             target/debug/avocet build --release -o "$probe_dir/native_probe" "$fixture"
             /usr/bin/time -f '%M' -o "$probe_dir/peak_kib" "$probe_dir/native_probe"

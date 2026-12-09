@@ -125,7 +125,16 @@ Avocet uses **Mutable Value Semantics (MVS)** and compiler-managed **Perceus** r
 3. **Exclusive Mutable Access (`E2041`):**
    - Never pass the same variable to two `mut` parameters in a single call.
    - `transfer(acc, acc, 100)` → Compile error (`aliasing_violation`). Use `acc.clone()` if an independent copy is intended.
-4. **Cyclic graphs:** Pointer cycles are impossible. Use `std.arena.Pool<T>` with value handles `Id<T>`.
+4. **Independent values (copy-on-write):** Assigning, passing or storing a value (`let b = a`, an argument, a field, an element, `Some(a)`) shares one object and copies nothing. An in-place update reaches only the binding it names. In-place updates are:
+   - field and element assignments, compound and nested ones included (`o.inner.items[i] += 1`);
+   - `push`;
+   - `Pool` `insert`/`set`/`remove`/`clear`;
+   - updates through a `mut` parameter.
+
+   Each record, tuple, list or pool on the update's path that another binding also holds is copied first. The copy is one level deep: its children gain a reference. Then the copy is updated. A value no other binding holds is updated in place with no copy (Perceus/FBIP). Strings are immutable. Every target behaves the same: JIT, native executables and WebAssembly.
+5. **No pointer cycles:** A value holds values, never references to bindings. `a.next = Some(a)` stores the value `a` had before the assignment: `Some(a)` holds that value, so the update copies `a` first. The result is a chain of two nodes, not a loop. Every object graph is acyclic, and reference counting reclaims it completely. Model cyclic graphs with `std.arena.Pool<T>` and value handles `Id<T>`.
+6. **Closures:** A closure passed to a collection adapter runs during the call. It reads and updates the enclosing function's locals directly. Closures passed to `std.par` must be pure. Closures are not values: they cannot be stored, returned or passed on (`E4017`). A capture therefore never outlives its frame or forms a cycle.
+7. **Foreign boundary:** Perceus does not manage Python objects or C memory. Python counts its own references; a `py.Object` handle is kept until the program exits. C handles are released with `defer ffi { ... }`. A value crossing the boundary is either a copy (`str`, a list converted to a Python list, `.to_owned()`) or a borrow pinned for the call or the view (C buffer arguments, `py.as_buffer`). An update to a pinned value copies it first (copy-on-write), so foreign code keeps the value it was given.
 
 ---
 

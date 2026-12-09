@@ -22,6 +22,13 @@ fn a_million_recursive_records_are_reclaimed_iteratively() {
 }
 
 #[test]
+fn copy_on_write_copies_are_released() {
+    // Shared records and lists copied before an update, a record that stores itself and a
+    // replaced heap field: every copy and displaced value is released.
+    verify_memory_program("remediation_r2_cow", "10014913950000");
+}
+
+#[test]
 fn heap_values_crossing_native_calls_are_released() {
     verify_memory_program("remediation_r2_calls", "1000013888890");
 }

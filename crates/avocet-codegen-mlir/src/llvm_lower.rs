@@ -192,6 +192,15 @@ pub fn emit_llvm_dialect_mlir(module: &MlirModule) -> String {
     let _ = writeln!(out, "  llvm.func @avocet_list_len(!llvm.ptr) -> i64");
     let _ = writeln!(out, "  llvm.func @avocet_list_new(i64) -> !llvm.ptr");
     let _ = writeln!(out, "  llvm.func @avocet_aot_trap(i64)");
+    let _ = writeln!(
+        out,
+        "  llvm.func @avocet_cow_record(!llvm.ptr, i64, i64) -> !llvm.ptr"
+    );
+    let _ = writeln!(
+        out,
+        "  llvm.func @avocet_cow_list(!llvm.ptr, i64) -> !llvm.ptr"
+    );
+    let _ = writeln!(out, "  llvm.func @avocet_cow_pool(!llvm.ptr) -> !llvm.ptr");
 
     for func in &module.functions {
         out.push('\n');
@@ -659,9 +668,40 @@ fn emit_llvm_dialect_ops(out: &mut String, ops: &[MlirOp], lbl_counter: &mut usi
                 let _ = writeln!(out, "    {result} = llvm.intr.vscale() : i64");
             }
             MlirOp::AvocetGeneric {
-                op_name, result, ..
+                op_name,
+                result,
+                operands,
+                attrs,
             } => {
-                if op_name == "avocet.bounds_trap" {
+                if op_name == "avocet.make_unique"
+                    && let (Some((res, rty)), Some((val, _))) = (result, operands.first())
+                    && mlir_ty_to_llvm_dialect_ty(rty) == "!llvm.ptr"
+                {
+                    let (_, call) = make_unique_call(attrs);
+                    // `@f(ptr $v, i64 n)` as dialect operands: constants first.
+                    let callee = call.split('(').next().unwrap_or_default().to_string();
+                    let mut operands = vec![val.to_string()];
+                    let mut tys = vec!["!llvm.ptr".to_string()];
+                    let args = call
+                        .trim_end_matches(')')
+                        .split_once('(')
+                        .map(|(_, a)| a.to_string())
+                        .unwrap_or_default();
+                    for arg in args.split(", ").skip(1) {
+                        let n = arg.trim_start_matches("i64 ");
+                        let c = format!("%cow_{}", *lbl_counter);
+                        *lbl_counter += 1;
+                        let _ = writeln!(out, "    {c} = llvm.mlir.constant({n} : i64) : i64");
+                        operands.push(c);
+                        tys.push("i64".to_string());
+                    }
+                    let _ = writeln!(
+                        out,
+                        "    {res} = llvm.call {callee}({}) : ({}) -> !llvm.ptr",
+                        operands.join(", "),
+                        tys.join(", ")
+                    );
+                } else if op_name == "avocet.bounds_trap" {
                     let c = format!("trap_id_{}", *lbl_counter);
                     *lbl_counter += 1;
                     let _ = writeln!(out, "    %{c} = llvm.mlir.constant(9001 : i64) : i64");
@@ -673,6 +713,37 @@ fn emit_llvm_dialect_ops(out: &mut String, ops: &[MlirOp], lbl_counter: &mut usi
             }
             _ => {}
         }
+    }
+}
+
+/// The runtime declaration and call (`$v` stands for the object) of `avocet.make_unique` for
+/// its layout attributes: `avocet_cow_list`, `avocet_cow_pool` or `avocet_cow_record`.
+fn make_unique_call(attrs: &[(String, crate::MlirAttr)]) -> (String, String) {
+    let attr = |name: &str| attrs.iter().find(|(k, _)| k == name).map(|(_, v)| v);
+    let int = |name: &str| match attr(name) {
+        Some(crate::MlirAttr::Int(v)) => *v,
+        _ => 0,
+    };
+    match attr("kind") {
+        Some(crate::MlirAttr::Str(k)) if k == "list" => {
+            let elem_rc = i64::from(matches!(attr("elem_rc"), Some(crate::MlirAttr::Bool(true))));
+            (
+                "declare ptr @avocet_cow_list(ptr, i64)".to_string(),
+                format!("@avocet_cow_list(ptr $v, i64 {elem_rc})"),
+            )
+        }
+        Some(crate::MlirAttr::Str(k)) if k == "pool" => (
+            "declare ptr @avocet_cow_pool(ptr)".to_string(),
+            "@avocet_cow_pool(ptr $v)".to_string(),
+        ),
+        _ => (
+            "declare ptr @avocet_cow_record(ptr, i64, i64)".to_string(),
+            format!(
+                "@avocet_cow_record(ptr $v, i64 {}, i64 {})",
+                int("words"),
+                int("heap_mask")
+            ),
+        ),
     }
 }
 
@@ -1488,8 +1559,36 @@ impl LlvmIrEmitter {
                     op_name,
                     result,
                     operands,
-                    ..
+                    attrs,
                 } => match op_name.as_str() {
+                    // MVS copy-on-write: the runtime returns the object itself when it is
+                    // unique, otherwise a copy holding its own references to the heap children.
+                    "avocet.make_unique" => {
+                        if let (Some((res, rty)), Some((val, _))) = (result, operands.first()) {
+                            let v = self.resolve_val(val, remap);
+                            let lty = mlir_ty_to_llvm_ir(rty);
+                            let (decl, call) = make_unique_call(attrs);
+                            self.decls.insert(decl);
+                            let r = format_llvm_val(res);
+                            if lty == "ptr" {
+                                let _ =
+                                    writeln!(out, "  {r} = call ptr {}", call.replace("$v", &v));
+                            } else if lty == "i64" {
+                                let tmp = format!("{r}.p");
+                                let tmp2 = format!("{r}.u");
+                                let _ = writeln!(out, "  {tmp} = inttoptr i64 {v} to ptr");
+                                let _ = writeln!(
+                                    out,
+                                    "  {tmp2} = call ptr {}",
+                                    call.replace("$v", &tmp)
+                                );
+                                let _ = writeln!(out, "  {r} = ptrtoint ptr {tmp2} to i64");
+                            } else {
+                                let _ =
+                                    writeln!(out, "  {r} = select i1 true, {lty} {v}, {lty} {v}");
+                            }
+                        }
+                    }
                     "avocet.bounds_trap" => {
                         self.decls
                             .insert("declare void @avocet_aot_trap(i64)".to_string());
