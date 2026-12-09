@@ -48,11 +48,11 @@ pub(crate) use jit_ffi::{
 
 use crate::TestOutcome;
 use crate::TestRunReport;
-use crate::monomorph::monomorphize_program;
 use crate::runtime::{
     TrapTable, avocet_rt_has_trap, avocet_rt_set_call_site, avocet_rt_trap, clear_trap_state,
     take_trap,
 };
+use avocet_mir::monomorphize_program;
 
 pub(crate) struct RtFuncs {
     set_call_site: FuncId,
@@ -2242,7 +2242,13 @@ fn compile_native_cfg_body<M: Module>(
                         other => return Err(format!("unsupported CFG list index {other}")),
                     };
                     let call = builder.ins().call(rt.list_get, &[list, index]);
-                    Ok((builder.inst_results(call)[0], elem.as_ref().clone()))
+                    let bits = builder.inst_results(call)[0];
+                    let value = if **elem == Ty::F64 {
+                        builder.ins().bitcast(types::F64, MemFlags::new(), bits)
+                    } else {
+                        bits
+                    };
+                    Ok((value, elem.as_ref().clone()))
                 }
             }
         };
@@ -2329,6 +2335,7 @@ fn compile_native_cfg_body<M: Module>(
                 let print = match ty {
                     Ty::Str => rt.print_str,
                     Ty::Bool => rt.print_bool,
+                    Ty::F64 => rt.print_f64,
                     _ => rt.print_i64,
                 };
                 if let Some(print) = print {
@@ -2352,7 +2359,17 @@ fn compile_native_cfg_body<M: Module>(
                         .get(symbol)
                         .ok_or_else(|| format!("runtime symbol '{symbol}' was not imported"))?,
                 };
-                let values: Vec<Value> = args.iter().map(|(value, _)| *value).collect();
+                // Runtime helpers take every argument as a 64-bit word.
+                let values: Vec<Value> = args
+                    .iter()
+                    .map(|&(value, ref ty)| {
+                        if *ty == Ty::F64 {
+                            builder.ins().bitcast(types::I64, MemFlags::new(), value)
+                        } else {
+                            value
+                        }
+                    })
+                    .collect();
                 let call = builder.ins().call(function, &values);
                 return Ok(match builder.inst_results(call).first() {
                     Some(&result) => result,
@@ -2378,7 +2395,7 @@ fn compile_native_cfg_body<M: Module>(
                 let resume = builder.create_block();
                 builder.ins().brif(trapped, abort, &[], resume, &[]);
                 builder.switch_to_block(abort);
-                let zero = builder.ins().iconst(ret_clif_ty, 0);
+                let zero = zero_value(builder, ret_clif_ty);
                 builder.ins().return_(&[zero]);
                 builder.switch_to_block(resume);
             }
@@ -2443,7 +2460,7 @@ fn compile_native_cfg_body<M: Module>(
                         builder.switch_to_block(fail);
                         let id = builder.ins().iconst(types::I64, operand);
                         builder.ins().call(rt.trap, &[id]);
-                        let zero = builder.ins().iconst(ret_clif_ty, 0);
+                        let zero = zero_value(&mut builder, ret_clif_ty);
                         builder.ins().return_(&[zero]);
                         builder.switch_to_block(pass);
                     }
@@ -2494,7 +2511,8 @@ fn compile_native_cfg_body<M: Module>(
                         let MirPlace::Local { id, .. } = place else {
                             return Err("unsupported CFG compound assignment target".to_string());
                         };
-                        let (dst, _, _) = local_vars[&id.0];
+                        let (dst, _, ref dst_ty) = local_vars[&id.0];
+                        let is_float = *dst_ty == Ty::F64;
                         let lhs = builder.use_var(dst);
                         let (rhs, _) = eval_op(
                             &mut builder,
@@ -2513,7 +2531,7 @@ fn compile_native_cfg_body<M: Module>(
                                 );
                             }
                         };
-                        let result = emit_cfg_binop(&mut builder, op, lhs, rhs, false)?;
+                        let result = emit_cfg_binop(&mut builder, op, lhs, rhs, is_float)?;
                         builder.def_var(dst, result);
                     }
                     MirInst::PromoteAtomic { place, .. } => {
@@ -2570,13 +2588,18 @@ fn compile_native_cfg_body<M: Module>(
                             MirRvalue::Call { callee, args }
                                 if matches!(callee.as_str(), "Some" | "Ok" | "Err") =>
                             {
-                                let (value, _) = eval_op(
+                                let (value, value_ty) = eval_op(
                                     &mut builder,
                                     &args[0].operand,
                                     &mut local_strings,
                                     &local_vars,
                                     &temp_vars,
                                 )?;
+                                let value = if value_ty == Ty::F64 {
+                                    builder.ins().bitcast(types::I64, MemFlags::new(), value)
+                                } else {
+                                    value
+                                };
                                 let tag = i64::from(callee != "Ok");
                                 let tag = builder.ins().iconst(types::I64, tag);
                                 let call = builder.ins().call(rt.tagged_new1, &[tag, value]);
@@ -2689,6 +2712,11 @@ fn compile_native_cfg_body<M: Module>(
                                     &temp_vars,
                                 )?;
                                 match op {
+                                    UnaryOp::Neg
+                                        if builder.func.dfg.value_type(value) == types::F64 =>
+                                    {
+                                        builder.ins().fneg(value)
+                                    }
                                     UnaryOp::Neg => builder.ins().ineg(value),
                                     UnaryOp::Not => builder.ins().bxor_imm(value, 1),
                                     UnaryOp::Await => {
@@ -2943,6 +2971,7 @@ fn compile_native_cfg_body<M: Module>(
                                     let conversion = match ty {
                                         Ty::Str => None,
                                         Ty::I64 => Some(rt.str_from_i64),
+                                        Ty::F64 => Some(rt.str_from_f64),
                                         Ty::Bool => Some(rt.str_from_bool),
                                         _ => {
                                             return Err(
@@ -3160,12 +3189,8 @@ fn compile_native_cfg_body<M: Module>(
                         eval_op(&mut builder, v, &mut local_strings, &local_vars, &temp_vars)?;
                     builder.ins().return_(&[rv]);
                 }
-                MirTerminator::Return { value: None } => {
-                    let z = builder.ins().iconst(types::I64, 0);
-                    builder.ins().return_(&[z]);
-                }
-                MirTerminator::Unreachable => {
-                    let z = builder.ins().iconst(types::I64, 0);
+                MirTerminator::Return { value: None } | MirTerminator::Unreachable => {
+                    let z = zero_value(&mut builder, ret_clif_ty);
                     builder.ins().return_(&[z]);
                 }
                 other => return Err(format!("unsupported FBIP terminator: {other}")),
@@ -3181,6 +3206,15 @@ fn compile_native_cfg_body<M: Module>(
         .map_err(|e| format!("failed to compile native CFG function '{}': {e}", cfg.name))
 }
 
+/// The zero of a Cranelift value type: what an aborted or valueless return yields.
+fn zero_value(builder: &mut FunctionBuilder<'_>, ty: Type) -> Value {
+    match ty {
+        types::F64 => builder.ins().f64const(0.0),
+        types::F32 => builder.ins().f32const(0.0),
+        _ => builder.ins().iconst(ty, 0),
+    }
+}
+
 fn emit_cfg_binop(
     builder: &mut FunctionBuilder<'_>,
     op: BinaryOp,
@@ -3194,6 +3228,23 @@ fn emit_cfg_binop(
             BinaryOp::Sub => builder.ins().fsub(lhs, rhs),
             BinaryOp::Mul => builder.ins().fmul(lhs, rhs),
             BinaryOp::Div => builder.ins().fdiv(lhs, rhs),
+            BinaryOp::Eq
+            | BinaryOp::Ne
+            | BinaryOp::Lt
+            | BinaryOp::Le
+            | BinaryOp::Gt
+            | BinaryOp::Ge => {
+                let cc = match op {
+                    BinaryOp::Eq => FloatCC::Equal,
+                    BinaryOp::Ne => FloatCC::NotEqual,
+                    BinaryOp::Lt => FloatCC::LessThan,
+                    BinaryOp::Le => FloatCC::LessThanOrEqual,
+                    BinaryOp::Gt => FloatCC::GreaterThan,
+                    _ => FloatCC::GreaterThanOrEqual,
+                };
+                let cmp = builder.ins().fcmp(cc, lhs, rhs);
+                builder.ins().uextend(types::I64, cmp)
+            }
             _ => return Err(format!("unsupported float op in FBIP CFG: {op:?}")),
         })
     } else {

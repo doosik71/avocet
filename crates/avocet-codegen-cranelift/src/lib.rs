@@ -5,7 +5,6 @@ mod aot;
 mod incremental;
 mod jit;
 mod linker;
-mod monomorph;
 mod runtime;
 
 pub use aot::{AotObjectArtifact, ObjectOptions};

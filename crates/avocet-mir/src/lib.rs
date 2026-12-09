@@ -13,6 +13,7 @@ pub mod incremental;
 pub mod inline;
 pub mod kernel_safety;
 pub mod mir;
+pub mod monomorph;
 mod mvs;
 pub mod perceus;
 pub mod promote;
@@ -40,6 +41,7 @@ pub use incremental::{
 pub use inline::{InliningStats, MAX_INLINE_EXPR_NODES, MAX_INLINE_STMTS, run_hot_inlining_pass};
 pub use kernel_safety::{is_device_scalar, run_kernel_safety_pass};
 pub use mir::*;
+pub use monomorph::monomorphize_program;
 pub use perceus::{needs_rc, run_perceus_pass};
 pub use promote::{
     PromoteFieldStep, PromoteFnSpec, PromoteTypeKind, PromoteVariantStep, PromotedCapture,
@@ -74,6 +76,7 @@ pub fn lower_and_check(source: &SourceFile, hir: &HirProgram) -> MirResult {
     async_lower::run_async_and_task_scope_pass(source, &mut program, &mut builder.diagnostics);
     ffi_safety::run_ffi_safety_pass(source, &program, &mut builder.diagnostics);
     kernel_safety::run_kernel_safety_pass(source, &program, &mut builder.diagnostics);
+    monomorphize_with_cfgs(source, &mut program);
     perceus::run_perceus_pass(&mut program);
     fbip::run_fbip_and_elision_pass(&mut program);
     promote::run_atomic_promotion_pass(&mut program);
@@ -81,6 +84,34 @@ pub fn lower_and_check(source: &SourceFile, hir: &HirProgram) -> MirResult {
     MirResult {
         program,
         diagnostics: builder.diagnostics,
+    }
+}
+
+/// Specializes generic calls, then rebuilds every CFG body from its tree body so callers name
+/// the specializations and each specialization is analysed with its concrete types.
+/// Programs without generic calls are left untouched.
+fn monomorphize_with_cfgs(source: &SourceFile, program: &mut MirProgram) {
+    let before = program.functions.len();
+    let mono = monomorph::monomorphize_program(program);
+    if mono.functions.len() == before {
+        return;
+    }
+    *program = mono;
+    let fn_sigs: Vec<avocet_hir::FnSig> = program.functions.iter().map(|f| f.sig.clone()).collect();
+    let ctx =
+        cfg_builder::CfgLoweringContext::new(source, &fn_sigs, &program.structs, &program.enums);
+    for f in &mut program.functions {
+        let name = f.cfg.name.clone();
+        f.cfg = ctx.build_fn_cfg(name, &f.sig, &f.locals, &f.contracts, &f.body);
+    }
+    for imp in &mut program.impls {
+        for m in &mut imp.methods {
+            let name = m.cfg.name.clone();
+            m.cfg = ctx.build_fn_cfg(name, &m.sig, &m.locals, &m.contracts, &m.body);
+        }
+    }
+    for t in &mut program.tests {
+        t.cfg = ctx.build_test_cfg(&t.name, &t.locals, &t.body);
     }
 }
 

@@ -1,0 +1,82 @@
+pub struct Sample {
+    label: str
+    weight: f64
+}
+
+pub enum Reading {
+    Missing
+    Value(f64)
+    Named(str, f64)
+}
+
+fn pick<T>(flag: bool, a: T, b: T) -> T {
+    if flag {
+        return a
+    }
+    return b
+}
+
+fn wrap<T>(value: T) -> T? {
+    return Some(value)
+}
+
+fn reading(i: i64) -> Reading {
+    if i % 3 == 0 {
+        return Reading.Missing
+    }
+    if i % 3 == 1 {
+        return Reading.Value(1.5)
+    }
+    return Reading.Named("r-{i}", 2.0)
+}
+
+fn scaled(r: Reading, factor: f64) -> f64 {
+    return match r {
+        Reading.Missing => 0.0
+        Reading.Value(v) => v * factor
+        Reading.Named(name, v) if name.len() > 3 => v + factor
+        Reading.Named(_, v) => -v
+    }
+}
+
+fn bump(n: i64) -> i64 {
+    return n * 2 + 1
+}
+
+fn churn(rounds: i64) -> i64 {
+    let mut i = 0
+    let mut hits = 0
+    while i < rounds {
+        let even = i % 2 == 0
+        let s = Sample { label: pick(even, "even-{i}", "odd"), weight: pick(even, 0.5, 2.5) }
+        let total = scaled(reading(i), s.weight)
+        if total > 1.0 {
+            hits += 1
+        }
+        let mut ws = [0.25]
+        ws.push(s.weight)
+        if ws[1] > ws[0] {
+            hits += 2
+        }
+        let name = wrap("n{i}") ?? "none"
+        hits += name.len() + s.label.len() + bump(pick(even, 1, 2))
+        i += 1
+    }
+    return hits
+}
+
+pub fn main() {
+    print(churn(1000000))
+}
+
+test "generic instances and f64 values are released" {
+    assert pick(true, "a", "b") == "a"
+    assert pick(false, 1.5, 2.5) == 2.5
+    assert (wrap("x") ?? "none") == "x"
+    assert scaled(Reading.Value(2.0), 1.5) == 3.0
+    assert scaled(Reading.Named("long", 1.0), 0.5) == 1.5
+    assert scaled(Reading.Named("ab", 1.0), 0.5) == -1.0
+    let sample = Sample { label: "w", weight: 0.75 }
+    assert "{sample.label}={sample.weight}" == "w=0.75"
+    assert churn(6) == 76
+}

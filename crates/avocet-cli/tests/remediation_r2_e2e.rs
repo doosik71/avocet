@@ -46,6 +46,11 @@ fn match_bindings_and_boxes_are_released() {
     verify_memory_program("remediation_r2_match", "20109782");
 }
 
+#[test]
+fn generic_instances_and_f64_values_are_released() {
+    verify_memory_program("remediation_r2_generics", "20333332");
+}
+
 /// A violated contract or invariant in a natively lowered function must still fail: the
 /// inline test reports the diagnostic and the native executable exits with status 101.
 #[test]

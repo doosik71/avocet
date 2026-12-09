@@ -1,21 +1,25 @@
-//! Generic Monomorphization Pipeline for Avocet Cranelift JIT (Week 21).
+//! Generic Monomorphization Pipeline (Week 21).
 //!
 //! Specializes every call to a generic function (`!sig.generic_params.is_empty()`)
 //! into a concrete monomorphized `MirFn` with concrete parameter/return/local types
 //! (e.g., `identity<i64>` -> `identity__i64`, `identity<f64>` -> `identity__f64`,
 //! `render_item<Temperature>` -> `render_item__Temperature`), recursively specializing
 //! transitive generic calls so Cranelift emits zero-overhead native code for each type.
+//!
+//! [`crate::lower_and_check`] runs this before Perceus and rebuilds every CFG body, so each
+//! specialization gets ownership instructions for its concrete types.
 
 use std::collections::HashMap;
 
-use avocet_hir::{FnId, HirContract, HirExpr, HirExprKind, HirPattern, HirPatternKind, Ty};
-use avocet_mir::{
+use crate::mir::{
     MirBlock, MirCallee, MirExpr, MirExprKind, MirFn, MirProgram, MirStmt, MirStringPart,
 };
+use avocet_hir::{FnId, HirContract, HirExpr, HirExprKind, HirPattern, HirPatternKind, Ty};
 
 /// Monomorphizes all reachable generic function instantiations in `program`, returning
 /// a self-contained [`MirProgram`] where every concrete call targets a concrete `FnId`.
-pub(crate) fn monomorphize_program(program: &MirProgram) -> MirProgram {
+/// A program that is already monomorphized comes back unchanged.
+pub fn monomorphize_program(program: &MirProgram) -> MirProgram {
     let mut out = program.clone();
     let templates: Vec<MirFn> = program.functions.clone();
     let mut cache: HashMap<(FnId, Vec<Ty>), FnId> = HashMap::new();
@@ -252,7 +256,7 @@ fn rewrite_expr(
 
 fn infer_call_subst(
     tmpl: &MirFn,
-    args: &[avocet_mir::MirCallArg],
+    args: &[crate::mir::MirCallArg],
     call_ret_ty: &Ty,
 ) -> HashMap<String, Ty> {
     let mut subst = HashMap::new();

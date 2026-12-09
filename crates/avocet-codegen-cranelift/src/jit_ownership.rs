@@ -18,19 +18,12 @@ pub(super) fn owned_cfg_functions(
     functions: &[MirFn],
     meta: &ProgramMeta<'_>,
 ) -> (HashSet<usize>, HashMap<String, usize>) {
-    // Monomorphization substitutes types into a generic template's CFG after Perceus ran,
-    // so an instance keeps `dup`/`drop` decisions made for a type parameter.
-    let instance_prefixes: Vec<String> = functions
-        .iter()
-        .filter(|f| !f.sig.generic_params.is_empty())
-        .map(|f| format!("{}__", f.sig.name))
-        .collect();
+    // Generic templates keep CFGs typed by their parameters; `lower_and_check` rebuilt each
+    // specialization's CFG with concrete types before Perceus, so instances are candidates.
     let mut by_name: HashMap<String, usize> = HashMap::new();
     let mut ambiguous = HashSet::new();
     for (idx, f) in functions.iter().enumerate() {
-        if meta.fn_ids.get(idx).copied().flatten().is_none()
-            || instance_prefixes.iter().any(|p| f.sig.name.starts_with(p))
-        {
+        if meta.fn_ids.get(idx).copied().flatten().is_none() || !f.sig.generic_params.is_empty() {
             continue;
         }
         if by_name.insert(f.sig.name.clone(), idx).is_some() {
@@ -46,6 +39,14 @@ pub(super) fn owned_cfg_functions(
         .copied()
         .filter(|&idx| super::use_fbip_cfg_path(&functions[idx]))
         .collect();
+    // Functions that never hold a heap value stay on the tree path, where they need no
+    // reference counting; native callers may still call them, since nothing heap-owned
+    // crosses the call in either direction.
+    let scalar_only: HashSet<usize> = by_name
+        .values()
+        .copied()
+        .filter(|&idx| !fbip.contains(&idx) && scalar_only_fn(&functions[idx]))
+        .collect();
     let mut selected: HashSet<usize> = by_name
         .values()
         .copied()
@@ -54,7 +55,9 @@ pub(super) fn owned_cfg_functions(
     loop {
         let callees: HashMap<String, Ty> = by_name
             .iter()
-            .filter(|(_, idx)| selected.contains(idx) || fbip.contains(idx))
+            .filter(|(_, idx)| {
+                selected.contains(idx) || fbip.contains(idx) || scalar_only.contains(idx)
+            })
             .map(|(name, &idx)| (name.clone(), functions[idx].sig.return_type.clone()))
             .collect();
         let before = selected.len();
@@ -65,9 +68,22 @@ pub(super) fn owned_cfg_functions(
     }
     let callees = by_name
         .into_iter()
-        .filter(|(_, idx)| selected.contains(idx) || fbip.contains(idx))
+        .filter(|(_, idx)| {
+            selected.contains(idx) || fbip.contains(idx) || scalar_only.contains(idx)
+        })
         .collect();
     (selected, callees)
+}
+
+/// A synchronous function whose parameters, return value, locals and temporaries are all
+/// `i64`, `bool` or `()`. Constants it passes on are literals, which callees only borrow.
+fn scalar_only_fn(f: &MirFn) -> bool {
+    let scalar = |ty: &Ty| matches!(ty, Ty::I64 | Ty::Bool | Ty::Unit);
+    !f.sig.is_async
+        && scalar(&f.cfg.return_type)
+        && f.cfg.params.iter().all(|p| !p.is_mut && scalar(&p.ty))
+        && f.cfg.locals.iter().all(|l| scalar(&l.ty))
+        && f.cfg.temps.iter().all(|t| scalar(&t.ty))
 }
 
 fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<String, Ty>) -> bool {
@@ -96,6 +112,10 @@ fn cfg_body_supported(
     fn scalar(ty: &Ty) -> bool {
         matches!(ty, Ty::I64 | Ty::Bool | Ty::Unit)
     }
+    /// A plain value without a heap part: the word scalars and `f64`.
+    fn value(ty: &Ty) -> bool {
+        scalar(ty) || *ty == Ty::F64
+    }
     fn simple_place(place: &MirPlace) -> bool {
         matches!(
             place,
@@ -121,6 +141,7 @@ fn cfg_body_supported(
         match op {
             MirOperand::Place(place) => place_supported(place),
             MirOperand::ConstInt(_)
+            | MirOperand::ConstFloat(_)
             | MirOperand::ConstBool(_)
             | MirOperand::ConstStr(_)
             | MirOperand::ConstNone
@@ -155,6 +176,7 @@ fn cfg_body_supported(
         },
         MirOperand::Place(place) => binding_ty(place),
         MirOperand::ConstInt(_) => Some(Ty::I64),
+        MirOperand::ConstFloat(_) => Some(Ty::F64),
         MirOperand::ConstBool(_) => Some(Ty::Bool),
         MirOperand::ConstStr(_) => Some(Ty::Str),
         MirOperand::ConstUnit => Some(Ty::Unit),
@@ -165,13 +187,13 @@ fn cfg_body_supported(
         _ => None,
     };
     let supported_ty = |ty: &Ty| {
-        scalar(ty)
+        value(ty)
             || *ty == Ty::Str
-            || matches!(ty, Ty::List(elem) if scalar(elem))
+            || matches!(ty, Ty::List(elem) if value(elem))
             || meta.struct_def(optional_inner(ty)).is_some_and(|s| {
                 s.generic_params.is_empty()
                     && s.fields.iter().all(|f| {
-                        scalar(&f.ty) || f.ty == Ty::Str || is_recursive_field(&f.ty, &s.name)
+                        value(&f.ty) || f.ty == Ty::Str || is_recursive_field(&f.ty, &s.name)
                     })
             })
             || tagged_variants(meta, ty).is_some()
@@ -208,7 +230,7 @@ fn cfg_body_supported(
         || cfg
             .params
             .iter()
-            .any(|p| !scalar(&p.ty) && p.ownership != ParamOwnership::Borrowed)
+            .any(|p| !value(&p.ty) && p.ownership != ParamOwnership::Borrowed)
         || cfg.locals.iter().any(|l| !supported_ty(&l.ty))
         || cfg.temps.iter().any(|t| !supported_ty(&t.ty))
         || (scalar(&cfg.return_type)
@@ -241,7 +263,7 @@ fn cfg_body_supported(
         if callee == "print" {
             return matches!(args, [arg]
                 if op_supported(&arg.operand)
-                    && matches!(operand_ty(&arg.operand), Some(Ty::Str | Ty::I64 | Ty::Bool)));
+                    && matches!(operand_ty(&arg.operand), Some(Ty::Str | Ty::I64 | Ty::F64 | Ty::Bool)));
         }
         if let Some((_, payloads)) = enum_ctor(callee) {
             // Perceus treats the arguments as borrowed; the emitter duplicates heap payloads.
@@ -275,7 +297,7 @@ fn cfg_body_supported(
                 _ => None,
             };
             return receiver_ok
-                && !(discarded && !scalar(&ret))
+                && !(discarded && !value(&ret))
                 && rest.len() == params.len()
                 && rest.iter().zip(params).all(|(arg, param)| {
                     let expected = match param {
@@ -291,7 +313,7 @@ fn cfg_body_supported(
         // A discarded heap result would have no owner to release it.
         callees
             .get(callee)
-            .is_some_and(|ret| !(discarded && !scalar(ret)))
+            .is_some_and(|ret| !(discarded && !value(ret)))
             && args
                 .iter()
                 .all(|arg| !arg.pass_by_mut && op_supported(&arg.operand))
@@ -326,7 +348,8 @@ fn cfg_body_supported(
                 place, op, operand, ..
             } => {
                 matches!(place, MirPlace::Local { .. })
-                    && binding_ty(place) == Some(Ty::I64)
+                    && matches!(binding_ty(place), Some(Ty::I64 | Ty::F64))
+                    && operand_ty(operand) == binding_ty(place)
                     && matches!(
                         op,
                         AssignOp::AddAssign | AssignOp::SubAssign | AssignOp::MulAssign
@@ -340,7 +363,7 @@ fn cfg_body_supported(
                         // later definition may move another binding's value into it.
                         // Every `return` writes the return slot once, right before leaving, and
                         // each arm of an `if`/`match` expression writes its result temp once.
-                        scalar(&ty)
+                        value(&ty)
                             || matches!(place, MirPlace::ReturnSlot)
                             || matches!(place, MirPlace::Temp(_))
                                 && matches!(rvalue, MirRvalue::Use(_))
@@ -425,7 +448,7 @@ fn cfg_body_supported(
                                         variants.iter().any(|(_, slots)| *index < slots.len())
                                     }) && dest
                                         .as_ref()
-                                        .is_some_and(|ty| scalar(ty) || *ty == Ty::Str)
+                                        .is_some_and(|ty| value(ty) || *ty == Ty::Str)
                                 }
                                 _ => false,
                             }
@@ -459,7 +482,9 @@ fn cfg_body_supported(
                     MirRvalue::Unary { op, operand } => {
                         op_supported(operand)
                             && match op {
-                                avocet_parser::UnaryOp::Neg => operand_ty(operand) == Some(Ty::I64),
+                                avocet_parser::UnaryOp::Neg => {
+                                    matches!(operand_ty(operand), Some(Ty::I64 | Ty::F64))
+                                }
                                 avocet_parser::UnaryOp::Not => {
                                     operand_ty(operand) == Some(Ty::Bool)
                                 }
@@ -473,6 +498,20 @@ fn cfg_body_supported(
                                 (Some(Ty::Str), Some(Ty::Str)) => {
                                     matches!(op, BinaryOp::Add | BinaryOp::Eq | BinaryOp::Ne)
                                 }
+                                // IEEE division needs no trap; `%` is not lowered for floats.
+                                (Some(Ty::F64), Some(Ty::F64)) => matches!(
+                                    op,
+                                    BinaryOp::Add
+                                        | BinaryOp::Sub
+                                        | BinaryOp::Mul
+                                        | BinaryOp::Div
+                                        | BinaryOp::Eq
+                                        | BinaryOp::Ne
+                                        | BinaryOp::Lt
+                                        | BinaryOp::Le
+                                        | BinaryOp::Gt
+                                        | BinaryOp::Ge
+                                ),
                                 (Some(lhs), Some(rhs)) if scalar(&lhs) && scalar(&rhs) => {
                                     matches!(
                                         op,
@@ -509,7 +548,10 @@ fn cfg_body_supported(
                         has_format_spec: false,
                     } => parts.iter().all(|op| {
                         op_supported(op)
-                            && matches!(operand_ty(op), Some(Ty::Str | Ty::I64 | Ty::Bool))
+                            && matches!(
+                                operand_ty(op),
+                                Some(Ty::Str | Ty::I64 | Ty::F64 | Ty::Bool)
+                            )
                     }),
                     _ => false,
                 }
@@ -548,16 +590,22 @@ pub(super) fn method_call<'a>(
         let (receiver, rest) = args.split_first()?;
         return Some((method, receiver.clone(), rest));
     }
-    let (root, method) = callee.split_once('.')?;
+    let (root, rest) = callee.split_once('.')?;
     if root.is_empty()
-        || method.contains(['.', '['])
+        || rest.contains('[')
         || meta
             .imported_fns
-            .contains_key(&(root.to_string(), method.to_string()))
+            .contains_key(&(root.to_string(), rest.to_string()))
         || meta.foreign_fns.keys().any(|(module, _)| module == root)
     {
         return None;
     }
+    // `s.label.len` reads field `label` of the record in `s`; Perceus keeps `s` live.
+    let (field, method) = match rest.split_once('.') {
+        Some((field, method)) if !method.contains('.') => (Some(field), method),
+        Some(_) => return None,
+        None => (None, rest),
+    };
     let mut named = cfg.locals.iter().filter(|l| l.name == root);
     let place = match (named.next(), named.next()) {
         (Some(local), None) => MirPlace::Local {
@@ -571,6 +619,13 @@ pub(super) fn method_call<'a>(
             (place.to_string() == root).then_some(place)?
         }
         _ => return None,
+    };
+    let place = match field {
+        Some(field) => MirPlace::Field {
+            base: Box::new(place),
+            field: field.to_string(),
+        },
+        None => place,
     };
     let receiver = avocet_mir::MirCfgArg {
         operand: MirOperand::Place(place),
@@ -645,8 +700,11 @@ pub(super) fn native_method(
         (Ty::Str, "slice") => (Core("avocet_str_slice"), &[Int, Int], Ty::Str),
         (Ty::Str, "pad_left") => (Core("avocet_str_pad_left"), &[Int, Str], Ty::Str),
         (Ty::Str, "pad_right") => (Core("avocet_str_pad_right"), &[Int, Str], Ty::Str),
-        (Ty::List(elem), "len") if matches!(**elem, Ty::I64 | Ty::Bool) => (ListLen, &[], Ty::I64),
-        (Ty::List(elem), "push") if matches!(**elem, Ty::I64 | Ty::Bool) => {
+        (Ty::List(elem), "len") if matches!(**elem, Ty::I64 | Ty::F64 | Ty::Bool) => {
+            (ListLen, &[], Ty::I64)
+        }
+        // `f64` elements travel through the list runtime as their bit pattern.
+        (Ty::List(elem), "push") if matches!(**elem, Ty::I64 | Ty::F64 | Ty::Bool) => {
             (ListPush, &[Element], Ty::Unit)
         }
         _ => return None,
@@ -904,7 +962,7 @@ pub(super) enum Payload {
 pub(super) fn supported_record(def: &HirStruct) -> bool {
     def.generic_params.is_empty()
         && def.fields.iter().all(|f| {
-            matches!(f.ty, Ty::I64 | Ty::Bool | Ty::Unit | Ty::Str)
+            matches!(f.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit | Ty::Str)
                 || is_recursive_field(&f.ty, &def.name)
         })
 }
@@ -917,7 +975,7 @@ pub(super) fn leaf_enum<'a>(meta: &ProgramMeta<'a>, name: &str) -> Option<&'a av
             avocet_hir::HirEnumVariantKind::Unit => true,
             avocet_hir::HirEnumVariantKind::Tuple(tys) => tys
                 .iter()
-                .all(|t| matches!(t, Ty::I64 | Ty::Bool | Ty::Unit | Ty::Str)),
+                .all(|t| matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit | Ty::Str)),
             avocet_hir::HirEnumVariantKind::Struct(_) => false,
         });
     leaf.then_some(def)
@@ -925,7 +983,7 @@ pub(super) fn leaf_enum<'a>(meta: &ProgramMeta<'a>, name: &str) -> Option<&'a av
 
 pub(super) fn payload_kind(meta: &ProgramMeta<'_>, ty: &Ty) -> Option<Payload> {
     match ty {
-        Ty::I64 | Ty::Bool | Ty::Unit => Some(Payload::Scalar),
+        Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit => Some(Payload::Scalar),
         Ty::Str => Some(Payload::Str),
         Ty::Named { name, args } if args.is_empty() => {
             if meta.struct_def(ty).is_some_and(supported_record) {

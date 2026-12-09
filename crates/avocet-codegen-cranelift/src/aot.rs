@@ -25,8 +25,8 @@ use crate::jit::{
     compile_native_cfg_fn, compile_tree_fn, compile_user_fn, declare_runtime_funcs, eval_consts,
     is_leaf_fbip_candidate, static_string_data, target_type_name, use_fbip_cfg_path,
 };
-use crate::monomorph::monomorphize_program;
 use crate::runtime::TrapTable;
+use avocet_mir::monomorphize_program;
 
 /// Separates entry checks from a unique-owner FBIP leaf. The wrapper checks the original
 /// preconditions before the leaf can overwrite the first argument.
