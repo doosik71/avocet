@@ -396,6 +396,10 @@ pub enum MirInst {
         operand: Option<MirOperand>,
         #[serde(default)]
         message: Option<String>,
+        /// For a `field_assign` invariant: the assignment target, whose span names the trap
+        /// site. `operand` then holds the record whose field changed.
+        #[serde(default)]
+        site: Option<ByteSpan>,
         span: ByteSpan,
     },
     /// Marks execution of a registered `defer` cleanup entry (emitted in LIFO order).

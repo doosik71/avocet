@@ -500,6 +500,26 @@ fn cfg_body_supported(
                         .get(struct_name)
                         .is_some_and(|&id| native_invariants(&meta.structs[id]))
             }
+            // After a field assignment the changed record is checked in place, as the tree
+            // translator does.
+            MirInst::ContractCheck {
+                kind:
+                    ContractCheckKind::Invariant {
+                        struct_name,
+                        phase: InvariantPhase::FieldAssign,
+                    },
+                target: Some(_),
+                operand: Some(MirOperand::Place(record @ MirPlace::Local { .. })),
+                site: Some(_),
+                ..
+            } => {
+                binding_ty(record)
+                    .is_some_and(|ty| target_type_name(&ty) == *struct_name)
+                    && meta
+                        .struct_by_name
+                        .get(struct_name)
+                        .is_some_and(|&id| native_invariants(&meta.structs[id]))
+            }
             MirInst::Drop { place, .. } | MirInst::Dup { place, .. } => place_supported(place),
             // CFG MIR lowers each `defer` body inline after this marker.
             MirInst::DeferCleanup { .. } => true,
@@ -967,6 +987,7 @@ pub(super) fn native_method(
         (Ty::Str, "slice") => (Core("avocet_str_slice"), &[Int, Int], Ty::Str),
         (Ty::Str, "pad_left") => (Core("avocet_str_pad_left"), &[Int, Str], Ty::Str),
         (Ty::Str, "pad_right") => (Core("avocet_str_pad_right"), &[Int, Str], Ty::Str),
+        (Ty::Str, "chars") => (Core("avocet_str_chars"), &[], Ty::List(Box::new(Ty::Str))),
         // The receiver's element type is one `cfg_body_supported` accepts.
         (Ty::List(_), "len") => (ListLen, &[], Ty::I64),
         // `f64` elements travel through the list runtime as their bit pattern; a heap element

@@ -1,0 +1,57 @@
+pub struct Meter {
+    name: str
+    level: i64
+    invariant level >= 0 and level <= 1000
+}
+
+impl Meter {
+    fn bump(mut self, n: i64) {
+        self.level += n
+    }
+}
+
+fn vowels(text: str) -> i64 {
+    let mut n = 0
+    for c in text {
+        if c == "a" or c == "e" or c == "o" {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn reverse(text: str) -> str {
+    let mut out = ""
+    for c in text {
+        out = "{c}{out}"
+    }
+    return out
+}
+
+fn round(i: i64) -> i64 {
+    let mut m = Meter { name: "meter{i % 9}", level: i % 50 }
+    m.bump(i % 7)
+    m.level = m.level * 2
+    let word = "avocet{i % 13}"
+    return m.level + vowels(word) + reverse(m.name).len() + vowels(reverse("go{i % 3}"))
+}
+
+fn churn(rounds: i64) -> i64 {
+    let mut i = 0
+    let mut total = 0
+    while i < rounds {
+        total += round(i)
+        i += 1
+    }
+    return total
+}
+
+pub fn main() {
+    print(churn(1000000))
+}
+
+test "string character loops and checked field updates release their values" {
+    assert reverse("a한🙂") == "🙂한a"
+    assert vowels("avocet") == 3
+    assert churn(3) == 42
+}

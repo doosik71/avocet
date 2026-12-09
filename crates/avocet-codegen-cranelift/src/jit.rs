@@ -2105,9 +2105,12 @@ fn compile_native_cfg_body<M: Module>(
             kind:
                 avocet_mir::ContractCheckKind::Invariant {
                     struct_name,
-                    phase: avocet_mir::InvariantPhase::Construct,
+                    phase:
+                        phase @ (avocet_mir::InvariantPhase::Construct
+                        | avocet_mir::InvariantPhase::FieldAssign),
                 },
             target: Some(target),
+            site,
             span,
             ..
         } = inst
@@ -2122,13 +2125,21 @@ fn compile_native_cfg_body<M: Module>(
                 .iter()
                 .find(|inv| inv.span == *span)
                 .ok_or_else(|| format!("unknown invariant of '{struct_name}'"))?;
-            let site = struct_sites.get(target).copied().unwrap_or(*span);
+            // A field assignment names its target, as the tree translator's `field_assign` traps.
+            let (site, phase) = if *phase == avocet_mir::InvariantPhase::FieldAssign {
+                (site.unwrap_or(*span), "field_assign")
+            } else {
+                (
+                    struct_sites.get(target).copied().unwrap_or(*span),
+                    "construct",
+                )
+            };
             let trap_id = traps.register_invariant(
                 def.name.clone(),
                 inv.raw_text.clone(),
                 inv.span,
                 site,
-                "construct".to_string(),
+                phase.to_string(),
             );
             let operand = if is_aot_src {
                 traps.aot_operand(trap_id)
@@ -2691,14 +2702,23 @@ fn compile_native_cfg_body<M: Module>(
                     }
                     MirInst::ContractCheck {
                         target: Some(target),
+                        operand: record,
                         ..
                     } if invariant_checks.contains_key(&(inst as *const MirInst)) => {
                         let (operand, def, inv) = invariant_checks[&(inst as *const MirInst)];
-                        let temp: usize = target
-                            .strip_prefix("_t")
-                            .and_then(|n| n.parse().ok())
-                            .ok_or_else(|| format!("invariant target '{target}' is not a temp"))?;
-                        let ptr = builder.use_var(temp_vars[&temp].0);
+                        // `field_assign` checks name the changed record; `construct` checks the
+                        // temp the struct literal built.
+                        let ptr = if let Some(MirOperand::Place(record)) = record {
+                            eval_place(&mut builder, record, &local_vars, &temp_vars)?.0
+                        } else {
+                            let temp: usize = target
+                                .strip_prefix("_t")
+                                .and_then(|n| n.parse().ok())
+                                .ok_or_else(|| {
+                                    format!("invariant target '{target}' is not a temp")
+                                })?;
+                            builder.use_var(temp_vars[&temp].0)
+                        };
                         let fields: Vec<(Value, Ty)> = def
                             .fields
                             .iter()

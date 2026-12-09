@@ -332,6 +332,7 @@ impl<'a> CfgFnBuilder<'a> {
                     target: None,
                     operand: None,
                     message: None,
+                    site: None,
                     span: contract.span,
                 });
             }
@@ -382,6 +383,7 @@ impl<'a> CfgFnBuilder<'a> {
                     target: Some(item.param_name.clone()),
                     operand: None,
                     message: None,
+                    site: None,
                     span,
                 });
             }
@@ -419,6 +421,7 @@ impl<'a> CfgFnBuilder<'a> {
                     target: Some(item.param_name.clone()),
                     operand: None,
                     message: None,
+                    site: None,
                     span,
                 });
             }
@@ -443,6 +446,7 @@ impl<'a> CfgFnBuilder<'a> {
                     target: Some("_ret".to_string()),
                     operand: None,
                     message: None,
+                    site: None,
                     span,
                 });
             }
@@ -458,6 +462,7 @@ impl<'a> CfgFnBuilder<'a> {
                     target: None,
                     operand: None,
                     message: None,
+                    site: None,
                     span: contract.span,
                 });
             }
@@ -571,6 +576,10 @@ impl<'a> CfgFnBuilder<'a> {
                 if let MirExprKind::Field { base, .. } = &target.kind
                     && let Some((struct_name, invs)) = self.ctx.invariants_for_ty(&base.ty)
                 {
+                    let record = match &place {
+                        MirPlace::Field { base, .. } => Some(MirOperand::Place((**base).clone())),
+                        _ => None,
+                    };
                     let base_label = self.ctx.source.slice(base.span).trim().to_string();
                     let struct_name = struct_name.to_string();
                     let clauses: Vec<(String, ByteSpan)> = invs
@@ -585,8 +594,9 @@ impl<'a> CfgFnBuilder<'a> {
                             },
                             condition: cond,
                             target: Some(base_label.clone()),
-                            operand: None,
+                            operand: record.clone(),
                             message: None,
+                            site: Some(target.span),
                             span: inv_span,
                         });
                     }
@@ -638,6 +648,7 @@ impl<'a> CfgFnBuilder<'a> {
                         MirExprKind::StringLit(text) => Some(text.clone()),
                         _ => None,
                     }),
+                    site: None,
                     span: *span,
                 });
             }
@@ -673,7 +684,13 @@ impl<'a> CfgFnBuilder<'a> {
                 iterable,
                 body,
                 span,
-            } if matches!(iterable.ty, Ty::List(_)) && simple_for_pattern(pattern) => {
+            } if matches!(iterable.ty, Ty::List(_)) && simple_for_pattern(pattern)
+                || iterable.ty == Ty::Str
+                    && matches!(
+                        pattern.kind,
+                        HirPatternKind::Binding(_) | HirPatternKind::Wildcard
+                    ) =>
+            {
                 self.lower_list_for(pattern, iterable, body, *span);
             }
             MirStmt::For {
@@ -744,6 +761,7 @@ impl<'a> CfgFnBuilder<'a> {
 
     /// `for x in xs` over a list, as the tree translator runs it: the list and its length are
     /// read once, then each pass binds element `idx` and advances `idx` before the body.
+    /// `for c in s` walks the one-character strings of `s.chars()` the same way.
     fn lower_list_for(
         &mut self,
         pattern: &HirPattern,
@@ -755,10 +773,22 @@ impl<'a> CfgFnBuilder<'a> {
         if self.terminated {
             return;
         }
-        let list = self.new_temp(iterable.ty.clone());
+        let (list_ty, rvalue) = if iterable.ty == Ty::Str {
+            let call = MirRvalue::Call {
+                callee: ".chars".to_string(),
+                args: vec![MirCfgArg {
+                    operand: iter_op,
+                    pass_by_mut: false,
+                }],
+            };
+            (Ty::List(Box::new(Ty::Str)), call)
+        } else {
+            (iterable.ty.clone(), MirRvalue::Use(iter_op))
+        };
+        let list = self.new_temp(list_ty.clone());
         self.push_inst(MirInst::Assign {
             place: MirPlace::Temp(list),
-            rvalue: MirRvalue::Use(iter_op),
+            rvalue,
             span,
         });
         let len = self.assign_temp(
@@ -801,7 +831,7 @@ impl<'a> CfgFnBuilder<'a> {
             base: Box::new(MirPlace::Temp(list)),
             index: Box::new(MirOperand::Place(MirPlace::Temp(idx))),
         });
-        match (&pattern.kind, &iterable.ty) {
+        match (&pattern.kind, &list_ty) {
             (HirPatternKind::Binding(id), _) => {
                 self.bind_pattern_local(*id, MirRvalue::Use(elem), span);
             }
@@ -1029,6 +1059,7 @@ impl<'a> CfgFnBuilder<'a> {
                             target: Some(target_name.clone()),
                             operand: None,
                             message: None,
+                            site: None,
                             span: inv.span,
                         });
                     }
@@ -1094,17 +1125,22 @@ impl<'a> CfgFnBuilder<'a> {
                     span: expr.span,
                 });
                 let rhs_bb = self.new_block("logic.rhs");
+                // The short-circuit edge gets its own block, so a value whose last use is in the
+                // right operand is released there on the path that skips it.
+                let short_bb = self.new_block("logic.short");
                 let merge_bb = self.new_block("logic.merge");
                 let (then_bb, else_bb) = if *op == BinaryOp::And {
-                    (rhs_bb, merge_bb)
+                    (rhs_bb, short_bb)
                 } else {
-                    (merge_bb, rhs_bb)
+                    (short_bb, rhs_bb)
                 };
                 self.set_terminator(MirTerminator::SwitchBool {
                     cond: lhs,
                     then_bb,
                     else_bb,
                 });
+                self.switch_to(short_bb);
+                self.set_terminator(MirTerminator::Goto { target: merge_bb });
                 self.switch_to(rhs_bb);
                 let rhs = self.lower_expr(right);
                 if !self.terminated {

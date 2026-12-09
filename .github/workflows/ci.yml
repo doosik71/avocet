@@ -90,7 +90,7 @@ jobs:
           cargo build -p avocet-rt
           probe_dir=$(mktemp -d)
           trap 'rm -rf "$probe_dir"' EXIT
-          for name in memory calls methods contracts results match generics impls mut loops updates tuples; do
+          for name in memory calls methods contracts results match generics impls mut loops updates tuples checked; do
             fixture="tests/ui/pass/remediation_r2_${name}.avo"
             target/debug/avocet build --release -o "$probe_dir/native_probe" "$fixture"
             /usr/bin/time -f '%M' -o "$probe_dir/peak_kib" "$probe_dir/native_probe"
@@ -105,7 +105,7 @@ jobs:
           extern int64_t avocet_user_main(void);
           int main(void) { return (int)avocet_user_main(); }
           EOF
-          for probe in memory:500040388890 deferred:1000000 calls:1000013888890 methods:246888890 contracts:500005500000 results:13124075 match:20109782 generics:20333332 impls:44359997 mut:26000000 loops:38333306 updates:76999997 tuples:87392843; do
+          for probe in memory:500040388890 deferred:1000000 calls:1000013888890 methods:246888890 contracts:500005500000 results:13124075 match:20109782 generics:20333332 impls:44359997 mut:26000000 loops:38333306 updates:76999997 tuples:87392843 checked:64999994; do
             name=${probe%:*}
             expected=${probe#*:}
             target/debug/avocet build --emit-obj -o "$probe_dir/probe.o" "tests/ui/pass/remediation_r2_${name}.avo"
