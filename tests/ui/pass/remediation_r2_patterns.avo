@@ -1,0 +1,56 @@
+const base_bonus: i64 = 3
+const tag: str = "lot"
+
+fn label(i: i64, prefix: str = tag) -> str {
+    return "{prefix}-{i % 10}"
+}
+
+fn readings(i: i64) -> [i64?] {
+    let mut xs: [i64?] = [Some(i % 5), none, Some(base_bonus)]
+    if i % 2 == 0 {
+        xs.push(none)
+    } else {
+        xs.push(Some(1))
+    }
+    return xs
+}
+
+fn names(i: i64) -> [str?] {
+    return [Some(label(i)), none, Some(label(i + 1, "bin"))]
+}
+
+fn score(i: i64) -> i64 {
+    let mut total = base_bonus
+    for Some(v) in readings(i) {
+        total += v
+    }
+    for Some(name) in names(i) {
+        total += name.len()
+    }
+    let parsed: [Result<i64, str>] = [Ok(i % 7), Err(label(i)), Ok(2)]
+    for Ok(n) in parsed {
+        total += n
+    }
+    return total
+}
+
+fn churn(rounds: i64) -> i64 {
+    let mut i = 0
+    let mut total = 0
+    while i < rounds {
+        total += score(i)
+        i += 1
+    }
+    return total
+}
+
+pub fn main() {
+    print(churn(500000))
+}
+
+test "refutable loops and constant arguments release what they read" {
+    assert label(4) == "lot-4"
+    assert score(0) == 18
+    assert score(1) == 21
+    assert churn(2) == 39
+}

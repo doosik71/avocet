@@ -703,7 +703,8 @@ impl<'a> CfgFnBuilder<'a> {
                 iterable,
                 body,
                 span,
-            } if matches!(iterable.ty, Ty::List(_)) && simple_for_pattern(pattern)
+            } if matches!(&iterable.ty, Ty::List(elem)
+                    if simple_for_pattern(pattern) || self.pattern_lowerable(pattern, elem))
                 || iterable.ty == Ty::Str
                     && matches!(
                         pattern.kind,
@@ -853,6 +854,29 @@ impl<'a> CfgFnBuilder<'a> {
         match (&pattern.kind, &list_ty) {
             (HirPatternKind::Binding(id), _) => {
                 self.bind_pattern_local(*id, MirRvalue::Use(elem), span);
+            }
+            // `for Some(v) in xs` skips the items the pattern does not match: the test leaves
+            // for the header, after the index has moved on.
+            (_, Ty::List(elem_ty)) if !simple_for_pattern(pattern) => {
+                let elem_ty = elem_ty.as_ref().clone();
+                let item = self.assign_temp(elem_ty.clone(), MirRvalue::Use(elem), span);
+                self.push_inst(MirInst::Assign {
+                    place: MirPlace::Temp(idx),
+                    rvalue: MirRvalue::Binary {
+                        op: BinaryOp::Add,
+                        left: MirOperand::Place(MirPlace::Temp(idx)),
+                        right: MirOperand::ConstInt("1".to_string()),
+                    },
+                    span,
+                });
+                self.lower_pattern_test(pattern, &item, &elem_ty, header_bb, span);
+                self.lower_pattern_bindings(pattern, &item, &elem_ty, span);
+                let _ = self.lower_scoped_block(body);
+                if !self.terminated {
+                    self.set_terminator(MirTerminator::Goto { target: header_bb });
+                }
+                self.switch_to(exit_bb);
+                return;
             }
             // `for (a, b) in pairs` binds each tuple element of the current item.
             (HirPatternKind::Tuple(items), Ty::List(elem_ty)) => {

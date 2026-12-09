@@ -181,6 +181,71 @@ pub(super) fn numeric_cast(callee: &str) -> Option<Ty> {
     }
 }
 
+/// Calls `f` on every operand of an instruction or terminator of `cfg` (not on the index
+/// operands inside places).
+pub(super) fn for_each_operand_mut(
+    cfg: &mut avocet_mir::MirCfgBody,
+    f: &mut dyn FnMut(&mut MirOperand),
+) {
+    fn rvalue(rv: &mut MirRvalue, f: &mut dyn FnMut(&mut MirOperand)) {
+        match rv {
+            MirRvalue::Use(op)
+            | MirRvalue::Unary { operand: op, .. }
+            | MirRvalue::UnwrapTry(op)
+            | MirRvalue::PropagateTry(op)
+            | MirRvalue::VariantTag(op)
+            | MirRvalue::VariantField { operand: op, .. }
+            | MirRvalue::IterNext(op) => f(op),
+            MirRvalue::Binary { left, right, .. } => {
+                f(left);
+                f(right);
+            }
+            MirRvalue::Call { args, .. } => args.iter_mut().for_each(|a| f(&mut a.operand)),
+            MirRvalue::StructInit { fields, .. } | MirRvalue::StackStructInit { fields, .. } => {
+                fields.iter_mut().for_each(|(_, op)| f(op));
+            }
+            MirRvalue::AllocAt { token, fields, .. } => {
+                token.iter_mut().for_each(&mut *f);
+                fields.iter_mut().for_each(|(_, op)| f(op));
+            }
+            MirRvalue::ListInit(ops)
+            | MirRvalue::StackListInit(ops)
+            | MirRvalue::TupleInit(ops)
+            | MirRvalue::StringInterp { parts: ops, .. } => ops.iter_mut().for_each(f),
+            MirRvalue::MapInit(entries) => entries.iter_mut().for_each(|(k, v)| {
+                f(k);
+                f(v);
+            }),
+            MirRvalue::Lambda { .. }
+            | MirRvalue::OldSnapshot(_)
+            | MirRvalue::AsyncSpawn(_)
+            | MirRvalue::DropReuse { .. } => {}
+        }
+    }
+    for bb in &mut cfg.blocks {
+        for inst in &mut bb.insts {
+            match inst {
+                MirInst::Assign { rvalue: rv, .. } | MirInst::Eval { rvalue: rv, .. } => {
+                    rvalue(rv, f);
+                }
+                MirInst::CompoundAssign { operand, .. } => f(operand),
+                MirInst::ContractCheck {
+                    operand: Some(op), ..
+                } => f(op),
+                _ => {}
+            }
+        }
+        match &mut bb.terminator {
+            MirTerminator::SwitchBool { cond: op, .. }
+            | MirTerminator::SwitchTry { scrutinee: op, .. }
+            | MirTerminator::SwitchReuse { token: op, .. }
+            | MirTerminator::SwitchMatch { scrutinee: op, .. }
+            | MirTerminator::Return { value: Some(op) } => f(op),
+            _ => {}
+        }
+    }
+}
+
 fn scalar_only_fn(f: &MirFn) -> bool {
     let scalar = |ty: &Ty| matches!(ty, Ty::I64 | Ty::Bool | Ty::Unit);
     !f.sig.is_async
@@ -341,9 +406,12 @@ fn cfg_body_supported(
         _ => None,
     };
     // List elements that are heap boxes released by `avocet_list_drop_boxed`: tuples and
-    // records of values and strings.
+    // records of values and strings, and the 16-byte boxes of optionals and results.
     let boxed_elem = |ty: &Ty| {
         native_tuple(ty)
+            || matches!(ty, Ty::Optional(_) | Ty::Result { .. })
+                && !super::jit_ffi::is_niche_optional(ty)
+                && tagged_variants(meta, ty).is_some()
             || matches!(ty, Ty::Named { args, .. } if args.is_empty())
                 && meta
                     .struct_def(ty)
@@ -559,9 +627,12 @@ fn cfg_body_supported(
                         MethodArg::Same => Some(recv_ty.clone()),
                         MethodArg::Duration => Some(time_ty(DURATION)),
                     };
+                    // `none` is the null element of an optional list.
+                    let none_elem = matches!(arg.operand, MirOperand::ConstNone)
+                        && matches!(expected, Some(Ty::Optional(_)));
                     !arg.pass_by_mut
                         && op_supported(&arg.operand)
-                        && operand_ty(&arg.operand) == expected
+                        && (operand_ty(&arg.operand) == expected || none_elem)
                 });
         }
         // A discarded heap result would have no owner to release it.

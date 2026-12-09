@@ -40,9 +40,31 @@ mod jit_ownership;
 
 /// The program Cranelift compiles: generic instances are monomorphized, and CFG bindings of
 /// every integer width are typed `i64`. Both translators compute integers of every width as
-/// signed 64-bit words, so the native path can treat them as `i64`.
+/// signed 64-bit words, so the native path can treat them as `i64`. A reference to a
+/// constant whose value is an integer, `f64`, `bool` or string becomes that literal.
 pub(crate) fn prepare_program(raw: &MirProgram) -> MirProgram {
     let mut mir = monomorphize_program(raw);
+    let literals: HashMap<String, avocet_mir::MirOperand> = eval_consts(&mir)
+        .map(|values| {
+            mir.consts
+                .iter()
+                .filter_map(|c| {
+                    let literal = match (values.get(&c.name)?, &c.ty) {
+                        (ConstVal::Int(n), Ty::Bool) => avocet_mir::MirOperand::ConstBool(*n != 0),
+                        (ConstVal::Int(n), ty) if ty.is_int() && *ty != Ty::U64 => {
+                            avocet_mir::MirOperand::ConstInt(n.to_string())
+                        }
+                        (ConstVal::F64(f), Ty::F64) if f.is_finite() => {
+                            avocet_mir::MirOperand::ConstFloat(format!("{f:?}"))
+                        }
+                        (ConstVal::Str(s), Ty::Str) => avocet_mir::MirOperand::ConstStr(s.clone()),
+                        _ => return None,
+                    };
+                    Some((c.name.clone(), literal))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let bodies = mir
         .functions
         .iter_mut()
@@ -51,6 +73,13 @@ pub(crate) fn prepare_program(raw: &MirProgram) -> MirProgram {
         .chain(mir.tests.iter_mut().map(|t| &mut t.cfg));
     for cfg in bodies {
         jit_ownership::widen_int_types(cfg);
+        jit_ownership::for_each_operand_mut(cfg, &mut |op| {
+            if let avocet_mir::MirOperand::ConstRef(name) = op
+                && let Some(literal) = literals.get(name.as_str())
+            {
+                *op = literal.clone();
+            }
+        });
     }
     mir
 }
@@ -2370,6 +2399,16 @@ fn compile_native_cfg_body<M: Module>(
                             None
                         };
                         Some(((tys.len() * 8) as i64, scan))
+                    }
+                    // `Some`/`Ok`/`Err` boxes are one tag and one payload slot.
+                    tagged @ (Ty::Optional(_) | Ty::Result { .. })
+                        if !jit_ffi::is_niche_optional(tagged)
+                            && jit_ownership::tagged_variants(meta, tagged).is_some() =>
+                    {
+                        let scan = jit_ownership::compile_tagged_scanner(
+                            module, rt_funcs, meta, tagged, ptr_ty,
+                        )?;
+                        Some((16, scan))
                     }
                     other => match meta.struct_def(other) {
                         Some(def) => {
