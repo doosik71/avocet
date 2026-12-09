@@ -3,11 +3,76 @@ use super::{
     InstBuilder, MemFlags, MirFn, MirInst, MirOperand, MirPlace, MirRvalue, MirTerminator, Module,
     ProgramMeta, RtFuncs, StackSlotData, StackSlotKind, Ty, Type, Value, target_type_name, types,
 };
-use std::collections::HashSet;
+use avocet_mir::ParamOwnership;
+use std::collections::{HashMap, HashSet};
+
+/// Selects the functions emitted from ownership-annotated CFG MIR.
+///
+/// The tree-MIR translator emits no reference-count operations, so a heap value must never
+/// cross between the two paths in a way that lets one side free what the other still uses.
+/// Native CFG functions therefore borrow heap parameters, and call only other native CFG
+/// functions or FBIP CFG functions. This is the greatest fixed point: mutually recursive
+/// candidates stay selected unless one of them calls an unsupported function.
+pub(super) fn owned_cfg_functions(
+    functions: &[MirFn],
+    meta: &ProgramMeta<'_>,
+) -> (HashSet<usize>, HashMap<String, usize>) {
+    // Monomorphization substitutes types into a generic template's CFG after Perceus ran,
+    // so an instance keeps `dup`/`drop` decisions made for a type parameter.
+    let instance_prefixes: Vec<String> = functions
+        .iter()
+        .filter(|f| !f.sig.generic_params.is_empty())
+        .map(|f| format!("{}__", f.sig.name))
+        .collect();
+    let mut by_name: HashMap<String, usize> = HashMap::new();
+    let mut ambiguous = HashSet::new();
+    for (idx, f) in functions.iter().enumerate() {
+        if meta.fn_ids.get(idx).copied().flatten().is_none()
+            || instance_prefixes.iter().any(|p| f.sig.name.starts_with(p))
+        {
+            continue;
+        }
+        if by_name.insert(f.sig.name.clone(), idx).is_some() {
+            ambiguous.insert(f.sig.name.clone());
+        }
+    }
+    for name in ambiguous {
+        by_name.remove(&name);
+    }
+
+    let fbip: HashSet<usize> = by_name
+        .values()
+        .copied()
+        .filter(|&idx| super::use_fbip_cfg_path(&functions[idx]))
+        .collect();
+    let mut selected: HashSet<usize> = by_name
+        .values()
+        .copied()
+        .filter(|idx| !fbip.contains(idx))
+        .collect();
+    loop {
+        let callees: HashMap<String, Ty> = by_name
+            .iter()
+            .filter(|(_, idx)| selected.contains(idx) || fbip.contains(idx))
+            .map(|(name, &idx)| (name.clone(), functions[idx].sig.return_type.clone()))
+            .collect();
+        let before = selected.len();
+        selected.retain(|&idx| use_owned_cfg_path(&functions[idx], meta, &callees));
+        if selected.len() == before {
+            break;
+        }
+    }
+    let callees = by_name
+        .into_iter()
+        .filter(|(_, idx)| selected.contains(idx) || fbip.contains(idx))
+        .collect();
+    (selected, callees)
+}
 
 /// Restricts general CFG emission to operations with complete native and ownership semantics.
-/// The analysed CFG still contains placeholders for calls, pattern bindings and contracts.
-pub(super) fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>) -> bool {
+/// The analysed CFG still contains placeholders for pattern bindings and contracts.
+/// `callees` maps each function this body may call to its return type.
+fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<String, Ty>) -> bool {
     fn scalar(ty: &Ty) -> bool {
         matches!(ty, Ty::I64 | Ty::Bool | Ty::Unit)
     }
@@ -81,20 +146,44 @@ pub(super) fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>) -> bool {
                     })
             })
     };
+    // Heap parameters must be borrowed: a tree-MIR caller neither duplicates an argument
+    // nor stops using it, so a callee that consumed its argument could free live memory.
     if !f.contracts.is_empty()
         || f.sig.is_async
-        || !scalar(&cfg.return_type)
-        || f.sig.params.iter().any(|p| p.is_mut || !scalar(&p.ty))
+        || !supported_ty(&cfg.return_type)
+        || f.sig
+            .params
+            .iter()
+            .any(|p| p.is_mut || !supported_ty(&p.ty))
+        || cfg
+            .params
+            .iter()
+            .any(|p| !scalar(&p.ty) && p.ownership != ParamOwnership::Borrowed)
         || cfg.locals.iter().any(|l| !supported_ty(&l.ty))
         || cfg.temps.iter().any(|t| !supported_ty(&t.ty))
-        || !cfg.temps.iter().any(|t| !scalar(&t.ty))
+        || (scalar(&cfg.return_type)
+            && cfg.locals.iter().all(|l| scalar(&l.ty))
+            && cfg.temps.iter().all(|t| scalar(&t.ty)))
     {
         return false;
     }
+    let call_supported = |callee: &str, args: &[avocet_mir::MirCfgArg], discarded: bool| {
+        if callee == "print" {
+            return matches!(args, [arg]
+                if op_supported(&arg.operand)
+                    && matches!(operand_ty(&arg.operand), Some(Ty::Str | Ty::I64 | Ty::Bool)));
+        }
+        // A discarded heap result would have no owner to release it.
+        callees
+            .get(callee)
+            .is_some_and(|ret| !(discarded && !scalar(ret)))
+            && args
+                .iter()
+                .all(|arg| !arg.pass_by_mut && op_supported(&arg.operand))
+    };
 
-    // Stack slots are reused on each loop iteration. Until the escape pass proves that
-    // different iterations cannot retain aliases, emit these sites in single-block bodies only.
-    let allow_stack = cfg.blocks.len() == 1;
+    // A stack site owns one frame slot, which a loop overwrites on every iteration.
+    let allow_stack = cfg.blocks.len() == 1 || stack_values_stay_in_block(cfg);
     let mut owned_definitions = HashSet::new();
     let struct_supported = |name: &str, fields: &[(String, MirOperand)]| {
         meta.struct_by_name.get(name).is_some_and(|&id| {
@@ -120,15 +209,17 @@ pub(super) fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>) -> bool {
             MirInst::Assign { place, rvalue, .. }
                 if simple_place(place)
                     && binding_ty(place).is_some_and(|ty| {
+                        // Perceus drops the previous value of a reassigned local, so a
+                        // later definition may move another binding's value into it.
                         scalar(&ty)
                             || owned_definitions.insert(place.to_string())
-                            || matches!(ty, Ty::Optional(_))
-                                && matches!(place, MirPlace::Local { .. })
+                            || matches!(place, MirPlace::Local { .. })
                                 && matches!(
                                     rvalue,
                                     MirRvalue::Use(
-                                        MirOperand::Place(MirPlace::Temp(_))
-                                            | MirOperand::ConstNone
+                                        MirOperand::Place(
+                                            MirPlace::Temp(_) | MirPlace::Local { .. }
+                                        ) | MirOperand::ConstNone
                                     )
                                 )
                     }) =>
@@ -141,6 +232,7 @@ pub(super) fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>) -> bool {
                                 && matches!(binding_ty(place), Some(Ty::Optional(inner))
                                     if meta.struct_def(&inner).is_some()))
                     }
+                    MirRvalue::Call { callee, args } => call_supported(callee, args, false),
                     MirRvalue::Binary { op, left, right } => {
                         op_supported(left)
                             && op_supported(right)
@@ -183,6 +275,10 @@ pub(super) fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>) -> bool {
                     _ => false,
                 }
             }
+            MirInst::Eval {
+                rvalue: MirRvalue::Call { callee, args },
+                ..
+            } => call_supported(callee, args, true),
             _ => false,
         }) && match &bb.terminator {
             MirTerminator::Goto { .. } | MirTerminator::Unreachable => true,
@@ -190,6 +286,129 @@ pub(super) fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>) -> bool {
             MirTerminator::SwitchBool { cond, .. } => op_supported(cond),
             _ => false,
         }
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Root {
+    Local(usize),
+    Temp(usize),
+}
+
+fn place_roots(place: &MirPlace, out: &mut Vec<Root>) {
+    match place {
+        MirPlace::Local { id, .. } => out.push(Root::Local(id.0)),
+        MirPlace::Temp(id) => out.push(Root::Temp(id.0)),
+        MirPlace::Field { base, .. } => place_roots(base, out),
+        MirPlace::Index { base, index } => {
+            place_roots(base, out);
+            operand_roots(index, out);
+        }
+        _ => {}
+    }
+}
+
+fn operand_roots(op: &MirOperand, out: &mut Vec<Root>) {
+    if let MirOperand::Place(place) = op {
+        place_roots(place, out);
+    }
+}
+
+/// Every binding the instruction names, including its destination.
+/// Only the operations that [`use_owned_cfg_path`] accepts need to be covered.
+fn inst_roots(inst: &MirInst) -> Vec<Root> {
+    let mut out = Vec::new();
+    match inst {
+        MirInst::Drop { place, .. } | MirInst::Dup { place, .. } => place_roots(place, &mut out),
+        MirInst::CompoundAssign { place, operand, .. } => {
+            place_roots(place, &mut out);
+            operand_roots(operand, &mut out);
+        }
+        MirInst::Assign { place, rvalue, .. } => {
+            place_roots(place, &mut out);
+            rvalue_roots(rvalue, &mut out);
+        }
+        MirInst::Eval { rvalue, .. } => rvalue_roots(rvalue, &mut out),
+        _ => {}
+    }
+    out
+}
+
+fn rvalue_roots(rvalue: &MirRvalue, out: &mut Vec<Root>) {
+    match rvalue {
+        MirRvalue::Use(op) => operand_roots(op, out),
+        MirRvalue::Call { args, .. } => args.iter().for_each(|a| operand_roots(&a.operand, out)),
+        MirRvalue::Binary { left, right, .. } => {
+            operand_roots(left, out);
+            operand_roots(right, out);
+        }
+        MirRvalue::StructInit { fields, .. } | MirRvalue::StackStructInit { fields, .. } => {
+            fields.iter().for_each(|(_, op)| operand_roots(op, out));
+        }
+        MirRvalue::ListInit(items) | MirRvalue::StackListInit(items) => {
+            items.iter().for_each(|op| operand_roots(op, out));
+        }
+        MirRvalue::StringInterp { parts, .. } => parts.iter().for_each(|op| operand_roots(op, out)),
+        _ => {}
+    }
+}
+
+/// Whether every stack-allocated value, and each local it is moved into, is created, used and
+/// dead inside one basic block. Then no binding can observe the slot from an earlier iteration
+/// after a loop overwrites it, so the same frame slot can be reused.
+fn stack_values_stay_in_block(cfg: &avocet_mir::MirCfgBody) -> bool {
+    cfg.blocks.iter().enumerate().all(|(bb_idx, bb)| {
+        bb.insts.iter().enumerate().all(|(def_idx, inst)| {
+            let MirInst::Assign {
+                place,
+                rvalue: MirRvalue::StackStructInit { .. } | MirRvalue::StackListInit(_),
+                ..
+            } = inst
+            else {
+                return true;
+            };
+            let mut bound = Vec::new();
+            place_roots(place, &mut bound);
+            let [definition] = bound[..] else {
+                return false;
+            };
+            // Follow moves of the whole value into further bindings within this block.
+            let mut aliases = HashSet::from([definition]);
+            for later in &bb.insts[def_idx + 1..] {
+                if let MirInst::Assign {
+                    place: target @ (MirPlace::Local { .. } | MirPlace::Temp(_)),
+                    rvalue: MirRvalue::Use(MirOperand::Place(source)),
+                    ..
+                } = later
+                {
+                    let mut source_root = Vec::new();
+                    place_roots(source, &mut source_root);
+                    if matches!(source, MirPlace::Local { .. } | MirPlace::Temp(_))
+                        && aliases.contains(&source_root[0])
+                    {
+                        let mut target_root = Vec::new();
+                        place_roots(target, &mut target_root);
+                        aliases.insert(target_root[0]);
+                    }
+                }
+            }
+            let mentions = |inst: &MirInst| inst_roots(inst).iter().any(|r| aliases.contains(r));
+            let term_mentions = |term: &MirTerminator| {
+                let mut roots = Vec::new();
+                match term {
+                    MirTerminator::Return { value: Some(op) }
+                    | MirTerminator::SwitchBool { cond: op, .. } => operand_roots(op, &mut roots),
+                    _ => {}
+                }
+                roots.iter().any(|r| aliases.contains(r))
+            };
+            !bb.insts[..def_idx].iter().any(mentions)
+                && !term_mentions(&bb.terminator)
+                && cfg.blocks.iter().enumerate().all(|(other_idx, other)| {
+                    other_idx == bb_idx
+                        || (!other.insts.iter().any(mentions) && !term_mentions(&other.terminator))
+                })
+        })
     })
 }
 

@@ -1,0 +1,63 @@
+struct Label {
+    pub id: i64
+    pub text: str
+}
+
+fn make_label(id: i64) -> Label {
+    let text = "item-{id}"
+    return Label { id: id, text: text }
+}
+
+fn label_text(label: Label) -> str {
+    return label.text
+}
+
+fn text_weight(text: str) -> i64 {
+    let tail = "{text}!"
+    return tail.len
+}
+
+fn total_list(xs: [i64]) -> i64 {
+    return xs[0] + xs[1] + xs[2]
+}
+
+fn round_trip(id: i64) -> i64 {
+    let label = make_label(id)
+    let text = label_text(label)
+    let xs = [id, 1, 2]
+    return text_weight(text) + label.id + total_list(xs)
+}
+
+fn churn(rounds: i64) -> i64 {
+    let mut i = 0
+    let mut total = 0
+    while i < rounds {
+        total += round_trip(i)
+        i += 1
+    }
+    return total
+}
+
+fn report(rounds: i64) -> i64 {
+    let summary = "rounds={rounds}"
+    print(summary)
+    return churn(rounds)
+}
+
+fn replace_text(id: i64) -> i64 {
+    let mut current = "first-{id}"
+    let next = "second-{id}"
+    current = next
+    return current.len
+}
+
+pub fn main() {
+    print(report(1000000))
+}
+
+test "heap values passed between native functions are released" {
+    assert round_trip(7) == 24
+    assert churn(1000) == 1010890
+    assert report(3) == 36
+    assert replace_text(4) == 8
+}

@@ -4,7 +4,7 @@
 //! pipeline from `jit.rs` while emitting relocatable native machine code and `.rodata` string
 //! sections ready for static linking against `avocet-rt`.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use avocet_hir::{HirExpr, HirExprKind, HirPattern, HirPatternKind, Ty};
@@ -259,7 +259,7 @@ pub(crate) fn compile_to_object(
         }
     }
 
-    let meta = ProgramMeta {
+    let mut meta = ProgramMeta {
         gpu_sites: gpu_sites(fat, None),
         structs: &mir.structs,
         struct_by_name,
@@ -270,7 +270,10 @@ pub(crate) fn compile_to_object(
         fn_ids,
         unique_fbip_fns: unique_fbip_fns.clone(),
         foreign_fns: crate::jit::declare_foreign_fns(&mut module, &mir, ptr_ty)?,
+        owned_cfg_fns: HashSet::new(),
+        cfg_callees: HashMap::new(),
     };
+    meta.select_owned_cfg(&mir.functions);
 
     let mut traps = TrapTable::default();
     let mut builder_ctx = FunctionBuilderContext::new();
@@ -557,7 +560,7 @@ pub(crate) fn compile_module_object(
         imported_fns.insert((dep_mod, dep_fn), fid);
     }
 
-    let meta = ProgramMeta {
+    let mut meta = ProgramMeta {
         gpu_sites: gpu_sites(fat, Some(module_name)),
         structs: &mir.structs,
         struct_by_name,
@@ -568,7 +571,10 @@ pub(crate) fn compile_module_object(
         fn_ids,
         unique_fbip_fns: HashMap::new(),
         foreign_fns: crate::jit::declare_foreign_fns(&mut module, &mir, ptr_ty)?,
+        owned_cfg_fns: HashSet::new(),
+        cfg_callees: HashMap::new(),
     };
+    meta.select_owned_cfg(&mir.functions);
 
     let mut traps = TrapTable::default();
     let mut builder_ctx = FunctionBuilderContext::new();
@@ -836,7 +842,7 @@ pub(crate) fn compile_single_unit_object(
         imported_fns.insert((dep_mod, dep_fn), fid);
     }
 
-    let meta = ProgramMeta {
+    let mut meta = ProgramMeta {
         gpu_sites: HashMap::new(),
         structs: &mir.structs,
         struct_by_name,
@@ -847,7 +853,10 @@ pub(crate) fn compile_single_unit_object(
         fn_ids,
         unique_fbip_fns: HashMap::new(),
         foreign_fns: crate::jit::declare_foreign_fns(&mut module, &mir, ptr_ty)?,
+        owned_cfg_fns: HashSet::new(),
+        cfg_callees: HashMap::new(),
     };
+    meta.select_owned_cfg(&mir.functions);
 
     let mut traps = TrapTable::default();
     let mut builder_ctx = FunctionBuilderContext::new();

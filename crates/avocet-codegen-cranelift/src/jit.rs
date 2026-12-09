@@ -37,7 +37,7 @@ mod jit_core;
 pub mod jit_ffi;
 #[path = "jit_ownership.rs"]
 mod jit_ownership;
-use jit_ownership::{compile_record_scanners, optional_inner, stack_object, use_owned_cfg_path};
+use jit_ownership::{compile_record_scanners, optional_inner, stack_object};
 #[path = "jit_py.rs"]
 mod jit_py;
 #[path = "jit_sys.rs"]
@@ -417,9 +417,26 @@ pub(crate) struct ProgramMeta<'a> {
     pub(crate) unique_fbip_fns: HashMap<usize, FuncId>,
     /// C functions imported through `use c` (Week 42).
     pub(crate) foreign_fns: ForeignFnTable,
+    /// Functions emitted from ownership-annotated CFG MIR (filled by [`Self::select_owned_cfg`]).
+    pub(crate) owned_cfg_fns: HashSet<FuncId>,
+    /// Functions a native CFG body may call: `name -> (FuncId, return type)`.
+    pub(crate) cfg_callees: HashMap<String, (FuncId, Ty)>,
 }
 
 impl<'a> ProgramMeta<'a> {
+    /// Chooses which concrete functions take the native ownership-lowering CFG path.
+    pub(crate) fn select_owned_cfg(&mut self, functions: &[MirFn]) {
+        let (selected, callees) = jit_ownership::owned_cfg_functions(functions, self);
+        self.owned_cfg_fns = selected.iter().filter_map(|&i| self.fn_ids[i]).collect();
+        self.cfg_callees = callees
+            .into_iter()
+            .filter_map(|(name, idx)| {
+                let id = self.fn_ids[idx]?;
+                Some((name, (id, functions[idx].sig.return_type.clone())))
+            })
+            .collect();
+    }
+
     fn struct_def(&self, ty: &Ty) -> Option<&'a HirStruct> {
         if let Ty::Named { name, .. } = ty {
             self.struct_by_name
@@ -662,7 +679,7 @@ pub(crate) fn compile_and_run_tests(
         }
     }
 
-    let meta = ProgramMeta {
+    let mut meta = ProgramMeta {
         gpu_sites: HashMap::new(),
         structs: &mir.structs,
         struct_by_name,
@@ -673,7 +690,10 @@ pub(crate) fn compile_and_run_tests(
         fn_ids,
         unique_fbip_fns: HashMap::new(),
         foreign_fns,
+        owned_cfg_fns: HashSet::new(),
+        cfg_callees: HashMap::new(),
     };
+    meta.select_owned_cfg(&mir.functions);
 
     // Select matching tests
     let selected_tests: Vec<(usize, &MirTest)> = mir
@@ -1004,7 +1024,7 @@ pub(crate) fn compile_and_run_project_tests(
     {
         let _ = decl.mod_name;
         traps.set_current_module(m_idx);
-        let meta = ProgramMeta {
+        let mut meta = ProgramMeta {
             gpu_sites: HashMap::new(),
             structs: &mir.structs,
             struct_by_name: decl.struct_by_name,
@@ -1015,7 +1035,10 @@ pub(crate) fn compile_and_run_project_tests(
             fn_ids: decl.fn_ids,
             unique_fbip_fns: HashMap::new(),
             foreign_fns: declare_foreign_fns(&mut jit_mod, mir, ptr_ty)?,
+            owned_cfg_fns: HashSet::new(),
+            cfg_callees: HashMap::new(),
         };
+        meta.select_owned_cfg(&mir.functions);
 
         for (idx, f) in mir.functions.iter().enumerate() {
             let Some(func_id) = meta.fn_ids[idx] else {
@@ -1979,6 +2002,25 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
             );
         }
     }
+    let mut callee_refs: HashMap<&str, FuncRef> = HashMap::new();
+    for inst in cfg.blocks.iter().flat_map(|bb| &bb.insts) {
+        let (MirInst::Assign {
+            rvalue: MirRvalue::Call { callee, .. },
+            ..
+        }
+        | MirInst::Eval {
+            rvalue: MirRvalue::Call { callee, .. },
+            ..
+        }) = inst
+        else {
+            continue;
+        };
+        if let Some(&(id, _)) = meta.cfg_callees.get(callee)
+            && !callee_refs.contains_key(callee.as_str())
+        {
+            callee_refs.insert(callee, module.declare_func_in_func(id, &mut ctx.func));
+        }
+    }
 
     {
         let mut builder = FunctionBuilder::new(&mut ctx.func, builder_ctx);
@@ -2113,6 +2155,34 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
             }
         };
 
+        // Callees borrow heap arguments and return an owned result (see `owned_cfg_functions`),
+        // so the surrounding `dup`/`drop` instructions already balance every call.
+        let emit_call = |builder: &mut FunctionBuilder<'_>,
+                         callee: &str,
+                         args: &[(Value, Ty)]|
+         -> Result<Value, String> {
+            if callee == "print" {
+                let [(value, ty)] = args else {
+                    return Err("print expects one argument in native CFG".to_string());
+                };
+                let print = match ty {
+                    Ty::Str => rt.print_str,
+                    Ty::Bool => rt.print_bool,
+                    _ => rt.print_i64,
+                };
+                if let Some(print) = print {
+                    builder.ins().call(print, &[*value]);
+                }
+                return Ok(builder.ins().iconst(types::I64, 0));
+            }
+            let callee_ref = *callee_refs
+                .get(callee)
+                .ok_or_else(|| format!("unsupported native CFG callee '{callee}'"))?;
+            let values: Vec<Value> = args.iter().map(|(value, _)| *value).collect();
+            let call = builder.ins().call(callee_ref, &values);
+            Ok(builder.inst_results(call)[0])
+        };
+
         for (bb_idx, bb) in cfg.blocks.iter().enumerate() {
             if bb_idx > 0 {
                 builder.switch_to_block(blocks[bb_idx]);
@@ -2221,6 +2291,22 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
                         let (val, _) = eval_place(&mut builder, place, &local_vars, &temp_vars)?;
                         builder.ins().call(rt.promote_atomic, &[val]);
                     }
+                    MirInst::Eval {
+                        rvalue: MirRvalue::Call { callee, args },
+                        ..
+                    } => {
+                        let mut values = Vec::with_capacity(args.len());
+                        for arg in args {
+                            values.push(eval_op(
+                                &mut builder,
+                                &arg.operand,
+                                &mut local_strings,
+                                &local_vars,
+                                &temp_vars,
+                            )?);
+                        }
+                        emit_call(&mut builder, callee, &values)?;
+                    }
                     MirInst::Assign { place, rvalue, .. } => {
                         let val = match rvalue {
                             MirRvalue::Use(op) => {
@@ -2244,6 +2330,19 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
                                 let tag = builder.ins().iconst(types::I64, 1);
                                 let call = builder.ins().call(rt.tagged_new1, &[tag, value]);
                                 builder.inst_results(call)[0]
+                            }
+                            MirRvalue::Call { callee, args } => {
+                                let mut values = Vec::with_capacity(args.len());
+                                for arg in args {
+                                    values.push(eval_op(
+                                        &mut builder,
+                                        &arg.operand,
+                                        &mut local_strings,
+                                        &local_vars,
+                                        &temp_vars,
+                                    )?);
+                                }
+                                emit_call(&mut builder, callee, &values)?
                             }
                             MirRvalue::Binary { op, left, right } => {
                                 let (lv, lty) = eval_op(
@@ -2685,7 +2784,7 @@ pub(crate) fn compile_user_fn<M: Module>(
     string_src: StringSource<'_>,
     ptr_ty: Type,
 ) -> Result<(), String> {
-    if use_owned_cfg_path(mir_fn, meta) {
+    if meta.owned_cfg_fns.contains(&func_id) {
         return compile_native_cfg_fn(
             module,
             ctx,

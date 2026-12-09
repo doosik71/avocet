@@ -21,6 +21,11 @@ fn a_million_recursive_records_are_reclaimed_iteratively() {
     verify_memory_program("remediation_r2_deferred", "1000000");
 }
 
+#[test]
+fn heap_values_crossing_native_calls_are_released() {
+    verify_memory_program("remediation_r2_calls", "1000013888890");
+}
+
 fn verify_memory_program(name: &str, expected: &str) {
     let avocet = env!("CARGO_BIN_EXE_avocet");
     let fixture = probe(name);
@@ -64,7 +69,8 @@ fn verify_memory_program(name: &str, expected: &str) {
             "{}",
             String::from_utf8_lossy(&run.stderr)
         );
-        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), expected);
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert_eq!(stdout.lines().last().unwrap_or_default().trim(), expected);
     }
 }
 

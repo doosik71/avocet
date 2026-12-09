@@ -1,0 +1,19 @@
+struct Pair {
+    pub left: i64
+    pub right: i64
+}
+
+fn keep_last(rounds: i64) -> i64 {
+    let mut last = Pair { left: 0, right: 0 }
+    let mut i = 0
+    while i < rounds {
+        let pair = Pair { left: i, right: i * 2 }
+        last = pair
+        i += 1
+    }
+    return last.left + last.right
+}
+
+test "a value kept across loop iterations does not share a reused stack slot" {
+    assert keep_last(5) == 12
+}
