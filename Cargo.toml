@@ -11,6 +11,7 @@ members = [
     "crates/avocet-codegen-mlir",
     "crates/avocet-mcp",
     "crates/avocet-lsp",
+    "crates/avocet-pkg",
     "crates/avocet-ffi",
     "runtime/avocet-rt",
     "runtime/avocet-hal",
@@ -33,6 +34,7 @@ avocet-codegen-cranelift = { path = "crates/avocet-codegen-cranelift" }
 avocet-codegen-mlir = { path = "crates/avocet-codegen-mlir" }
 avocet-lsp = { path = "crates/avocet-lsp" }
 avocet-mcp = { path = "crates/avocet-mcp" }
+avocet-pkg = { path = "crates/avocet-pkg" }
 avocet-ffi = { path = "crates/avocet-ffi" }
 avocet-rt = { path = "runtime/avocet-rt" }
 avocet-hal = { path = "runtime/avocet-hal" }

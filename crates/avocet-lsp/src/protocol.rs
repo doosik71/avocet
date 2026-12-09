@@ -118,7 +118,18 @@ pub fn uri_to_normalized_path(uri: &str) -> String {
     } else {
         uri.to_string()
     };
-    raw.replace('\\', "/")
+    let mut norm = raw.replace('\\', "/");
+    // One key per file: VS Code sends `e:/…`, canonical paths read `E:/…`.
+    let bytes = norm.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_uppercase() && bytes[1] == b':' {
+        norm[..1].make_ascii_lowercase();
+    }
+    norm
+}
+
+/// The key the server files `path` under (the same key its `file://` URI gives).
+pub fn path_to_key(path: &Path) -> String {
+    uri_to_normalized_path(&path_to_uri(path))
 }
 
 /// Converts a `file://` URI into a local [`PathBuf`].

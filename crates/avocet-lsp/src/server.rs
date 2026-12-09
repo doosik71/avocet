@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use avocet_diag::{Diagnostic, SourceFile};
 use avocet_hir::{ModuleIndex, ProjectSymbolIndex, module_name_from_path};
@@ -21,9 +22,21 @@ use crate::features::{
 };
 use crate::protocol::{
     LspPosition, LspRange, json_rpc_error, json_rpc_notification, json_rpc_ok,
-    lsp_pos_to_byte_offset, path_to_uri, read_lsp_message, uri_to_normalized_path, uri_to_path_buf,
-    write_lsp_message,
+    lsp_pos_to_byte_offset, path_to_key, path_to_uri, read_lsp_message, uri_to_normalized_path,
+    uri_to_path_buf, write_lsp_message,
 };
+
+/// The packages an `Avocet.toml` resolves to, as of the manifests' modification times.
+struct ManifestModules {
+    /// Every manifest read, with its modification time then: a change re-resolves.
+    stamps: Vec<(PathBuf, Option<SystemTime>)>,
+    /// Keys of the package entry files, each filed under its package's module name.
+    entries: Vec<String>,
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
+}
 
 /// Stateful LSP 3.17 server sharing the exact same `salsa` incremental query layer as `avocet-mcp`.
 pub struct LspServer {
@@ -31,6 +44,13 @@ pub struct LspServer {
     files: HashMap<String, VirtualFile>,
     file_deps: HashMap<String, VirtualDeps>,
     module_to_key: HashMap<String, String>,
+    /// Resolved manifests by key: a package's entry file is the module its name gives
+    /// (`use shared` → `shared/src/lib.avo`), as in `avocet build`.
+    manifests: HashMap<String, ManifestModules>,
+    /// Module names fixed by a manifest, by file key; other files are named by their path.
+    pinned: HashMap<String, String>,
+    /// The manifest key governing each file, or `None` for a file outside any package.
+    file_manifest: HashMap<String, Option<String>>,
     key_to_uri: HashMap<String, String>,
     last_diagnostics: HashMap<String, Vec<Diagnostic>>,
     cached_index: Option<Arc<ProjectSymbolIndex>>,
@@ -52,6 +72,9 @@ impl LspServer {
             files: HashMap::new(),
             file_deps: HashMap::new(),
             module_to_key: HashMap::new(),
+            manifests: HashMap::new(),
+            pinned: HashMap::new(),
+            file_manifest: HashMap::new(),
             key_to_uri: HashMap::new(),
             last_diagnostics: HashMap::new(),
             cached_index: None,
@@ -61,9 +84,11 @@ impl LspServer {
         }
     }
 
-    /// Recursively pre-indexes all `.avo` files under `root` into the shared `salsa` database.
+    /// Recursively pre-indexes all `.avo` files under `root` into the shared `salsa` database,
+    /// with the dependencies of every `Avocet.toml` found there.
     pub fn load_workspace_dir(&mut self, root: &Path) -> io::Result<usize> {
         let mut loaded = 0usize;
+        let mut manifests = Vec::new();
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
             for entry in fs::read_dir(&dir)? {
@@ -84,10 +109,148 @@ impl LspServer {
                     let uri = path_to_uri(&path);
                     self.upsert_uri(&uri, content);
                     loaded += 1;
+                } else if name_str == avocet_pkg::MANIFEST_FILE {
+                    manifests.push(path);
                 }
             }
         }
+        for manifest in manifests {
+            self.sync_manifest(&manifest);
+        }
         Ok(loaded)
+    }
+
+    /// Resolves the manifest governing `key` (the nearest `Avocet.toml` above it) when it,
+    /// or a manifest it reaches, changed since it was last resolved.
+    fn sync_manifest_for(&mut self, key: &str) {
+        let manifest = avocet_pkg::discover_manifest(Path::new(key)).ok();
+        let manifest_key = manifest.as_deref().map(path_to_key);
+        self.file_manifest.insert(key.to_string(), manifest_key);
+        if let Some(manifest) = manifest {
+            self.sync_manifest(&manifest);
+        }
+    }
+
+    /// Files each package entry of `manifest` under its package's module name, loading the
+    /// dependencies from disk. A manifest that fails to resolve keeps path-based names and
+    /// logs why (shown in the extension's output channel).
+    fn sync_manifest(&mut self, manifest: &Path) {
+        let manifest_key = path_to_key(manifest);
+        if let Some(state) = self.manifests.get(&manifest_key)
+            && state.stamps.iter().all(|(p, t)| modified(p) == *t)
+        {
+            return;
+        }
+        let previous = self
+            .manifests
+            .remove(&manifest_key)
+            .map(|s| s.entries)
+            .unwrap_or_default();
+
+        let mut stamps = vec![(manifest.to_path_buf(), modified(manifest))];
+        let mut entries = Vec::new();
+        match avocet_pkg::resolve_workspace_offline(manifest) {
+            Ok(workspace) => {
+                for pkg in &workspace.packages {
+                    let pkg_dir = match &pkg.source {
+                        avocet_pkg::PackageSource::Path(rel) => workspace.root_dir.join(rel),
+                        _ => workspace
+                            .root_dir
+                            .join(".avocet")
+                            .join("deps")
+                            .join(&pkg.name),
+                    };
+                    let pkg_manifest = pkg_dir.join(avocet_pkg::MANIFEST_FILE);
+                    if path_to_key(&pkg_manifest) != manifest_key {
+                        let stamp = modified(&pkg_manifest);
+                        stamps.push((pkg_manifest, stamp));
+                    }
+                    let key = path_to_key(&pkg.entry_file);
+                    self.pin_module(&key, &pkg.entry_file, &pkg.module_name);
+                    entries.push(key);
+                }
+            }
+            Err(err) => eprintln!("avocet-lsp: {}: {err}", manifest.display()),
+        }
+
+        self.manifests.insert(
+            manifest_key,
+            ManifestModules {
+                stamps,
+                entries: entries.clone(),
+            },
+        );
+        for key in previous {
+            let still_pinned = self.manifests.values().any(|m| m.entries.contains(&key));
+            if !entries.contains(&key) && !still_pinned {
+                self.pinned.remove(&key);
+                self.set_module(&key, module_name_from_path(&key));
+            }
+        }
+    }
+
+    /// Fixes the module name of the file at `path`, loading it from disk if it is not open.
+    fn pin_module(&mut self, key: &str, path: &Path, module: &str) {
+        self.pinned.insert(key.to_string(), module.to_string());
+        if self.files.contains_key(key) {
+            self.set_module(key, module.to_string());
+        } else if let Ok(text) = fs::read_to_string(path) {
+            self.upsert_uri(&path_to_uri(path), text);
+        }
+    }
+
+    /// Renames the module the file at `key` is `use`d by.
+    fn set_module(&mut self, key: &str, module: String) {
+        let Some(&vfile) = self.files.get(key) else {
+            return;
+        };
+        let old = vfile.module(&self.db).clone();
+        if old != module {
+            if self.module_to_key.get(&old).is_some_and(|k| k == key) {
+                self.module_to_key.remove(&old);
+            }
+            vfile.set_module(&mut self.db).to(module.clone());
+            self.index_dirty = true;
+        }
+        self.register_module(module, key);
+    }
+
+    /// Files `key` under `module`, unless a manifest already gave that name to another file.
+    fn register_module(&mut self, module: String, key: &str) {
+        if let Some(existing) = self.module_to_key.get(&module)
+            && existing != key
+            && self.pinned.get(existing) == Some(&module)
+            && self.pinned.get(key) != Some(&module)
+        {
+            return;
+        }
+        self.module_to_key.insert(module, key.to_string());
+    }
+
+    /// Outside a package, `use a.b` names the file `a/b.avo` beside the file using it (as in a
+    /// single-file `avocet build`) or beside a directory above it. Loads it under that name.
+    fn load_sibling_module(&mut self, file_key: &str, module: &str) -> Option<String> {
+        if module == "std" || module.starts_with("std.") || module.contains(':') {
+            return None;
+        }
+        let relative: PathBuf = module.split('.').collect();
+        let mut dir = Path::new(file_key).parent();
+        while let Some(d) = dir {
+            let candidate = d.join(&relative).with_extension("avo");
+            if candidate.is_file() {
+                let key = path_to_key(&candidate);
+                if !self.files.contains_key(&key) {
+                    let text = fs::read_to_string(&candidate).ok()?;
+                    self.upsert_uri(&path_to_uri(&candidate), text);
+                }
+                if !self.pinned.contains_key(&key) {
+                    self.set_module(&key, module.to_string());
+                }
+                return Some(key);
+            }
+            dir = d.parent();
+        }
+        None
     }
 
     /// Runs the standard LSP `Content-Length` stdio loop until `exit` or EOF.
@@ -315,10 +478,13 @@ impl LspServer {
             }
             vfile
         } else {
-            let mod_name = module_name_from_path(&key);
+            let mod_name = match self.pinned.get(&key) {
+                Some(name) => name.clone(),
+                None => module_name_from_path(&key),
+            };
             let vfile = VirtualFile::new(&self.db, key.clone(), content, mod_name.clone());
-            self.module_to_key.insert(mod_name, key.clone());
-            self.files.insert(key, vfile);
+            self.files.insert(key.clone(), vfile);
+            self.register_module(mod_name, &key);
             self.index_dirty = true;
             vfile
         }
@@ -341,11 +507,17 @@ impl LspServer {
 
     fn deps_for(&mut self, file_key: &str, vfile: VirtualFile) -> VirtualDeps {
         let parsed = parse_virtual_file(&self.db, vfile);
+        let outside_package = matches!(self.file_manifest.get(file_key), Some(None));
         let mut resolved: Vec<VirtualFile> = Vec::new();
         for imp in &parsed.imports {
-            if let Some(dep_key) = self.module_to_key.get(imp)
+            let dep_key = match self.module_to_key.get(imp) {
+                Some(k) => Some(k.clone()),
+                None if outside_package => self.load_sibling_module(file_key, imp),
+                None => None,
+            };
+            if let Some(dep_key) = dep_key
                 && dep_key != file_key
-                && let Some(&dep_vf) = self.files.get(dep_key)
+                && let Some(&dep_vf) = self.files.get(&dep_key)
                 && !resolved.contains(&dep_vf)
             {
                 resolved.push(dep_vf);
@@ -371,6 +543,8 @@ impl LspServer {
             return Arc::clone(idx);
         }
 
+        // Cleared first: a module loaded while indexing (a sibling file) marks it dirty again.
+        self.index_dirty = false;
         let mut keys: Vec<String> = self.files.keys().cloned().collect();
         keys.sort();
         let mut mods: Vec<Arc<ModuleIndex>> = Vec::with_capacity(keys.len());
@@ -383,7 +557,6 @@ impl LspServer {
 
         let idx = Arc::new(ProjectSymbolIndex::build(&mods));
         self.cached_index = Some(Arc::clone(&idx));
-        self.index_dirty = false;
         idx
     }
 
@@ -410,6 +583,7 @@ impl LspServer {
                 json!({ "uri": uri, "diagnostics": [] }),
             );
         };
+        self.sync_manifest_for(&key);
         let vdeps = self.deps_for(&key, vfile);
         let checked = check_virtual_file(&self.db, vfile, vdeps);
         let source = SourceFile::new(&key, vfile.text(&self.db).clone());

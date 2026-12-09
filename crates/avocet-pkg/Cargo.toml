@@ -1,0 +1,12 @@
+[package]
+name = "avocet-pkg"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Avocet package manifests, lockfiles and dependency resolution shared by the CLI and the language server"
+
+[dependencies]
+
+[lints]
+workspace = true

@@ -12,6 +12,7 @@ avocet-diag.workspace = true
 avocet-hir.workspace = true
 avocet-mcp.workspace = true
 avocet-mir.workspace = true
+avocet-pkg.workspace = true
 avocet-parser.workspace = true
 salsa.workspace = true
 serde.workspace = true

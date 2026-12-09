@@ -1,4 +1,3 @@
-mod pkg;
 mod siblings;
 mod test_isolation;
 
@@ -10,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use avocet_codegen_cranelift::BuildOptions;
 use avocet_diag::{AiJsonReport, ReportStatus, SourceFile};
+use avocet_pkg as pkg;
 use clap::{Parser, Subcommand, ValueEnum};
 
 static RUN_SEQ: AtomicU64 = AtomicU64::new(1);

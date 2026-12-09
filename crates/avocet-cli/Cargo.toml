@@ -22,6 +22,7 @@ avocet-hir.workspace = true
 avocet-lsp.workspace = true
 avocet-mcp.workspace = true
 avocet-mir.workspace = true
+avocet-pkg.workspace = true
 avocet-parser.workspace = true
 clap.workspace = true
 

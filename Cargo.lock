@@ -123,6 +123,7 @@ dependencies = [
  "avocet-mcp",
  "avocet-mir",
  "avocet-parser",
+ "avocet-pkg",
  "clap",
  "object",
  "serde_json",
@@ -225,6 +226,7 @@ dependencies = [
  "avocet-mcp",
  "avocet-mir",
  "avocet-parser",
+ "avocet-pkg",
  "salsa",
  "serde",
  "serde_json",
@@ -273,6 +275,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "avocet-pkg"
+version = "0.1.0-beta.3"
 
 [[package]]
 name = "avocet-rt"

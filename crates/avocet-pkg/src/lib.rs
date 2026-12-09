@@ -1,5 +1,6 @@
 //! Avocet Package Manager (`avocet pkg`) manifest, lockfile, SHA-256 content hashing,
-//! and local (`path`) / Git (`git`) dependency resolution (Week 30).
+//! and local (`path`) / Git (`git`) dependency resolution (Week 30). Shared by the CLI and
+//! the language server, which resolves offline ([`resolve_workspace_offline`]).
 //!
 //! Zero external TOML/crypto crate dependencies so the entire compiler workspace stays 100%
 //! offline-buildable while producing deterministic `Avocet.toml` and `Avocet.lock` files.
@@ -685,6 +686,28 @@ pub fn add_dependency(
 /// Resolves a single-package or multi-package workspace manifest into a topologically sorted
 /// package graph with verified local/Git sources and SHA-256 content checksums.
 pub fn resolve_workspace(manifest_path: &Path) -> Result<ResolvedWorkspace, String> {
+    resolve_workspace_with(manifest_path, Resolve::Fetch)
+}
+
+/// Resolves the package graph without side effects, for an editor. A Git dependency is
+/// taken from its existing checkout under `.avocet/deps` and left out when there is none (its
+/// `use` then reports an undefined module until a build fetches it). No checksum is
+/// computed, and nothing is cloned, fetched or written.
+pub fn resolve_workspace_offline(manifest_path: &Path) -> Result<ResolvedWorkspace, String> {
+    resolve_workspace_with(manifest_path, Resolve::Offline)
+}
+
+/// Whether resolution may fetch Git dependencies and hash package contents.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Resolve {
+    Fetch,
+    Offline,
+}
+
+fn resolve_workspace_with(
+    manifest_path: &Path,
+    mode: Resolve,
+) -> Result<ResolvedWorkspace, String> {
     let canonical_manifest = canonicalize_clean(manifest_path)?;
     let root_dir = canonical_manifest
         .parent()
@@ -706,6 +729,7 @@ pub fn resolve_workspace(manifest_path: &Path) -> Result<ResolvedWorkspace, Stri
 
     struct ResolverState {
         workspace_root: PathBuf,
+        mode: Resolve,
         loaded: HashMap<String, LoadedPkg>,
         dir_by_name: HashMap<String, PathBuf>,
     }
@@ -761,7 +785,10 @@ pub fn resolve_workspace(manifest_path: &Path) -> Result<ResolvedWorkspace, Stri
             let entry_src = fs::read_to_string(&entry_file)
                 .map_err(|e| format!("failed to read '{}': {e}", entry_file.display()))?;
             let has_main_entry = entry_src.contains("fn main(") || entry_src.contains("fn main (");
-            let checksum = compute_package_checksum(&pkg_dir)?;
+            let checksum = match self.mode {
+                Resolve::Fetch => compute_package_checksum(&pkg_dir)?,
+                Resolve::Offline => String::new(),
+            };
 
             // Reserve entry before recursing so mutual dependencies don't infinitely recurse
             // during loading (cycle detection runs cleanly in topological sort right after).
@@ -782,8 +809,16 @@ pub fn resolve_workspace(manifest_path: &Path) -> Result<ResolvedWorkspace, Stri
 
             let mut dep_names = Vec::new();
             for (dep_name, dep_spec) in &manifest.dependencies {
-                let (dep_dir, dep_source) =
-                    resolve_dependency_source(&self.workspace_root, &pkg_dir, dep_name, dep_spec)?;
+                let Some((dep_dir, dep_source)) = resolve_dependency_source(
+                    &self.workspace_root,
+                    &pkg_dir,
+                    dep_name,
+                    dep_spec,
+                    self.mode,
+                )?
+                else {
+                    continue;
+                };
                 let resolved_name =
                     self.load_recursive(&dep_dir, dep_source, false, Some(dep_name))?;
                 dep_names.push(resolved_name);
@@ -799,6 +834,7 @@ pub fn resolve_workspace(manifest_path: &Path) -> Result<ResolvedWorkspace, Stri
 
     let mut state = ResolverState {
         workspace_root: root_dir.clone(),
+        mode,
         loaded: HashMap::new(),
         dir_by_name: HashMap::new(),
     };
@@ -914,7 +950,8 @@ fn resolve_dependency_source(
     declaring_pkg_dir: &Path,
     dep_name: &str,
     spec: &DependencySpec,
-) -> Result<(PathBuf, PackageSource), String> {
+    mode: Resolve,
+) -> Result<Option<(PathBuf, PackageSource)>, String> {
     if let Some(rel_path) = &spec.path {
         let target = declaring_pkg_dir.join(rel_path);
         if !target.is_dir() {
@@ -925,20 +962,29 @@ fn resolve_dependency_source(
         }
         let canon = canonicalize_clean(&target)?;
         let rel_norm = normalize_rel_path(workspace_root, &canon);
-        return Ok((canon, PackageSource::Path(rel_norm)));
+        return Ok(Some((canon, PackageSource::Path(rel_norm))));
     }
 
     if let Some(git_url) = &spec.git {
-        let (checkout_dir, rev) = checkout_git_dependency(workspace_root, dep_name, git_url, spec)?;
+        let (checkout_dir, rev) = match mode {
+            Resolve::Fetch => checkout_git_dependency(workspace_root, dep_name, git_url, spec)?,
+            Resolve::Offline => {
+                let checkout = workspace_root.join(".avocet").join("deps").join(dep_name);
+                if !checkout.join(MANIFEST_FILE).is_file() {
+                    return Ok(None);
+                }
+                (canonicalize_clean(&checkout)?, String::new())
+            }
+        };
         let normalized_url = git_url.replace('\\', "/");
-        return Ok((
+        return Ok(Some((
             checkout_dir,
             PackageSource::Git {
                 url: normalized_url,
                 reference: spec.git_ref().map(ToOwned::to_owned),
                 rev,
             },
-        ));
+        )));
     }
 
     Err(format!(
