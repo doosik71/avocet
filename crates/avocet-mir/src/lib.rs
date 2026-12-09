@@ -101,8 +101,13 @@ fn monomorphize_with_cfgs(source: &SourceFile, program: &mut MirProgram) {
     }
     *program = mono;
     let fn_sigs: Vec<avocet_hir::FnSig> = program.functions.iter().map(|f| f.sig.clone()).collect();
-    let ctx =
-        cfg_builder::CfgLoweringContext::new(source, &fn_sigs, &program.structs, &program.enums);
+    let ctx = cfg_builder::CfgLoweringContext::new(
+        source,
+        &fn_sigs,
+        &program.structs,
+        &program.enums,
+        (&program.imported_structs, &program.imported_enums),
+    );
     for f in &mut program.functions {
         let name = f.cfg.name.clone();
         f.cfg = ctx.build_fn_cfg(name, &f.sig, &f.locals, &f.contracts, &f.body);

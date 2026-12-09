@@ -46,7 +46,13 @@ impl<'a> MirBuilder<'a> {
         // Week 16: Enforce MVS second-class reference storage ban on structs and enums.
         self.verify_second_class_ref_declarations(hir);
 
-        let cfg_ctx = CfgLoweringContext::new(self.source, &self.fn_sigs, &hir.structs, &hir.enums);
+        let cfg_ctx = CfgLoweringContext::new(
+            self.source,
+            &self.fn_sigs,
+            &hir.structs,
+            &hir.enums,
+            (&hir.imported_structs, &hir.imported_enums),
+        );
 
         let mut functions = Vec::with_capacity(hir.functions.len());
         for f in &hir.functions {
@@ -124,6 +130,8 @@ impl<'a> MirBuilder<'a> {
             promote_fns: Vec::new(),
             spawn_promotions: Vec::new(),
             inlining_stats: crate::inline::InliningStats::default(),
+            imported_structs: hir.imported_structs.clone(),
+            imported_enums: hir.imported_enums.clone(),
         }
     }
 

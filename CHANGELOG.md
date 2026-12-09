@@ -7,6 +7,10 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
 
 ### Fixed
 
+- **Records, enums, constants and methods of another module compile** (`geo.Acc.hits` was `unknown field` in code generation). An imported enum variant no longer resolves to a local enum with the same index, and a dotted module path (`geometry.temp`) is no longer split at its first dot.
+- **A test that does not compile fails alone.** An error inside a `test` block, or a construct code generation does not support there, fails that test with its diagnostic; the other tests still run. An error outside every test still stops the run.
+- `Avocet.lock` records a path dependency outside the workspace root relative to it (`path:../shared`) instead of as an absolute path.
+- MCP `avocet_query_symbol` accepts `c::header.h::symbol` and `py::module::symbol`.
 - **Sized integer overflow traps (`E3021`, `integer_overflow`).** `+ - * /`, negation and compound assignment on `i8`–`i32`/`u8`–`u32`, and conversions to them (`u8(n)`), raise `E3021` when the result does not fit the type, instead of keeping a 64-bit result (`let b: u8 = 250 + x` could hold 260). JIT, AOT and `--release` executables (exit code 101) report the operation.
 - **Generic enums** work: `Maybe.Just(5)` is `Maybe<i64>`, a unit variant takes its type arguments from the expected type, and patterns substitute the payload types, also for an enum from another module. Native code matches and constructs generic enum instances.
 - Tuple element assignment (`t.0 = v`, `t.1 += 1`) compiles on every path with copy-on-write, instead of failing in the JIT with an internal error.
@@ -25,6 +29,7 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
 
 ### Added
 
+- **Sibling modules in a single-file build**: `use geo.shapes as sh` names `geo/shapes.avo` under the directory of the file being built, for `check`, `test`, `build`, `run` and MCP `avocet_run_tests`. A `use` that names no file is `E4002`, naming the path it looked for.
 - **`let` patterns**: `let (a, (b, _)) = pair` destructures tuples, nested and with `mut`. A pattern that may not match (`Some(v)`, a variant, a literal) is `E4012`.
 - **Explicit type arguments on struct literals**: `Box<str> { value: "a" }`. A wrong number of type arguments is `E4003`. `grammar-ebnf.md` now defines `StructLit` and tuple patterns.
 - **String escapes `\xHH` (ASCII) and `\u{...}`** in string literals; `fmt` prints other control characters as `\u{...}`.

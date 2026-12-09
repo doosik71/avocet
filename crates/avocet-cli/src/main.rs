@@ -1,4 +1,6 @@
 mod pkg;
+mod siblings;
+mod test_isolation;
 
 use std::fs;
 use std::io;
@@ -610,7 +612,24 @@ fn run_pkg(command: PkgCommands) -> ExitCode {
 
 enum TargetInput {
     SingleFile(PathBuf),
-    Workspace(PathBuf),
+    Workspace(WorkspaceInput),
+}
+
+/// A program of several modules: a package workspace, or a single file with the sibling
+/// modules its `use` declarations name (see `siblings`).
+enum WorkspaceInput {
+    Manifest(PathBuf),
+    Siblings(PathBuf, pkg::ResolvedWorkspace),
+}
+
+impl WorkspaceInput {
+    /// The file a single-file build started from.
+    fn single_file(&self) -> Option<&Path> {
+        match self {
+            WorkspaceInput::Manifest(_) => None,
+            WorkspaceInput::Siblings(entry, _) => Some(entry),
+        }
+    }
 }
 
 fn resolve_target_input(
@@ -619,7 +638,7 @@ fn resolve_target_input(
 ) -> Result<TargetInput, ExitCode> {
     if let Some(mp) = manifest_path {
         return match pkg::discover_manifest(mp) {
-            Ok(m) => Ok(TargetInput::Workspace(m)),
+            Ok(m) => Ok(TargetInput::Workspace(WorkspaceInput::Manifest(m))),
             Err(err) => {
                 eprintln!("error: {err}");
                 Err(ExitCode::from(2))
@@ -629,10 +648,20 @@ fn resolve_target_input(
 
     if let Some(path) = file {
         if path.extension().and_then(|s| s.to_str()) == Some("avo") {
-            return Ok(TargetInput::SingleFile(path.to_path_buf()));
+            return match siblings::sibling_workspace(path) {
+                Ok(Some(workspace)) => Ok(TargetInput::Workspace(WorkspaceInput::Siblings(
+                    path.to_path_buf(),
+                    workspace,
+                ))),
+                Ok(None) => Ok(TargetInput::SingleFile(path.to_path_buf())),
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    Err(ExitCode::from(2))
+                }
+            };
         }
         return match pkg::discover_manifest(path) {
-            Ok(m) => Ok(TargetInput::Workspace(m)),
+            Ok(m) => Ok(TargetInput::Workspace(WorkspaceInput::Manifest(m))),
             Err(err) => {
                 eprintln!("error: {err}");
                 Err(ExitCode::from(2))
@@ -641,7 +670,7 @@ fn resolve_target_input(
     }
 
     match pkg::discover_manifest(Path::new(".")) {
-        Ok(m) => Ok(TargetInput::Workspace(m)),
+        Ok(m) => Ok(TargetInput::Workspace(WorkspaceInput::Manifest(m))),
         Err(err) => {
             eprintln!("error: {err} (or pass a `.avo` file path)");
             Err(ExitCode::from(2))
@@ -658,25 +687,49 @@ struct CompiledModule {
 struct CompiledWorkspace {
     workspace: pkg::ResolvedWorkspace,
     modules: Vec<CompiledModule>,
+    /// Tests that did not compile, failed alone (`avocet test` only, see `test_isolation`).
+    isolated: Option<test_isolation::Isolated>,
+}
+
+/// The tests `avocet test` runs: those of `package`, or of the workspace members.
+#[derive(Clone, Copy)]
+struct TestSelection<'a> {
+    package: Option<&'a str>,
+    filter: Option<&'a str>,
+}
+
+impl TestSelection<'_> {
+    fn runs(&self, pkg: &pkg::ResolvedPackage) -> bool {
+        match self.package {
+            Some(p) => pkg.name == p,
+            None => pkg.is_workspace_member,
+        }
+    }
 }
 
 fn compile_workspace_to_mir(
-    manifest_path: &Path,
+    input: &WorkspaceInput,
     error_format: ErrorFormat,
+    tests: Option<TestSelection<'_>>,
 ) -> Result<CompiledWorkspace, ExitCode> {
-    let workspace = match pkg::resolve_workspace(manifest_path) {
-        Ok(w) => w,
-        Err(err) => {
-            eprintln!("error: {err}");
-            return Err(ExitCode::from(2));
+    let workspace = match input {
+        WorkspaceInput::Manifest(manifest_path) => {
+            let workspace = match pkg::resolve_workspace(manifest_path) {
+                Ok(w) => w,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return Err(ExitCode::from(2));
+                }
+            };
+            // Keep Avocet.lock synchronized automatically when building/testing a workspace.
+            if let Err(err) = workspace.write_lockfile() {
+                eprintln!("error: {err}");
+                return Err(ExitCode::from(2));
+            }
+            workspace
         }
+        WorkspaceInput::Siblings(_, workspace) => workspace.clone(),
     };
-
-    // Keep Avocet.lock synchronized automatically when building/testing a workspace.
-    if let Err(err) = workspace.write_lockfile() {
-        eprintln!("error: {err}");
-        return Err(ExitCode::from(2));
-    }
 
     let mut sources = Vec::with_capacity(workspace.packages.len());
     let mut parsed_programs = Vec::with_capacity(workspace.packages.len());
@@ -722,6 +775,30 @@ fn compile_workspace_to_mir(
         mir_programs.push(mir_res.program);
     }
 
+    // `avocet test`: errors inside test blocks fail those tests alone.
+    let mut isolated = None;
+    if let Some(selection) = tests
+        && has_errors(&diagnostics)
+    {
+        let mut candidates: Vec<test_isolation::TestModule<'_>> = workspace
+            .packages
+            .iter()
+            .zip(sources.iter())
+            .zip(mir_programs.iter_mut())
+            .filter(|((pkg, _), _)| selection.runs(pkg))
+            .map(|((pkg, source), mir)| test_isolation::TestModule {
+                source,
+                mir,
+                prefix: format!("{}::", pkg.module_name),
+            })
+            .collect();
+        isolated = test_isolation::isolate_failing_tests(
+            &mut diagnostics,
+            &mut candidates,
+            selection.filter,
+        );
+    }
+
     if has_errors(&diagnostics) {
         return Err(emit_report(
             &AiJsonReport::from_diagnostics(diagnostics),
@@ -745,7 +822,11 @@ fn compile_workspace_to_mir(
         .map(|((pkg, source), mir)| CompiledModule { pkg, source, mir })
         .collect();
 
-    Ok(CompiledWorkspace { workspace, modules })
+    Ok(CompiledWorkspace {
+        workspace,
+        modules,
+        isolated,
+    })
 }
 
 fn run_check_dispatch(
@@ -757,7 +838,7 @@ fn run_check_dispatch(
     match resolve_target_input(file, manifest_path) {
         Ok(TargetInput::SingleFile(p)) => run_check(&p, error_format, dump_mir),
         Ok(TargetInput::Workspace(mp)) => {
-            let compiled = match compile_workspace_to_mir(&mp, error_format) {
+            let compiled = match compile_workspace_to_mir(&mp, error_format, None) {
                 Ok(c) => c,
                 Err(code) => return code,
             };
@@ -784,7 +865,8 @@ fn run_test_dispatch(
     match resolve_target_input(file, manifest_path) {
         Ok(TargetInput::SingleFile(p)) => run_test(&p, filter, error_format),
         Ok(TargetInput::Workspace(mp)) => {
-            let mut compiled = match compile_workspace_to_mir(&mp, error_format) {
+            let selection = TestSelection { package, filter };
+            let mut compiled = match compile_workspace_to_mir(&mp, error_format, Some(selection)) {
                 Ok(c) => c,
                 Err(code) => return code,
             };
@@ -813,20 +895,16 @@ fn run_test_dispatch(
                 .iter()
                 .map(|m| (m.pkg.module_name.clone(), &m.source, &m.mir))
                 .collect();
+            let isolated = compiled.isolated.take();
             match avocet_codegen_cranelift::run_project_tests(&jit_inputs, filter) {
-                Ok(test_report) => match error_format {
-                    ErrorFormat::AiJson => {
-                        emit_report(&test_report.to_ai_json_report(), error_format)
+                Ok(mut test_report) => {
+                    let mut extra = Vec::new();
+                    if let Some(isolated) = isolated {
+                        test_report.outcomes.extend(isolated.outcomes);
+                        extra = isolated.extra;
                     }
-                    ErrorFormat::Human => {
-                        println!("{}", test_report.format_human());
-                        if test_report.all_passed() {
-                            ExitCode::SUCCESS
-                        } else {
-                            ExitCode::from(1)
-                        }
-                    }
-                },
+                    report_tests(&test_report, extra, error_format)
+                }
                 Err(err) => {
                     eprintln!("error: Cranelift JIT failed: {err}");
                     ExitCode::from(2)
@@ -834,6 +912,36 @@ fn run_test_dispatch(
             }
         }
         Err(code) => code,
+    }
+}
+
+/// Prints a test run with `diagnostics` (warnings, or errors of tests that did not compile)
+/// and returns the exit status: failure when a test failed.
+fn report_tests(
+    test_report: &avocet_codegen_cranelift::TestRunReport,
+    diagnostics: Vec<avocet_diag::Diagnostic>,
+    error_format: ErrorFormat,
+) -> ExitCode {
+    match error_format {
+        ErrorFormat::AiJson => {
+            let mut all = diagnostics;
+            all.extend(test_report.to_ai_json_report().diagnostics);
+            emit_report(&AiJsonReport::from_diagnostics(all), error_format)
+        }
+        ErrorFormat::Human => {
+            if !diagnostics.is_empty() {
+                println!(
+                    "{}",
+                    AiJsonReport::from_diagnostics(diagnostics).format_human()
+                );
+            }
+            println!("{}", test_report.format_human());
+            if test_report.all_passed() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            }
+        }
     }
 }
 
@@ -898,7 +1006,7 @@ fn run_build_dispatch(
             run_build(&p, &opts, release, gpu, emit_llvm_ir, error_format)
         }
         Ok(TargetInput::Workspace(mp)) => {
-            let compiled = match compile_workspace_to_mir(&mp, error_format) {
+            let compiled = match compile_workspace_to_mir(&mp, error_format, None) {
                 Ok(c) => c,
                 Err(code) => return code,
             };
@@ -932,14 +1040,18 @@ fn run_build_dispatch(
                     error_format,
                 );
             }
-            let output_path = output.map(Path::to_path_buf).unwrap_or_else(|| {
-                default_workspace_output(
-                    &compiled.workspace.root_dir,
-                    &entry_pkg.name,
-                    release,
-                    emit_obj,
-                )
-            });
+            let output_path =
+                output
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| match mp.single_file() {
+                        Some(entry) => default_build_output(entry, emit_obj),
+                        None => default_workspace_output(
+                            &compiled.workspace.root_dir,
+                            &entry_pkg.name,
+                            release,
+                            emit_obj,
+                        ),
+                    });
 
             let mut release_note = String::new();
             if release {
@@ -1027,7 +1139,7 @@ fn run_aot_dispatch(
     match resolve_target_input(file, manifest_path) {
         Ok(TargetInput::SingleFile(p)) => run_aot(&p, release, gpu, error_format, args),
         Ok(TargetInput::Workspace(mp)) => {
-            let compiled = match compile_workspace_to_mir(&mp, error_format) {
+            let compiled = match compile_workspace_to_mir(&mp, error_format, None) {
                 Ok(c) => c,
                 Err(code) => return code,
             };
@@ -1221,40 +1333,39 @@ fn run_test(path: &Path, filter: Option<&str>, error_format: ErrorFormat) -> Exi
     diagnostics.extend(hir.diagnostics);
     let mir = avocet_mir::lower_and_check_for_codegen(&source, &hir.program);
     diagnostics.extend(mir.diagnostics);
+    let mut program = mir.program;
 
-    // Errors stop here; warnings are reported and the tests still run.
+    // An error inside a test block fails that test alone; any other error stops here.
+    // Warnings are reported and the tests still run.
+    let mut isolated = None;
     if has_errors(&diagnostics) {
-        return emit_report(&AiJsonReport::from_diagnostics(diagnostics), error_format);
+        isolated = test_isolation::isolate_failing_tests(
+            &mut diagnostics,
+            &mut [test_isolation::TestModule {
+                source: &source,
+                mir: &mut program,
+                prefix: String::new(),
+            }],
+            filter,
+        );
+        if isolated.is_none() {
+            return emit_report(&AiJsonReport::from_diagnostics(diagnostics), error_format);
+        }
     }
-    let warnings = diagnostics;
 
     match avocet_codegen_cranelift::run_tests_with_ffi(
         &source,
-        &mir.program,
+        &program,
         filter,
         &ffi_link_options(),
     ) {
-        Ok(test_report) => match error_format {
-            ErrorFormat::AiJson => {
-                let mut all = warnings;
-                all.extend(test_report.to_ai_json_report().diagnostics);
-                emit_report(&AiJsonReport::from_diagnostics(all), error_format)
+        Ok(mut test_report) => {
+            if let Some(isolated) = isolated {
+                test_report.outcomes.extend(isolated.outcomes);
+                diagnostics.extend(isolated.extra);
             }
-            ErrorFormat::Human => {
-                if !warnings.is_empty() {
-                    println!(
-                        "{}",
-                        AiJsonReport::from_diagnostics(warnings).format_human()
-                    );
-                }
-                println!("{}", test_report.format_human());
-                if test_report.all_passed() {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::from(1)
-                }
-            }
-        },
+            report_tests(&test_report, diagnostics, error_format)
+        }
         Err(err) => {
             eprintln!("error: Cranelift JIT failed: {err}");
             ExitCode::from(2)

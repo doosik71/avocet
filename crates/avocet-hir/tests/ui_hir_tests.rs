@@ -187,8 +187,8 @@ fn ui_fail_hir_suite_emits_e4xxx_ai_json_snapshots() {
 fn multi_file_module_import_and_trait_impl_passes_cleanly() {
     let mod_dir = workspace_root().join("tests").join("ui").join("modules");
     let temp_src = SourceFile::new(
-        "tests/ui/modules/temp.avo",
-        fs::read_to_string(mod_dir.join("temp.avo")).unwrap(),
+        "tests/ui/modules/geometry/temp.avo",
+        fs::read_to_string(mod_dir.join("geometry").join("temp.avo")).unwrap(),
     );
     let main_src = SourceFile::new(
         "tests/ui/modules/main_ok.avo",
@@ -234,8 +234,8 @@ fn multi_file_module_import_and_trait_impl_passes_cleanly() {
 fn multi_file_module_privacy_and_missing_module_emits_snapshot() {
     let mod_dir = workspace_root().join("tests").join("ui").join("modules");
     let temp_src = SourceFile::new(
-        "tests/ui/modules/temp.avo",
-        fs::read_to_string(mod_dir.join("temp.avo")).unwrap(),
+        "tests/ui/modules/geometry/temp.avo",
+        fs::read_to_string(mod_dir.join("geometry").join("temp.avo")).unwrap(),
     );
     let err_src = SourceFile::new(
         "tests/ui/modules/main_privacy_err.avo",

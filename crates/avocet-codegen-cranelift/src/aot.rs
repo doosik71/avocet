@@ -408,16 +408,35 @@ fn safe_symbol_segment(name: &str) -> String {
 /// calls (`MirCallee::ImportedFunction`) under the matching symbol convention, and emits
 /// `avocet_user_main` (plus optional C `main`) only when `is_entry` is `true`.
 /// `imported_native` holds the native exports of the modules compiled before this one.
+/// `project` lists every module of the program, this one included: their records, constants
+/// and impl methods are reachable under qualified names (`module.Type`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn compile_module_object(
     module_name: &str,
     raw_mir: &MirProgram,
+    project: &[(String, &MirProgram)],
     is_entry: bool,
     opts: &ObjectOptions,
     fat: Option<&avocet_hal::FatBinary>,
     imported_native: &HashMap<String, Ty>,
 ) -> Result<AotObjectArtifact, String> {
     let start = Instant::now();
-    let mir = crate::jit::prepare_program(raw_mir);
+    let raw_project: Vec<(&str, &MirProgram)> =
+        project.iter().map(|(n, m)| (n.as_str(), *m)).collect();
+    let mut mir = crate::jit::prepare_program(raw_mir);
+    crate::jit::inline_imported_consts(&mut mir, module_name, &raw_project);
+    let own = raw_project
+        .iter()
+        .position(|(n, _)| *n == module_name)
+        .ok_or_else(|| format!("module '{module_name}' is not part of its project"))?;
+    // This module's prepared program in place of its raw one.
+    let view: Vec<(&str, &MirProgram)> = raw_project
+        .iter()
+        .enumerate()
+        .map(|(i, &(n, m))| (n, if i == own { &mir } else { m }))
+        .collect();
+    let (project_structs, project_enums) = crate::jit::jit_project::project_types(own, &view);
+    let foreign = crate::jit::jit_project::foreign_methods(own, &raw_project);
 
     let mut flag_builder = settings::builder();
     flag_builder
@@ -446,17 +465,11 @@ pub(crate) fn compile_module_object(
     let mut module = ObjectModule::new(obj_builder);
     let ptr_ty = module.target_config().pointer_type();
     let rt_funcs = declare_runtime_funcs(&mut module, true, fat.is_some())?;
-    let const_values = eval_consts(&mir)?;
+    let const_values = crate::jit::jit_project::project_consts(own, &view)?;
     let string_data_ids = emit_rodata_strings(&mut module, &mir, &const_values)?;
 
-    let mut struct_by_name = HashMap::new();
-    for (i, s) in mir.structs.iter().enumerate() {
-        struct_by_name.insert(s.name.clone(), i);
-    }
-    let mut enum_by_name = HashMap::new();
-    for (i, e) in mir.enums.iter().enumerate() {
-        enum_by_name.insert(e.name.clone(), i);
-    }
+    let struct_by_name = crate::jit::index_by_name(project_structs.iter().map(|s| s.name.as_str()));
+    let enum_by_name = crate::jit::index_by_name(project_enums.iter().map(|e| e.name.as_str()));
 
     // Export all concrete functions so sibling/dependent modules can link against them.
     let mut fn_ids: Vec<Option<FuncId>> = Vec::with_capacity(mir.functions.len());
@@ -520,8 +533,9 @@ pub(crate) fn compile_module_object(
                 safe_symbol_segment(&tname),
                 m.sig.name
             );
+            // Exported: modules that use this module's types call its methods.
             let id = module
-                .declare_function(&symbol, Linkage::Local, &sig)
+                .declare_function(&symbol, Linkage::Export, &sig)
                 .map_err(|e| {
                     format!(
                         "failed to declare AOT method '{module_name}::{tname}.{}': {e}",
@@ -569,11 +583,42 @@ pub(crate) fn compile_module_object(
         imported_fns.insert((dep_mod, dep_fn), fid);
     }
 
+    // Methods of other modules' types, under the symbols their modules export.
+    let mut owned_method_params = HashMap::new();
+    let mut foreign_ids = HashMap::new();
+    for f in &foreign {
+        let mut sig = module.make_signature();
+        for p in &f.method.sig.params {
+            let param_ty = if p.is_mut { ptr_ty } else { clif_val_ty(&p.ty) };
+            sig.params.push(AbiParam::new(param_ty));
+        }
+        sig.returns
+            .push(AbiParam::new(clif_val_ty(&f.method.sig.return_type)));
+        let symbol = format!(
+            "avocet_mod_{}_impl_{}_{}_{}_{}",
+            safe_symbol_segment(raw_project[f.module].0),
+            f.imp_idx,
+            f.meth_idx,
+            safe_symbol_segment(&f.own_type_name),
+            f.method.sig.name
+        );
+        let id = module
+            .declare_function(&symbol, Linkage::Import, &sig)
+            .map_err(|e| format!("failed to import method '{}::{}': {e}", f.key.0, f.key.1))?;
+        foreign_ids.insert((f.module, f.imp_idx, f.meth_idx), id);
+    }
+    crate::jit::jit_project::add_foreign_methods(
+        &foreign,
+        |f| foreign_ids.get(&(f.module, f.imp_idx, f.meth_idx)).copied(),
+        &mut methods,
+        &mut owned_method_params,
+    );
+
     let mut meta = ProgramMeta {
         gpu_sites: gpu_sites(fat, Some(module_name)),
-        structs: &mir.structs,
+        structs: &project_structs,
         struct_by_name,
-        enums: &mir.enums,
+        enums: &project_enums,
         enum_by_name,
         methods,
         imported_fns,
@@ -583,7 +628,7 @@ pub(crate) fn compile_module_object(
         owned_cfg_fns: HashSet::new(),
         cfg_callees: HashMap::new(),
         owned_params: Vec::new(),
-        owned_method_params: HashMap::new(),
+        owned_method_params,
         imported_native: imported_native.clone(),
     };
     meta.select_owned_cfg(&mir.functions, &mir.impls);

@@ -214,12 +214,14 @@ impl<'a> Lowerer<'a> {
                             }
                         }
                     } else if !full_path.starts_with("std.") && full_path != "std" {
+                        let file = segments.join("/");
                         self.emit_error(
                             ErrorCode::E4002,
                             format!(
-                                "Undefined module '{full_path}'. Each module is a package: add \
-                                 `{package} = {{ path = \"...\" }}` to '[dependencies]' in \
-                                 'Avocet.toml'."
+                                "Undefined module '{full_path}'. A module is the file \
+                                 '{file}.avo' under the directory of the file being built, \
+                                 or a package: add `{package} = {{ path = \"...\" }}` to \
+                                 '[dependencies]' in 'Avocet.toml'."
                             ),
                             u.path.span,
                             format!("module '{full_path}' was not found"),
@@ -227,18 +229,20 @@ impl<'a> Lowerer<'a> {
                         self.unresolved_imports.insert(alias.clone());
                     }
                 } else if !full_path.starts_with("std.") && full_path != "std" {
-                    // A single file has no module graph: a module is a package's entry file.
+                    // A single file without sibling modules: no file matched the path.
+                    let file = segments.join("/");
                     self.emit_error(
                         ErrorCode::E4002,
                         format!(
-                            "Module '{full_path}' cannot be resolved in a single-file build. \
-                             Each module is a package: make '{package}' a library package \
+                            "Module '{full_path}' cannot be resolved: there is no file \
+                             '{file}.avo' under the directory of the file being built. \
+                             Create it, or make '{package}' a library package \
                              (`avocet pkg init --lib`, code in 'src/lib.avo') and add \
                              `{package} = {{ path = \"...\" }}` to the '[dependencies]' of \
                              this file's package."
                         ),
                         u.path.span,
-                        format!("module '{full_path}' is not part of a package"),
+                        format!("no module file '{file}.avo'"),
                     );
                     self.unresolved_imports.insert(alias.clone());
                 }
@@ -499,6 +503,7 @@ impl<'a> Lowerer<'a> {
         }
 
         self.attach_foreign_functions();
+        let (imported_structs, imported_enums) = self.imported_types();
         HirProgram {
             imports: self.imports.clone(),
             consts,
@@ -508,7 +513,41 @@ impl<'a> Lowerer<'a> {
             impls,
             functions,
             tests,
+            imported_structs,
+            imported_enums,
         }
+    }
+
+    /// The structs and enums of the modules this program imports, under the qualified names
+    /// it spells them by (`module.Type`); the registry already qualified their field types.
+    fn imported_types(&self) -> (Vec<HirStruct>, Vec<HirEnum>) {
+        let mut structs = Vec::new();
+        let mut enums = Vec::new();
+        let Some(reg) = self.registry else {
+            return (structs, enums);
+        };
+        let mut seen = HashSet::new();
+        for import in self.imports.iter().filter(|u| u.foreign.is_none()) {
+            let module = import.path.join(".");
+            let Some(export) = reg.get(&module).filter(|_| seen.insert(module.clone())) else {
+                continue;
+            };
+            let mut names: Vec<&String> = export.structs.keys().collect();
+            names.sort();
+            for name in names {
+                let mut s = export.structs[name].1.clone();
+                s.name = format!("{module}.{name}");
+                structs.push(s);
+            }
+            let mut names: Vec<&String> = export.enums.keys().collect();
+            names.sort();
+            for name in names {
+                let mut e = export.enums[name].1.clone();
+                e.name = format!("{module}.{name}");
+                enums.push(e);
+            }
+        }
+        (structs, enums)
     }
 
     fn build_fn_sig(&mut self, id: FnId, f: &ast::FnDecl) -> FnSig {

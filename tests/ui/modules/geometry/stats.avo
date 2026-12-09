@@ -1,0 +1,49 @@
+pub const SCALE: i64 = 10
+
+pub struct Summary {
+    pub count: i64
+    pub total: i64
+    pub label: str
+}
+
+pub enum Trend {
+    Up(i64)
+    Down(i64)
+    Flat
+}
+
+pub struct Span {
+    pub lo: i64
+    pub hi: i64
+}
+
+impl Span {
+    pub fn width(self) -> i64 {
+        return self.hi - self.lo
+    }
+}
+
+pub fn mean(total: i64, count: i64) -> i64 {
+    if count == 0 {
+        return 0
+    }
+    return total / count
+}
+
+pub fn summarize(xs: [i64], label: str) -> Summary {
+    let mut total = 0
+    for x in xs {
+        total += x
+    }
+    return Summary { count: xs.len(), total: total, label: label }
+}
+
+pub fn trend(a: i64, b: i64) -> Trend {
+    if b > a {
+        return Trend.Up(b - a)
+    }
+    if b < a {
+        return Trend.Down(a - b)
+    }
+    return Trend.Flat
+}

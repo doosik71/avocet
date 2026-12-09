@@ -390,6 +390,13 @@ pub fn version_len() -> i64 {
     assert_eq!(ver["symbol"]["returns"], "ffi.Ptr<i8>?");
     assert_eq!(ver["symbol"]["nullable_return"], true);
 
+    // TOOL-5: Rust-style `::` separators name the same symbol.
+    let colons = server
+        .tool_query_symbol(json!({ "query": "c::sqlite3.h::sqlite3_open" }))
+        .unwrap();
+    assert_eq!(colons["found"], true, "{colons}");
+    assert_eq!(colons["symbol"]["paired_release"], "sqlite3_close");
+
     // Unknown symbols return suggestions instead of an error.
     let miss = server
         .tool_query_symbol(json!({ "query": "c:sqlite3.h:sqlite3_opn" }))

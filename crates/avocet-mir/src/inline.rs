@@ -72,7 +72,13 @@ pub fn run_hot_inlining_pass(
     }
 
     let fn_sigs: Vec<FnSig> = program.functions.iter().map(|f| f.sig.clone()).collect();
-    let cfg_ctx = CfgLoweringContext::new(source, &fn_sigs, &program.structs, &program.enums);
+    let cfg_ctx = CfgLoweringContext::new(
+        source,
+        &fn_sigs,
+        &program.structs,
+        &program.enums,
+        (&program.imported_structs, &program.imported_enums),
+    );
 
     // Inline into top-level functions (never inline a function into itself).
     for fn_idx in 0..program.functions.len() {

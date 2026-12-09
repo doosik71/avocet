@@ -276,6 +276,12 @@ impl McpServer {
 
     /// Inserts or updates a virtual file inside the `salsa` incremental database.
     fn upsert_file(&mut self, path: &str, content: String) -> VirtualFile {
+        let module = module_name_from_path(&normalize_path(path));
+        self.upsert_module_file(path, content, module)
+    }
+
+    /// [`Self::upsert_file`] for a file other files `use` as `module`.
+    fn upsert_module_file(&mut self, path: &str, content: String, module: String) -> VirtualFile {
         let key = normalize_path(path);
         if let Some(&vfile) = self.files.get(&key) {
             if vfile.text(&self.db) != &content {
@@ -284,8 +290,8 @@ impl McpServer {
             }
             vfile
         } else {
-            let vfile = VirtualFile::new(&self.db, key.clone(), content);
-            let mod_name = module_name_from_path(&key);
+            let vfile = VirtualFile::new(&self.db, key.clone(), content, module.clone());
+            let mod_name = module;
             self.module_to_file.insert(mod_name, key.clone());
             self.files.insert(key, vfile);
             self.index_dirty = true;
@@ -298,6 +304,9 @@ impl McpServer {
         let parsed = parse_virtual_file(&self.db, vfile);
         let mut resolved: Vec<VirtualFile> = Vec::new();
         for imp in &parsed.imports {
+            if !self.module_to_file.contains_key(imp) {
+                self.load_sibling_module(file_key, imp);
+            }
             if let Some(dep_key) = self.module_to_file.get(imp)
                 && dep_key != file_key
                 && let Some(&dep_vf) = self.files.get(dep_key)
@@ -317,6 +326,52 @@ impl McpServer {
             self.file_deps.insert(file_key.to_string(), vdeps);
             vdeps
         }
+    }
+
+    /// Loads the file a `use module` of `file_key` names, as a single-file build does (LANG-5):
+    /// `a/b.avo` under the directory of `file_key` or of one of its ancestors (the importing
+    /// file may itself be a sibling module below the project root).
+    fn load_sibling_module(&mut self, file_key: &str, module: &str) {
+        if module == "std" || module.starts_with("std.") || module.contains(':') {
+            return;
+        }
+        let relative: std::path::PathBuf = module.split('.').collect();
+        let mut dir = Path::new(file_key).parent();
+        while let Some(d) = dir {
+            let candidate = d.join(&relative).with_extension("avo");
+            if candidate.is_file() {
+                if let Ok(text) = fs::read_to_string(&candidate) {
+                    self.upsert_module_file(&candidate.to_string_lossy(), text, module.to_string());
+                }
+                return;
+            }
+            dir = d.parent();
+        }
+    }
+
+    /// `file` and the files it reaches through `use`, dependencies first.
+    fn module_closure(&mut self, key: &str, file: VirtualFile) -> Vec<(String, VirtualFile)> {
+        fn visit(
+            server: &mut McpServer,
+            key: &str,
+            file: VirtualFile,
+            out: &mut Vec<(String, VirtualFile)>,
+        ) {
+            if out.iter().any(|(_, f)| *f == file) {
+                return;
+            }
+            let deps = server.deps_for(key, file);
+            for dep in deps.deps(&server.db).clone() {
+                let dep_key = dep.path(&server.db).clone();
+                visit(server, &dep_key, dep, out);
+            }
+            if !out.iter().any(|(_, f)| *f == file) {
+                out.push((key.to_string(), file));
+            }
+        }
+        let mut out = Vec::new();
+        visit(self, key, file, &mut out);
+        out
     }
 
     /// Returns a memoized project-wide symbol index, refreshing only dirty `salsa` modules.
@@ -745,7 +800,36 @@ impl McpServer {
                 .mir_program
                 .ok_or_else(|| format!("MIR unavailable for '{key}'"))?;
             let source = SourceFile::new(&key, vfile.text(&self.db).clone());
-            let run = avocet_codegen_cranelift::run_tests(&source, &mir, args.filter.as_deref())?;
+            let closure = self.module_closure(&key, vfile);
+            let run = if closure.len() > 1 {
+                // A file with sibling modules runs as a project: only its own tests run.
+                let mut programs = Vec::with_capacity(closure.len());
+                for (dep_key, dep) in &closure {
+                    if *dep == vfile {
+                        programs.push((
+                            vfile.module(&self.db).clone(),
+                            source.clone(),
+                            mir.clone(),
+                        ));
+                        continue;
+                    }
+                    let dep_deps = self.deps_for(dep_key, *dep);
+                    let checked_dep = check_virtual_file(&self.db, *dep, dep_deps);
+                    let mut dep_mir = checked_dep.mir_program.ok_or_else(|| {
+                        format!("module '{dep_key}' imported by '{key}' does not compile")
+                    })?;
+                    dep_mir.tests.clear();
+                    let dep_source = SourceFile::new(dep_key, dep.text(&self.db).clone());
+                    programs.push((dep.module(&self.db).clone(), dep_source, dep_mir));
+                }
+                let inputs: Vec<(String, &SourceFile, &avocet_mir::MirProgram)> = programs
+                    .iter()
+                    .map(|(name, src, m)| (name.clone(), src, m))
+                    .collect();
+                avocet_codegen_cranelift::run_project_tests(&inputs, args.filter.as_deref())?
+            } else {
+                avocet_codegen_cranelift::run_tests(&source, &mir, args.filter.as_deref())?
+            };
             let diag_report = run.to_ai_json_report();
             total_passed += run.passed_count();
             total_failed += run.failed_count();
@@ -782,9 +866,15 @@ impl McpServer {
             .map_err(|e| format!("Invalid avocet_query_symbol arguments: {e}"))?;
 
         let start = Instant::now();
-        let foreign = if let Some(rest) = args.query.strip_prefix(avocet_ffi::C_MODULE_PREFIX) {
+        // `c::sqlite3.h::sqlite3_open` (Rust-style separators) is `c:sqlite3.h:sqlite3_open`.
+        let query = if args.query.starts_with("c::") || args.query.starts_with("py::") {
+            args.query.replace("::", ":")
+        } else {
+            args.query.clone()
+        };
+        let foreign = if let Some(rest) = query.strip_prefix(avocet_ffi::C_MODULE_PREFIX) {
             Some(self.query_c_symbol(&args.query, rest)?)
-        } else if let Some(rest) = args.query.strip_prefix(avocet_ffi::PY_MODULE_PREFIX) {
+        } else if let Some(rest) = query.strip_prefix(avocet_ffi::PY_MODULE_PREFIX) {
             Some(self.query_py_symbol(&args.query, rest)?)
         } else {
             None

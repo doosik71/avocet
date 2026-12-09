@@ -261,6 +261,7 @@ pub(crate) fn build_project_native(
         let obj = compile_module_object(
             mod_name,
             mir,
+            modules,
             is_entry,
             &ObjectOptions {
                 module_name: base_name.clone(),

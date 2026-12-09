@@ -16,7 +16,7 @@ expression: report
       "code": "E4002",
       "severity": "error",
       "category": "undefined_symbol",
-      "message": "Undefined module 'nonexistent.missing'. Each module is a package: add `nonexistent = { path = \"...\" }` to '[dependencies]' in 'Avocet.toml'.",
+      "message": "Undefined module 'nonexistent.missing'. A module is the file 'nonexistent/missing.avo' under the directory of the file being built, or a package: add `nonexistent = { path = \"...\" }` to '[dependencies]' in 'Avocet.toml'.",
       "spans": [
         {
           "role": "primary",

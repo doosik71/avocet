@@ -315,8 +315,8 @@ impl LspServer {
             }
             vfile
         } else {
-            let vfile = VirtualFile::new(&self.db, key.clone(), content);
             let mod_name = module_name_from_path(&key);
+            let vfile = VirtualFile::new(&self.db, key.clone(), content, mod_name.clone());
             self.module_to_key.insert(mod_name, key.clone());
             self.files.insert(key, vfile);
             self.index_dirty = true;

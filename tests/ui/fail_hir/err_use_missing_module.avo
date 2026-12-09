@@ -1,0 +1,6 @@
+// LANG-5: `use helpers.math` names the file `helpers/math.avo` next to this file; there is none.
+use helpers.math as m
+
+pub fn twice(n: i64) -> i64 {
+    return m.double(n)
+}

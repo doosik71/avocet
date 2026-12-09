@@ -42,7 +42,7 @@ Avocet은 정적 타입·네이티브 컴파일·이기종(CPU, WASM, GPU) 언�
 | Optional | `T?` (`Option<T>` 축약), 값은 `none` | `null`/`nil`/`None` 금지 |
 | Result | `Result<T, E>` (`Ok(v)` / `Err(e)`) | 모든 실패 경로 명시 (`.map`, `.map_err`) |
 | 람다 | `\|a, b\| a + b`, `\|\| expr`, `\|x\| { ... }` | 양방향 타입 추론 지원 |
-| 모듈·가시성 | `use std.http` / `use std.json as j` | 외부 모듈 접근 시 `pub` 필수 (`E4011`). 모듈은 패키지의 진입 파일(`src/main.avo` 또는 `src/lib.avo`)이다. `use other`는 `Avocet.toml`에 `other = { path = "..." }`가 필요하며, 단일 파일 빌드에서는 `E4002`다 |
+| 모듈·가시성 | `use std.http` / `use std.json as j` | 외부 모듈 접근 시 `pub` 필수 (`E4011`). 모듈은 파일이다. 단일 파일 빌드에서 `use geo.shapes`는 빌드하는 파일의 디렉터리 아래 `geo/shapes.avo`를 가리키고, `Avocet.toml`의 `geo = { path = "..." }`로는 패키지의 진입 파일(`src/main.avo` 또는 `src/lib.avo`)을 가리킨다. 다른 모듈의 타입은 별칭으로 부른다(`sh.Box`, `sh.Shape.Dot(p)`). 둘 다 아닌 `use`는 `E4002`다 |
 | 빌드·실행 | `avocet build [--release]` / `avocet run [--release] [-- ARGS]` | Debug: Cranelift AOT, Release: MLIR → `noalias` LLVM |
 | 진입점 | `pub fn main()` / `pub fn main() -> i32` | 매개변수 없음: 인자는 `std.env.args()`로 읽는다. 반환한 `i32`가 종료 코드이며, `std.process.exit(code)`로 일찍 끝낼 수 있다 |
 | 패키지 관리 | `Avocet.toml`, `Avocet.lock`, `avocet pkg <init\|add\|lock\|tree>` | 로컬·Git 의존성, 멀티 패키지 워크스페이스 지원 |
@@ -177,7 +177,7 @@ pub fn read_port(path: str) -> Result<i32, AppError> {
 - `invariant <expr>`: 네이티브 실행 시 구조체 생성과 직접 필드 대입에서 검사한다. 메서드 내부의 대입도 검사 대상이며, 위반 시 `E3014`가 발생한다.
 - 네이티브 코드의 정수 `/`, `%`, `/=`에서 제수가 0이면 `E3020`이 발생한다.
 - 64비트보다 좁은 크기 지정 정수(`i8`~`i32`, `u8`~`u32`)의 산술 결과나 그 타입으로의 변환(`u8(n)`) 결과가 타입 범위를 벗어나면 `E3021`(`integer_overflow`)이 발생한다.
-- `test "<설명>" { ... }`: 소스 파일 내부에 작성하며 `assert <expr>`로 검증.
+- `test "<설명>" { ... }`: 소스 파일 내부에 작성하며 `assert <expr>`로 검증. 컴파일되지 않는 테스트(블록 안의 오류, 코드 생성이 지원하지 않는 구문)는 진단과 함께 그 테스트만 실패하고 나머지 테스트는 실행된다. 테스트 밖의 오류는 실행을 멈춘다.
 
 ```avocet
 pub fn withdraw(balance: mut i64, amount: i64) -> i64
@@ -267,7 +267,7 @@ pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
 - **발산 `return` 식:** 값이 필요한 위치에 `return [expr]`을 쓸 수 있다. 예: `let p = ffi { c.getenv(k.as_c_str()) } ?? return none` — `E6022` 자동 패치가 정확히 이 가드를 삽입한다.
 - **헤더 투영 (Week 42):** `use c`는 함수 원형, `typedef` 체인, 정수 `#define`·열거자, `c_layout` 구조체를 읽는다. `sqlite.SQLITE_ROW` 같은 상수는 `i32` 리터럴로 치환된다. `p.field`는 `ffi.Ptr<S>`를 통해 스칼라·포인터 필드를 읽으며, 포인터 필드의 타입은 `ffi.Ptr<T>?`이다. `long`·`size_t`의 크기는 타깃 데이터 모델(LP64·LLP64·ILP32)을 따른다. 생략 가능한 C 포인터 인자에는 `none`(`NULL`)을 전달한다.
 - **코드 생성·링크:** 생성되는 래퍼 없이 플랫폼 C ABI로 직접 호출한다. `ffi.Ptr<T>?`는 원시 포인터로 표현되고 `0`이 `none`이다. 문자열은 NUL로 끝나므로 `s.as_c_str()`는 복사 없이 동작하며, 리터럴은 정적 데이터를 직접 가리킨다. 기본으로 링크하는 라이브러리는 헤더 파일 이름에서 정해지며(`sqlite3.h` → `-lsqlite3`), `avocet build|run|test -l <lib> -L <dir>`로 바꿀 수 있다. 헤더 경로는 `-I <dir>` 또는 `AVOCET_C_INCLUDE_PATH`로 추가한다. 가변 인자 함수, 구조체 값 전달, Avocet 리스트를 C에 전달하는 기능은 코드 생성에서 아직 지원하지 않는다.
-- **MCP:** `avocet_query_symbol("c:sqlite3.h:sqlite3_open")`은 C 원형, 투영된 Avocet 시그니처, null 가능 여부, 짝을 이루는 `defer` 해제 함수를 반환한다.
+- **MCP:** `avocet_query_symbol("c:sqlite3.h:sqlite3_open")`은 C 원형, 투영된 Avocet 시그니처, null 가능 여부, 짝을 이루는 `defer` 해제 함수를 반환한다. `c::sqlite3.h::sqlite3_open`(`py::numpy::mean`도)도 같은 조회로 받는다.
 
 ### 7.2. Python FFI (`use py`)
 

@@ -288,6 +288,13 @@ pub struct HirProgram {
     pub impls: Vec<HirImpl>,
     pub functions: Vec<HirFn>,
     pub tests: Vec<HirTest>,
+    /// The structs of the modules this program imports, named as it spells them
+    /// (`module.Type`), with the types their fields mention qualified the same way.
+    #[serde(default)]
+    pub imported_structs: Vec<HirStruct>,
+    /// The enums of the modules this program imports, named like `imported_structs`.
+    #[serde(default)]
+    pub imported_enums: Vec<HirEnum>,
 }
 
 impl HirProgram {

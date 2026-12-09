@@ -15,3 +15,7 @@ pub fn render_report() -> str {
     let formatted: str = f.format()
     return "{formatted} / {k:.2} K"
 }
+
+test "renders a report from the sibling module" {
+    assert render_report() == "0.0 °C / 373.15 K"
+}

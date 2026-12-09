@@ -1,0 +1,33 @@
+---
+source: crates/avocet-hir/tests/ui_hir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E4002",
+      "severity": "error",
+      "category": "undefined_symbol",
+      "message": "Module 'helpers.math' cannot be resolved: there is no file 'helpers/math.avo' under the directory of the file being built. Create it, or make 'helpers' a library package (`avocet pkg init --lib`, code in 'src/lib.avo') and add `helpers = { path = \"...\" }` to the '[dependencies]' of this file's package.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_use_missing_module.avo",
+          "line": 2,
+          "col_start": 5,
+          "col_end": 17,
+          "snippet": "use helpers.math as m",
+          "label": "no module file 'helpers/math.avo'"
+        }
+      ]
+    }
+  ]
+}

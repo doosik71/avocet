@@ -47,6 +47,9 @@ pub(crate) struct CfgLoweringContext<'a> {
     pub(crate) fn_names: Vec<String>,
     pub(crate) structs: &'a [HirStruct],
     pub(crate) enums: &'a [HirEnum],
+    /// Structs and enums of imported modules, by their qualified names (`module.Type`).
+    pub(crate) imported_structs: &'a [HirStruct],
+    pub(crate) imported_enums: &'a [HirEnum],
     struct_by_name: HashMap<String, StructId>,
 }
 
@@ -56,6 +59,7 @@ impl<'a> CfgLoweringContext<'a> {
         fn_sigs: &[FnSig],
         structs: &'a [HirStruct],
         enums: &'a [HirEnum],
+        (imported_structs, imported_enums): (&'a [HirStruct], &'a [HirEnum]),
     ) -> Self {
         let fn_names = fn_sigs.iter().map(|s| s.name.clone()).collect();
         let mut struct_by_name = HashMap::new();
@@ -67,6 +71,8 @@ impl<'a> CfgLoweringContext<'a> {
             fn_names,
             structs,
             enums,
+            imported_structs,
+            imported_enums,
             struct_by_name,
         }
     }
@@ -76,7 +82,8 @@ impl<'a> CfgLoweringContext<'a> {
             Ty::Named { name, .. } => self
                 .struct_by_name
                 .get(name)
-                .and_then(|id| self.structs.get(id.0)),
+                .and_then(|id| self.structs.get(id.0))
+                .or_else(|| self.imported_structs.iter().find(|s| s.name == *name)),
             _ => None,
         }
     }
@@ -979,11 +986,7 @@ impl<'a> CfgFnBuilder<'a> {
             }
             MirExprKind::ResultRef => MirOperand::Place(MirPlace::ReturnSlot),
             MirExprKind::EnumVariant { enum_id, variant } => {
-                let enum_name = self
-                    .ctx
-                    .enums
-                    .get(enum_id.0)
-                    .map_or("Enum", |e| e.name.as_str());
+                let enum_name = enum_name_of(self.ctx.enums, *enum_id, &expr.ty);
                 let variant = MirOperand::EnumVariant {
                     enum_id: *enum_id,
                     name: format!("{enum_name}.{variant}"),
@@ -1044,8 +1047,14 @@ impl<'a> CfgFnBuilder<'a> {
                 }
                 // Omitted fields take their declared default. Scalar literal defaults become
                 // explicit constant operands, so the record is complete in the CFG.
+                // By the type's name: a record of another module carries that module's id.
+                let def = struct_id.and_then(|sid| {
+                    self.ctx
+                        .struct_for_ty(&expr.ty)
+                        .or_else(|| self.ctx.structs.get(sid.0))
+                });
                 if enum_variant.is_none()
-                    && let Some(def) = struct_id.and_then(|sid| self.ctx.structs.get(sid.0))
+                    && let Some(def) = def
                 {
                     for field in &def.fields {
                         if fields.iter().any(|f| f.name == field.name) {
@@ -1060,17 +1069,16 @@ impl<'a> CfgFnBuilder<'a> {
                         lowered_fields.push((field.name.clone(), constant));
                     }
                 }
-                let type_name = if let Some(sid) = struct_id {
+                // The type's name first: a record of another module carries that module's id.
+                let type_name = if let (Some(_), Ty::Named { name, .. }) = (struct_id, &expr.ty) {
+                    name.clone()
+                } else if let Some(sid) = struct_id {
                     self.ctx
                         .structs
                         .get(sid.0)
                         .map_or_else(|| expr.ty.to_string(), |s| s.name.clone())
                 } else if let Some((eid, vname)) = enum_variant {
-                    let ename = self
-                        .ctx
-                        .enums
-                        .get(eid.0)
-                        .map_or("Enum", |e| e.name.as_str());
+                    let ename = enum_name_of(self.ctx.enums, *eid, &expr.ty);
                     format!("{ename}.{vname}")
                 } else {
                     expr.ty.to_string()
@@ -1087,8 +1095,7 @@ impl<'a> CfgFnBuilder<'a> {
                 );
 
                 // Emit struct `invariant` checks immediately after construction
-                if let Some(sid) = struct_id
-                    && let Some(s) = self.ctx.structs.get(sid.0)
+                if let Some(s) = def
                     && !s.invariants.is_empty()
                 {
                     let target_name = result_op.to_string();
@@ -1590,7 +1597,12 @@ impl<'a> CfgFnBuilder<'a> {
         variant: &str,
         ty: &Ty,
     ) -> Option<(i64, Vec<Ty>)> {
-        let def = self.ctx.enums.iter().find(|e| e.name == enum_name)?;
+        let def = self
+            .ctx
+            .enums
+            .iter()
+            .chain(self.ctx.imported_enums)
+            .find(|e| e.name == enum_name)?;
         let subst: HashMap<String, Ty> = if def.generic_params.is_empty() {
             HashMap::new()
         } else {
@@ -2072,4 +2084,20 @@ fn format_pattern_label(pat: &HirPattern, locals: &[LocalInfo]) -> String {
         }
         HirPatternKind::Error => "<error>".to_string(),
     }
+}
+
+/// The name of the enum a variant expression of type `ty` (or a constructor returning it)
+/// belongs to: the type's name, since an enum of another module carries that module's
+/// `enum_id`; otherwise the local enum `enum_id` names.
+fn enum_name_of(enums: &[HirEnum], enum_id: avocet_hir::EnumId, ty: &Ty) -> String {
+    let named = match ty {
+        Ty::Fn { ret, .. } => ret.as_ref(),
+        other => other,
+    };
+    if let Ty::Named { name, .. } = named {
+        return name.clone();
+    }
+    enums
+        .get(enum_id.0)
+        .map_or_else(|| "Enum".to_string(), |e| e.name.clone())
 }

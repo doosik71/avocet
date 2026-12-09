@@ -1,0 +1,61 @@
+// Week 52 (LANG-5, LANG-16): a single-file build resolves `use geometry.stats` to the sibling
+// file `geometry/stats.avo` and reads its records, enums, constants and methods.
+use geometry.stats as st
+use geometry.temp as t
+
+struct Local {
+    a: i64
+    b: i64
+}
+
+fn describe(s: st.Summary) -> str {
+    let m = st.mean(s.total, s.count)
+    return "{s.label} n={s.count} total={s.total} mean={m}"
+}
+
+fn trend_code(tr: st.Trend) -> i64 {
+    return match tr {
+        st.Trend.Up(n) => n
+        st.Trend.Down(n) => -n
+        st.Trend.Flat => 0
+    }
+}
+
+fn scaled(s: st.Summary) -> i64 {
+    return s.total * st.SCALE
+}
+
+pub fn main() {
+    let local = Local { a: 1, b: 2 }
+    let s = st.summarize([3, 4, 5], "xs")
+    let d = describe(s)
+    print(d)
+    let up = trend_code(st.trend(2, 9))
+    let down = trend_code(st.trend(9, 2))
+    let flat = trend_code(st.trend(4, 4))
+    print("trend {up} {down} {flat}")
+    let direct = st.Summary { count: 2, total: 9, label: "direct" }
+    let sc = scaled(direct)
+    print("scaled {sc} {direct.label} {local.a}{local.b}")
+    let k = t.freezing().to_kelvin()
+    let w = st.Span { lo: 3, hi: 11 }.width()
+    print("kelvin {k:.2} width {w}")
+}
+
+test "reads records of a sibling module" {
+    let s = st.summarize([3, 4, 5], "xs")
+    assert describe(s) == "xs n=3 total=12 mean=4"
+    assert scaled(st.Summary { count: 1, total: 2, label: "y" }) == 20
+}
+
+test "calls methods of a sibling module's records" {
+    let span = st.Span { lo: 3, hi: 11 }
+    assert span.width() == 8
+    assert t.freezing().to_kelvin() == 273.15
+}
+
+test "matches enums of a sibling module" {
+    assert trend_code(st.trend(2, 9)) == 7
+    assert trend_code(st.trend(9, 2)) == -7
+    assert trend_code(st.trend(4, 4)) == 0
+}

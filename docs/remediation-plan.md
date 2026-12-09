@@ -47,7 +47,7 @@
 | Low | 13 | 진단 품질, 작은 사양 차이 |
 | 문서 정정 | 9 | 사실과 다른 보고·스펙 문구 (3장, DOC-1~9) |
 
-2026-12-09 추가 발견: High 2건(MEM-7, MEM-8), Medium 4건(LANG-15, LANG-16, REL-5, FFI-4), Low 1건(CI-6). 이 중 MEM-7은 해결했고, LANG-15는 Week 51에 해결했다.
+2026-12-09 추가 발견: High 2건(MEM-7, MEM-8), Medium 4건(LANG-15, LANG-16, REL-5, FFI-4), Low 1건(CI-6). 이 중 MEM-7은 해결했고, LANG-15는 Week 51, LANG-16은 Week 52에 해결했다.
 
 ---
 
@@ -84,7 +84,7 @@
 | MEM-5 | W20 | M | 지연 해제(`avocet_drop_deferred`)는 export만 되어 있고 호출하는 곳이 없다. 100만 노드 리스트 5회 생성 시 311 MB이며, 해제하지 않으니 스택 오버플로도 없을 뿐이다 | MEM-1 이후 재귀 해제를 지연 큐로 연결 | M |
 | MEM-6 | W19 | M | 계약(`requires` 등)이 있는 함수는 FBIP 경로에서 제외되어 재사용이 사라진다(`jit.rs:1464,1837`). 같은 예제가 5.4 MB에서 35.7 MB로 증가 | 일반 경로에서 `DropReuse`/`AllocAt`/`SwitchReuse` 생성(MEM-1과 같은 작업) | M |
 | MEM-7 | W18, W20 | **H** | 가변 값 의미론이 깨져 있었다. 대입은 객체를 공유하는데, 필드·원소 대입과 `push`·풀 갱신이 공유된 객체를 그대로 고쳤다. `let b = a; a.x = 2` 뒤 `b.x`가 2가 되고, `a.next = Some(a)`는 자기 자신을 가리키는 포인터 순환을 만들었다(깊이 상한 10까지 순회). 순환이 생기면 참조 계수로 회수할 수 없다. JIT, AOT, `--release`, WebAssembly 모두 같았다 | 제자리 갱신 전에 공유된 객체를 복사(copy-on-write). 단독 소유면 복사하지 않아 Perceus/FBIP의 제자리 갱신을 유지 | M |
-| MEM-8 | W18, W21 | **H** | 트리 MIR 경로는 참조를 세지 않으므로, 네이티브 Perceus 경로가 받지 않는 형태를 쓰는 함수는 힙 값을 회수하지 않는다(MEM-1은 네이티브 경로가 받는 형태에 한한다). 2026-12-09에 확인한 형태: 중첩 필드 대입(`o.inner.x = 5`), 원소의 필드 대입(`xs[0].x = 7`), 문자열 리터럴의 필드 대입(`a.name = "z"`), 튜플·열거형 페이로드의 갱신, `while` 안의 `match`로 옵셔널 사슬 순회, 레코드 기본값을 쓰는 `??`, 옵셔널 레코드 필드를 담는 FBIP 재사용(`a = Node { next: Some(a) }`), 리스트의 리스트에 `push`. Week 51에 확인한 형태: 제네릭 구조체(`Box<T>`), 중첩 튜플, 문자열 리터럴의 튜플 원소 대입(`t.1 = "b"`). [값 독립성 픽스처](../tests/ui/pass/mvs_value_independence.avo)는 이 때문에 엄격 검사를 통과하지 못한다 | 위 형태를 네이티브 경로로 생성해, 힙 값을 다루는 본문이 트리 경로에 남지 않게 한다. 그 뒤 `tests/ui/pass` 전체에 엄격 검사를 적용하고, 예외는 목록으로 관리 | M–L |
+| MEM-8 | W18, W21 | **H** | 트리 MIR 경로는 참조를 세지 않으므로, 네이티브 Perceus 경로가 받지 않는 형태를 쓰는 함수는 힙 값을 회수하지 않는다(MEM-1은 네이티브 경로가 받는 형태에 한한다). 2026-12-09에 확인한 형태: 중첩 필드 대입(`o.inner.x = 5`), 원소의 필드 대입(`xs[0].x = 7`), 문자열 리터럴의 필드 대입(`a.name = "z"`), 튜플·열거형 페이로드의 갱신, `while` 안의 `match`로 옵셔널 사슬 순회, 레코드 기본값을 쓰는 `??`, 옵셔널 레코드 필드를 담는 FBIP 재사용(`a = Node { next: Some(a) }`), 리스트의 리스트에 `push`. Week 51에 확인한 형태: 제네릭 구조체(`Box<T>`), 중첩 튜플, 문자열 리터럴의 튜플 원소 대입(`t.1 = "b"`). Week 52에 확인한 형태: 힙 필드가 있는 레코드의 메서드(`s.mean()`), 힙 필드가 있는 레코드를 받아 스칼라를 돌려주는 함수(`fn mean(s: Summary) -> i64`), 레코드 페이로드가 있는 열거형(`Dot(Point)`)의 `match`. [값 독립성 픽스처](../tests/ui/pass/mvs_value_independence.avo)는 이 때문에 엄격 검사를 통과하지 못한다 | 위 형태를 네이티브 경로로 생성해, 힙 값을 다루는 본문이 트리 경로에 남지 않게 한다. 그 뒤 `tests/ui/pass` 전체에 엄격 검사를 적용하고, 예외는 목록으로 관리 | M–L |
 
 ### 4.2 언어 기능 정확성
 
@@ -265,6 +265,16 @@ Week 51 이전에 R1~R3(약 4주)을 먼저 수행하고, R4~R6은 그 기능을
 
 Week 51 증거: [언어 기능 픽스처](../tests/ui/pass/remediation_r3_lang.avo)의 인라인 테스트 다섯 개는 `AVOCET_STRICT_ALLOC_AUDIT=1`에서 통과하고, `main` 출력은 Debug·Release 실행 파일에서 같다([e2e](../crates/avocet-cli/tests/remediation_r3_e2e.rs)). 같은 e2e가 `u8`·`u16`·`i8` 오버플로 일곱 가지를 Debug·Release 실행 파일과 JIT에서 `E3021`로 확인한다. 제네릭 구조체(`Box<str> { … }`)는 [별도 픽스처](../tests/ui/pass/remediation_r3_generic_struct.avo)로 실행을 확인하지만, 네이티브 경로가 제네릭 레코드를 받지 않아 엄격 검사는 MEM-8(Week 53)로 미룬다. 중첩 튜플과 문자열 리터럴의 필드·원소 대입(`t.1 = "b"`)도 같은 이유로 MEM-8에서 다룬다.
 
+| 범위 | Week 52 구현과 검증 범위 |
+| :--- | :--- |
+| LANG-5 | 단일 파일 빌드에서 `use a.b`는 빌드하는 파일의 디렉터리 아래 `a/b.avo`를 가리킨다. 형제 모듈 파일도 같은 루트 기준으로 해석한다. CLI는 찾은 파일들을 단일 모듈 패키지의 워크스페이스로 묶어 `check`·`test`·`build`·`run`에 쓰고, 출력 파일은 기존처럼 진입 파일 옆에 둔다. 해당 파일이 없으면 `E4002`이며 메시지에 찾은 경로를 적는다. MCP `avocet_run_tests`도 같은 규칙으로 형제 모듈을 디스크에서 읽어 프로젝트로 실행한다. 저장소의 `tests/ui/modules/temp.avo`는 `use geometry.temp`에 맞게 `geometry/temp.avo`로 옮겼다. |
+| LANG-16 | 다른 모듈의 구조체·열거형·상수·메서드를 `모듈.이름`으로 찾는다. HIR과 MIR은 가져온 모듈의 타입 정의를 함께 넘겨 CFG 빌더가 다른 모듈 열거형의 `match`와 구조체 기본값·불변식을 만든다. 코드 생성(JIT·AOT)은 각 모듈의 표 뒤에 다른 모듈의 정의를 정규화한 이름으로 붙이고, 다른 모듈 메서드를 호출 대상에 넣는다. AOT는 메서드를 내보내기(Export) 링크로 선언하고 가져오는 쪽에서 같은 심볼을 가져온다. 다른 모듈의 `EnumId`·`StructId`가 지역 정의를 가리키던 문제(가져온 `t.Unit.Kelvin`이 `Enum.Kelvin`이 되거나 같은 번호의 지역 구조체로 해석됨)와 점이 있는 모듈 경로를 첫 점에서 자르던 문제도 고쳤다. 네이티브 경로는 다른 모듈의 상수를 리터럴로 바꾸고, 네이티브 호출 규약을 따르는 다른 모듈 메서드를 직접 호출한다. |
+| LANG-10 | `avocet test`에서 오류가 모두 `test` 블록 안에 있으면 그 테스트만 진단과 함께 실패로 보고하고 나머지를 실행한다(종료 코드 1). 코드 생성이 거부한 테스트도 `E4017`로 그 테스트만 실패한다. 테스트 밖의 오류는 이전처럼 실행을 멈춘다. 워크스페이스 테스트에도 같다. |
+| TOOL-3 | `Avocet.lock`의 경로 의존성을 워크스페이스 루트 기준 상대 경로로 기록한다. 루트 밖이면 `../shared`처럼 쓰고, 상대 경로가 없을 때(다른 드라이브)만 절대 경로를 쓴다. |
+| TOOL-5 | MCP `avocet_query_symbol`이 `c::sqlite3.h::sqlite3_open`과 `py::numpy::mean`을 `c:`·`py:` 표기와 같게 받는다. |
+
+Week 52 증거: [`main_ok.avo`](../tests/ui/modules/main_ok.avo)는 `check`와 엄격 검사 `test`를 통과한다. [형제 모듈 픽스처](../tests/ui/modules/app.avo)는 다른 모듈의 레코드 필드 읽기, 열거형 `match`, 상수, 메서드를 쓰며 Debug·Release 실행 파일의 출력이 같고 인라인 테스트 세 개가 엄격 검사를 통과한다. 패키지 의존성의 레코드 필드 읽기, 테스트 격리, 상대 경로 잠금 파일은 [e2e](../crates/avocet-cli/tests/remediation_r3_modules_e2e.rs)에서 확인한다. 위 MEM-8 형태(힙 필드 레코드의 메서드 등)는 Week 52 이전에도 단일 파일에서 같은 누수를 보였으며, MEM-8에서 다룬다.
+
 Windows x86_64에서 `avocet build --release`로 생성한 [할당 탐침](../tests/ui/pass/remediation_r2_memory.avo)의 최대 작업 집합은 1만 회 **4.74 MiB**, 100만 회 **5.25 MiB**였다. 구조체, 32원소 리스트, 문자열을 매회 만들었으며, 100만 회 실행 결과는 `500040388890`이다. WSL Ubuntu x86_64에서 Release 네이티브 실행 파일의 최대 RSS는 할당 탐침 **2,944 KiB**, 100만 회 계약 검사 및 FBIP 갱신 탐침 **2,688 KiB**였다.
 
 다음 탐침도 100만 회 실행했다. 인라인 `test`는 모두 `AVOCET_STRICT_ALLOC_AUDIT=1`에서 회수 할당 0건으로 통과한다. 최대 작업 집합은 Windows x86_64 기준이다.
@@ -337,7 +347,8 @@ LANG-9(2단계) ──▶ FFI-2
   - R1과 R2는 완료했다.
   - R2 이후 발견한 MEM-7(MVS copy-on-write)도 해결했다.
   - Week 51(R3-1)에 LANG-6/7/11/12/13/15를 해결했다.
-  - R3의 나머지, R4~R6과 새 항목(MEM-8, LANG-16, REL-5, FFI-4, CI-6)은 남았다.
+  - Week 52(R3-2)에 LANG-5/10/16, TOOL-3/5를 해결해 R3를 마쳤다.
+  - R4~R6과 새 항목(MEM-8, REL-5, FFI-4, CI-6)은 남았다.
 - 결정: 남은 보완을 Week 51부터 정규 주차로 편성해 `milestone.md`에 반영했다.
   - R3: Week 51~52
   - MEM-8: Week 53~54

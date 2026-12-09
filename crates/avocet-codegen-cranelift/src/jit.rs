@@ -39,14 +39,16 @@ mod jit_cow;
 pub mod jit_ffi;
 #[path = "jit_ownership.rs"]
 mod jit_ownership;
+#[path = "jit_project.rs"]
+pub(crate) mod jit_project;
 
 /// The program Cranelift compiles: generic instances are monomorphized, and CFG bindings of
 /// every integer width are typed `i64`. Both translators compute integers of every width as
 /// signed 64-bit words, so the native path can treat them as `i64`. A reference to a
 /// constant whose value is an integer, `f64`, `bool` or string becomes that literal.
-pub(crate) fn prepare_program(raw: &MirProgram) -> MirProgram {
-    let mut mir = monomorphize_program(raw);
-    let literals: HashMap<String, avocet_mir::MirOperand> = eval_consts(&mir)
+/// The constants of `mir` whose value is an integer, `f64`, `bool` or string, as literals.
+pub(crate) fn const_literals(mir: &MirProgram) -> HashMap<String, avocet_mir::MirOperand> {
+    eval_consts(mir)
         .map(|values| {
             mir.consts
                 .iter()
@@ -66,7 +68,48 @@ pub(crate) fn prepare_program(raw: &MirProgram) -> MirProgram {
                 })
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// Replaces each reference in `mir` to a literal constant of another module of `project`
+/// (`module.NAME`) with the literal, as `prepare_program` does for the module's own.
+pub(crate) fn inline_imported_consts(
+    mir: &mut MirProgram,
+    own: &str,
+    project: &[(&str, &MirProgram)],
+) {
+    let literals: HashMap<String, avocet_mir::MirOperand> = project
+        .iter()
+        .filter(|(module, _)| *module != own)
+        .flat_map(|(module, other)| {
+            const_literals(other)
+                .into_iter()
+                .map(move |(name, literal)| (format!("{module}.{name}"), literal))
+        })
+        .collect();
+    if literals.is_empty() {
+        return;
+    }
+    let bodies = mir
+        .functions
+        .iter_mut()
+        .chain(mir.impls.iter_mut().flat_map(|i| i.methods.iter_mut()))
+        .map(|f| &mut f.cfg)
+        .chain(mir.tests.iter_mut().map(|t| &mut t.cfg));
+    for cfg in bodies {
+        jit_ownership::for_each_operand_mut(cfg, &mut |op| {
+            if let avocet_mir::MirOperand::ConstRef(name) = op
+                && let Some(literal) = literals.get(name.as_str())
+            {
+                *op = literal.clone();
+            }
+        });
+    }
+}
+
+pub(crate) fn prepare_program(raw: &MirProgram) -> MirProgram {
+    let mut mir = monomorphize_program(raw);
+    let literals = const_literals(&mir);
     let structs = mir.structs.clone();
     let params: HashMap<String, Vec<Ty>> = mir
         .functions
@@ -526,7 +569,7 @@ impl<'a> ProgramMeta<'a> {
                 })
                 .collect()
         };
-        self.owned_method_params = impls
+        let own_method_params: Vec<_> = impls
             .iter()
             .flat_map(|imp| {
                 let tname = target_type_name(&imp.target_type);
@@ -535,6 +578,8 @@ impl<'a> ProgramMeta<'a> {
                     .map(move |m| ((tname.clone(), m.sig.name.clone()), owned_flags(m)))
             })
             .collect();
+        // Methods of other modules' types (`jit_project::add_foreign_methods`) keep theirs.
+        self.owned_method_params.extend(own_method_params);
         self.owned_params = functions.iter().map(owned_flags).collect();
         let mut candidates: Vec<(String, FuncId, &MirFn)> = Vec::new();
         for (idx, f) in functions.iter().enumerate() {
@@ -609,6 +654,34 @@ impl<'a> ProgramMeta<'a> {
                     )
                 })
             })
+            .chain(
+                self.methods
+                    .iter()
+                    .filter_map(|((tname, method), (id, ret, _))| {
+                        // A method of a type of this module, by the key an importer calls it with.
+                        let local = !tname.contains('.')
+                            && (self.struct_by_name.contains_key(tname)
+                                || self.enum_by_name.contains_key(tname));
+                        let key = jit_ownership::method_key(tname, method);
+                        let callable = self
+                            .cfg_callees
+                            .get(&key)
+                            .is_some_and(|(callee, _)| callee == id);
+                        let owned = self
+                            .owned_method_params
+                            .get(&(tname.clone(), method.clone()))
+                            .is_some_and(|flags| flags.contains(&true));
+                        (local && callable && !owned).then(|| {
+                            (
+                                jit_ownership::method_key(
+                                    &format!("{module_name}.{tname}"),
+                                    method,
+                                ),
+                                ret.clone(),
+                            )
+                        })
+                    }),
+            )
             .collect()
     }
 
@@ -620,6 +693,22 @@ impl<'a> ProgramMeta<'a> {
         } else {
             None
         }
+    }
+
+    /// The name of the enum a variant expression of type `ty` (or a constructor returning
+    /// it) belongs to. An enum of another module carries that module's `enum_id`, so the
+    /// type's name decides when it names a known enum.
+    fn enum_name_of(&self, enum_id: EnumId, ty: &Ty) -> &'a str {
+        let named = match ty {
+            Ty::Fn { ret, .. } => ret.as_ref(),
+            other => other,
+        };
+        if let Ty::Named { name, .. } = named
+            && let Some(e) = self.enum_by_name.get(name).and_then(|&i| self.enums.get(i))
+        {
+            return &e.name;
+        }
+        self.enums.get(enum_id.0).map_or("", |e| e.name.as_str())
     }
 
     fn struct_by_id(&self, id: StructId) -> Option<&'a HirStruct> {
@@ -663,13 +752,12 @@ impl<'a> ProgramMeta<'a> {
         enum_name: &str,
         variant: &str,
     ) -> Option<(i64, usize)> {
-        let e = if let Some(eid) = enum_id {
-            self.enums.get(eid.0)
-        } else {
-            self.enum_by_name
-                .get(enum_name)
-                .and_then(|&idx| self.enums.get(idx))
-        }?;
+        // By name first: an enum of another module carries that module's id.
+        let e = self
+            .enum_by_name
+            .get(enum_name)
+            .and_then(|&idx| self.enums.get(idx))
+            .or_else(|| enum_id.and_then(|eid| self.enums.get(eid.0)))?;
         e.variants
             .iter()
             .enumerate()
@@ -949,6 +1037,11 @@ fn emit_tagged_eq(
     builder.block_params(merge_bb)[0]
 }
 
+/// Positions of `names`, by name.
+pub(crate) fn index_by_name<'n>(names: impl Iterator<Item = &'n str>) -> HashMap<String, usize> {
+    names.enumerate().map(|(i, n)| (n.to_string(), i)).collect()
+}
+
 pub(crate) fn target_type_name(ty: &Ty) -> String {
     match ty {
         Ty::Named { name, .. } => name.clone(),
@@ -1171,7 +1264,11 @@ pub(crate) fn compile_and_run_tests(
             &mut traps,
             &mut string_pool,
             ptr_ty,
-        )?;
+        )
+        .map_err(|err| {
+            builder_ctx = FunctionBuilderContext::new();
+            test_compile_failure(source, test, &err)
+        });
         native_tests.push(native);
     }
 
@@ -1185,6 +1282,19 @@ pub(crate) fn compile_and_run_tests(
     let _args = ProgramArgs::set(source.name());
     let mut outcomes = Vec::with_capacity(test_func_ids.len());
     for ((name, func_id), native) in test_func_ids.into_iter().zip(native_tests) {
+        // A test that did not compile fails alone; the others still run (LANG-10).
+        let native = match native {
+            Ok(native) => native,
+            Err(diagnostic) => {
+                outcomes.push(TestOutcome {
+                    name,
+                    passed: false,
+                    duration_ms: 0.0,
+                    diagnostic: Some(diagnostic),
+                });
+                continue;
+            }
+        };
         let code_ptr = module.get_finalized_function(func_id);
         #[allow(unsafe_code)]
         let test_fn: extern "C" fn() -> i64 = unsafe {
@@ -1220,6 +1330,21 @@ pub(crate) fn compile_and_run_tests(
         compile_ms,
         total_ms,
     })
+}
+
+/// The diagnostic of a test whose body code generation rejected: `E4017` at the test.
+fn test_compile_failure(source: &SourceFile, test: &MirTest, err: &str) -> avocet_diag::Diagnostic {
+    avocet_diag::Diagnostic::builder(
+        avocet_diag::ErrorCode::E4017,
+        format!("Native code generation does not support this test yet: {err}."),
+    )
+    .with_span(source.diagnostic_span(
+        test.span,
+        avocet_diag::SpanRole::Primary,
+        Some("this test was not compiled; the other tests still run".to_string()),
+        true,
+    ))
+    .build()
 }
 
 /// While alive, `std.env.args()` in JIT-run code reports `[program]`: a test sees its source
@@ -1294,10 +1419,19 @@ pub(crate) fn compile_and_run_project_tests(
     }
 
     let total_start = Instant::now();
-    let mono_mirs: Vec<MirProgram> = modules
+    let mut mono_mirs: Vec<MirProgram> = modules
         .iter()
         .map(|(_, _, raw)| prepare_program(raw))
         .collect();
+    {
+        let raw: Vec<(&str, &MirProgram)> = modules
+            .iter()
+            .map(|(name, _, mir)| (name.as_str(), *mir))
+            .collect();
+        for ((name, _, _), mir) in modules.iter().zip(mono_mirs.iter_mut()) {
+            inline_imported_consts(mir, name, &raw);
+        }
+    }
 
     let mut flag_builder = settings::builder();
     flag_builder
@@ -1330,8 +1464,6 @@ pub(crate) fn compile_and_run_project_tests(
     struct DeclaredModule<'a> {
         mod_name: &'a str,
         const_values: HashMap<String, ConstVal>,
-        struct_by_name: HashMap<String, usize>,
-        enum_by_name: HashMap<String, usize>,
         fn_ids: Vec<Option<FuncId>>,
         methods: HashMap<(String, String), (FuncId, Ty, bool)>,
         method_entries: Vec<(FuncId, &'a MirFn)>,
@@ -1339,21 +1471,20 @@ pub(crate) fn compile_and_run_project_tests(
     }
 
     let mut all_exported_fns: HashMap<(String, String), FuncId> = HashMap::new();
+    // Every concrete impl method by `(module, impl, method)` index, for importers.
+    let mut all_method_ids: HashMap<(usize, usize, usize), FuncId> = HashMap::new();
+    // Each module sees the records, constants and methods of the others under qualified names.
+    let project: Vec<(&str, &MirProgram)> = modules
+        .iter()
+        .zip(mono_mirs.iter())
+        .map(|((name, _, _), mir)| (name.as_str(), mir))
+        .collect();
     let mut declared_modules: Vec<DeclaredModule<'_>> = Vec::with_capacity(modules.len());
 
     // Pass 1: Declare all functions, impl methods, and tests across every module.
     for (m_idx, ((mod_name, _, _), mir)) in modules.iter().zip(mono_mirs.iter()).enumerate() {
         let safe_mod = mod_name.replace(['.', '-'], "_");
-        let const_values = eval_consts(mir)?;
-
-        let mut struct_by_name = HashMap::new();
-        for (i, s) in mir.structs.iter().enumerate() {
-            struct_by_name.insert(s.name.clone(), i);
-        }
-        let mut enum_by_name = HashMap::new();
-        for (i, e) in mir.enums.iter().enumerate() {
-            enum_by_name.insert(e.name.clone(), i);
-        }
+        let const_values = jit_project::project_consts(m_idx, &project)?;
 
         let mut fn_ids: Vec<Option<FuncId>> = Vec::with_capacity(mir.functions.len());
         for f in &mir.functions {
@@ -1414,6 +1545,7 @@ pub(crate) fn compile_and_run_project_tests(
                     (tname.clone(), m.sig.name.clone()),
                     (id, m.sig.return_type.clone(), is_mut_self),
                 );
+                all_method_ids.insert((m_idx, imp_idx, meth_idx), id);
                 method_entries.push((id, m));
             }
         }
@@ -1436,8 +1568,6 @@ pub(crate) fn compile_and_run_project_tests(
         declared_modules.push(DeclaredModule {
             mod_name: mod_name.as_str(),
             const_values,
-            struct_by_name,
-            enum_by_name,
             fn_ids,
             methods,
             method_entries,
@@ -1450,9 +1580,12 @@ pub(crate) fn compile_and_run_project_tests(
     let mut builder_ctx = FunctionBuilderContext::new();
     let mut ctx = jit_mod.make_context();
     let mut test_func_ids: Vec<(String, FuncId)> = Vec::new();
-    let mut native_tests: Vec<bool> = Vec::new();
+    let mut native_tests: Vec<Result<bool, avocet_diag::Diagnostic>> = Vec::new();
     // Modules arrive dependencies first, so each sees the native exports of what it imports.
     let mut native_exports: HashMap<String, Ty> = HashMap::new();
+    let project_types: Vec<_> = (0..project.len())
+        .map(|i| jit_project::project_types(i, &project))
+        .collect();
 
     // Pass 2: Compile every module's functions, impl methods, and selected tests.
     for (m_idx, (decl, mir)) in declared_modules
@@ -1461,12 +1594,13 @@ pub(crate) fn compile_and_run_project_tests(
         .enumerate()
     {
         traps.set_current_module(m_idx);
+        let (structs, enums) = &project_types[m_idx];
         let mut meta = ProgramMeta {
             gpu_sites: HashMap::new(),
-            structs: &mir.structs,
-            struct_by_name: decl.struct_by_name,
-            enums: &mir.enums,
-            enum_by_name: decl.enum_by_name,
+            structs,
+            struct_by_name: index_by_name(structs.iter().map(|s| s.name.as_str())),
+            enums,
+            enum_by_name: index_by_name(enums.iter().map(|e| e.name.as_str())),
             methods: decl.methods,
             imported_fns: all_exported_fns.clone(),
             fn_ids: decl.fn_ids,
@@ -1478,6 +1612,16 @@ pub(crate) fn compile_and_run_project_tests(
             owned_method_params: HashMap::new(),
             imported_native: native_exports.clone(),
         };
+        jit_project::add_foreign_methods(
+            &jit_project::foreign_methods(m_idx, &project),
+            |f| {
+                all_method_ids
+                    .get(&(f.module, f.imp_idx, f.meth_idx))
+                    .copied()
+            },
+            &mut meta.methods,
+            &mut meta.owned_method_params,
+        );
         meta.select_owned_cfg(&mir.functions, &mir.impls);
         native_exports.extend(meta.native_exports(decl.mod_name, &mir.functions));
 
@@ -1529,7 +1673,11 @@ pub(crate) fn compile_and_run_project_tests(
                 &mut traps,
                 &mut string_pool,
                 ptr_ty,
-            )?;
+            )
+            .map_err(|err| {
+                builder_ctx = FunctionBuilderContext::new();
+                test_compile_failure(modules[m_idx].1, test, &err)
+            });
             test_func_ids.push((display_name, func_id));
             native_tests.push(native);
         }
@@ -1546,6 +1694,19 @@ pub(crate) fn compile_and_run_project_tests(
 
     let mut outcomes = Vec::with_capacity(test_func_ids.len());
     for ((name, func_id), native) in test_func_ids.into_iter().zip(native_tests) {
+        // A test that did not compile fails alone; the others still run (LANG-10).
+        let native = match native {
+            Ok(native) => native,
+            Err(diagnostic) => {
+                outcomes.push(TestOutcome {
+                    name,
+                    passed: false,
+                    duration_ms: 0.0,
+                    diagnostic: Some(diagnostic),
+                });
+                continue;
+            }
+        };
         let code_ptr = jit_mod.get_finalized_function(func_id);
         #[allow(unsafe_code)]
         let test_fn: extern "C" fn() -> i64 = unsafe {
@@ -3093,7 +3254,7 @@ fn compile_native_cfg_body<M: Module>(
                 // Only reaches here as the owned argument of `Some`/`Ok`/`Err`.
                 MirOperand::EnumVariant { name, .. } => {
                     let (enum_name, variant) = name
-                        .split_once('.')
+                        .rsplit_once('.')
                         .ok_or_else(|| format!("malformed enum variant '{name}'"))?;
                     let (tag, _) = meta
                         .enum_variant_tag(None, enum_name, variant)
@@ -3818,7 +3979,7 @@ fn compile_native_cfg_body<M: Module>(
                         let val = match rvalue {
                             MirRvalue::Use(MirOperand::EnumVariant { name, .. }) => {
                                 let (enum_name, variant) = name
-                                    .split_once('.')
+                                    .rsplit_once('.')
                                     .ok_or_else(|| format!("malformed enum variant '{name}'"))?;
                                 let (tag, _) = meta
                                     .enum_variant_tag(None, enum_name, variant)
@@ -3867,12 +4028,12 @@ fn compile_native_cfg_body<M: Module>(
                             // Enum constructors borrow their arguments, so heap payloads are
                             // duplicated into the new box.
                             MirRvalue::Call { callee, args }
-                                if callee.split_once('.').is_some_and(|(enum_name, _)| {
+                                if callee.rsplit_once('.').is_some_and(|(enum_name, _)| {
                                     jit_ownership::leaf_enum(meta, enum_name).is_some()
                                 }) =>
                             {
                                 let (enum_name, variant) =
-                                    callee.split_once('.').unwrap_or_default();
+                                    callee.rsplit_once('.').unwrap_or_default();
                                 let (tag, _) = meta
                                     .enum_variant_tag(None, enum_name, variant)
                                     .ok_or_else(|| format!("unknown enum variant '{callee}'"))?;
@@ -7170,7 +7331,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 fields,
             } => {
                 if let Some((eid, vname)) = enum_variant {
-                    let ename = self.meta.enums.get(eid.0).map_or("", |e| e.name.as_str());
+                    let ename = self.meta.enum_name_of(*eid, &expr.ty);
                     let (tag, arity) = self
                         .meta
                         .enum_variant_tag(Some(*eid), ename, vname)
@@ -7205,9 +7366,11 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     return Ok(ptr);
                 }
 
-                let sdef = struct_id
-                    .and_then(|sid| self.meta.struct_by_id(sid))
-                    .or_else(|| self.meta.struct_def(&expr.ty))
+                // By name first: the id of another module's struct indexes that module's table.
+                let sdef = self
+                    .meta
+                    .struct_def(&expr.ty)
+                    .or_else(|| struct_id.and_then(|sid| self.meta.struct_by_id(sid)))
                     .ok_or_else(|| format!("unknown struct '{}' in JIT", expr.ty))?;
                 let payload_size = (sdef.fields.len().max(1) * 8) as i64;
                 let sz_v = self.builder.ins().iconst(types::I64, payload_size);
@@ -7243,11 +7406,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                 Ok(ptr)
             }
             MirExprKind::EnumVariant { enum_id, variant } => {
-                let ename = self
-                    .meta
-                    .enums
-                    .get(enum_id.0)
-                    .map_or("", |e| e.name.as_str());
+                let ename = self.meta.enum_name_of(*enum_id, &expr.ty);
                 let (tag, arity) = self
                     .meta
                     .enum_variant_tag(Some(*enum_id), ename, variant)
@@ -8390,11 +8549,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
             MirCallee::Dynamic(callee_expr) => {
                 // Tuple enum variant constructor: `ConfigError.NotFound(msg)`
                 if let MirExprKind::EnumVariant { enum_id, variant } = &callee_expr.kind {
-                    let ename = self
-                        .meta
-                        .enums
-                        .get(enum_id.0)
-                        .map_or("", |e| e.name.as_str());
+                    let ename = self.meta.enum_name_of(*enum_id, &callee_expr.ty);
                     let (tag, arity) = self
                         .meta
                         .enum_variant_tag(Some(*enum_id), ename, variant)

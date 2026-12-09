@@ -52,7 +52,14 @@ pub(super) fn owned_cfg_functions(
         .imported_native
         .iter()
         .filter_map(|(spelling, ty)| {
-            let (module, name) = spelling.split_once('.')?;
+            // A method of another module's type, by its `method_key`.
+            if let Some((type_name, method)) = spelling.split_once("::") {
+                let (id, ..) = meta
+                    .methods
+                    .get(&(type_name.to_string(), method.to_string()))?;
+                return Some((spelling.clone(), *id, ty.clone()));
+            }
+            let (module, name) = spelling.rsplit_once('.')?;
             let id = meta
                 .imported_fns
                 .get(&(module.to_string(), name.to_string()))?;
@@ -107,7 +114,7 @@ fn imports_native(cfg: &avocet_mir::MirCfgBody, meta: &ProgramMeta<'_>) -> bool 
         else {
             return true;
         };
-        let imported = callee.split_once('.').is_some_and(|(module, name)| {
+        let imported = callee.rsplit_once('.').is_some_and(|(module, name)| {
             meta.imported_fns
                 .contains_key(&(module.to_string(), name.to_string()))
         });
@@ -827,7 +834,7 @@ fn cfg_body_supported(
         MirOperand::ConstStr(_) => Some(Ty::Str),
         MirOperand::ConstUnit => Some(Ty::Unit),
         MirOperand::EnumVariant { name, .. } => Some(Ty::Named {
-            name: name.split_once('.')?.0.to_string(),
+            name: name.rsplit_once('.')?.0.to_string(),
             args: Vec::new(),
         }),
         _ => None,
@@ -868,7 +875,7 @@ fn cfg_body_supported(
     };
     // `(tag, arity, payload types)` of an enum constructor callee such as `"Error.Code"`.
     let enum_ctor = |callee: &str| {
-        let (enum_name, variant) = callee.split_once('.')?;
+        let (enum_name, variant) = callee.rsplit_once('.')?;
         let def = leaf_enum(meta, enum_name)?;
         let (tag, v) = def
             .variants
@@ -1624,9 +1631,10 @@ pub(super) fn method_call<'a>(
     let (root, rest) = callee.split_once('.')?;
     if root.is_empty()
         || rest.contains('[')
-        || meta
-            .imported_fns
-            .contains_key(&(root.to_string(), rest.to_string()))
+        || callee.rsplit_once('.').is_some_and(|(module, name)| {
+            meta.imported_fns
+                .contains_key(&(module.to_string(), name.to_string()))
+        })
         || meta.foreign_fns.keys().any(|(module, _)| module == root)
     {
         return None;

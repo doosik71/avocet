@@ -40,7 +40,7 @@ Avocet is a statically typed, natively compiled, heterogeneous language (CPU, WA
 | Optional | `T?` (`Option<T>` sugar), value `none` | Never `null`/`nil`/`None` |
 | Result | `Result<T, E>` (`Ok(v)` / `Err(e)`) | Exhaustive error paths (`.map`, `.map_err`) |
 | Lambda | `\|a, b\| a + b`, `\|\| expr`, `\|x\| { ... }` | Bidirectional type inference |
-| Imports & Privacy | `use std.http` / `use std.json as j` | `pub` required for cross-module access (`E4011`). A module is a package's entry file (`src/main.avo` or `src/lib.avo`); `use other` needs `other = { path = "..." }` in `Avocet.toml` and is `E4002` in a single-file build |
+| Imports & Privacy | `use std.http` / `use std.json as j` | `pub` required for cross-module access (`E4011`). A module is a file: `use geo.shapes` names `geo/shapes.avo` under the directory of the file being built (in a single-file build), or a package's entry file (`src/main.avo` or `src/lib.avo`) through `geo = { path = "..." }` in `Avocet.toml`. Another module's types are named through it (`sh.Box`, `sh.Shape.Dot(p)`). A `use` that names neither is `E4002` |
 | Build & Run | `avocet build [--release]` / `avocet run [--release] [-- ARGS]` | Debug: Cranelift AOT; Release: MLIR → `noalias` LLVM |
 | Entry Point | `pub fn main()` / `pub fn main() -> i32` | No parameters: read arguments with `std.env.args()`. The returned `i32` is the exit status; `std.process.exit(code)` ends the process early |
 | Packages | `Avocet.toml`, `Avocet.lock`, `avocet pkg <init\|add\|lock\|tree>` | Local path & Git deps, multi-package workspaces |
@@ -175,7 +175,7 @@ pub fn read_port(path: str) -> Result<i32, AppError> {
 - `invariant <expr>`: Checked when a native program constructs the struct or assigns directly to one of its fields, including assignments inside methods. A violation raises `E3014`.
 - Integer `/`, `%` and `/=` raise `E3020` for a zero divisor in native code.
 - Arithmetic on a sized integer narrower than 64 bits (`i8`–`i32`, `u8`–`u32`) and a conversion to one raise `E3021` (`integer_overflow`) when the result is outside the type's range.
-- `test "<name>" { ... }`: Co-located unit tests using `assert <expr>`.
+- `test "<name>" { ... }`: Co-located unit tests using `assert <expr>`. A test that does not compile (an error inside its block, or a construct code generation does not support) fails alone with its diagnostic; the other tests still run. An error outside every test stops the run.
 
 ```avocet
 pub fn withdraw(balance: mut i64, amount: i64) -> i64
@@ -265,7 +265,7 @@ Import C headers directly—no manual `extern "C"` wrappers required.
 - **Diverging `return` expression:** `return [expr]` may appear where a value is expected, e.g. `let p = ffi { c.getenv(k.as_c_str()) } ?? return none` — the `E6022` auto-patch emits exactly this guard.
 - **Header projection (Week 42):** `use c` scans prototypes, `typedef` chains, integer `#define`s / enumerators (`sqlite.SQLITE_ROW` folds to an `i32` literal) and `c_layout` structs (`p.field` reads a scalar or pointer field through `ffi.Ptr<S>`; pointer fields are `ffi.Ptr<T>?`). `long` / `size_t` follow the target data model (LP64 / LLP64 / ILP32). Pass `none` for an optional C pointer argument (`NULL`).
 - **Codegen & linking:** calls use the platform C ABI with no generated wrapper. `ffi.Ptr<T>?` is a raw pointer (`0` = `none`); `s.as_c_str()` is zero-copy (strings are NUL-terminated; literals point into static data). The library defaults to the header stem (`sqlite3.h` → `-lsqlite3`). Override it with `avocet build|run|test -l <lib> -L <dir>`, and add header paths with `-I <dir>` or `AVOCET_C_INCLUDE_PATH`. Not yet supported in codegen: variadic functions, structs passed by value, and passing Avocet lists to C.
-- **MCP:** `avocet_query_symbol("c:sqlite3.h:sqlite3_open")` returns the C prototype, the projected Avocet signature, nullability, and the paired `defer` release.
+- **MCP:** `avocet_query_symbol("c:sqlite3.h:sqlite3_open")` returns the C prototype, the projected Avocet signature, nullability, and the paired `defer` release. `c::sqlite3.h::sqlite3_open` (and `py::numpy::mean`) is accepted as the same query.
 
 ```avocet
 use c "sqlite3.h" as sqlite

@@ -1166,13 +1166,31 @@ fn canonicalize_clean(path: &Path) -> Result<PathBuf, String> {
     Ok(canon)
 }
 
+/// `target` relative to `base`, `/`-separated: `lib` below it, `../shared/lib` beside it
+/// (TOOL-3), so `Avocet.lock` stays valid wherever the checkout lives. A target with no
+/// relative path from `base` (another drive) stays absolute.
 fn normalize_rel_path(base: &Path, target: &Path) -> String {
     if let Ok(rel) = target.strip_prefix(base) {
         let s = rel.to_string_lossy().replace('\\', "/");
-        if s.is_empty() { ".".to_string() } else { s }
-    } else {
-        target.to_string_lossy().replace('\\', "/")
+        return if s.is_empty() { ".".to_string() } else { s };
     }
+    let base_parts: Vec<_> = base.components().collect();
+    let target_parts: Vec<_> = target.components().collect();
+    let common = base_parts
+        .iter()
+        .zip(&target_parts)
+        .take_while(|(a, b)| a == b)
+        .count();
+    if common == 0 {
+        return target.to_string_lossy().replace('\\', "/");
+    }
+    let mut parts: Vec<String> = vec!["..".to_string(); base_parts.len() - common];
+    parts.extend(
+        target_parts[common..]
+            .iter()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned()),
+    );
+    parts.join("/")
 }
 
 /// Computes a deterministic `"sha256:<64-hex>"` content digest over `Avocet.toml` and every

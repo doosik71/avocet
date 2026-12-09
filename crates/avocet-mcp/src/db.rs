@@ -3,10 +3,7 @@
 use std::sync::Arc;
 
 use avocet_diag::{Diagnostic, SourceFile};
-use avocet_hir::{
-    HirProgram, ModuleExport, ModuleIndex, ModuleRegistry, build_module_index,
-    module_name_from_path,
-};
+use avocet_hir::{HirProgram, ModuleExport, ModuleIndex, ModuleRegistry, build_module_index};
 use avocet_mir::MirProgram;
 use avocet_parser::Item;
 
@@ -17,6 +14,9 @@ pub struct VirtualFile {
     pub path: String,
     #[return_ref]
     pub text: String,
+    /// The module path other files `use` it by (`geo.acc`).
+    #[return_ref]
+    pub module: String,
 }
 
 /// Direct virtual-buffer dependencies for a [`VirtualFile`] (resolved from its `use` items).
@@ -86,7 +86,7 @@ pub fn parse_virtual_file(db: &dyn salsa::Database, file: VirtualFile) -> Parsed
 pub fn export_virtual_file(db: &dyn salsa::Database, file: VirtualFile) -> Arc<ModuleExport> {
     let parsed = parse_virtual_file(db, file);
     let path = file.path(db).clone();
-    let mod_name = module_name_from_path(&path);
+    let mod_name = file.module(db).clone();
     let source = SourceFile::new(path, file.text(db).clone());
     let hir = avocet_hir::lower_and_check(&source, &parsed.program);
     let mut export = ModuleExport::from_hir(mod_name, &hir.program);

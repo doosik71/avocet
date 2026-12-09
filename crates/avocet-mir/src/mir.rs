@@ -30,6 +30,12 @@ pub struct MirProgram {
     /// Hot-loop inlining metrics collected during MIR optimization (Week 31).
     #[serde(default)]
     pub inlining_stats: InliningStats,
+    /// Structs and enums of imported modules by their qualified names (`module.Type`), as
+    /// in `HirProgram`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_structs: Vec<HirStruct>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_enums: Vec<HirEnum>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
