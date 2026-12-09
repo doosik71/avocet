@@ -1,0 +1,45 @@
+use std.fs
+use std.path
+use std.time
+
+fn route(i: i64) -> i64 {
+    let base = path.join("srv/data", "run{i % 9}")
+    let file = path.join(base, "../logs/./out{i % 4}.txt")
+    let clean = path.normalize(file)
+    let mut n = clean.len
+    n += (path.extension(clean) ?? "").len
+    n += (path.parent(clean) ?? "").len
+    n += path.components(clean).len
+    return n + path.with_extension(clean, "md").len
+}
+
+fn budget(i: i64) -> i64 {
+    let step = time.ms(i % 7 + 1)
+    let total = step.mul(3).div(2)
+    let start = time.now()
+    let later = start.plus(total)
+    return later.since(start).as_micros() + total.to_str().len
+}
+
+fn churn(rounds: i64) -> i64 {
+    let mut i = 0
+    let mut total = 0
+    while i < rounds {
+        total += route(i) + budget(i)
+        i += 1
+    }
+    return total
+}
+
+pub fn main() {
+    let tmp = fs.temp_dir()
+    if fs.is_dir(tmp) {
+        print(churn(300000))
+    }
+}
+
+test "path and time values release what they build" {
+    assert route(0) == 63
+    assert budget(0) == 1505
+    assert churn(2) == 4634
+}

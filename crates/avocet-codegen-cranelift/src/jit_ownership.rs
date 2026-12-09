@@ -138,14 +138,16 @@ pub(super) fn user_method_key(
 /// A synchronous function whose parameters, return value, locals and temporaries are all
 /// `i64`, `bool` or `()`. Constants it passes on are literals, which callees only borrow.
 /// A `mut` parameter takes the caller's slot address on both paths (`spill_mut_args`).
-/// Types the CFG bindings of `cfg` as `i64` wherever they hold an integer of another width
-/// (see `prepare_program`).
+/// Types the CFG bindings of `cfg` as `i64` wherever they hold an integer of another width,
+/// and as `()` wherever they hold an empty tuple (see `prepare_program`).
 pub(super) fn widen_int_types(cfg: &mut avocet_mir::MirCfgBody) {
     fn widen(ty: &mut Ty) {
         match ty {
             // `u64` keeps its own formatting and ordering (`__fmt`, `__sorted_u64`).
             Ty::I8 | Ty::I16 | Ty::I32 | Ty::U8 | Ty::U16 | Ty::U32 => *ty = Ty::I64,
             Ty::List(elem) | Ty::Optional(elem) => widen(elem),
+            // An empty tuple is `()`.
+            Ty::Tuple(elems) if elems.is_empty() => *ty = Ty::Unit,
             Ty::Tuple(elems) => elems.iter_mut().for_each(widen),
             Ty::Result { ok, err } => {
                 widen(ok);
@@ -158,6 +160,14 @@ pub(super) fn widen_int_types(cfg: &mut avocet_mir::MirCfgBody) {
     cfg.params.iter_mut().for_each(|p| widen(&mut p.ty));
     cfg.locals.iter_mut().for_each(|l| widen(&mut l.ty));
     cfg.temps.iter_mut().for_each(|t| widen(&mut t.ty));
+    // `()` written as an empty tuple literal is the unit constant.
+    for inst in cfg.blocks.iter_mut().flat_map(|bb| bb.insts.iter_mut()) {
+        if let MirInst::Assign { rvalue, .. } = inst
+            && matches!(rvalue, MirRvalue::TupleInit(items) if items.is_empty())
+        {
+            *rvalue = MirRvalue::Use(MirOperand::ConstUnit);
+        }
+    }
 }
 
 /// The result type of a numeric conversion call (`f64(n)`, `i32(x)`) on the native path. Every
@@ -223,9 +233,13 @@ fn cfg_body_supported(
     fn scalar(ty: &Ty) -> bool {
         matches!(ty, Ty::I64 | Ty::Bool | Ty::Unit)
     }
-    /// A plain value without a heap part: the word scalars and `f64`.
+    /// A machine word without a heap part: the scalars and `std.time` values.
+    fn word(ty: &Ty) -> bool {
+        scalar(ty) || time_value(ty)
+    }
+    /// A plain value without a heap part: the words and `f64`.
     fn value(ty: &Ty) -> bool {
-        scalar(ty) || *ty == Ty::F64
+        word(ty) || *ty == Ty::F64
     }
     fn simple_place(place: &MirPlace) -> bool {
         matches!(
@@ -476,6 +490,14 @@ fn cfg_body_supported(
                 if op_supported(&arg.operand)
                     && matches!(operand_ty(&arg.operand), Some(Ty::Str | Ty::I64 | Ty::F64 | Ty::Bool)));
         }
+        // The runtime borrows its arguments and returns a fresh box or string.
+        if native_sys_call(callee).is_some() {
+            return args.iter().all(|arg| {
+                !arg.pass_by_mut
+                    && op_supported(&arg.operand)
+                    && operand_ty(&arg.operand).is_some_and(|ty| value(&ty) || ty == Ty::Str)
+            });
+        }
         if numeric_cast(callee).is_some() {
             return !discarded
                 && matches!(args, [arg]
@@ -520,7 +542,13 @@ fn cfg_body_supported(
                 Ty::List(elem) => Some(elem.as_ref().clone()),
                 _ => None,
             };
+            // `d.div(n)` traps on a zero divisor, which the native path does not lower.
+            let divisor_ok = kind != NativeMethod::Sys(SysOp::DivBy)
+                || matches!(rest, [arg] if matches!(&arg.operand,
+                    MirOperand::ConstInt(raw) if super::parse_int_literal(raw)
+                        .is_ok_and(|d| d != 0 && d != -1)));
             return receiver_ok
+                && divisor_ok
                 && !(discarded && !value(&ret))
                 && rest.len() == params.len()
                 && rest.iter().zip(params).all(|(arg, param)| {
@@ -529,6 +557,7 @@ fn cfg_body_supported(
                         MethodArg::Int => Some(Ty::I64),
                         MethodArg::Element => elem.clone(),
                         MethodArg::Same => Some(recv_ty.clone()),
+                        MethodArg::Duration => Some(time_ty(DURATION)),
                     };
                     !arg.pass_by_mut
                         && op_supported(&arg.operand)
@@ -900,7 +929,7 @@ fn cfg_body_supported(
                                         | BinaryOp::Gt
                                         | BinaryOp::Ge
                                 ),
-                                (Some(lhs), Some(rhs)) if scalar(&lhs) && scalar(&rhs) => {
+                                (Some(lhs), Some(rhs)) if word(&lhs) && word(&rhs) => {
                                     matches!(
                                         op,
                                         BinaryOp::Add
@@ -1070,6 +1099,102 @@ pub(super) enum NativeMethod {
     /// A `std.collections` runtime function returning a new list that holds the receiver's
     /// element words; heap elements then take a reference for the new list.
     CoreShared(&'static str),
+    /// A `Duration` / `Instant` method (see [`SysOp`]).
+    Sys(SysOp),
+}
+
+impl NativeMethod {
+    /// The runtime function the method calls, which the native body imports.
+    pub(super) fn symbol(self) -> Option<&'static str> {
+        match self {
+            NativeMethod::Core(symbol) | NativeMethod::CoreShared(symbol) => Some(symbol),
+            NativeMethod::Sys(op) => op.symbol(),
+            _ => None,
+        }
+    }
+}
+
+const DURATION: &str = "std.time.Duration";
+const INSTANT: &str = "std.time.Instant";
+
+fn time_ty(name: &str) -> Ty {
+    Ty::Named {
+        name: name.to_string(),
+        args: Vec::new(),
+    }
+}
+
+/// `std.time.Duration` and `Instant`: signed nanosecond counts in one machine word, which
+/// Perceus does not count (see `avocet_mir::needs_rc`).
+pub(super) fn time_value(ty: &Ty) -> bool {
+    matches!(ty, Ty::Named { name, args } if args.is_empty() && (name == DURATION || name == INSTANT))
+}
+
+/// A `std.fs`, `std.path` or `std.time` operation, as `jit_sys` lowers it for the tree path.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum SysOp {
+    /// A runtime function on 64-bit words; strings and boxes it returns are fresh.
+    Core(&'static str),
+    /// `time.sleep(d)`: the runtime call, then `()`.
+    Sleep,
+    /// `time.sec(n)`, `ms`, `us`, `ns`: `n` times the unit in nanoseconds.
+    Scale(i64),
+    /// `time.secs_f64(x)`: saturating `x * 1e9`.
+    SecsF64,
+    /// `d.as_nanos()`, `as_micros`, `as_millis`, `as_secs`: `d` divided by the unit.
+    Div(i64),
+    /// `d.as_secs_f64()`.
+    AsSecsF64,
+    /// `d.mul(n)`.
+    Mul,
+    /// `d.div(n)` by a constant other than 0 and -1 (see `cfg_body_supported`).
+    DivBy,
+    /// `d.abs()`.
+    Abs,
+    /// `t.elapsed()`: the clock minus `t`.
+    Elapsed,
+    /// `t.since(u)`.
+    Since,
+    /// `t.plus(d)`.
+    Plus,
+}
+
+impl SysOp {
+    pub(super) fn symbol(self) -> Option<&'static str> {
+        match self {
+            SysOp::Core(symbol) => Some(symbol),
+            SysOp::Sleep => Some("avocet_time_sleep_ns"),
+            SysOp::Elapsed => Some("avocet_time_now_ns"),
+            _ => None,
+        }
+    }
+}
+
+const NANOS_PER_SEC: i64 = 1_000_000_000;
+
+/// The operation a `std.fs.*`, `std.path.*` or `std.time.*` call lowers to.
+pub(super) fn native_sys_call(callee: &str) -> Option<SysOp> {
+    let runtime = |prefix: &str, name: &str| {
+        avocet_rt::core_fn_index(&format!("{prefix}{name}"))
+            .map(|idx| SysOp::Core(avocet_rt::CORE_FNS[idx].name))
+    };
+    if let Some(name) = callee.strip_prefix("std.fs.") {
+        return runtime("avocet_fs_", name);
+    }
+    if let Some(name) = callee.strip_prefix("std.path.") {
+        return runtime("avocet_path_", name);
+    }
+    Some(match callee.strip_prefix("std.time.")? {
+        "now" => SysOp::Core("avocet_time_now_ns"),
+        "unix_ms" => SysOp::Core("avocet_time_unix_ms"),
+        "sleep" => SysOp::Sleep,
+        "secs_f64" => SysOp::SecsF64,
+        "sec" => SysOp::Scale(NANOS_PER_SEC),
+        "ms" => SysOp::Scale(1_000_000),
+        "us" => SysOp::Scale(1_000),
+        "ns" => SysOp::Scale(1),
+        _ => return None,
+    })
 }
 
 /// Receiver types whose runtime methods a native body may call; `compile_native_cfg_body`
@@ -1082,6 +1207,8 @@ pub(super) static CORE_RECEIVERS: std::sync::LazyLock<Vec<Ty>> = std::sync::Lazy
         Ty::List(Box::new(Ty::I64)),
         Ty::List(Box::new(Ty::F64)),
         Ty::List(Box::new(Ty::Str)),
+        time_ty(DURATION),
+        time_ty(INSTANT),
     ]
 });
 
@@ -1091,6 +1218,8 @@ pub(super) enum MethodArg {
     Str,
     Int,
     Element,
+    /// A `std.time.Duration`.
+    Duration,
     /// A value of the receiver's own type (`a.concat(b)`).
     Same,
 }
@@ -1103,8 +1232,29 @@ pub(super) fn native_method(
     recv: &Ty,
     method: &str,
 ) -> Option<(NativeMethod, &'static [MethodArg], Ty)> {
-    use MethodArg::{Element, Int, Same, Str};
-    use NativeMethod::{Core, CoreShared, ListLen, ListPush, StrContains, StrLen, StrStartsWith};
+    use MethodArg::{Duration, Element, Int, Same, Str};
+    use NativeMethod::{
+        Core, CoreShared, ListLen, ListPush, StrContains, StrLen, StrStartsWith, Sys,
+    };
+    if time_value(recv) {
+        let duration = || time_ty(DURATION);
+        let is_duration = matches!(recv, Ty::Named { name, .. } if name == DURATION);
+        return Some(match (is_duration, method) {
+            (true, "as_nanos") => (Sys(SysOp::Div(1)), &[], Ty::I64),
+            (true, "as_micros") => (Sys(SysOp::Div(1_000)), &[], Ty::I64),
+            (true, "as_millis") => (Sys(SysOp::Div(1_000_000)), &[], Ty::I64),
+            (true, "as_secs") => (Sys(SysOp::Div(NANOS_PER_SEC)), &[], Ty::I64),
+            (true, "as_secs_f64") => (Sys(SysOp::AsSecsF64), &[], Ty::F64),
+            (true, "mul") => (Sys(SysOp::Mul), &[Int], duration()),
+            (true, "div") => (Sys(SysOp::DivBy), &[Int], duration()),
+            (true, "abs") => (Sys(SysOp::Abs), &[], duration()),
+            (true, "to_str") => (Core("avocet_duration_fmt"), &[], Ty::Str),
+            (false, "elapsed") => (Sys(SysOp::Elapsed), &[], duration()),
+            (false, "since") => (Sys(SysOp::Since), &[Same], duration()),
+            (false, "plus") => (Sys(SysOp::Plus), &[Duration], recv.clone()),
+            _ => return None,
+        });
+    }
     let str_list = || Ty::List(Box::new(Ty::Str));
     Some(match (recv, method) {
         (Ty::Str, "len") => (StrLen, &[], Ty::I64),
@@ -1531,6 +1681,8 @@ pub(super) enum Payload {
     Record(String),
     /// A leaf enum (see [`leaf_enum`]), by enum name.
     Enum(String),
+    /// A list of values (`false`) or of strings (`true`).
+    List(bool),
 }
 
 /// A record the native path stores and releases: scalar, `str` and self-referencing optional
@@ -1561,6 +1713,11 @@ pub(super) fn payload_kind(meta: &ProgramMeta<'_>, ty: &Ty) -> Option<Payload> {
     match ty {
         Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit => Some(Payload::Scalar),
         Ty::Str => Some(Payload::Str),
+        Ty::List(elem) => match elem.as_ref() {
+            Ty::I64 | Ty::F64 | Ty::Bool => Some(Payload::List(false)),
+            Ty::Str => Some(Payload::List(true)),
+            _ => None,
+        },
         Ty::Named { name, args } if args.is_empty() => {
             if meta.struct_def(ty).is_some_and(supported_record) {
                 Some(Payload::Record(name.clone()))
@@ -1691,6 +1848,8 @@ pub(super) fn compile_tagged_scanner<M: Module>(
     let mut ctx = module.make_context();
     ctx.func.signature = sig;
     let drop_str = module.declare_func_in_func(rt.str_drop, &mut ctx.func);
+    let drop_list = module.declare_func_in_func(rt.list_drop, &mut ctx.func);
+    let drop_str_list = module.declare_func_in_func(rt.list_drop_str, &mut ctx.func);
     let enqueue = module.declare_func_in_func(rt.enqueue_deferred_child, &mut ctx.func);
     let mut scanner_refs = HashMap::new();
     for (name, scanner) in &child_scanners {
@@ -1721,6 +1880,12 @@ pub(super) fn compile_tagged_scanner<M: Module>(
                 Payload::Str => {
                     let child = builder.ins().load(ptr_ty, MemFlags::new(), payload, offset);
                     builder.ins().call(drop_str, &[child]);
+                    continue;
+                }
+                Payload::List(strings) => {
+                    let child = builder.ins().load(ptr_ty, MemFlags::new(), payload, offset);
+                    let drop = if *strings { drop_str_list } else { drop_list };
+                    builder.ins().call(drop, &[child]);
                     continue;
                 }
                 Payload::Record(name) => (name, None),

@@ -2481,15 +2481,21 @@ fn compile_native_cfg_body<M: Module>(
             continue;
         };
         let (normalized, _) = jit_ownership::native_call_parts(cfg, meta, callee, args);
-        if let Some(method) = normalized.strip_prefix('.') {
-            for recv in jit_ownership::CORE_RECEIVERS.iter() {
-                if let Some((
-                    jit_ownership::NativeMethod::Core(symbol)
-                    | jit_ownership::NativeMethod::CoreShared(symbol),
-                    ..,
-                )) = jit_ownership::native_method(recv, method)
-                    && !core_refs.contains_key(symbol)
-                {
+        let symbols: Vec<&'static str> = if let Some(method) = normalized.strip_prefix('.') {
+            jit_ownership::CORE_RECEIVERS
+                .iter()
+                .filter_map(|recv| jit_ownership::native_method(recv, method))
+                .filter_map(|(kind, ..)| kind.symbol())
+                .collect()
+        } else {
+            jit_ownership::native_sys_call(&normalized)
+                .and_then(|op| op.symbol())
+                .into_iter()
+                .collect()
+        };
+        if normalized.starts_with('.') || !symbols.is_empty() {
+            for symbol in symbols {
+                if !core_refs.contains_key(symbol) {
                     let idx = avocet_rt::core_fn_index(symbol)
                         .ok_or_else(|| format!("runtime symbol '{symbol}' is not in CORE_FNS"))?;
                     let id = rt_funcs.core[idx];
@@ -2833,12 +2839,28 @@ fn compile_native_cfg_body<M: Module>(
                 }
                 return Ok(builder.ins().iconst(types::I64, 0));
             }
+            let sys_ref = |op: jit_ownership::SysOp| match op.symbol() {
+                Some(symbol) => core_refs
+                    .get(symbol)
+                    .copied()
+                    .map(Some)
+                    .ok_or_else(|| format!("runtime symbol '{symbol}' was not imported")),
+                None => Ok(None),
+            };
+            if let Some(op) = jit_ownership::native_sys_call(callee) {
+                let values: Vec<Value> = args.iter().map(|(value, _)| *value).collect();
+                return jit_sys::emit_sys_op(builder, op, &values, sys_ref(op)?);
+            }
             if let Some(method) = callee.strip_prefix('.') {
                 use jit_ownership::NativeMethod;
                 let (kind, ..) = args
                     .first()
                     .and_then(|(_, recv_ty)| jit_ownership::native_method(recv_ty, method))
                     .ok_or_else(|| format!("unsupported native CFG method '{method}'"))?;
+                if let NativeMethod::Sys(op) = kind {
+                    let values: Vec<Value> = args.iter().map(|(value, _)| *value).collect();
+                    return jit_sys::emit_sys_op(builder, op, &values, sys_ref(op)?);
+                }
                 let function = match kind {
                     NativeMethod::StrLen => rt.str_len,
                     NativeMethod::StrContains => rt.str_contains,
@@ -2848,6 +2870,7 @@ fn compile_native_cfg_body<M: Module>(
                     NativeMethod::Core(symbol) | NativeMethod::CoreShared(symbol) => *core_refs
                         .get(symbol)
                         .ok_or_else(|| format!("runtime symbol '{symbol}' was not imported"))?,
+                    NativeMethod::Sys(_) => unreachable!("handled above"),
                 };
                 // `f64` parameters of a runtime function take the float itself.
                 let float_params: &[avocet_rt::CoreAbi] = match kind {

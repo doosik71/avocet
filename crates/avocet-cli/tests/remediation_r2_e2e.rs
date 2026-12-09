@@ -96,6 +96,11 @@ fn std_collections_are_released() {
     verify_memory_program("remediation_r2_collections", "20085000");
 }
 
+#[test]
+fn std_paths_and_times_are_released() {
+    verify_memory_program("remediation_r2_sys", "1820181215");
+}
+
 /// A violated contract or invariant in a natively lowered function must still fail: the
 /// inline test reports the diagnostic and the native executable exits with status 101.
 #[test]
