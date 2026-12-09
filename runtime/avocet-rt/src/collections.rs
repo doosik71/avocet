@@ -457,6 +457,57 @@ pub unsafe extern "C" fn avocet_list_drop_str(list: *mut u8) -> bool {
     }
 }
 
+/// Drops a Perceus heap list whose elements are heap boxes of `elem_size` bytes (tuples,
+/// records). When the last owner drops, each element loses the list's reference, the ones
+/// that die are released through `elem_scan` on the deferred free-list, and the buffer is freed.
+/// A pinned list is parked as a plain list: its elements stay alive.
+///
+/// # Safety
+/// `list` must be null or a valid pointer returned by [`avocet_list_new`] whose elements are
+/// all null or live Avocet payloads of `(elem_size, 8)` that `elem_scan` can release.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_list_drop_boxed(
+    list: *mut u8,
+    elem_size: usize,
+    elem_scan: Option<crate::deferred::ChildScanFn>,
+) -> bool {
+    if list.is_null() {
+        return false;
+    }
+    let hdr = unsafe { &*crate::alloc::header_ptr_const(list) };
+    match hdr.drop_ref() {
+        crate::header::DropAction::Alive => false,
+        crate::header::DropAction::Free if hdr.is_pinned() => {
+            crate::pin::park_pinned_object(
+                list,
+                size_of::<AvocetList>(),
+                align_of::<AvocetList>(),
+                Some(drop_list_buffer),
+            );
+            false
+        }
+        crate::header::DropAction::Free => {
+            let l = unsafe { &*(list as *const AvocetList) };
+            for i in 0..l.len {
+                unsafe {
+                    crate::deferred::avocet_enqueue_deferred_child(
+                        *l.data.add(i) as *mut u8,
+                        elem_size,
+                        8,
+                        elem_scan,
+                    );
+                }
+            }
+            unsafe {
+                drop_list_buffer(list);
+                crate::alloc::avocet_free(list, size_of::<AvocetList>(), align_of::<AvocetList>());
+            }
+            crate::deferred::avocet_drain_deferred(usize::MAX);
+            true
+        }
+    }
+}
+
 // ============================================================================
 // 3. Uniform Tagged Union Boxes (`enum`, `Option<T>`, `Result<T, E>`)
 //    Layout: `[ObjHeader (8B) | tag: i64 (8B) | field_0: i64 ... field_{k-1}: i64]`

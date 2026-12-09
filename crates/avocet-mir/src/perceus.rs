@@ -64,7 +64,8 @@ pub fn needs_rc(ty: &Ty) -> bool {
         Ty::Result { ok, err } => {
             needs_rc(ok) || needs_rc(err) || (is_plain_scalar(ok) && is_plain_scalar(err))
         }
-        Ty::Tuple(elems) => elems.iter().any(needs_rc),
+        // Code generation allocates every non-empty tuple, even one of scalars.
+        Ty::Tuple(elems) => !elems.is_empty(),
     }
 }
 

@@ -71,6 +71,11 @@ fn field_defaults_and_element_updates_are_released() {
     verify_memory_program("remediation_r2_updates", "76999997");
 }
 
+#[test]
+fn tuples_and_boxed_lists_are_released() {
+    verify_memory_program("remediation_r2_tuples", "87392843");
+}
+
 /// A violated contract or invariant in a natively lowered function must still fail: the
 /// inline test reports the diagnostic and the native executable exits with status 101.
 #[test]

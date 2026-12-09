@@ -68,6 +68,7 @@ pub(crate) struct RtFuncs {
     str_drop: FuncId,
     list_drop: FuncId,
     list_drop_str: FuncId,
+    list_drop_boxed: FuncId,
     drop_deferred: FuncId,
     enqueue_deferred_child: FuncId,
     drop_reuse: FuncId,
@@ -144,6 +145,7 @@ struct LocalRtRefs {
     str_drop: FuncRef,
     list_drop: FuncRef,
     list_drop_str: FuncRef,
+    list_drop_boxed: FuncRef,
     drop_deferred: FuncRef,
     drop_reuse: FuncRef,
     alloc_at: FuncRef,
@@ -238,6 +240,7 @@ impl RtFuncs {
             str_drop: module.declare_func_in_func(self.str_drop, func),
             list_drop: module.declare_func_in_func(self.list_drop, func),
             list_drop_str: module.declare_func_in_func(self.list_drop_str, func),
+            list_drop_boxed: module.declare_func_in_func(self.list_drop_boxed, func),
             drop_deferred: module.declare_func_in_func(self.drop_deferred, func),
             drop_reuse: module.declare_func_in_func(self.drop_reuse, func),
             alloc_at: module.declare_func_in_func(self.alloc_at, func),
@@ -1215,6 +1218,10 @@ fn register_runtime_symbols(jit_builder: &mut JITBuilder) {
         avocet_rt::avocet_list_drop_str as *const u8,
     );
     jit_builder.symbol(
+        "avocet_list_drop_boxed",
+        avocet_rt::avocet_list_drop_boxed as *const u8,
+    );
+    jit_builder.symbol(
         "avocet_drop_deferred",
         avocet_rt::avocet_drop_deferred as *const u8,
     );
@@ -1421,6 +1428,12 @@ pub(crate) fn declare_runtime_funcs<M: Module>(
         str_drop: declare_import(module, "avocet_str_drop", &[i64t], Some(types::I8))?,
         list_drop: declare_import(module, "avocet_list_drop", &[i64t], Some(types::I8))?,
         list_drop_str: declare_import(module, "avocet_list_drop_str", &[i64t], Some(types::I8))?,
+        list_drop_boxed: declare_import(
+            module,
+            "avocet_list_drop_boxed",
+            &[i64t, i64t, i64t],
+            Some(types::I8),
+        )?,
         drop_deferred: declare_import(
             module,
             "avocet_drop_deferred",
@@ -1981,6 +1994,14 @@ pub(crate) fn use_fbip_cfg_path(f: &MirFn) -> bool {
     if cfg.rc_stats().reuse_sites == 0 || !f.contracts.is_empty() {
         return false;
     }
+    let is_tuple = |ty: &Ty| matches!(ty, Ty::Tuple(elems) if !elems.is_empty());
+    if is_tuple(&cfg.return_type)
+        || cfg.params.iter().any(|p| is_tuple(&p.ty))
+        || cfg.locals.iter().any(|l| is_tuple(&l.ty))
+        || cfg.temps.iter().any(|t| is_tuple(&t.ty))
+    {
+        return false;
+    }
     cfg.blocks.iter().all(|bb| {
         let insts_ok = bb.insts.iter().all(|inst| match inst {
             MirInst::StorageLive { .. }
@@ -2146,6 +2167,56 @@ fn compile_native_cfg_body<M: Module>(
     let is_aot = matches!(string_src, StringSource::Aot(_));
     let mut local_strings = string_src.bind_in_func(module, &mut ctx.func);
     let mut struct_scanners = HashMap::new();
+    // Tuples with `str` elements: a child scanner per tuple type. Lists of tuples or records
+    // release each element with its box scanner (`None`: no heap children).
+    let mut tuple_scanners: HashMap<String, FuncRef> = HashMap::new();
+    let mut list_elems: HashMap<String, (i64, Option<FuncRef>)> = HashMap::new();
+    for inst in cfg.blocks.iter().flat_map(|bb| &bb.insts) {
+        let MirInst::Drop { ty, .. } = inst else {
+            continue;
+        };
+        match ty {
+            Ty::Tuple(elems)
+                if elems.contains(&Ty::Str) && !tuple_scanners.contains_key(&ty.to_string()) =>
+            {
+                let id = jit_ownership::compile_tuple_scanner(module, rt_funcs, elems, ptr_ty)?;
+                tuple_scanners.insert(
+                    ty.to_string(),
+                    module.declare_func_in_func(id, &mut ctx.func),
+                );
+            }
+            Ty::List(elem) if !list_elems.contains_key(&ty.to_string()) => {
+                let layout = match elem.as_ref() {
+                    Ty::Tuple(tys) => {
+                        let scan = if tys.contains(&Ty::Str) {
+                            Some(jit_ownership::compile_tuple_scanner(
+                                module, rt_funcs, tys, ptr_ty,
+                            )?)
+                        } else {
+                            None
+                        };
+                        Some(((tys.len() * 8) as i64, scan))
+                    }
+                    other => match meta.struct_def(other) {
+                        Some(def) => {
+                            let scan = if def.fields.iter().any(|f| avocet_mir::needs_rc(&f.ty)) {
+                                Some(compile_record_scanners(module, rt_funcs, def, ptr_ty)?.0)
+                            } else {
+                                None
+                            };
+                            Some((meta.struct_payload_size(&def.name) as i64, scan))
+                        }
+                        None => None,
+                    },
+                };
+                if let Some((size, scan)) = layout {
+                    let scan = scan.map(|id| module.declare_func_in_func(id, &mut ctx.func));
+                    list_elems.insert(ty.to_string(), (size, scan));
+                }
+            }
+            _ => {}
+        }
+    }
     // Reusing a record in place keeps its children; release them through scanners only
     // when no reused type has heap fields.
     let use_scanners = cfg
@@ -2341,6 +2412,21 @@ fn compile_native_cfg_body<M: Module>(
                             return Ok((builder.inst_results(call)[0], Ty::I64));
                         }
                     }
+                    if let Ty::Tuple(elems) = &base_ty
+                        && let Some(ety) = field
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|i| elems.get(i).map(|ety| (i, ety)))
+                    {
+                        let (index, ety) = ety;
+                        let val = builder.ins().load(
+                            clif_val_ty(ety),
+                            MemFlags::new(),
+                            base_ptr,
+                            (index * 8) as i32,
+                        );
+                        return Ok((val, ety.clone()));
+                    }
                     let (fidx, fty) = meta
                         .struct_field_index(&sname, field)
                         .ok_or_else(|| format!("unknown field '{sname}.{field}' in FBIP"))?;
@@ -2493,7 +2579,8 @@ fn compile_native_cfg_body<M: Module>(
                 };
                 // A list keeps its own reference to a pushed string; the caller's stays its own.
                 if kind == NativeMethod::ListPush
-                    && let [_, (element, Ty::Str)] = args
+                    && let [_, (element, element_ty)] = args
+                    && avocet_mir::needs_rc(element_ty)
                 {
                     builder.ins().call(rt.dup, &[*element]);
                 }
@@ -2655,6 +2742,15 @@ fn compile_native_cfg_body<M: Module>(
                         if emit_tagged_drop(&mut builder, val, ty) {
                             continue;
                         }
+                        if let Some(&(size, scan)) = list_elems.get(&ty.to_string()) {
+                            let size = builder.ins().iconst(types::I64, size);
+                            let scan = match scan {
+                                Some(scan) => builder.ins().func_addr(ptr_ty, scan),
+                                None => builder.ins().iconst(ptr_ty, 0),
+                            };
+                            builder.ins().call(rt.list_drop_boxed, &[val, size, scan]);
+                            continue;
+                        }
                         if *ty == Ty::Str || matches!(ty, Ty::List(_)) {
                             let drop = match ty {
                                 Ty::Str => rt.str_drop,
@@ -2662,6 +2758,19 @@ fn compile_native_cfg_body<M: Module>(
                                 _ => rt.list_drop,
                             };
                             builder.ins().call(drop, &[val]);
+                            continue;
+                        }
+                        if let Ty::Tuple(elems) = ty {
+                            let sz_v = builder.ins().iconst(types::I64, (elems.len() * 8) as i64);
+                            let al_v = builder.ins().iconst(types::I64, 8);
+                            if let Some(&scanner) = tuple_scanners.get(&ty.to_string()) {
+                                let scanner = builder.ins().func_addr(ptr_ty, scanner);
+                                builder
+                                    .ins()
+                                    .call(rt.drop_deferred, &[val, sz_v, al_v, scanner]);
+                            } else {
+                                builder.ins().call(rt.drop, &[val, sz_v, al_v]);
+                            }
                             continue;
                         }
                         let name = target_type_name(optional_inner(ty));
@@ -3191,6 +3300,29 @@ fn compile_native_cfg_body<M: Module>(
                                             (fidx * 8) as i32,
                                         );
                                     }
+                                }
+                                ptr
+                            }
+                            MirRvalue::TupleInit(items) => {
+                                let sz_v =
+                                    builder.ins().iconst(types::I64, (items.len() * 8) as i64);
+                                let al_v = builder.ins().iconst(types::I64, 8);
+                                let call = builder.ins().call(rt.alloc, &[sz_v, al_v]);
+                                let ptr = builder.inst_results(call)[0];
+                                for (i, operand) in items.iter().enumerate() {
+                                    let (value, _) = eval_op(
+                                        &mut builder,
+                                        operand,
+                                        &mut local_strings,
+                                        &local_vars,
+                                        &temp_vars,
+                                    )?;
+                                    builder.ins().store(
+                                        MemFlags::new(),
+                                        value,
+                                        ptr,
+                                        (i * 8) as i32,
+                                    );
                                 }
                                 ptr
                             }

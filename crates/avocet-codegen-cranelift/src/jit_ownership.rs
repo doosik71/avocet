@@ -226,6 +226,8 @@ fn cfg_body_supported(
             let base_ty = binding_ty(base)?;
             if field == "len" && matches!(base_ty, Ty::Str | Ty::List(_)) {
                 Some(Ty::I64)
+            } else if let Ty::Tuple(elems) = &base_ty {
+                elems.get(field.parse::<usize>().ok()?).cloned()
             } else {
                 meta.struct_field_index(&target_type_name(&base_ty), field)
                     .map(|(_, ty)| ty.clone())
@@ -247,10 +249,20 @@ fn cfg_body_supported(
         }),
         _ => None,
     };
+    // List elements that are heap boxes released by `avocet_list_drop_boxed`: tuples and
+    // records of values and strings.
+    let boxed_elem = |ty: &Ty| {
+        native_tuple(ty)
+            || matches!(ty, Ty::Named { args, .. } if args.is_empty())
+                && meta.struct_def(ty).is_some_and(|s| {
+                    s.generic_params.is_empty()
+                        && s.fields.iter().all(|f| value(&f.ty) || f.ty == Ty::Str)
+                })
+    };
     let supported_ty = |ty: &Ty| {
         value(ty)
             || *ty == Ty::Str
-            || matches!(ty, Ty::List(elem) if value(elem) || **elem == Ty::Str)
+            || matches!(ty, Ty::List(elem) if value(elem) || **elem == Ty::Str || boxed_elem(elem))
             || meta.struct_def(optional_inner(ty)).is_some_and(|s| {
                 s.generic_params.is_empty()
                     && s.fields.iter().all(|f| {
@@ -258,6 +270,7 @@ fn cfg_body_supported(
                     })
             })
             || tagged_variants(meta, ty).is_some()
+            || native_tuple(ty)
     };
     // The payload type a `?` or `??` reads out of an optional or `Result` operand.
     let unwrapped_ty = |op: &MirOperand| {
@@ -774,6 +787,18 @@ fn cfg_body_supported(
                     MirRvalue::StructInit {
                         type_name, fields, ..
                     } => struct_supported(type_name, fields),
+                    MirRvalue::TupleInit(items) => {
+                        binding_ty(place).is_some_and(|ty| match ty {
+                            Ty::Tuple(elems) => {
+                                native_tuple(&Ty::Tuple(elems.clone()))
+                                    && elems.len() == items.len()
+                                    && items.iter().zip(&elems).all(|(op, ty)| {
+                                        op_supported(op) && operand_ty(op).as_ref() == Some(ty)
+                                    })
+                            }
+                            _ => false,
+                        })
+                    }
                     MirRvalue::StackStructInit {
                         type_name, fields, ..
                     } => allow_stack && struct_supported(type_name, fields),
@@ -942,13 +967,11 @@ pub(super) fn native_method(
         (Ty::Str, "slice") => (Core("avocet_str_slice"), &[Int, Int], Ty::Str),
         (Ty::Str, "pad_left") => (Core("avocet_str_pad_left"), &[Int, Str], Ty::Str),
         (Ty::Str, "pad_right") => (Core("avocet_str_pad_right"), &[Int, Str], Ty::Str),
-        (Ty::List(elem), "len") if matches!(**elem, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Str) => {
-            (ListLen, &[], Ty::I64)
-        }
-        // `f64` elements travel through the list runtime as their bit pattern.
-        (Ty::List(elem), "push") if matches!(**elem, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Str) => {
-            (ListPush, &[Element], Ty::Unit)
-        }
+        // The receiver's element type is one `cfg_body_supported` accepts.
+        (Ty::List(_), "len") => (ListLen, &[], Ty::I64),
+        // `f64` elements travel through the list runtime as their bit pattern; a heap element
+        // is duplicated, so the list holds its own reference.
+        (Ty::List(_), "push") => (ListPush, &[Element], Ty::Unit),
         _ => return None,
     })
 }
@@ -1009,7 +1032,9 @@ fn rvalue_roots(rvalue: &MirRvalue, out: &mut Vec<Root>) {
         MirRvalue::StructInit { fields, .. } | MirRvalue::StackStructInit { fields, .. } => {
             fields.iter().for_each(|(_, op)| operand_roots(op, out));
         }
-        MirRvalue::ListInit(items) | MirRvalue::StackListInit(items) => {
+        MirRvalue::ListInit(items)
+        | MirRvalue::StackListInit(items)
+        | MirRvalue::TupleInit(items) => {
             items.iter().for_each(|op| operand_roots(op, out));
         }
         MirRvalue::StringInterp { parts, .. } => parts.iter().for_each(|op| operand_roots(op, out)),
@@ -1154,6 +1179,52 @@ pub(super) fn stack_object(builder: &mut FunctionBuilder<'_>, ptr_ty: Type, size
     let header = builder.ins().iconst(types::I64, header);
     builder.ins().stack_store(header, slot, 0);
     builder.ins().stack_addr(ptr_ty, slot, 8)
+}
+
+/// A non-empty tuple the native path builds and releases: one word per element, each a
+/// value or a `str`.
+pub(super) fn native_tuple(ty: &Ty) -> bool {
+    matches!(ty, Ty::Tuple(elems) if !elems.is_empty()
+        && elems.iter().all(|e| matches!(e, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Str)))
+}
+
+/// Compiles the child scanner that releases the `str` elements of a tuple when the tuple box
+/// itself is freed.
+pub(super) fn compile_tuple_scanner<M: Module>(
+    module: &mut M,
+    rt: &RtFuncs,
+    elems: &[Ty],
+    ptr_ty: Type,
+) -> Result<FuncId, String> {
+    let mut sig = module.make_signature();
+    sig.params.push(AbiParam::new(ptr_ty));
+    let id = module
+        .declare_anonymous_function(&sig)
+        .map_err(|e| e.to_string())?;
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig;
+    let drop_str = module.declare_func_in_func(rt.str_drop, &mut ctx.func);
+    let mut builder_ctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    let payload = builder.block_params(entry)[0];
+    for (index, elem) in elems.iter().enumerate() {
+        if *elem == Ty::Str {
+            let child = builder
+                .ins()
+                .load(ptr_ty, MemFlags::new(), payload, (index * 8) as i32);
+            builder.ins().call(drop_str, &[child]);
+        }
+    }
+    builder.ins().return_(&[]);
+    builder.seal_all_blocks();
+    builder.finalize();
+    module
+        .define_function(id, &mut ctx)
+        .map_err(|e| e.to_string())?;
+    Ok(id)
 }
 
 pub(super) fn compile_record_scanners<M: Module>(

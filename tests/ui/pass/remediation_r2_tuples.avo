@@ -1,0 +1,72 @@
+pub struct Entry {
+    key: str
+    hits: i64
+}
+
+fn split(i: i64) -> (str, i64, bool) {
+    if i % 2 == 0 {
+        return ("even{i % 10}", i / 2, true)
+    }
+    return ("odd", i * 3, false)
+}
+
+fn bounds(a: i64, b: i64) -> (i64, i64) {
+    if a <= b {
+        return (a, b)
+    }
+    return (b, a)
+}
+
+fn table(i: i64) -> [Entry] {
+    let mut out: [Entry] = []
+    let mut k = 0
+    while k < i % 4 + 1 {
+        out.push(Entry { key: "k{k}", hits: k + i % 3 })
+        k += 1
+    }
+    return out
+}
+
+fn round(i: i64) -> i64 {
+    let t = split(i)
+    let b = bounds(i % 7, i % 5)
+    let mut total = t.0.len() + t.1 % 100 + b.1 - b.0
+    if t.2 {
+        total += 1
+    }
+    let pairs = [(1, i % 3), (2, i % 5), b]
+    for (x, y) in pairs {
+        total += x * y
+    }
+    let named: [(str, i64)] = [("a{i % 3}", 1), (t.0, 2)]
+    for (name, w) in named {
+        total += name.len() * w
+    }
+    for e in table(i) {
+        total += e.key.len() + e.hits
+    }
+    return total
+}
+
+fn churn(rounds: i64) -> i64 {
+    let mut i = 0
+    let mut total = 0
+    while i < rounds {
+        total += round(i)
+        i += 1
+    }
+    return total
+}
+
+pub fn main() {
+    print(churn(1000000))
+}
+
+test "tuples and lists of tuples and records release their values" {
+    let r = bounds(9, 3)
+    let lo = r.0
+    let hi = r.1
+    assert lo == 3
+    assert hi == 9
+    assert churn(3) == 89
+}

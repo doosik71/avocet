@@ -673,12 +673,7 @@ impl<'a> CfgFnBuilder<'a> {
                 iterable,
                 body,
                 span,
-            } if matches!(iterable.ty, Ty::List(_))
-                && matches!(
-                    pattern.kind,
-                    HirPatternKind::Binding(_) | HirPatternKind::Wildcard
-                ) =>
-            {
+            } if matches!(iterable.ty, Ty::List(_)) && simple_for_pattern(pattern) => {
                 self.lower_list_for(pattern, iterable, body, *span);
             }
             MirStmt::For {
@@ -802,12 +797,33 @@ impl<'a> CfgFnBuilder<'a> {
         });
 
         self.switch_to(body_bb);
-        if let HirPatternKind::Binding(id) = pattern.kind {
-            let elem = MirOperand::Place(MirPlace::Index {
-                base: Box::new(MirPlace::Temp(list)),
-                index: Box::new(MirOperand::Place(MirPlace::Temp(idx))),
-            });
-            self.bind_pattern_local(id, MirRvalue::Use(elem), span);
+        let elem = MirOperand::Place(MirPlace::Index {
+            base: Box::new(MirPlace::Temp(list)),
+            index: Box::new(MirOperand::Place(MirPlace::Temp(idx))),
+        });
+        match (&pattern.kind, &iterable.ty) {
+            (HirPatternKind::Binding(id), _) => {
+                self.bind_pattern_local(*id, MirRvalue::Use(elem), span);
+            }
+            // `for (a, b) in pairs` binds each tuple element of the current item.
+            (HirPatternKind::Tuple(items), Ty::List(elem_ty)) => {
+                let item = self.new_temp(elem_ty.as_ref().clone());
+                self.push_inst(MirInst::Assign {
+                    place: MirPlace::Temp(item),
+                    rvalue: MirRvalue::Use(elem),
+                    span,
+                });
+                for (index, sub) in items.iter().enumerate() {
+                    if let HirPatternKind::Binding(id) = sub.kind {
+                        let field = MirOperand::Place(MirPlace::Field {
+                            base: Box::new(MirPlace::Temp(item)),
+                            field: index.to_string(),
+                        });
+                        self.bind_pattern_local(id, MirRvalue::Use(field), span);
+                    }
+                }
+            }
+            _ => {}
         }
         self.push_inst(MirInst::Assign {
             place: MirPlace::Temp(idx),
@@ -1878,6 +1894,21 @@ fn collect_old_exprs(expr: &HirExpr, out: &mut Vec<(String, Ty, ByteSpan)>) {
 }
 
 /// Whether `pat` introduces any variable.
+/// A list `for` pattern that `lower_list_for` binds: a name, `_`, or a tuple of names
+/// and `_` over a list of tuples.
+fn simple_for_pattern(pattern: &HirPattern) -> bool {
+    match &pattern.kind {
+        HirPatternKind::Binding(_) | HirPatternKind::Wildcard => true,
+        HirPatternKind::Tuple(items) => items.iter().all(|p| {
+            matches!(
+                p.kind,
+                HirPatternKind::Binding(_) | HirPatternKind::Wildcard
+            )
+        }),
+        _ => false,
+    }
+}
+
 fn pattern_binds(pat: &HirPattern) -> bool {
     match &pat.kind {
         HirPatternKind::Binding(_) => true,
