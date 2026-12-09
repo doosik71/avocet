@@ -272,6 +272,7 @@ pub(crate) fn compile_to_object(
         owned_cfg_fns: HashSet::new(),
         cfg_callees: HashMap::new(),
         owned_params: Vec::new(),
+        owned_method_params: HashMap::new(),
     };
     meta.select_owned_cfg(&mir.functions, &mir.impls);
 
@@ -575,6 +576,7 @@ pub(crate) fn compile_module_object(
         owned_cfg_fns: HashSet::new(),
         cfg_callees: HashMap::new(),
         owned_params: Vec::new(),
+        owned_method_params: HashMap::new(),
     };
     meta.select_owned_cfg(&mir.functions, &mir.impls);
 
@@ -859,6 +861,7 @@ pub(crate) fn compile_single_unit_object(
         owned_cfg_fns: HashSet::new(),
         cfg_callees: HashMap::new(),
         owned_params: Vec::new(),
+        owned_method_params: HashMap::new(),
     };
     meta.select_owned_cfg(&mir.functions, &mir.impls);
 

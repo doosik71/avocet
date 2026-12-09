@@ -501,6 +501,8 @@ pub(crate) struct ProgramMeta<'a> {
     /// Per function index: which parameters Perceus made `owned` heap parameters. The callee
     /// consumes such an argument, so a tree-MIR caller passes it a reference of its own.
     pub(crate) owned_params: Vec<Vec<bool>>,
+    /// The same for impl methods, by `(type name, method name)`; the receiver comes first.
+    pub(crate) owned_method_params: HashMap<(String, String), Vec<bool>>,
 }
 
 impl<'a> ProgramMeta<'a> {
@@ -509,19 +511,25 @@ impl<'a> ProgramMeta<'a> {
     /// rebuilt each specialization's CFG with concrete types before Perceus, so instances are
     /// candidates. Overloaded names are left out because a callee name must pick one body.
     pub(crate) fn select_owned_cfg(&mut self, functions: &[MirFn], impls: &[avocet_mir::MirImpl]) {
-        self.owned_params = functions
+        let owned_flags = |f: &MirFn| -> Vec<bool> {
+            f.cfg
+                .params
+                .iter()
+                .map(|p| {
+                    p.ownership == avocet_mir::ParamOwnership::Owned && avocet_mir::needs_rc(&p.ty)
+                })
+                .collect()
+        };
+        self.owned_method_params = impls
             .iter()
-            .map(|f| {
-                f.cfg
-                    .params
+            .flat_map(|imp| {
+                let tname = target_type_name(&imp.target_type);
+                imp.methods
                     .iter()
-                    .map(|p| {
-                        p.ownership == avocet_mir::ParamOwnership::Owned
-                            && avocet_mir::needs_rc(&p.ty)
-                    })
-                    .collect()
+                    .map(move |m| ((tname.clone(), m.sig.name.clone()), owned_flags(m)))
             })
             .collect();
+        self.owned_params = functions.iter().map(owned_flags).collect();
         let mut candidates: Vec<(String, FuncId, &MirFn)> = Vec::new();
         for (idx, f) in functions.iter().enumerate() {
             if let Some(id) = self.fn_ids.get(idx).copied().flatten()
@@ -546,10 +554,7 @@ impl<'a> ProgramMeta<'a> {
                 .filter(|m| m.sig.generic_params.is_empty())
             {
                 let modes: Vec<_> = m.cfg.params.iter().map(|p| p.ownership).collect();
-                // Tree-MIR method calls pass no reference to an `owned` parameter.
-                if call_modes.get(m.sig.name.as_str()) != Some(&modes)
-                    || modes.contains(&avocet_mir::ParamOwnership::Owned)
-                {
+                if call_modes.get(m.sig.name.as_str()) != Some(&modes) {
                     continue;
                 }
                 if let Some(&(id, ..)) = self.methods.get(&(tname.clone(), m.sig.name.clone())) {
@@ -1021,6 +1026,7 @@ pub(crate) fn compile_and_run_tests(
         owned_cfg_fns: HashSet::new(),
         cfg_callees: HashMap::new(),
         owned_params: Vec::new(),
+        owned_method_params: HashMap::new(),
     };
     meta.select_owned_cfg(&mir.functions, &mir.impls);
 
@@ -1400,6 +1406,7 @@ pub(crate) fn compile_and_run_project_tests(
             owned_cfg_fns: HashSet::new(),
             cfg_callees: HashMap::new(),
             owned_params: Vec::new(),
+            owned_method_params: HashMap::new(),
         };
         meta.select_owned_cfg(&mir.functions, &mir.impls);
 
@@ -4663,6 +4670,22 @@ pub(crate) fn compile_user_fn<M: Module>(
     mut string_src: StringSource<'_>,
     ptr_ty: Type,
 ) -> Result<(), String> {
+    // An FBIP method that native bodies may call releases its values like an FBIP function;
+    // the tree body counts no references and would leak the receiver it reuses.
+    if use_fbip_cfg_path(mir_fn) && meta.cfg_callees.values().any(|(id, _)| *id == func_id) {
+        return compile_native_cfg_fn(
+            module,
+            ctx,
+            builder_ctx,
+            func_id,
+            mir_fn,
+            meta,
+            rt_funcs,
+            traps,
+            string_src,
+            ptr_ty,
+        );
+    }
     let mut native_body = None;
     // `requires` around an FBIP body that consumes the arguments it is passed, like any FBIP
     // function.
@@ -7679,6 +7702,13 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                             return Ok(Value::from_u32(0));
                         }
                         arg_vals.push(v);
+                    }
+                }
+
+                // An `owned` parameter consumes its argument; hand it a reference of its own.
+                if let Some(owned) = self.meta.owned_method_params.get(&(tname, method.clone())) {
+                    for (value, _) in arg_vals.iter().zip(owned).filter(|(_, owned)| **owned) {
+                        self.builder.ins().call(self.rt.dup, &[*value]);
                     }
                 }
 

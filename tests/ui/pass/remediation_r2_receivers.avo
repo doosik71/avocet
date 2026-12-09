@@ -1,0 +1,52 @@
+struct Acc {
+    hits: i64
+    name: str
+}
+
+struct Point {
+    x: i64
+    y: i64
+}
+
+impl Acc {
+    // The receiver is consumed: its record is reused and its string is kept.
+    fn tick(self) -> Acc {
+        return Acc { hits: self.hits + 1, name: self.name }
+    }
+
+    // The receiver is consumed and its old string released.
+    fn bump(self) -> Acc {
+        return Acc { hits: self.hits + 1, name: "{self.name}!" }
+    }
+}
+
+impl Point {
+    fn shift(self, dx: i64) -> Point {
+        return Point { x: self.x + dx, y: self.y }
+    }
+}
+
+fn churn(n: i64) -> i64 {
+    let mut a = Acc { hits: 0, name: "x" }
+    let mut p = Point { x: 0, y: 1 }
+    let mut i = 0
+    while i < n {
+        a = a.tick()
+        p = p.shift(2)
+        if i % 100 == 0 {
+            a = Acc { hits: a.hits, name: "x" }
+        }
+        a = a.bump()
+        i += 1
+    }
+    return a.hits + p.x + a.name.len()
+}
+
+pub fn main() {
+    print(churn(1000000))
+}
+
+test "methods that consume their receiver release what they replace" {
+    assert churn(0) == 1
+    assert churn(3) == 6 + 6 + 4
+}
