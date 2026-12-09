@@ -1,0 +1,101 @@
+pub enum Fault {
+    Missing
+    Code(i64)
+    Message(str, i64)
+}
+
+fn parse_digit(word: str) -> Result<i64, Fault> {
+    if word.len() == 0 {
+        return Err(Fault.Missing)
+    }
+    if word == "x" {
+        return Err(Fault.Message("bad {word}", 7))
+    }
+    if word.starts_with("-") {
+        return Err(Fault.Code(word.len()))
+    }
+    return Ok(word.len())
+}
+
+fn label(n: i64) -> str? {
+    if n % 3 == 0 {
+        return none
+    }
+    return Some("item-{n}")
+}
+
+fn checked(word: str, n: i64) -> Result<i64, Fault> {
+    let digit = parse_digit(word)?
+    let name = label(n) ?? "fallback"
+    return Ok(digit + name.len())
+}
+
+fn first_label(n: i64) -> str? {
+    let name = label(n)?
+    return Some(name.to_upper())
+}
+
+fn keep(word: str, n: i64) -> bool {
+    return word.len() >= 2 and n % 10 <= 5 or word == "x"
+}
+
+fn bonus(word: str, n: i64) -> i64 {
+    if keep(word, n) {
+        return 1
+    }
+    return 0
+}
+
+fn pick(i: i64) -> str {
+    if i % 4 == 0 {
+        return ""
+    }
+    if i % 4 == 1 {
+        return "x"
+    }
+    if i % 4 == 2 {
+        return "-ab"
+    }
+    return "abc"
+}
+
+fn checked_or(word: str, n: i64, fallback: i64) -> i64 {
+    return checked(word, n) ?? fallback
+}
+
+fn label_len(n: i64) -> i64 {
+    let upper = first_label(n) ?? "none"
+    return upper.len()
+}
+
+fn checked_at(i: i64, fallback: i64) -> i64 {
+    let word = pick(i)
+    return checked_or(word, i, fallback) + bonus(word, i) * 100
+}
+
+fn churn(rounds: i64) -> i64 {
+    let mut i = 0
+    let mut total = 0
+    while i < rounds {
+        let word = pick(i)
+        total += checked_or(word, i, 1) + label_len(i) + bonus(word, i)
+        i += 1
+    }
+    return total
+}
+
+pub fn main() {
+    print(churn(1000000))
+}
+
+test "optional, result and enum boxes release their payloads" {
+    assert checked_at(3, -1) == 111
+    assert checked_at(7, -1) == 9
+    assert checked_at(15, -1) == 111
+    assert checked_at(0, -1) == -1
+    assert checked_at(1, -1) == 99
+    assert checked_at(2, -1) == 99
+    assert label_len(3) == 4
+    assert label_len(4) == 6
+    assert churn(8) == 72
+}

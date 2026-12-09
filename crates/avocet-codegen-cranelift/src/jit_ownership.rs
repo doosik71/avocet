@@ -4,6 +4,7 @@ use super::{
     ProgramMeta, RtFuncs, StackSlotData, StackSlotKind, Ty, Type, Value, target_type_name, types,
 };
 use avocet_mir::{ContractCheckKind, ParamOwnership};
+use cranelift_codegen::ir::condcodes::IntCC;
 use std::collections::{HashMap, HashSet};
 
 /// Selects the functions emitted from ownership-annotated CFG MIR.
@@ -139,6 +140,10 @@ fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<Strin
         MirOperand::ConstBool(_) => Some(Ty::Bool),
         MirOperand::ConstStr(_) => Some(Ty::Str),
         MirOperand::ConstUnit => Some(Ty::Unit),
+        MirOperand::EnumVariant { name, .. } => Some(Ty::Named {
+            name: name.split_once('.')?.0.to_string(),
+            args: Vec::new(),
+        }),
         _ => None,
     };
     let supported_ty = |ty: &Ty| {
@@ -151,6 +156,31 @@ fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<Strin
                         scalar(&f.ty) || f.ty == Ty::Str || is_recursive_field(&f.ty, &s.name)
                     })
             })
+            || tagged_variants(meta, ty).is_some()
+    };
+    // The payload type a `?` or `??` reads out of an optional or `Result` operand.
+    let unwrapped_ty = |op: &MirOperand| {
+        let ty = operand_ty(op).filter(|ty| supported_ty(ty))?;
+        match ty {
+            Ty::Optional(inner) => Some(*inner),
+            Ty::Result { ok, .. } => Some(*ok),
+            _ => None,
+        }
+    };
+    // `(tag, arity, payload types)` of an enum constructor callee such as `"Error.Code"`.
+    let enum_ctor = |callee: &str| {
+        let (enum_name, variant) = callee.split_once('.')?;
+        let def = leaf_enum(meta, enum_name)?;
+        let (tag, v) = def
+            .variants
+            .iter()
+            .enumerate()
+            .find(|(_, v)| v.name == variant)?;
+        match &v.kind {
+            avocet_hir::HirEnumVariantKind::Unit => Some((tag, Vec::new())),
+            avocet_hir::HirEnumVariantKind::Tuple(tys) => Some((tag, tys.clone())),
+            avocet_hir::HirEnumVariantKind::Struct(_) => None,
+        }
     };
     // Heap parameters must be borrowed: a tree-MIR caller neither duplicates an argument
     // nor stops using it, so a callee that consumed its argument could free live memory.
@@ -182,11 +212,32 @@ fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<Strin
             }
         )
     });
+    // CFG MIR evaluates both operands of `and`/`or` before combining them. That matches the
+    // source only when evaluating the right operand early cannot be observed: no output, no
+    // user call (which may trap on a contract) and no in-place list mutation.
+    let eager_logic_ok = !cfg.blocks.iter().flat_map(|bb| &bb.insts).any(|inst| {
+        matches!(
+            inst,
+            MirInst::Assign { rvalue: MirRvalue::Call { callee, .. }, .. }
+                | MirInst::Eval { rvalue: MirRvalue::Call { callee, .. }, .. }
+                if callee == "print" || callees.contains_key(callee) || callee.ends_with(".push")
+        )
+    });
     let call_supported = |callee: &str, args: &[avocet_mir::MirCfgArg], discarded: bool| {
         if callee == "print" {
             return matches!(args, [arg]
                 if op_supported(&arg.operand)
                     && matches!(operand_ty(&arg.operand), Some(Ty::Str | Ty::I64 | Ty::Bool)));
+        }
+        if let Some((_, payloads)) = enum_ctor(callee) {
+            // Perceus treats the arguments as borrowed; the emitter duplicates heap payloads.
+            return !discarded
+                && args.len() == payloads.len()
+                && args.iter().zip(&payloads).all(|(arg, ty)| {
+                    !arg.pass_by_mut
+                        && op_supported(&arg.operand)
+                        && operand_ty(&arg.operand).as_ref() == Some(ty)
+                });
         }
         if !callees.contains_key(callee) {
             let Some((method, receiver, rest)) = method_call(cfg, meta, callee, args) else {
@@ -268,7 +319,9 @@ fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<Strin
                     && binding_ty(place).is_some_and(|ty| {
                         // Perceus drops the previous value of a reassigned local, so a
                         // later definition may move another binding's value into it.
+                        // Every `return` writes the return slot once, right before leaving.
                         scalar(&ty)
+                            || matches!(place, MirPlace::ReturnSlot)
                             || owned_definitions.insert(place.to_string())
                             || matches!(place, MirPlace::Local { .. })
                                 && matches!(
@@ -282,12 +335,70 @@ fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<Strin
                     }) =>
             {
                 match rvalue {
+                    // A unit enum variant allocates a fresh box that the destination owns.
+                    MirRvalue::Use(MirOperand::EnumVariant { name, .. }) => {
+                        enum_ctor(name).is_some_and(|(_, payloads)| payloads.is_empty())
+                            && binding_ty(place)
+                                == operand_ty(&MirOperand::EnumVariant {
+                                    enum_id: avocet_hir::EnumId(0),
+                                    name: name.clone(),
+                                })
+                    }
                     MirRvalue::Use(op) => op_supported(op),
-                    MirRvalue::Call { callee, args } if callee == "Some" => {
+                    MirRvalue::Call { callee, args }
+                        if matches!(callee.as_str(), "Some" | "Ok" | "Err") =>
+                    {
+                        let payload = match (callee.as_str(), binding_ty(place)) {
+                            ("Some", Some(Ty::Optional(inner))) => Some(*inner),
+                            ("Ok", Some(Ty::Result { ok, .. })) => Some(*ok),
+                            ("Err", Some(Ty::Result { err, .. })) => Some(*err),
+                            _ => None,
+                        };
+                        // A unit enum variant argument is a fresh box the constructor owns.
+                        let unit_variant = |op: &MirOperand| {
+                            matches!(op, MirOperand::EnumVariant { name, .. }
+                                if enum_ctor(name).is_some_and(|(_, p)| p.is_empty()))
+                        };
                         matches!(args.as_slice(), [arg]
-                            if op_supported(&arg.operand)
-                                && matches!(binding_ty(place), Some(Ty::Optional(inner))
-                                    if meta.struct_def(&inner).is_some()))
+                            if (op_supported(&arg.operand) || unit_variant(&arg.operand))
+                                && payload.is_some()
+                                && operand_ty(&arg.operand) == payload)
+                    }
+                    // A heap payload consumes the box, which the emitter then releases through
+                    // its tagged layout; an optional record has none.
+                    MirRvalue::UnwrapTry(op) => {
+                        op_supported(op)
+                            && unwrapped_ty(op).is_some_and(|ty| {
+                                supported_ty(&ty)
+                                    && (!avocet_mir::needs_rc(&ty)
+                                        || operand_ty(op)
+                                            .is_some_and(|t| tagged_variants(meta, &t).is_some()))
+                            })
+                    }
+                    MirRvalue::PropagateTry(op) => {
+                        matches!(place, MirPlace::ReturnSlot)
+                            && op_supported(op)
+                            && unwrapped_ty(op).is_some()
+                    }
+                    MirRvalue::Binary {
+                        op: BinaryOp::Coalesce,
+                        left,
+                        right,
+                    } => {
+                        op_supported(left)
+                            && op_supported(right)
+                            && unwrapped_ty(left).is_some_and(|ty| operand_ty(right) == Some(ty))
+                    }
+                    MirRvalue::Binary {
+                        op: BinaryOp::And | BinaryOp::Or,
+                        left,
+                        right,
+                    } => {
+                        eager_logic_ok
+                            && op_supported(left)
+                            && op_supported(right)
+                            && operand_ty(left) == Some(Ty::Bool)
+                            && operand_ty(right) == Some(Ty::Bool)
                     }
                     MirRvalue::Call { callee, args } => call_supported(callee, args, false),
                     MirRvalue::Binary { op, left, right } => {
@@ -297,18 +408,24 @@ fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<Strin
                                 (Some(Ty::Str), Some(Ty::Str)) => {
                                     matches!(op, BinaryOp::Add | BinaryOp::Eq | BinaryOp::Ne)
                                 }
-                                (Some(lhs), Some(rhs)) if scalar(&lhs) && scalar(&rhs) => matches!(
-                                    op,
-                                    BinaryOp::Add
-                                        | BinaryOp::Sub
-                                        | BinaryOp::Mul
-                                        | BinaryOp::Eq
-                                        | BinaryOp::Ne
-                                        | BinaryOp::Lt
-                                        | BinaryOp::Le
-                                        | BinaryOp::Gt
-                                        | BinaryOp::Ge
-                                ),
+                                (Some(lhs), Some(rhs)) if scalar(&lhs) && scalar(&rhs) => {
+                                    matches!(
+                                        op,
+                                        BinaryOp::Add
+                                            | BinaryOp::Sub
+                                            | BinaryOp::Mul
+                                            | BinaryOp::Eq
+                                            | BinaryOp::Ne
+                                            | BinaryOp::Lt
+                                            | BinaryOp::Le
+                                            | BinaryOp::Gt
+                                            | BinaryOp::Ge
+                                    ) || matches!(op, BinaryOp::Div | BinaryOp::Mod)
+                                    // The native emitter has no zero-divisor or overflow trap.
+                                    && matches!(right, MirOperand::ConstInt(raw)
+                                        if super::parse_int_literal(raw)
+                                            .is_ok_and(|d| d != 0 && d != -1))
+                                }
                                 _ => false,
                             }
                     }
@@ -341,6 +458,9 @@ fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<Strin
             MirTerminator::Goto { .. } | MirTerminator::Unreachable => true,
             MirTerminator::Return { value } => value.as_ref().is_none_or(op_supported),
             MirTerminator::SwitchBool { cond, .. } => op_supported(cond),
+            MirTerminator::SwitchTry { scrutinee, .. } => {
+                op_supported(scrutinee) && unwrapped_ty(scrutinee).is_some()
+            }
             _ => false,
         }
     })
@@ -528,6 +648,7 @@ fn rvalue_roots(rvalue: &MirRvalue, out: &mut Vec<Root>) {
             items.iter().for_each(|op| operand_roots(op, out));
         }
         MirRvalue::StringInterp { parts, .. } => parts.iter().for_each(|op| operand_roots(op, out)),
+        MirRvalue::UnwrapTry(op) | MirRvalue::PropagateTry(op) => operand_roots(op, out),
         _ => {}
     }
 }
@@ -697,4 +818,246 @@ pub(super) fn compile_record_scanners<M: Module>(
             .map_err(|e| e.to_string())?;
     }
     Ok((record, optional))
+}
+
+/// What a tagged box stores in one payload slot, as far as releasing it is concerned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Payload {
+    Scalar,
+    Str,
+    /// A supported record (see [`supported_record`]), by struct name.
+    Record(String),
+    /// A leaf enum (see [`leaf_enum`]), by enum name.
+    Enum(String),
+}
+
+/// A record the native path stores and releases: scalar, `str` and self-referencing optional
+/// fields only.
+pub(super) fn supported_record(def: &HirStruct) -> bool {
+    def.generic_params.is_empty()
+        && def.fields.iter().all(|f| {
+            matches!(f.ty, Ty::I64 | Ty::Bool | Ty::Unit | Ty::Str)
+                || is_recursive_field(&f.ty, &def.name)
+        })
+}
+
+/// A non-generic enum whose variants are unit or tuple variants of scalars and `str`.
+pub(super) fn leaf_enum<'a>(meta: &ProgramMeta<'a>, name: &str) -> Option<&'a avocet_hir::HirEnum> {
+    let def = meta.enums.get(*meta.enum_by_name.get(name)?)?;
+    let leaf = def.generic_params.is_empty()
+        && def.variants.iter().all(|v| match &v.kind {
+            avocet_hir::HirEnumVariantKind::Unit => true,
+            avocet_hir::HirEnumVariantKind::Tuple(tys) => tys
+                .iter()
+                .all(|t| matches!(t, Ty::I64 | Ty::Bool | Ty::Unit | Ty::Str)),
+            avocet_hir::HirEnumVariantKind::Struct(_) => false,
+        });
+    leaf.then_some(def)
+}
+
+pub(super) fn payload_kind(meta: &ProgramMeta<'_>, ty: &Ty) -> Option<Payload> {
+    match ty {
+        Ty::I64 | Ty::Bool | Ty::Unit => Some(Payload::Scalar),
+        Ty::Str => Some(Payload::Str),
+        Ty::Named { name, args } if args.is_empty() => {
+            if meta.struct_def(ty).is_some_and(supported_record) {
+                Some(Payload::Record(name.clone()))
+            } else {
+                leaf_enum(meta, name).map(|_| Payload::Enum(name.clone()))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Tags and payloads of a tagged box type the native path supports: `T?` (`none` is null,
+/// `Some` is tag 1), `Result<T, E>` (`Ok` tag 0, `Err` tag 1) and leaf enums (tag = variant
+/// index). An optional record keeps its own iterative release path, so it is not listed here.
+pub(super) fn tagged_variants(meta: &ProgramMeta<'_>, ty: &Ty) -> Option<Vec<(i64, Vec<Payload>)>> {
+    match ty {
+        Ty::Optional(inner) => match payload_kind(meta, inner)? {
+            Payload::Record(_) => None,
+            kind => Some(vec![(1, vec![kind])]),
+        },
+        Ty::Result { ok, err } => Some(vec![
+            (0, vec![payload_kind(meta, ok)?]),
+            (1, vec![payload_kind(meta, err)?]),
+        ]),
+        Ty::Named { name, args } if args.is_empty() && meta.struct_def(ty).is_none() => {
+            let def = leaf_enum(meta, name)?;
+            let variants = def
+                .variants
+                .iter()
+                .enumerate()
+                .map(|(tag, v)| {
+                    let payloads = match &v.kind {
+                        avocet_hir::HirEnumVariantKind::Tuple(tys) => tys
+                            .iter()
+                            .map(|t| {
+                                if *t == Ty::Str {
+                                    Payload::Str
+                                } else {
+                                    Payload::Scalar
+                                }
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    (tag as i64, payloads)
+                })
+                .collect();
+            Some(variants)
+        }
+        _ => None,
+    }
+}
+
+/// Byte size of the tagged box `value`, as allocated: `Some`/`Ok`/`Err` use a one-slot box
+/// (`avocet_tagged_new1`), an enum variant one slot per payload (`avocet_tagged_alloc`).
+/// `value` must be non-null when `is_enum` holds and the variants differ in size.
+pub(super) fn emit_tagged_size(
+    builder: &mut FunctionBuilder<'_>,
+    variants: &[(i64, Vec<Payload>)],
+    is_enum: bool,
+    value: Value,
+) -> Value {
+    let size_of = |payloads: &[Payload]| ((1 + payloads.len()) * 8) as i64;
+    if !is_enum {
+        return builder.ins().iconst(types::I64, 16);
+    }
+    let first = variants.first().map_or(8, |(_, p)| size_of(p));
+    if variants.iter().all(|(_, p)| size_of(p) == first) {
+        return builder.ins().iconst(types::I64, first);
+    }
+    let tag = builder.ins().load(types::I64, MemFlags::new(), value, 0);
+    let mut size = builder.ins().iconst(types::I64, first);
+    for (variant_tag, payloads) in &variants[1..] {
+        let is_variant = builder.ins().icmp_imm(IntCC::Equal, tag, *variant_tag);
+        let variant_size = builder.ins().iconst(types::I64, size_of(payloads));
+        size = builder.ins().select(is_variant, variant_size, size);
+    }
+    size
+}
+
+/// Compiles the child scanner that releases the heap payloads of a tagged box of type `ty`
+/// when the box itself is freed, or returns `None` if no variant stores a heap payload.
+pub(super) fn compile_tagged_scanner<M: Module>(
+    module: &mut M,
+    rt: &RtFuncs,
+    meta: &ProgramMeta<'_>,
+    ty: &Ty,
+    ptr_ty: Type,
+) -> Result<Option<FuncId>, String> {
+    let variants =
+        tagged_variants(meta, ty).ok_or_else(|| format!("unsupported tagged type {ty}"))?;
+    if variants
+        .iter()
+        .all(|(_, payloads)| payloads.iter().all(|p| *p == Payload::Scalar))
+    {
+        return Ok(None);
+    }
+    // Scanners for record and enum payloads are compiled first, so this one can refer to them.
+    let mut child_scanners: HashMap<String, Option<FuncId>> = HashMap::new();
+    for payload in variants.iter().flat_map(|(_, p)| p) {
+        match payload {
+            Payload::Record(name) if !child_scanners.contains_key(name) => {
+                let def = &meta.structs[meta.struct_by_name[name]];
+                let scanner = if def.fields.iter().any(|f| avocet_mir::needs_rc(&f.ty)) {
+                    Some(compile_record_scanners(module, rt, def, ptr_ty)?.0)
+                } else {
+                    None
+                };
+                child_scanners.insert(name.clone(), scanner);
+            }
+            Payload::Enum(name) if !child_scanners.contains_key(name) => {
+                let enum_ty = Ty::Named {
+                    name: name.clone(),
+                    args: Vec::new(),
+                };
+                let scanner = compile_tagged_scanner(module, rt, meta, &enum_ty, ptr_ty)?;
+                child_scanners.insert(name.clone(), scanner);
+            }
+            _ => {}
+        }
+    }
+
+    let mut sig = module.make_signature();
+    sig.params.push(AbiParam::new(ptr_ty));
+    let id = module
+        .declare_anonymous_function(&sig)
+        .map_err(|e| e.to_string())?;
+    let mut ctx = module.make_context();
+    ctx.func.signature = sig;
+    let drop_str = module.declare_func_in_func(rt.str_drop, &mut ctx.func);
+    let enqueue = module.declare_func_in_func(rt.enqueue_deferred_child, &mut ctx.func);
+    let mut scanner_refs = HashMap::new();
+    for (name, scanner) in &child_scanners {
+        let scanner = scanner.map(|id| module.declare_func_in_func(id, &mut ctx.func));
+        scanner_refs.insert(name.clone(), scanner);
+    }
+    let mut builder_ctx = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    let payload = builder.block_params(entry)[0];
+    let tag = builder.ins().load(types::I64, MemFlags::new(), payload, 0);
+    let done = builder.create_block();
+    for (variant_tag, payloads) in &variants {
+        if payloads.iter().all(|p| *p == Payload::Scalar) {
+            continue;
+        }
+        let body = builder.create_block();
+        let next = builder.create_block();
+        let is_variant = builder.ins().icmp_imm(IntCC::Equal, tag, *variant_tag);
+        builder.ins().brif(is_variant, body, &[], next, &[]);
+        builder.switch_to_block(body);
+        for (slot, kind) in payloads.iter().enumerate() {
+            let offset = ((1 + slot) * 8) as i32;
+            let (name, size) = match kind {
+                Payload::Scalar => continue,
+                Payload::Str => {
+                    let child = builder.ins().load(ptr_ty, MemFlags::new(), payload, offset);
+                    builder.ins().call(drop_str, &[child]);
+                    continue;
+                }
+                Payload::Record(name) => (name, None),
+                Payload::Enum(name) => {
+                    let enum_ty = Ty::Named {
+                        name: name.clone(),
+                        args: Vec::new(),
+                    };
+                    let child_variants = tagged_variants(meta, &enum_ty)
+                        .ok_or_else(|| format!("unsupported enum payload {name}"))?;
+                    (name, Some(child_variants))
+                }
+            };
+            let child = builder.ins().load(ptr_ty, MemFlags::new(), payload, offset);
+            let size = match size {
+                Some(child_variants) => {
+                    emit_tagged_size(&mut builder, &child_variants, true, child)
+                }
+                None => builder
+                    .ins()
+                    .iconst(types::I64, meta.struct_payload_size(name) as i64),
+            };
+            let align = builder.ins().iconst(types::I64, 8);
+            let scan = match scanner_refs[name] {
+                Some(scanner) => builder.ins().func_addr(ptr_ty, scanner),
+                None => builder.ins().iconst(ptr_ty, 0),
+            };
+            builder.ins().call(enqueue, &[child, size, align, scan]);
+        }
+        builder.ins().jump(done, &[]);
+        builder.switch_to_block(next);
+    }
+    builder.ins().jump(done, &[]);
+    builder.switch_to_block(done);
+    builder.ins().return_(&[]);
+    builder.seal_all_blocks();
+    builder.finalize();
+    module
+        .define_function(id, &mut ctx)
+        .map_err(|e| e.to_string())?;
+    Ok(Some(id))
 }

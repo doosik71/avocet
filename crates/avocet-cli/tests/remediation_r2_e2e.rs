@@ -36,6 +36,11 @@ fn contracted_native_functions_release_heap_values() {
     verify_memory_program("remediation_r2_contracts", "500005500000");
 }
 
+#[test]
+fn optional_result_and_enum_boxes_are_released() {
+    verify_memory_program("remediation_r2_results", "13124075");
+}
+
 /// A violated contract or invariant in a natively lowered function must still fail: the
 /// inline test reports the diagnostic and the native executable exits with status 101.
 #[test]

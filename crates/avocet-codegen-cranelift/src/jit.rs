@@ -2011,6 +2011,31 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
             );
         }
     }
+    // Optional, `Result` and leaf enum boxes: payload layout and child scanner per type.
+    type TaggedLayout = (
+        Option<FuncRef>,
+        Vec<(i64, Vec<jit_ownership::Payload>)>,
+        bool,
+    );
+    let mut tagged_layouts: HashMap<String, TaggedLayout> = HashMap::new();
+    for ty in cfg
+        .locals
+        .iter()
+        .map(|l| &l.ty)
+        .chain(cfg.temps.iter().map(|t| &t.ty))
+        .chain(std::iter::once(&cfg.return_type))
+    {
+        let key = ty.to_string();
+        if tagged_layouts.contains_key(&key) {
+            continue;
+        }
+        let Some(variants) = jit_ownership::tagged_variants(meta, ty) else {
+            continue;
+        };
+        let scanner = jit_ownership::compile_tagged_scanner(module, rt_funcs, meta, ty, ptr_ty)?
+            .map(|id| module.declare_func_in_func(id, &mut ctx.func));
+        tagged_layouts.insert(key, (scanner, variants, matches!(ty, Ty::Named { .. })));
+    }
     let mut callee_refs: HashMap<&str, FuncRef> = HashMap::new();
     let mut core_refs: HashMap<&'static str, FuncRef> = HashMap::new();
     for inst in cfg.blocks.iter().flat_map(|bb| &bb.insts) {
@@ -2183,8 +2208,46 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
                 MirOperand::ConstStr(s) => {
                     Ok((strings.emit_static_string(builder, ptr_ty, s)?, Ty::Str))
                 }
+                // Only reaches here as the owned argument of `Some`/`Ok`/`Err`.
+                MirOperand::EnumVariant { name, .. } => {
+                    let (enum_name, variant) = name
+                        .split_once('.')
+                        .ok_or_else(|| format!("malformed enum variant '{name}'"))?;
+                    let (tag, _) = meta
+                        .enum_variant_tag(None, enum_name, variant)
+                        .ok_or_else(|| format!("unknown enum variant '{name}'"))?;
+                    let tag = builder.ins().iconst(types::I64, tag);
+                    let arity = builder.ins().iconst(types::I64, 0);
+                    let call = builder.ins().call(rt.tagged_alloc, &[tag, arity]);
+                    let ty = Ty::Named {
+                        name: enum_name.to_string(),
+                        args: Vec::new(),
+                    };
+                    Ok((builder.inst_results(call)[0], ty))
+                }
                 other => Err(format!("unsupported operand in FBIP CFG: {other}")),
             }
+        };
+
+        // Releases one reference to a tagged box; returns `false` if `ty` is not a tagged type.
+        let emit_tagged_drop = |builder: &mut FunctionBuilder<'_>, val: Value, ty: &Ty| {
+            let Some((scanner, variants, is_enum)) = tagged_layouts.get(&ty.to_string()) else {
+                return false;
+            };
+            let size = jit_ownership::emit_tagged_size(builder, variants, *is_enum, val);
+            let align = builder.ins().iconst(types::I64, 8);
+            match scanner {
+                Some(scanner) => {
+                    let scanner = builder.ins().func_addr(ptr_ty, *scanner);
+                    builder
+                        .ins()
+                        .call(rt.drop_deferred, &[val, size, align, scanner]);
+                }
+                None => {
+                    builder.ins().call(rt.drop, &[val, size, align]);
+                }
+            }
+            true
         };
 
         // Callees borrow heap arguments and return an owned result (see `owned_cfg_functions`),
@@ -2307,6 +2370,9 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
                     }
                     MirInst::Drop { place, ty } => {
                         let (val, _) = eval_place(&mut builder, place, &local_vars, &temp_vars)?;
+                        if emit_tagged_drop(&mut builder, val, ty) {
+                            continue;
+                        }
                         if *ty == Ty::Str || matches!(ty, Ty::List(_)) {
                             let drop = if *ty == Ty::Str {
                                 rt.str_drop
@@ -2391,6 +2457,18 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
                         span,
                     } => {
                         let val = match rvalue {
+                            MirRvalue::Use(MirOperand::EnumVariant { name, .. }) => {
+                                let (enum_name, variant) = name
+                                    .split_once('.')
+                                    .ok_or_else(|| format!("malformed enum variant '{name}'"))?;
+                                let (tag, _) = meta
+                                    .enum_variant_tag(None, enum_name, variant)
+                                    .ok_or_else(|| format!("unknown enum variant '{name}'"))?;
+                                let tag = builder.ins().iconst(types::I64, tag);
+                                let arity = builder.ins().iconst(types::I64, 0);
+                                let call = builder.ins().call(rt.tagged_alloc, &[tag, arity]);
+                                builder.inst_results(call)[0]
+                            }
                             MirRvalue::Use(op) => {
                                 eval_op(
                                     &mut builder,
@@ -2401,7 +2479,10 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
                                 )?
                                 .0
                             }
-                            MirRvalue::Call { callee, args } if callee == "Some" => {
+                            // `Some`/`Ok`/`Err` own their argument (Perceus passes it owned).
+                            MirRvalue::Call { callee, args }
+                                if matches!(callee.as_str(), "Some" | "Ok" | "Err") =>
+                            {
                                 let (value, _) = eval_op(
                                     &mut builder,
                                     &args[0].operand,
@@ -2409,9 +2490,152 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
                                     &local_vars,
                                     &temp_vars,
                                 )?;
-                                let tag = builder.ins().iconst(types::I64, 1);
+                                let tag = i64::from(callee != "Ok");
+                                let tag = builder.ins().iconst(types::I64, tag);
                                 let call = builder.ins().call(rt.tagged_new1, &[tag, value]);
                                 builder.inst_results(call)[0]
+                            }
+                            // Enum constructors borrow their arguments, so heap payloads are
+                            // duplicated into the new box.
+                            MirRvalue::Call { callee, args }
+                                if callee.split_once('.').is_some_and(|(enum_name, _)| {
+                                    jit_ownership::leaf_enum(meta, enum_name).is_some()
+                                }) =>
+                            {
+                                let (enum_name, variant) =
+                                    callee.split_once('.').unwrap_or_default();
+                                let (tag, _) = meta
+                                    .enum_variant_tag(None, enum_name, variant)
+                                    .ok_or_else(|| format!("unknown enum variant '{callee}'"))?;
+                                let tag = builder.ins().iconst(types::I64, tag);
+                                let arity = builder.ins().iconst(types::I64, args.len() as i64);
+                                let call = builder.ins().call(rt.tagged_alloc, &[tag, arity]);
+                                let boxed = builder.inst_results(call)[0];
+                                for (slot, arg) in args.iter().enumerate() {
+                                    let (value, ty) = eval_op(
+                                        &mut builder,
+                                        &arg.operand,
+                                        &mut local_strings,
+                                        &local_vars,
+                                        &temp_vars,
+                                    )?;
+                                    if avocet_mir::needs_rc(&ty) {
+                                        builder.ins().call(rt.dup, &[value]);
+                                    }
+                                    let offset = ((1 + slot) * 8) as i32;
+                                    builder.ins().store(MemFlags::new(), value, boxed, offset);
+                                }
+                                boxed
+                            }
+                            // Perceus hands the box to an `UnwrapTry` with a heap destination:
+                            // keep the payload alive and release the box.
+                            MirRvalue::UnwrapTry(op) => {
+                                let (boxed, box_ty) = eval_op(
+                                    &mut builder,
+                                    op,
+                                    &mut local_strings,
+                                    &local_vars,
+                                    &temp_vars,
+                                )?;
+                                let payload_ty = match &box_ty {
+                                    Ty::Optional(inner) => inner.as_ref().clone(),
+                                    Ty::Result { ok, .. } => ok.as_ref().clone(),
+                                    other => return Err(format!("cannot unwrap {other}")),
+                                };
+                                let payload = builder.ins().load(
+                                    clif_val_ty(&payload_ty),
+                                    MemFlags::new(),
+                                    boxed,
+                                    8,
+                                );
+                                if avocet_mir::needs_rc(&payload_ty) {
+                                    builder.ins().call(rt.dup, &[payload]);
+                                    if !emit_tagged_drop(&mut builder, boxed, &box_ty) {
+                                        return Err(format!("cannot release unwrapped {box_ty}"));
+                                    }
+                                }
+                                payload
+                            }
+                            // The `none`/`Err` box becomes the caller's result unchanged.
+                            MirRvalue::PropagateTry(op) => {
+                                eval_op(
+                                    &mut builder,
+                                    op,
+                                    &mut local_strings,
+                                    &local_vars,
+                                    &temp_vars,
+                                )?
+                                .0
+                            }
+                            MirRvalue::Binary {
+                                op: BinaryOp::Coalesce,
+                                left,
+                                right,
+                            } => {
+                                let (boxed, box_ty) = eval_op(
+                                    &mut builder,
+                                    left,
+                                    &mut local_strings,
+                                    &local_vars,
+                                    &temp_vars,
+                                )?;
+                                let (fallback, fallback_ty) = eval_op(
+                                    &mut builder,
+                                    right,
+                                    &mut local_strings,
+                                    &local_vars,
+                                    &temp_vars,
+                                )?;
+                                let present = if matches!(box_ty, Ty::Result { .. }) {
+                                    let tag =
+                                        builder.ins().load(types::I64, MemFlags::new(), boxed, 0);
+                                    builder.ins().icmp_imm(IntCC::Equal, tag, 0)
+                                } else {
+                                    builder.ins().icmp_imm(IntCC::NotEqual, boxed, 0)
+                                };
+                                let clif_ty = clif_val_ty(&fallback_ty);
+                                let some_bb = builder.create_block();
+                                let merge_bb = builder.create_block();
+                                builder.append_block_param(merge_bb, clif_ty);
+                                builder
+                                    .ins()
+                                    .brif(present, some_bb, &[], merge_bb, &[fallback]);
+                                builder.switch_to_block(some_bb);
+                                let payload =
+                                    builder.ins().load(clif_ty, MemFlags::new(), boxed, 8);
+                                builder.ins().jump(merge_bb, &[payload]);
+                                builder.switch_to_block(merge_bb);
+                                let result = builder.block_params(merge_bb)[0];
+                                // Both operands are borrowed; the destination owns its value.
+                                if avocet_mir::needs_rc(&fallback_ty) {
+                                    builder.ins().call(rt.dup, &[result]);
+                                }
+                                result
+                            }
+                            MirRvalue::Binary {
+                                op: op @ (BinaryOp::And | BinaryOp::Or),
+                                left,
+                                right,
+                            } => {
+                                let (lv, _) = eval_op(
+                                    &mut builder,
+                                    left,
+                                    &mut local_strings,
+                                    &local_vars,
+                                    &temp_vars,
+                                )?;
+                                let (rv, _) = eval_op(
+                                    &mut builder,
+                                    right,
+                                    &mut local_strings,
+                                    &local_vars,
+                                    &temp_vars,
+                                )?;
+                                if *op == BinaryOp::And {
+                                    builder.ins().band(lv, rv)
+                                } else {
+                                    builder.ins().bor(lv, rv)
+                                }
                             }
                             MirRvalue::Call { callee, args } => {
                                 let (callee, args) =
@@ -2779,6 +3003,28 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
                     builder
                         .ins()
                         .brif(cv, blocks[then_bb.0], &[], blocks[else_bb.0], &[]);
+                }
+                MirTerminator::SwitchTry {
+                    scrutinee,
+                    ok_bb,
+                    err_bb,
+                } => {
+                    let (boxed, box_ty) = eval_op(
+                        &mut builder,
+                        scrutinee,
+                        &mut local_strings,
+                        &local_vars,
+                        &temp_vars,
+                    )?;
+                    let ok = if matches!(box_ty, Ty::Result { .. }) {
+                        let tag = builder.ins().load(types::I64, MemFlags::new(), boxed, 0);
+                        builder.ins().icmp_imm(IntCC::Equal, tag, 0)
+                    } else {
+                        builder.ins().icmp_imm(IntCC::NotEqual, boxed, 0)
+                    };
+                    builder
+                        .ins()
+                        .brif(ok, blocks[ok_bb.0], &[], blocks[err_bb.0], &[]);
                 }
                 MirTerminator::Return { value: Some(v) } => {
                     let (rv, _) =
