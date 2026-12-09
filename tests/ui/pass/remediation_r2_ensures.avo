@@ -1,0 +1,56 @@
+struct Acc {
+    hits: i64
+    name: str
+}
+
+struct Point {
+    x: i64
+    y: i64
+}
+
+// `ensures` reads the argument after the body returns, so the argument stays borrowed.
+fn bump(a: Acc) -> Acc
+    requires a.hits >= 0
+    ensures result.hits == a.hits + 1
+{
+    return Acc { hits: a.hits + 1, name: a.name }
+}
+
+// Only `requires`: the record is reused in place behind the checked entry.
+fn shift(p: Point, dx: i64) -> Point
+    requires dx > 0
+{
+    return Point { x: p.x + dx, y: p.y }
+}
+
+// A record with a string field and only `requires` borrows its argument too.
+fn rename(a: Acc, suffix: str) -> Acc
+    requires suffix.len > 0
+{
+    return Acc { hits: a.hits, name: "{a.name}{suffix}" }
+}
+
+fn churn(n: i64) -> i64 {
+    let mut a = Acc { hits: 0, name: "x" }
+    let mut p = Point { x: 0, y: 1 }
+    let mut i = 0
+    while i < n {
+        a = bump(a)
+        p = shift(p, 2)
+        if i % 100 == 0 {
+            a = Acc { hits: a.hits, name: "x" }
+        }
+        a = rename(a, "!")
+        i += 1
+    }
+    return a.hits + p.x + p.y + a.name.len()
+}
+
+pub fn main() {
+    print(churn(1000000))
+}
+
+test "contracted updates release what they replace" {
+    assert churn(0) == 2
+    assert churn(3) == 3 + 6 + 1 + 4
+}

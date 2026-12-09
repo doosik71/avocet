@@ -118,8 +118,15 @@ pub fn run_perceus_pass(program: &mut MirProgram) {
 
     // Step 1: Collect callee parameter ownership table (all read-only params default to Borrowed).
     let mut callee_ownership: HashMap<String, Vec<ParamOwnership>> = HashMap::new();
+    // An `ensures` clause reads the arguments after the body returns, so a function with one
+    // keeps borrowing them: reusing an argument in place would hand the check the result.
+    let may_promote = |contracts: &[avocet_hir::HirContract]| {
+        contracts
+            .iter()
+            .all(|c| c.kind == avocet_parser::ContractKind::Requires)
+    };
     for f in &mut program.functions {
-        initialize_param_ownership(&mut f.cfg);
+        initialize_param_ownership(&mut f.cfg, may_promote(&f.contracts));
         callee_ownership.insert(
             f.cfg.name.clone(),
             f.cfg.params.iter().map(|p| p.ownership).collect(),
@@ -127,7 +134,7 @@ pub fn run_perceus_pass(program: &mut MirProgram) {
     }
     for imp in &mut program.impls {
         for m in &mut imp.methods {
-            initialize_param_ownership(&mut m.cfg);
+            initialize_param_ownership(&mut m.cfg, may_promote(&m.contracts));
             let modes: Vec<ParamOwnership> = m.cfg.params.iter().map(|p| p.ownership).collect();
             callee_ownership.insert(m.cfg.name.clone(), modes.clone());
             // Also index by `.method` shorthand emitted in `MirRvalue::Call`
@@ -166,7 +173,7 @@ pub fn run_perceus_pass(program: &mut MirProgram) {
     }
 }
 
-fn initialize_param_ownership(body: &mut MirCfgBody) {
+fn initialize_param_ownership(body: &mut MirCfgBody, may_promote: bool) {
     for p in &mut body.params {
         p.ownership = if p.is_mut {
             ParamOwnership::MutRef
@@ -180,7 +187,7 @@ fn initialize_param_ownership(body: &mut MirCfgBody) {
     // fields of `p` to construct a same-type `StructInit(S)` (functional update pattern
     // like `increment_head(node: Node) -> Node`) and never escapes the whole parameter `p`.
     for idx in 0..body.params.len() {
-        if body.params[idx].ownership != ParamOwnership::Borrowed {
+        if !may_promote || body.params[idx].ownership != ParamOwnership::Borrowed {
             continue;
         }
         let Ty::Named {

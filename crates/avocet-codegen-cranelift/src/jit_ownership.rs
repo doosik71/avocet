@@ -19,7 +19,10 @@ pub(super) fn owned_cfg_functions(
     meta: &ProgramMeta<'_>,
 ) -> (HashSet<FuncId>, HashMap<String, (FuncId, Ty)>) {
     let fbip: HashSet<usize> = (0..candidates.len())
-        .filter(|&idx| super::use_fbip_cfg_path(candidates[idx].2))
+        .filter(|&idx| {
+            super::use_fbip_cfg_path(candidates[idx].2)
+                || super::contracted_fbip_general(candidates[idx].2).is_some()
+        })
         .collect();
     // Functions that never hold a heap value stay on the tree path, where they need no
     // reference counting; native callers may still call them, since nothing heap-owned
@@ -796,19 +799,22 @@ fn cfg_body_supported(
         })
     };
     let token = |op: &MirOperand| matches!(op, MirOperand::Place(MirPlace::Temp(id)) if reuse_tokens.contains(&id.0));
-    // Heap parameters must be borrowed: a tree-MIR caller neither duplicates an argument
-    // nor stops using it, so a callee that consumed its argument could free live memory.
-    // `requires`/`ensures` run in a tree-MIR wrapper around the native body (`compile_user_fn`).
+    // Heap parameters are borrowed, or `owned` when Perceus promoted an FBIP update: the body
+    // then consumes the argument, and tree-MIR callers pass a reference of their own
+    // (`ProgramMeta::owned_params`). `requires`/`ensures` run in a tree-MIR wrapper around the
+    // native body (`compile_user_fn`); Perceus keeps the arguments of an `ensures` borrowed.
     if !supported_ty(&cfg.return_type)
         || cfg.params.iter().any(|p| !supported_ty(&p.ty))
         || cfg.params.iter().any(|p| {
             !value(&p.ty)
-                && p.ownership
-                    != if p.is_mut {
-                        ParamOwnership::MutRef
-                    } else {
-                        ParamOwnership::Borrowed
-                    }
+                && if p.is_mut {
+                    p.ownership != ParamOwnership::MutRef
+                } else {
+                    !matches!(
+                        p.ownership,
+                        ParamOwnership::Borrowed | ParamOwnership::Owned
+                    )
+                }
         })
         || cfg.locals.iter().any(|l| !supported_ty(&l.ty))
         || cfg
@@ -1229,12 +1235,7 @@ fn cfg_body_supported(
                                     native_invariants(&meta.structs[id])
                                         && fields.len() + preserved_fields.len()
                                             == meta.structs[id].fields.len()
-                                        // The reused record's heap fields were released.
-                                        && (preserved_fields.is_empty()
-                                            || meta.structs[id]
-                                                .fields
-                                                .iter()
-                                                .all(|f| !avocet_mir::needs_rc(&f.ty)))
+
                                         && fields.iter().all(|(_, op)| op_supported(op))
                                 })
                     }

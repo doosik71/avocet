@@ -271,6 +271,7 @@ pub(crate) fn compile_to_object(
         foreign_fns: crate::jit::declare_foreign_fns(&mut module, &mir, ptr_ty)?,
         owned_cfg_fns: HashSet::new(),
         cfg_callees: HashMap::new(),
+        owned_params: Vec::new(),
     };
     meta.select_owned_cfg(&mir.functions, &mir.impls);
 
@@ -573,6 +574,7 @@ pub(crate) fn compile_module_object(
         foreign_fns: crate::jit::declare_foreign_fns(&mut module, &mir, ptr_ty)?,
         owned_cfg_fns: HashSet::new(),
         cfg_callees: HashMap::new(),
+        owned_params: Vec::new(),
     };
     meta.select_owned_cfg(&mir.functions, &mir.impls);
 
@@ -856,6 +858,7 @@ pub(crate) fn compile_single_unit_object(
         foreign_fns: crate::jit::declare_foreign_fns(&mut module, &mir, ptr_ty)?,
         owned_cfg_fns: HashSet::new(),
         cfg_callees: HashMap::new(),
+        owned_params: Vec::new(),
     };
     meta.select_owned_cfg(&mir.functions, &mir.impls);
 

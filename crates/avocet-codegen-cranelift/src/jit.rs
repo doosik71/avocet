@@ -498,6 +498,9 @@ pub(crate) struct ProgramMeta<'a> {
     pub(crate) owned_cfg_fns: HashSet<FuncId>,
     /// Functions a native CFG body may call: `name -> (FuncId, return type)`.
     pub(crate) cfg_callees: HashMap<String, (FuncId, Ty)>,
+    /// Per function index: which parameters Perceus made `owned` heap parameters. The callee
+    /// consumes such an argument, so a tree-MIR caller passes it a reference of its own.
+    pub(crate) owned_params: Vec<Vec<bool>>,
 }
 
 impl<'a> ProgramMeta<'a> {
@@ -506,6 +509,19 @@ impl<'a> ProgramMeta<'a> {
     /// rebuilt each specialization's CFG with concrete types before Perceus, so instances are
     /// candidates. Overloaded names are left out because a callee name must pick one body.
     pub(crate) fn select_owned_cfg(&mut self, functions: &[MirFn], impls: &[avocet_mir::MirImpl]) {
+        self.owned_params = functions
+            .iter()
+            .map(|f| {
+                f.cfg
+                    .params
+                    .iter()
+                    .map(|p| {
+                        p.ownership == avocet_mir::ParamOwnership::Owned
+                            && avocet_mir::needs_rc(&p.ty)
+                    })
+                    .collect()
+            })
+            .collect();
         let mut candidates: Vec<(String, FuncId, &MirFn)> = Vec::new();
         for (idx, f) in functions.iter().enumerate() {
             if let Some(id) = self.fn_ids.get(idx).copied().flatten()
@@ -530,7 +546,10 @@ impl<'a> ProgramMeta<'a> {
                 .filter(|m| m.sig.generic_params.is_empty())
             {
                 let modes: Vec<_> = m.cfg.params.iter().map(|p| p.ownership).collect();
-                if call_modes.get(m.sig.name.as_str()) != Some(&modes) {
+                // Tree-MIR method calls pass no reference to an `owned` parameter.
+                if call_modes.get(m.sig.name.as_str()) != Some(&modes)
+                    || modes.contains(&avocet_mir::ParamOwnership::Owned)
+                {
                     continue;
                 }
                 if let Some(&(id, ..)) = self.methods.get(&(tname.clone(), m.sig.name.clone())) {
@@ -1001,6 +1020,7 @@ pub(crate) fn compile_and_run_tests(
         foreign_fns,
         owned_cfg_fns: HashSet::new(),
         cfg_callees: HashMap::new(),
+        owned_params: Vec::new(),
     };
     meta.select_owned_cfg(&mir.functions, &mir.impls);
 
@@ -1379,6 +1399,7 @@ pub(crate) fn compile_and_run_project_tests(
             foreign_fns: declare_foreign_fns(&mut jit_mod, mir, ptr_ty)?,
             owned_cfg_fns: HashSet::new(),
             cfg_callees: HashMap::new(),
+            owned_params: Vec::new(),
         };
         meta.select_owned_cfg(&mir.functions, &mir.impls);
 
@@ -2236,6 +2257,33 @@ pub(crate) fn compile_fbip_unique_leaf_fn<M: Module>(
 /// constructs that path implements (scalar arithmetic, struct init/reuse, branches). Anything
 /// else — calls, list literals, comparisons — goes through the general tree-MIR translator,
 /// which allocates fresh instead of reusing in place but supports the whole language.
+/// The FBIP body of a function whose only contracts are `requires`: the function without its
+/// `requires` checks, when that takes the FBIP CFG path. A tree wrapper checks the clauses and
+/// calls it with the arguments it received (see `compile_user_fn`).
+pub(crate) fn contracted_fbip_general(f: &MirFn) -> Option<MirFn> {
+    if f.contracts.is_empty()
+        || f.contracts
+            .iter()
+            .any(|c| c.kind != avocet_parser::ContractKind::Requires)
+    {
+        return None;
+    }
+    let mut body = f.clone();
+    body.contracts.clear();
+    for block in &mut body.cfg.blocks {
+        block.insts.retain(|inst| {
+            !matches!(
+                inst,
+                MirInst::ContractCheck {
+                    kind: avocet_mir::ContractCheckKind::Requires,
+                    ..
+                }
+            )
+        });
+    }
+    use_fbip_cfg_path(&body).then_some(body)
+}
+
 pub(crate) fn use_fbip_cfg_path(f: &MirFn) -> bool {
     fn place_ok(p: &MirPlace) -> bool {
         match p {
@@ -4616,7 +4664,33 @@ pub(crate) fn compile_user_fn<M: Module>(
     ptr_ty: Type,
 ) -> Result<(), String> {
     let mut native_body = None;
-    if meta.owned_cfg_fns.contains(&func_id) {
+    // `requires` around an FBIP body that consumes the arguments it is passed, like any FBIP
+    // function.
+    if let Some(body) = contracted_fbip_general(mir_fn) {
+        let mut sig = module.make_signature();
+        for p in &mir_fn.sig.params {
+            let param_ty = if p.is_mut { ptr_ty } else { clif_val_ty(&p.ty) };
+            sig.params.push(AbiParam::new(param_ty));
+        }
+        sig.returns
+            .push(AbiParam::new(clif_val_ty(&mir_fn.sig.return_type)));
+        let body_id = module
+            .declare_anonymous_function(&sig)
+            .map_err(|e| e.to_string())?;
+        compile_native_cfg_fn(
+            module,
+            ctx,
+            builder_ctx,
+            body_id,
+            &body,
+            meta,
+            rt_funcs,
+            traps,
+            string_src.reborrow(),
+            ptr_ty,
+        )?;
+        native_body = Some(body_id);
+    } else if meta.owned_cfg_fns.contains(&func_id) {
         if mir_fn.contracts.is_empty() {
             return compile_native_cfg_fn(
                 module,
@@ -7463,14 +7537,22 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     && args
                         .first()
                         .is_some_and(|a| !a.pass_by_mut && matches!(a.expr.kind, MirExprKind::Local(id) if self.unique_owned_locals.contains(&id.0)));
-                let func_ref =
-                    if use_unique_leaf && let Some(&uniq_ref) = self.unique_fbip_refs.get(idx) {
-                        uniq_ref
-                    } else {
-                        self.fn_refs[*idx].ok_or_else(|| {
-                            format!("attempted to call unmonomorphized generic function #{idx}")
-                        })?
-                    };
+                let func_ref = if use_unique_leaf
+                    && let Some(&uniq_ref) = self.unique_fbip_refs.get(idx)
+                {
+                    uniq_ref
+                } else {
+                    // An `owned` parameter consumes its argument; this caller counts no
+                    // references, so it hands the callee one of its own.
+                    if let Some(owned) = self.meta.owned_params.get(*idx) {
+                        for (value, _) in arg_vals.iter().zip(owned).filter(|(_, owned)| **owned) {
+                            self.builder.ins().call(self.rt.dup, &[*value]);
+                        }
+                    }
+                    self.fn_refs[*idx].ok_or_else(|| {
+                        format!("attempted to call unmonomorphized generic function #{idx}")
+                    })?
+                };
                 let call = self.builder.ins().call(func_ref, &arg_vals);
                 let result = self.builder.inst_results(call)[0];
 
