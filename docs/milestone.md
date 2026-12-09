@@ -1,12 +1,16 @@
 # Avocet (`.avo`) 주간 개발 마일스톤 및 버전 배포 계획
 
-본 문서는 Avocet 언어의 전체 18개월(**총 72주**) 로드맵을 **1주(Week) 단위의 실행 과제**로 분해하고, **한 달 이상(6~12주, 1.5~3개월) 묶음의 버전 배포 계획(Release Train)**을 정의합니다.
+본 문서는 Avocet 언어의 전체 21개월(**총 84주**) 로드맵을 **1주(Week) 단위의 실행 과제**로 분해하고, **한 달 이상(6~12주, 1.5~3개월) 묶음의 버전 배포 계획(Release Train)**을 정의합니다.
 
 ---
 
 Week 1~50의 실제 구현 범위와 미달 게이트는 [보완 계획](remediation-plan.md)과 릴리스 QA 보고서에 기록합니다. 아래 표의 완료 기준은 주차별 목표입니다.
 
-Week 51 전에 R2(일반 경로 메모리 회수·누수 검증)와 R3(언어 기능 공백)을 순서대로 배치합니다. 기존 주차 번호를 기준으로 R4는 Week 52, R5는 Week 54, R6은 Week 59 직전에 배치합니다. [보완 스프린트와 일정 영향](remediation-plan.md#62-보완-스프린트)
+Week 50 이후 [보완 계획](remediation-plan.md)의 R1·R2와 MVS copy-on-write(MEM-7)를 마쳤습니다(2026-12-09). 남은 보완 스프린트 R3~R6과 새로 발견한 항목은 Week 51부터 정규 주차로 편성했습니다.
+
+- 원래 계획의 Week 51~72 과제는 12주씩 뒤로 옮겼고, 각 표의 "기존 주차"에 이전 번호를 적었습니다.
+- 전체 일정은 72주에서 84주로 늘었습니다. 원래 Release 7(`v0.1.0-rc.1`)이던 Week 49~60은 `v0.1.0-beta.4`가 되었고, `v0.1.0-rc.1`은 Week 72, `v0.1.0`은 Week 84에 배포합니다.
+- 항목별 배치는 [보완 항목 배치표](#보완-항목-배치표)에 있습니다.
 
 ## 1. 버전 부여 및 배포 원칙 (Versioning & Release Train)
 
@@ -16,6 +20,7 @@ Week 51 전에 R2(일반 경로 메모리 회수·누수 검증)와 R3(언어 �
 - **버전 진행 단계**:
   - `v0.1.0-alpha.1` ~ `v0.1.0-alpha.3`: 내부·얼리어답터 검증용 알파 릴리스 (문법·IR·AI-JSON 스키마 변경 가능)
   - `v0.1.0-beta.1` ~ `v0.1.0-beta.3`: 네이티브 빌드·AI 툴체인·FFI·GPU 기능 완성 베타 릴리스 (핵심 문법 동결)
+  - `v0.1.0-beta.4`: Week 1~50 구현 공백 보완(메모리 회수·MVS·동시성·LLVM Release)과 표준 라이브러리 기반 베타 릴리스
   - `v0.1.0-rc.1`: 표준 라이브러리 및 생태계 검증용 릴리스 후보 (기능 동결, 버그·성능 안정화)
   - **`v0.1.0`**: 셀프 호스팅 컴파일러 검증 완료 및 공식 오픈소스 공개 버전
 
@@ -30,7 +35,7 @@ Week 51 전에 R2(일반 경로 메모리 회수·누수 검증)와 R3(언어 �
 
 ---
 
-## 2. 전체 버전 배포 로드맵 요약 (8개 릴리스 묶음 / 총 72주)
+## 2. 전체 버전 배포 로드맵 요약 (9개 릴리스 묶음 / 총 84주)
 
 | 릴리스 버전 | 기간 (주차) | 묶음 길이 | 대응 Phase | 핵심 마일스톤 | 주요 배포 산출물 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -40,8 +45,9 @@ Week 51 전에 R2(일반 경로 메모리 회수·누수 검증)와 R3(언어 �
 | **`v0.1.0-beta.1`** | Week 23 ~ 32 | 10주 (2.5개월) | Phase 2B | 네이티브 AOT, 구조적 동시성 & 코어 MLIR/LLVM | Cranelift AOT, `task.scope`, MLIR→LLVM CPU Release |
 | **`v0.1.0-beta.2`** | Week 33 ~ 40 | 8주 (2개월) | Phase 3A | AI-Native 툴체인 완성, SIMD & WASM/ARM64 | 풀 스펙 `avocet mcp`/`lsp`, VS Code 확장, WASI 0.2 WIT |
 | **`v0.1.0-beta.3`** | Week 41 ~ 48 | 8주 (2개월) | Phase 3B | 제로 코스트 C/Python FFI & GPU/Avocet HAL | `use c`/`use py` FFI, `std.par` GPU, Fat Binary + HAL |
-| **`v0.1.0-rc.1`** | Week 49 ~ 60 | 12주 (3개월) | Phase 4A | 표준 라이브러리(`stdlib`) & 생태계 도구 완성 | `std.*` 핵심 모듈, Python/Rust→Avocet 변환기, KPI 검증 |
-| **`v0.1.0`** | Week 61 ~ 72 | 12주 (3개월) | Phase 4B | 컴파일러 셀프 호스팅 & 공식 오픈소스 런칭 | Avocet 셀프 호스팅 컴파일러, 공식 문서·패키지 생태계 공개 |
+| **`v0.1.0-beta.4`** | Week 49 ~ 60 | 12주 (3개월) | Phase 4A 전반 | 구현 정합성 회복(보완 R3~R5, MEM-8) & 표준 라이브러리 기반 | `std.core`/`fs`/`path`/`time`, 전 경로 메모리 회수·MVS, `task.scope` 실행, LLVM Release, 맵·클로저 값 |
+| **`v0.1.0-rc.1`** | Week 61 ~ 72 | 12주 (3개월) | Phase 4A 후반 | WASI 정식화(R6), 표준 라이브러리(`stdlib`) & 생태계 도구 완성 | `std.*` 핵심 모듈, Python/Rust→Avocet 변환기, KPI 검증 |
+| **`v0.1.0`** | Week 73 ~ 84 | 12주 (3개월) | Phase 4B | 컴파일러 셀프 호스팅 & 공식 오픈소스 런칭 | Avocet 셀프 호스팅 컴파일러, 공식 문서·패키지 생태계 공개 |
 
 ---
 
@@ -175,53 +181,114 @@ Week 51 전에 R2(일반 경로 메모리 회수·누수 검증)와 R3(언어 �
 
 ---
 
-### Release 7: `v0.1.0-rc.1` (Week 49 ~ Week 60 / 12주 · 3개월)
+### Release 7: `v0.1.0-beta.4` (Week 49 ~ Week 60 / 12주 · 3개월)
 
-- **목표**: Phase 4 전반 — 실전 프로덕션 검증을 위한 Avocet 표준 라이브러리(`stdlib`) 완성, LLM 콜드 스타트 해소용 코드 변환기·합성 데이터셋 구축, 전체 성능·AI 자가 치유 KPI 달성
+- **목표**: Phase 4A 전반 — Week 1~50의 구현 공백을 메운다([보완 계획](remediation-plan.md)). 그래서 `check`를 통과한 프로그램은 모든 실행 경로에서 같은 결과를 내고, 메모리를 빠짐없이 회수한다. 그 위에 구조적 동시성, LLVM Release 경로, 맵·클로저 값을 실행 가능하게 만든다. 이 셋은 Release 8 표준 라이브러리의 전제다.
+- **배경**: 원래 Release 7(`v0.1.0-rc.1`, Week 49~60)이던 구간이다. Week 50 이후 점검에서 R1~R6 보완 스프린트가 필요해져 이 구간을 `v0.1.0-beta.4`로 바꾸고, 원래의 Week 51~60 과제는 Release 8(Week 63~72)로 옮겼다. 표의 "기존 주차"는 이전 계획의 주차다.
+- **완료된 보완(Week 50 이후)**:
+  - R1(정확성 긴급 수정·문서 정정)과 R2(일반 경로 메모리 회수, MEM-1~6) 완료.
+  - MVS copy-on-write(MEM-7) 완료: 공유 값의 제자리 갱신이 다른 바인딩에 보이고 자기 대입이 포인터 순환을 만들던 문제를 고쳤다.
+  - 변환기 실험 피드백 반영: `std.env`·`std.io`·`std.process`, 문자열 이스케이프, `i64` 최솟값 리터럴, `std.fs.write_new`·`rename_new`.
+- **릴리스 게이트**:
+  - "check 통과 = 실행 가능": `tests/ui/pass` 전체가 `check`와 `test`에서 같은 판정을 받는다. 의도적인 check-only 파일은 목록으로 관리한다.
+  - 메모리:
+    - `tests/ui/pass` 전체가 `AVOCET_STRICT_ALLOC_AUDIT=1`에서 회수 할당 0건으로 통과한다(MEM-8).
+    - R2 탐침의 최대 메모리가 반복 수와 무관하게 10 MiB 이하다.
+    - 컴파일된 `.avo` 바이너리에서 ASAN·LSAN·TSAN 오류가 0건이다.
+  - MVS 회귀 스위트가 JIT·Debug AOT·`--release`에서 같은 출력을 낸다.
+  - `docs/examples/check-only/task-scope.avo`가 `run`으로 실행되고, 취소 시 `defer` 정리가 E2E로 검증된다.
+  - `--release` 바이너리가 MLIR→LLVM 경로로 생성되고(도구가 없으면 경고 후 Cranelift 폴백), Debug와 Release의 출력이 같다.
+
+| 주차 | 핵심 주제 | 주요 구현 과제 | 대상 크레이트/경로 | 주간 완료 기준 (Exit Criteria) |
+| :--- | :--- | :--- | :--- | :--- |
+| **Week 49** ✅ | `std.core`, `std.collections`, `std.arena` | • 기본 컬렉션 메서드(`map`/`filter`/`sort`), 문자열·포매팅 API 완성<br>• 세대 인덱스 아레나 `std.arena.Pool<T>` / `Id<T>` 정식 구현 및 그래프 벤치마크 | `stdlib/std` | 그래프·트리 아레나 테스트 통과 및 캐시 지역성 벤치마크 확보 |
+| **Week 50** ✅ | `std.fs`, `std.path`, `std.time` | • 동기 파일 I/O, 경로 조작, 고해상도 타이머·Duration 구현(비동기 I/O는 Week 56)<br>• 플랫폼별 호환성 테스트(WASI는 Week 62) | `stdlib/std`, `runtime/avocet-rt` | Linux/macOS/Windows 파일·시간 표준 테스트 통과 |
+| **Week 51** | 보완 R3-1: 언어 기능 정확성 | • 제네릭 enum 생성자·패턴 인스턴스화(LANG-6)<br>• 크기 지정 정수 연산의 선언 폭 절단 또는 trap(LANG-7, 리터럴 범위 검사는 완료)<br>• `let` 패턴(LANG-11), 구조체 리터럴의 명시적 제네릭 인자(LANG-12), 중첩 패턴 완전성 힌트(LANG-13)<br>• 튜플 원소 대입 `t.0 = v`(LANG-15, copy-on-write 포함) | `avocet-parser`, `avocet-hir`, `avocet-mir`, `avocet-codegen-cranelift` | `Maybe<T>` 예제 실행, `u8` 오버플로 trap 테스트, `let (a, b) = …`·`Box<str> { … }`·`t.0 = v` 회귀 테스트가 JIT·AOT에서 통과 |
+| **Week 52** | 보완 R3-2: 모듈과 테스트 격리 | • 단일 파일 빌드의 형제 `.avo` 모듈 해석(LANG-5)<br>• 다른 모듈의 레코드 필드 조회·코드 생성(LANG-16)<br>• 테스트 단위 컴파일: 미지원 구문이 있는 테스트만 진단으로 실패(LANG-10)<br>• `Avocet.lock` 상대 경로(TOOL-3), MCP `c::` 표기(TOOL-5) | `avocet-cli`, `avocet-hir`, `avocet-codegen-cranelift`, `avocet-mcp` | `tests/ui/modules/main_ok.avo` check·test 통과, 형제 모듈 호출과 모듈 간 필드 읽기 E2E, 한 테스트의 실패가 다른 테스트를 막지 않음 |
+| **Week 53** | 보완 MEM-8-1: 네이티브 Perceus 커버리지 확대 | • 중첩·원소 필드 대입, 문자열 리터럴 필드 대입, 튜플·열거형 페이로드 갱신을 네이티브 경로로 생성(copy-on-write 포함)<br>• `while` 안 `match`의 옵셔널 사슬 순회, 레코드 기본값 `??`, 리스트의 리스트 `push`<br>• 옵셔널 레코드 필드를 담는 FBIP 재사용 | `avocet-codegen-cranelift`, `avocet-mir` | [값 독립성 픽스처](../tests/ui/pass/mvs_value_independence.avo)가 엄격 검사 통과, 결과가 JIT·Debug·Release에서 동일 |
+| **Week 54** | 보완 MEM-8-2: 엄격 검사 전면화 | • 힙 값을 다루는 본문이 트리 경로에 남지 않게 정리하고, 남는 형태는 `check` 진단으로 전환<br>• 모듈 간 FBIP 재사용(MEM-6 잔여, LANG-16 이후)<br>• 작업 공간 탐침의 ASAN 실행(CI-6)<br>• copy-on-write 검사 비용 측정, 루프 안 반복 검사 제거(REL-5) | `avocet-codegen-cranelift`, `avocet-mir`, CI | `tests/ui/pass` 전체 엄격 검사 통과(예외 목록 0~소수), CI가 엄격 검사를 기본으로 실행, CoW 검사 비용 보고 |
+| **Week 55** | 보완 R4-1: task 런타임과 async 코드 생성 | • `avocet_task_spawn`/`await`/`join` C ABI와 스케줄러(스레드 풀 + 협력적 취소)(CONC-2)<br>• 코루틴 프레임·poll 코드 생성, `task.*` intrinsic 하강(CONC-1 1단계) | `runtime/avocet-rt`, `avocet-mir`, `avocet-codegen-cranelift` | `async fn` 호출과 `await`가 JIT·AOT에서 실행 |
+| **Week 56** | 보완 R4-2: 구조적 동시성 완성 | • `task.scope` 취소와 `defer` 정리(CONC-1 완료)<br>• 원자적 RC 승격을 실제 `spawn`에서 실행하는 TSAN 스트레스(CONC-3)<br>• `std.fs` 비동기 I/O(CONC-4) | `runtime/avocet-rt`, `avocet-codegen-cranelift`, `stdlib/std`, CI | `task-scope.avo`를 recipes로 이동, 취소 E2E, `.avo` spawn 스트레스 TSAN 0건 |
+| **Week 57** | 보완 R5-1: LLVM Release 경로 | • `.ll`에 `print`·런타임 호출·copy-on-write(`avocet_cow_*`) 선언 하강, `clang -O3`로 오브젝트 생성·링크, 도구 부재 시 경고 후 폴백(REL-1)<br>• `mlir-sys` 실제 연동 또는 텍스트 방출 구조로 사양 확정(REL-3, DOC-9) | `avocet-codegen-mlir`, `avocet-cli` | `--release` 바이너리가 LLVM 경로로 생성, Debug/Release 출력 일치 E2E 전체 통과 |
+| **Week 58** | 보완 R5-2: 성능 재측정 | • `scf.while`까지 경계 검사 제거 확장(REL-4)<br>• LLVM 경로·Perceus·CoW를 반영한 CPU 벤치마크 재측정(REL-2 측정, REL-5), SIMD 측정 대상 재검증(DOC-2, DOC-7)<br>• 벤치마크 보고서 단일화(측정 명령·커밋 해시 기록) | `avocet-codegen-mlir`, `tests/benchmarks`, `docs/reports` | `sort_bench` BCE > 0, 단일 벤치마크 보고서. 미달 항목은 미달로 표기하고 Week 79 튜닝으로 이월 |
+| **Week 59** | 맵·클로저 값과 콜백 | • 맵 리터럴 `{K: V}`와 클로저 값 코드 생성(LANG-9 2단계)<br>• 클로저 캡처 규칙: 탈출하는 클로저는 값을 스냅숏으로 캡처하고 `mut` 캡처를 금지해 순환 불가를 유지. 스펙 3절에 반영<br>• C 콜백 재진입 CoW E2E(FFI-2), `py.Object` Perceus 해제와 언어 간 콜백 소유 규칙(FFI-4) | `avocet-hir`, `avocet-mir`, `avocet-codegen-cranelift`, `avocet-ffi`, `docs/spec` | 맵·클로저 값 예제가 JIT·AOT에서 실행, 엄격 검사 통과, 콜백 E2E와 `py.Object` 해제 테스트 통과 |
+| **Week 60** | **`v0.1.0-beta.4` 안정화 및 배포** | • 보완 항목 전체 통합 회귀(UI 전체 check/test 일치, 엄격 검사, 메모리 탐침, MVS 스위트, sanitizer)<br>• `remediation-plan.md` 진행 현황과 Known limitations 갱신, `v0.1.0-beta.4` 배포 | 전체 워크스페이스 | 릴리스 게이트 전체 통과, `v0.1.0-beta.4` 태그 발행 |
+
+---
+
+### Release 8: `v0.1.0-rc.1` (Week 61 ~ Week 72 / 12주 · 3개월)
+
+- **목표**: Phase 4A 후반. 다음을 달성한다.
+  - WebAssembly/WASI를 정식화한다.
+  - 실전 프로덕션 검증용 표준 라이브러리(`stdlib`)를 완성한다.
+  - LLM 콜드 스타트를 해소할 코드 변환기와 합성 데이터셋을 구축한다.
+  - 전체 성능·AI 자가 치유 KPI를 검증한다.
+  - 원래 Week 51~60 과제를 그대로 옮겼고, 보완 R6(WASM)을 앞에 두었다.
 - **릴리스 게이트**:
   - `stdlib/std/` 핵심 10개 모듈 API 동결 및 인라인 `test`/계약 100% 커버리지
-  - AI 코딩 벤치마크(100개 실전 과제) 1~2회 루프 자가 치유 성공률 ≥ 90%
+  - AI 코딩 벤치마크(100개 실전 과제)에서 실제 LLM의 1~2회 루프 자가 치유 성공률 ≥ 90%(CI-3)
+  - 3개 실전 데모 앱이 Debug·Release(LLVM)·WASM(WASI)에서 같은 출력
+  - [보완 계획](remediation-plan.md)의 미해결 항목 0건. REL-2 목표 달성은 Week 82까지 이월할 수 있다.
   - 모든 공개 API 변경 동결(Feature Freeze for `v0.1.0`)
 
 | 주차 | 핵심 주제 | 주요 구현 과제 | 대상 크레이트/경로 | 주간 완료 기준 (Exit Criteria) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Week 49** | `std.core`, `std.collections`, `std.arena` | • 기본 컬렉션 메서드(`map`/`filter`/`sort`), 문자열·포매팅 API 완성<br>• 세대 인덱스 아레나 `std.arena.Pool<T>` / `Id<T>` 정식 구현 및 그래프 벤치마크 | `stdlib/std` | 그래프·트리 아레나 테스트 통과 및 캐시 지역성 벤치마크 확보 |
-| **Week 50** | `std.fs`, `std.path`, `std.time` | • 파일 시스템 비동기/동기 I/O, 경로 조작, 고해상도 타이머·Duration 구현<br>• 플랫폼별(Linux/macOS/Windows/WASI) 호환성 테스트 | `stdlib/std`, `runtime/avocet-rt` | 4개 OS/WASI 환경 파일·시간 표준 테스트 100% 통과 |
-| **Week 51** | `std.json` & 직렬화 트레이트 | • 컴파일 타임 구조체 메타데이터 기반 제로 오버헤드 `std.json.encode`/`decode<T>` 구현<br>• `Serialize`/`Deserialize` 표준 트레이트 정의 | `stdlib/std`, `avocet-hir` | JSON 파싱 처리량 벤치마크 및 계약·에러 테스트 통과 |
-| **Week 52** | `std.net` & `std.http` | • 구조적 동시성(`task.scope`) 기반 비동기 TCP/TLS 소켓 및 HTTP/1.1·HTTP/2 클라이언트·서버 구현 | `stdlib/std` | `fetch_dashboard` 실전 비동기 병렬 API 호출 예제 통합 통과 |
-| **Week 53** | `std.db` & 리소스 풀링 | • 비동기 커넥션 풀, 트랜잭션(`defer conn.release()`), SQLite/PostgreSQL 드라이버(C FFI 기반) 구현 | `stdlib/std`, `avocet-ffi` | `register_user` 종합 실전 예제 E2E 테스트 통과 |
-| **Week 54** | `std.par` & `std.tensor` 완성 | • 다차원 텐서(`std.tensor.Tensor<T>`), 브로드캐스팅, 행렬곱(`matmul`), DLPack·MLIR 퓨전 연동 | `stdlib/std`, `avocet-codegen-mlir`, `runtime/avocet-hal` | CPU SIMD 및 GPU 백엔드 행렬 연산 정확성·성능 벤치마크 통과 |
-| **Week 55** | Python / Rust → Avocet 코드 변환기 | • 오픈소스 Python/Rust 코드를 관용적 Avocet(`.avo`) + 계약(`requires`/`ensures`)으로 변환하는 트랜스파일러 구축<br>• MCP 검증 루프 연계 고품질 합성 데이터셋 파이프라인 가동 | `tools/` | 1,000개 이상 검증 통과 `.avo` 합성 샘플 자동 생성 파이프라인 동작 |
-| **Week 56** | AI 자가 치유 종합 벤치마크 & 튜닝 | • 100개 실전 과제(CLI, 웹 API, 그래프, FFI, GPU 병렬) 대상 주요 LLM 자가 치유율 측정<br>• 실패 패턴 분석 후 `avocet-spec.md`·AI-JSON 패치 생성기 개선 | `tests/benchmarks`, `avocet-diag`, `docs/spec` | 1~2회 루프 자가 치유 성공률 ≥ 90% 달성 |
-| **Week 57** | 패키지 레지스트리 & 문서 생성기(`avocet doc`) | • `avocet pkg publish`/레지스트리 인덱스 프로토콜 구현<br>• 계약·불변식·인라인 예제를 자동 추출하는 `avocet doc` (`llms.txt` 출력 포함) 구현 | `avocet-cli` | 표준 라이브러리 전체 HTML + `llms.txt` 문서 자동 생성 확인 |
-| **Week 58** | 보안·메모리·퍼징 종합 감사 | • 컴파일러 프론트엔드/MIR/FFI/HAL 전 계층 퍼징 및 메모리 안전성 감사<br>• 계약 위반·Aliasing·FFI Pinning 경계 취약점 점검 | 전체 워크스페이스, `tests` | Critical/High 버그 0건, ASAN/TSAN 전수 통과 |
-| **Week 59** | Feature Freeze & RC 후보 통합 테스트 | • `v0.1.0` 공개 기능 동결(Feature Freeze) 선언<br>• 3개 실전 데모 앱(고속 웹 서버, 데이터/NumPy 파이프라인, GPU 연산 앱) 빌드·검증 | 전체 워크스페이스 | 3개 실전 앱 Debug/Release/WASM 빌드 및 장기 안정성 통과 |
-| **Week 60** | **`v0.1.0-rc.1` 릴리스 후보 배포** | • RC 릴리스 노트, 설치 스크립트(Homebrew/Cargo/WinGet), 공식 `avocet-spec.md` v1.0 초안 공개<br>• 외부 얼리어답터 피드백 수집 시작 | 전체 워크스페이스, `docs` | `v0.1.0-rc.1` 태그 발행 및 전 플랫폼 인스톨러 배포 완료 |
+| **Week 61** | 보완 R6-1: WASI와 WASM 힙 런타임 | • WASI preview2 import(`fd_write`, clock, fs)<br>• 리스트·문자열·열거형 런타임과 리스트·풀 copy-on-write를 WASM으로 하강(WASM-1)<br>• CI의 wasmtime 설치 실패를 잡 실패로 처리(WASM-5) | `avocet-codegen-mlir`, CI | `print`·리스트·열거형·문자열 예제가 wasmtime에서 Debug와 같은 출력 |
+| **Week 62** | 보완 R6-2: Component Model과 WASI fs/time | • canonical ABI lift/lower로 정식 컴포넌트 export, WIT 시그니처 일치(WASM-3)<br>• `std.fs`/`std.path`/`std.time`의 WASI 구현(WASM-4) | `avocet-codegen-mlir`, `stdlib/std` | `std_fs_path_time` 테스트를 wasmtime(WASI)에서 통과, 컴포넌트를 `wasmtime` component API로 호출 |
+| **Week 63** | `std.json` & 직렬화 트레이트 (기존 Week 51) | • 컴파일 타임 구조체 메타데이터 기반 제로 오버헤드 `std.json.encode`/`decode<T>` 구현<br>• `Serialize`/`Deserialize` 표준 트레이트 정의(맵·클로저 값은 Week 59) | `stdlib/std`, `avocet-hir` | JSON 파싱 처리량 벤치마크 및 계약·에러 테스트 통과, 엄격 검사 통과 |
+| **Week 64** | `std.net` & `std.http` (기존 Week 52) | • 구조적 동시성(`task.scope`, Week 55~56) 기반 비동기 TCP/TLS 소켓 및 HTTP/1.1·HTTP/2 클라이언트·서버 구현 | `stdlib/std` | `fetch_dashboard` 실전 비동기 병렬 API 호출 예제 통합 통과 |
+| **Week 65** | `std.db` & 리소스 풀링 (기존 Week 53) | • 비동기 커넥션 풀, 트랜잭션(`defer conn.release()`), SQLite/PostgreSQL 드라이버(C FFI 기반) 구현<br>• C 헤더 `#include` 재귀 해석(FFI-1) | `stdlib/std`, `avocet-ffi` | `register_user` 종합 실전 예제 E2E 테스트 통과, 여러 파일로 나뉜 헤더의 상수·타입 해석 |
+| **Week 66** | `std.par` & `std.tensor` 완성 (기존 Week 54) | • 다차원 텐서(`std.tensor.Tensor<T>`), 브로드캐스팅, 행렬곱(`matmul`), DLPack·MLIR 퓨전 연동<br>• GPU 커널 부분집합 확대(`select`·형변환·리덕션, GPU-2), 연속 커널의 장치 상주(GPU-3), DLPack 장치 협상(GPU-5), 직접 방출기 설계 문서화(GPU-4) | `stdlib/std`, `avocet-codegen-mlir`, `runtime/avocet-hal`, `avocet-ffi` | CPU SIMD 및 GPU 백엔드 행렬 연산 정확성·성능 벤치마크 통과, CPU 전용 torch에서 DLPack 테스트 통과 |
+| **Week 67** | Python / Rust → Avocet 코드 변환기 (기존 Week 55) | • 오픈소스 Python/Rust 코드를 관용적 Avocet(`.avo`) + 계약(`requires`/`ensures`)으로 변환하는 트랜스파일러 구축<br>• MCP 검증 루프 연계 고품질 합성 데이터셋 파이프라인 가동 | `tools/` | 1,000개 이상 검증 통과 `.avo` 합성 샘플 자동 생성 파이프라인 동작 |
+| **Week 68** | AI 자가 치유 종합 벤치마크 & 튜닝 (기존 Week 56) | • 100개 실전 과제(CLI, 웹 API, 그래프, FFI, GPU 병렬) 대상 실제 LLM(녹화 또는 실시간) 하네스, 루프 상한 제거(CI-3)<br>• 실패 패턴 분석 후 `avocet-spec.md`·AI-JSON 패치 생성기 개선 | `tests/benchmarks`, `avocet-diag`, `docs/spec` | 1~2회 루프 자가 치유 성공률 ≥ 90% 달성 |
+| **Week 69** | 패키지 레지스트리 & 문서 생성기(`avocet doc`) (기존 Week 57) | • `avocet pkg publish`/레지스트리 인덱스 프로토콜 구현<br>• 계약·불변식·인라인 예제를 자동 추출하는 `avocet doc` (`llms.txt` 출력 포함) 구현<br>• `stdlib/std` 선언 전용 `.avo` 소스(STD-1), CLI 증분 캐시 연결(TOOL-2), LSP 기능별 테스트(TOOL-4) | `avocet-cli`, `stdlib/std`, `avocet-lsp` | 표준 라이브러리 전체 HTML + `llms.txt` 문서 자동 생성 확인, 두 번째 `build`가 캐시 사용 |
+| **Week 70** | 보안·메모리·퍼징 종합 감사 (기존 Week 58) | • 컴파일러 프론트엔드/MIR/FFI/HAL 전 계층 퍼징 및 메모리 안전성 감사<br>• 계약 위반·Aliasing·MVS copy-on-write·FFI Pinning 경계 취약점 점검<br>• FFI·GPU E2E를 의존성을 갖춘 CI 잡으로 실행하고 건너뛴 테스트 수 보고(CI-1), 교차 링크 필수화(CI-2), 프로토타입 대조 확장(CI-4), 스냅샷 게이트 문구 정리(CI-5), 쓰기 가능 PEP 3118 버퍼와 3.13t(FFI-3) | 전체 워크스페이스, `tests`, CI | Critical/High 버그 0건, ASAN/TSAN 전수 통과, 릴리스 QA에서 건너뛴 E2E 0건 |
+| **Week 71** | Feature Freeze & RC 후보 통합 테스트 (기존 Week 59) | • `v0.1.0` 공개 기능 동결(Feature Freeze) 선언<br>• 3개 실전 데모 앱(고속 웹 서버, 데이터/NumPy 파이프라인, GPU 연산 앱) 빌드·검증 | 전체 워크스페이스 | 3개 실전 앱 Debug/Release(LLVM)/WASM 빌드, 출력 일치 및 장기 안정성 통과 |
+| **Week 72** | **`v0.1.0-rc.1` 릴리스 후보 배포** (기존 Week 60) | • RC 릴리스 노트, 설치 스크립트(Homebrew/Cargo/WinGet), 공식 `avocet-spec.md` v1.0 초안 공개<br>• 외부 얼리어답터 피드백 수집 시작 | 전체 워크스페이스, `docs` | `v0.1.0-rc.1` 태그 발행 및 전 플랫폼 인스톨러 배포 완료 |
 
 ---
 
-### Release 8: `v0.1.0` 공식 오픈소스 공개 (Week 61 ~ Week 72 / 12주 · 3개월)
+### Release 9: `v0.1.0` 공식 오픈소스 공개 (Week 73 ~ Week 84 / 12주 · 3개월)
 
-- **목표**: Phase 4 완료 — Avocet으로 작성한 Avocet 컴파일러 **셀프 호스팅(Bootstrap Stage 1 → Stage 2 비트 동일성 검증)** 달성, RC 피드백 반영 및 `v0.1.0` 공식 오픈소스 런칭
+- **목표**: Phase 4 완료 — Avocet으로 작성한 Avocet 컴파일러 **셀프 호스팅(Bootstrap Stage 1 → Stage 2 비트 동일성 검증)** 달성, RC 피드백 반영 및 `v0.1.0` 공식 오픈소스 런칭. 원래 Week 61~72 과제를 12주 뒤로 옮겼다.
 - **릴리스 게이트**:
   - 셀프 호스팅 부트스트랩: `Stage 1 (Rust 빌드 avocetc)` → `Stage 2 (Avocet 빌드 avocetc)` → `Stage 3` **Stage 2 == Stage 3 바이너리 결정적 일치**
   - RC 접수 치명·주요 이슈 0건
+  - CPU 벤치마크 C(`-O3`) 대비 90~100% 목표 달성 또는 미달 사유 공개(REL-2)
   - 공식 웹사이트·튜토리얼·`llms.txt`·VS Code/Cursor 확장·오픈소스 라이선스(Apache-2.0 OR MIT) 공개 완료
 
 | 주차 | 핵심 주제 | 주요 구현 과제 | 대상 크레이트/경로 | 주간 완료 기준 (Exit Criteria) |
 | :--- | :--- | :--- | :--- | :--- |
-| **Week 61** | 셀프 호스팅 부트스트랩 설계 & 진단/렉서 포팅 | • `avocet-diag`, `avocet-lexer`를 Avocet(`.avo`)으로 포팅 및 기존 UI 스냅샷 대조 | `compiler/` (Avocet 셀프 호스팅) | Avocet 작성 렉서·AI-JSON 포매터가 Rust 버전과 출력 100% 일치 |
-| **Week 62** | 셀프 호스팅 파서 & AST 포팅 | • 에러 복구 Pratt 파서 및 전체 EBNF AST를 `.avo`로 구현 | `compiler/` | 전체 UI 테스트 파일(250+건) AST 덤프 100% 일치 |
-| **Week 63** | 셀프 호스팅 HIR & 타입 체커 포팅 | • 심볼 테이블, 타입 추론, 제네릭, `match` 완전성 검사 `.avo` 포팅 | `compiler/` | 타입 검사 및 `E4xxx` 진단 스냅샷 100% 일치 |
-| **Week 64** | 셀프 호스팅 MIR & Perceus 패스 포팅 | • MVS 배타적 접근(`E2041`), 정확 수명 분석, 빌림 추론, FBIP 재사용 분석 `.avo` 포팅 | `compiler/` | MIR 덤프 및 Perceus 재사용 최적화 비율 Rust 버전과 동등 |
-| **Week 65** | 셀프 호스팅 코드 생성 & CLI/MCP 연결 | • C FFI를 통한 Cranelift/MLIR/LLVM 바인딩 연결 및 `avocet` CLI·MCP 서버 포팅 | `compiler/`, `avocet-ffi` | Stage 1(Rust 빌드)으로 Stage 2(Avocet 작성) 컴파일러 최초 빌드 성공 |
-| **Week 66** | 3단계 부트스트랩 결정성 검증 | • Stage 2로 Stage 3를 컴파일해 바이너리 해시 일치(Reproducible Build) 검증<br>• 셀프 호스팅 컴파일러 빌드 속도·메모리 사용량 튜닝 | `compiler/`, CI | `sha256(Stage2) == sha256(Stage3)` CI 자동 검증 통과 |
-| **Week 67** | `v0.1.0-rc.1` 커뮤니티 피드백 & 버그 수정 | • 외부 테스터 리포트 이슈 분류·수정 및 에러 메시지·자동 패치 정밀도 보완 | 전체 워크스페이스 | RC Blocker/Critical 이슈 100% 해결 |
-| **Week 68** | 공식 문서·튜토리얼·AI 컨텍스트 확정 | • Avocet 공식 가이드북, 마이그레이션 가이드(Python/Rust/C→Avocet), `avocet-spec.md` v1.0 및 `llms.txt` 최종 확정 | `docs/` | 문서 내 모든 `.avo` 코드 블록 `avocet test` 자동 검증 통과 |
-| **Week 69** | 배포 인프라·패키지 채널 리허설 | • GitHub Releases, Homebrew, WinGet, Cargo, Docker 이미지, VS Code/Cursor 마켓플레이스 배포 리허설 | CI / 배포 파이프라인 | 3대 OS(Linux/macOS/Windows) 클린 환경 원커맨드 설치·실행 검증 |
-| **Week 70** | 최종 성능·AI 벤치마크 리포트 확정 | • C(`-O3`)/Rust/Python 대비 CPU·WASM·GPU 최종 벤치마크 측정<br>• AI 에이전트 자가 치유율 공식 벤치마크 리포트 공개 준비 | `tests/benchmarks`, `docs/` | 모든 핵심 KPI 목표 달성 확인 및 재현 스크립트 공개 |
-| **Week 71** | 최종 릴리스 동결(Hard Freeze) & 보안 서명 | • 코드 동결, 공급망 보안(SBOM, SHA256 체크섬, 바이너리 서명), 라이선스(Apache-2.0 OR MIT) 최종 감사 | 전체 워크스페이스 | 서명된 최종 릴리스 후보 아티팩트 검증 완료 |
-| **Week 72** | **`v0.1.0` 공식 오픈소스 런칭** | • `v0.1.0` 태그 발행 및 전 채널 배포<br>• 공식 발표, 합성 데이터셋·벤치마크·로드맵(`v0.2.0` 기획) 공개 | 전체 프로젝트 | **`Avocet v0.1.0` 공식 오픈소스 공개 완료** |
+| **Week 73** | 셀프 호스팅 부트스트랩 설계 & 진단/렉서 포팅 (기존 Week 61) | • `avocet-diag`, `avocet-lexer`를 Avocet(`.avo`)으로 포팅 및 기존 UI 스냅샷 대조 | `compiler/` (Avocet 셀프 호스팅) | Avocet 작성 렉서·AI-JSON 포매터가 Rust 버전과 출력 100% 일치 |
+| **Week 74** | 셀프 호스팅 파서 & AST 포팅 (기존 Week 62) | • 에러 복구 Pratt 파서 및 전체 EBNF AST를 `.avo`로 구현 | `compiler/` | 전체 UI 테스트 파일(250+건) AST 덤프 100% 일치 |
+| **Week 75** | 셀프 호스팅 HIR & 타입 체커 포팅 (기존 Week 63) | • 심볼 테이블, 타입 추론, 제네릭, `match` 완전성 검사 `.avo` 포팅 | `compiler/` | 타입 검사 및 `E4xxx` 진단 스냅샷 100% 일치 |
+| **Week 76** | 셀프 호스팅 MIR & Perceus 패스 포팅 (기존 Week 64) | • MVS 배타적 접근(`E2041`), copy-on-write(`make_unique`), 정확 수명 분석, 빌림 추론, FBIP 재사용 분석 `.avo` 포팅 | `compiler/` | MIR 덤프 및 Perceus 재사용 최적화 비율 Rust 버전과 동등 |
+| **Week 77** | 셀프 호스팅 코드 생성 & CLI/MCP 연결 (기존 Week 65) | • C FFI를 통한 Cranelift/MLIR/LLVM 바인딩 연결 및 `avocet` CLI·MCP 서버 포팅 | `compiler/`, `avocet-ffi` | Stage 1(Rust 빌드)으로 Stage 2(Avocet 작성) 컴파일러 최초 빌드 성공 |
+| **Week 78** | 3단계 부트스트랩 결정성 검증 (기존 Week 66) | • Stage 2로 Stage 3를 컴파일해 바이너리 해시 일치(Reproducible Build) 검증<br>• 셀프 호스팅 컴파일러 빌드 속도·메모리 사용량 튜닝 | `compiler/`, CI | `sha256(Stage2) == sha256(Stage3)` CI 자동 검증 통과 |
+| **Week 79** | `v0.1.0-rc.1` 커뮤니티 피드백, 버그 수정 & 성능 튜닝 (기존 Week 67) | • 외부 테스터 리포트 이슈 분류·수정 및 에러 메시지·자동 패치 정밀도 보완<br>• Week 58 재측정에서 미달한 CPU 벤치마크 튜닝(REL-2 달성) | 전체 워크스페이스, `tests/benchmarks` | RC Blocker/Critical 이슈 100% 해결, 튜닝 결과 재측정 |
+| **Week 80** | 공식 문서·튜토리얼·AI 컨텍스트 확정 (기존 Week 68) | • Avocet 공식 가이드북, 마이그레이션 가이드(Python/Rust/C→Avocet), `avocet-spec.md` v1.0 및 `llms.txt` 최종 확정 | `docs/` | 문서 내 모든 `.avo` 코드 블록 `avocet test` 자동 검증 통과 |
+| **Week 81** | 배포 인프라·패키지 채널 리허설 (기존 Week 69) | • GitHub Releases, Homebrew, WinGet, Cargo, Docker 이미지, VS Code/Cursor 마켓플레이스 배포 리허설 | CI / 배포 파이프라인 | 3대 OS(Linux/macOS/Windows) 클린 환경 원커맨드 설치·실행 검증 |
+| **Week 82** | 최종 성능·AI 벤치마크 리포트 확정 (기존 Week 70) | • C(`-O3`)/Rust/Python 대비 CPU·WASM·GPU 최종 벤치마크 측정<br>• AI 에이전트 자가 치유율 공식 벤치마크 리포트 공개 준비 | `tests/benchmarks`, `docs/` | 모든 핵심 KPI 목표 달성 확인(REL-2 포함) 및 재현 스크립트 공개 |
+| **Week 83** | 최종 릴리스 동결(Hard Freeze) & 보안 서명 (기존 Week 71) | • 코드 동결, 공급망 보안(SBOM, SHA256 체크섬, 바이너리 서명), 라이선스(Apache-2.0 OR MIT) 최종 감사 | 전체 워크스페이스 | 서명된 최종 릴리스 후보 아티팩트 검증 완료 |
+| **Week 84** | **`v0.1.0` 공식 오픈소스 런칭** (기존 Week 72) | • `v0.1.0` 태그 발행 및 전 채널 배포<br>• 공식 발표, 합성 데이터셋·벤치마크·로드맵(`v0.2.0` 기획) 공개 | 전체 프로젝트 | **`Avocet v0.1.0` 공식 오픈소스 공개 완료** |
+
+---
+
+### 보완 항목 배치표
+
+[보완 계획](remediation-plan.md)에서 아직 처리하지 않은 항목과 Week 50 이후에 새로 발견한 항목을 배치한 주차다.
+
+| 항목 | 주차 | 항목 | 주차 |
+| :--- | :--- | :--- | :--- |
+| LANG-6/7/11/12/13/15 | Week 51 | REL-1, REL-3, DOC-9 | Week 57 |
+| LANG-5/10/16, TOOL-3/5 | Week 52 | REL-2(측정)/4, DOC-2/7 재검증 | Week 58 |
+| MEM-8 (형태 확대) | Week 53 | LANG-9 2단계, FFI-2, FFI-4 | Week 59 |
+| MEM-8 (전면화), MEM-6 잔여, CI-6, REL-5 | Week 54 | WASM-1/5 | Week 61 |
+| CONC-1/2 | Week 55 | WASM-3/4 | Week 62 |
+| CONC-1 완료, CONC-3/4 | Week 56 | FFI-1 | Week 65 |
+| GPU-2/3/4/5 | Week 66 | CI-3 | Week 68 |
+| STD-1, TOOL-2/4 | Week 69 | CI-1/2/4/5, FFI-3 | Week 70 |
+| REL-2(달성) | Week 79 ~ 82 | | |
 
 ---
 
@@ -232,5 +299,8 @@ Week 51 전에 R2(일반 경로 메모리 회수·누수 검증)와 R3(언어 �
    - 미달 시 다음 주 신규 과제 착수 전에 Blocker를 해소하거나 릴리스 묶음 내 잔여 주차에 리밸런싱합니다(단, 릴리스 게이트 기준은 하향하지 않습니다).
 2. **Diagnostic-First 원칙 유지**:
    - 모든 새 검사 규칙은 구현 전에 `tests/ui/*.avo`와 기대 AI-JSON 스냅샷을 먼저 커밋합니다.
-3. **단일 진실 공급원 동기화**:
+3. **실행 증거 (Week 51부터)**:
+   - 주차 완료 기준마다 컴파일된 `.avo` 프로그램을 Debug·Release로 실행해 출력을 비교하는 테스트를 최소 1개 둡니다. MIR 덤프, MLIR 텍스트, 런타임 단위 테스트만으로 완료를 선언하지 않습니다.
+   - 새 기능의 UI 픽스처는 `AVOCET_STRICT_ALLOC_AUDIT=1`을 통과해야 합니다. 의존성 부재로 건너뛴 E2E 수는 CI 요약에 보고합니다.
+4. **단일 진실 공급원 동기화**:
    - 문법·표준 라이브러리·진단 코드 변경이 포함된 주간 PR은 반드시 `docs/spec/avocet-spec.md`와 `docs/spec/avocet-spec.ko.md`를 함께 갱신해야 머지됩니다.
