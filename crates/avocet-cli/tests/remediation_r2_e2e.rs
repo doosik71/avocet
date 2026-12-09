@@ -122,6 +122,67 @@ test \"construction checks the invariant\" {
     }
 }
 
+/// A test body that only calls native functions is lowered natively too: string literals and
+/// heap results it handles are released, and a failed `assert` still reports E3099.
+#[test]
+fn native_test_bodies_release_values_and_report_assertions() {
+    let source = fs::read_to_string(probe("remediation_r2_results")).unwrap();
+    let avocet = env!("CARGO_BIN_EXE_avocet");
+    let run = |name: &str, tests: &str| {
+        let input = std::env::temp_dir()
+            .join(format!("avocet_r2_body_{name}_{}", std::process::id()))
+            .with_extension("avo");
+        fs::write(
+            &input,
+            format!(
+                "{source}
+{tests}"
+            ),
+        )
+        .unwrap();
+        let output = Command::new(avocet)
+            .env("AVOCET_STRICT_ALLOC_AUDIT", "1")
+            .arg("test")
+            .arg(&input)
+            .output()
+            .unwrap();
+        fs::remove_file(&input).unwrap();
+        let report = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (output.status.success(), report)
+    };
+
+    let (passed, report) = run(
+        "pass",
+        "test \"literal arguments\" {
+    let word = \"abc\"
+    assert checked_or(word, 1, -1) == 9
+    assert checked_or(\"x\", 1, -1) == -1
+    assert (first_label(4) ?? \"none\") == \"ITEM-4\"
+}
+",
+    );
+    assert!(passed, "{report}");
+
+    let (passed, report) = run(
+        "fail",
+        "test \"wrong length\" {
+    let word = pick(3)
+    assert word.len() == 4, \"length mismatch\"
+}
+",
+    );
+    assert!(!passed, "{report}");
+    assert!(
+        report.contains("E3099") && report.contains("length mismatch"),
+        "{report}"
+    );
+    assert!(!report.contains("memory audit failed"), "{report}");
+}
+
 fn verify_memory_program(name: &str, expected: &str) {
     let avocet = env!("CARGO_BIN_EXE_avocet");
     let fixture = probe(name);

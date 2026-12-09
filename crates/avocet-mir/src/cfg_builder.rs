@@ -330,6 +330,8 @@ impl<'a> CfgFnBuilder<'a> {
                     kind: ContractCheckKind::Requires,
                     condition: strip_contract_keyword(&contract.raw_text, "requires"),
                     target: None,
+                    operand: None,
+                    message: None,
                     span: contract.span,
                 });
             }
@@ -378,6 +380,8 @@ impl<'a> CfgFnBuilder<'a> {
                     },
                     condition: cond,
                     target: Some(item.param_name.clone()),
+                    operand: None,
+                    message: None,
                     span,
                 });
             }
@@ -413,6 +417,8 @@ impl<'a> CfgFnBuilder<'a> {
                     },
                     condition: cond,
                     target: Some(item.param_name.clone()),
+                    operand: None,
+                    message: None,
                     span,
                 });
             }
@@ -435,6 +441,8 @@ impl<'a> CfgFnBuilder<'a> {
                     },
                     condition: cond,
                     target: Some("_ret".to_string()),
+                    operand: None,
+                    message: None,
                     span,
                 });
             }
@@ -448,6 +456,8 @@ impl<'a> CfgFnBuilder<'a> {
                     kind: ContractCheckKind::Ensures,
                     condition: strip_contract_keyword(&contract.raw_text, "ensures"),
                     target: None,
+                    operand: None,
+                    message: None,
                     span: contract.span,
                 });
             }
@@ -575,6 +585,8 @@ impl<'a> CfgFnBuilder<'a> {
                             },
                             condition: cond,
                             target: Some(base_label.clone()),
+                            operand: None,
+                            message: None,
                             span: inv_span,
                         });
                     }
@@ -603,7 +615,9 @@ impl<'a> CfgFnBuilder<'a> {
                 self.set_terminator(MirTerminator::Return { value: ret_val });
             }
             MirStmt::Assert {
-                condition, span, ..
+                condition,
+                message,
+                span,
             } => {
                 let cond_op = self.lower_expr(condition);
                 if self.terminated {
@@ -619,6 +633,11 @@ impl<'a> CfgFnBuilder<'a> {
                     kind: ContractCheckKind::Assert,
                     condition: desc,
                     target: None,
+                    operand: Some(cond_op),
+                    message: message.as_ref().and_then(|m| match &m.kind {
+                        MirExprKind::StringLit(text) => Some(text.clone()),
+                        _ => None,
+                    }),
                     span: *span,
                 });
             }
@@ -877,6 +896,8 @@ impl<'a> CfgFnBuilder<'a> {
                             },
                             condition: strip_contract_keyword(&inv.raw_text, "invariant"),
                             target: Some(target_name.clone()),
+                            operand: None,
+                            message: None,
                             span: inv.span,
                         });
                     }

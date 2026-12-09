@@ -378,6 +378,12 @@ pub enum MirInst {
         kind: ContractCheckKind,
         condition: String,
         target: Option<String>,
+        /// For `assert`: the lowered condition and the literal message, if any. Other contract
+        /// kinds keep only the source text in `condition`.
+        #[serde(default)]
+        operand: Option<MirOperand>,
+        #[serde(default)]
+        message: Option<String>,
         span: ByteSpan,
     },
     /// Marks execution of a registered `defer` cleanup entry (emitted in LIFO order).

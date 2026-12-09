@@ -70,10 +70,29 @@ pub(super) fn owned_cfg_functions(
     (selected, callees)
 }
 
+fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<String, Ty>) -> bool {
+    !f.sig.is_async && cfg_body_supported(&f.cfg, meta, callees)
+}
+
+/// Whether an inline `test` body can be emitted natively: it may call every function
+/// [`owned_cfg_functions`] selected, and reports a failed `assert` through the trap state.
+pub(super) fn use_owned_cfg_test(cfg: &avocet_mir::MirCfgBody, meta: &ProgramMeta<'_>) -> bool {
+    let callees: HashMap<String, Ty> = meta
+        .cfg_callees
+        .iter()
+        .map(|(name, (_, ty))| (name.clone(), ty.clone()))
+        .collect();
+    cfg_body_supported(cfg, meta, &callees)
+}
+
 /// Restricts general CFG emission to operations with complete native and ownership semantics.
 /// The analysed CFG still contains placeholders for pattern bindings and contracts.
 /// `callees` maps each function this body may call to its return type.
-fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<String, Ty>) -> bool {
+fn cfg_body_supported(
+    cfg: &avocet_mir::MirCfgBody,
+    meta: &ProgramMeta<'_>,
+    callees: &HashMap<String, Ty>,
+) -> bool {
     fn scalar(ty: &Ty) -> bool {
         matches!(ty, Ty::I64 | Ty::Bool | Ty::Unit)
     }
@@ -110,7 +129,6 @@ fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<Strin
         }
     }
 
-    let cfg = &f.cfg;
     let binding_ty = |place: &MirPlace| match place {
         MirPlace::Local { id, .. } => cfg
             .locals
@@ -185,12 +203,8 @@ fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<Strin
     // Heap parameters must be borrowed: a tree-MIR caller neither duplicates an argument
     // nor stops using it, so a callee that consumed its argument could free live memory.
     // `requires`/`ensures` run in a tree-MIR wrapper around the native body (`compile_user_fn`).
-    if f.sig.is_async
-        || !supported_ty(&cfg.return_type)
-        || f.sig
-            .params
-            .iter()
-            .any(|p| p.is_mut || !supported_ty(&p.ty))
+    if !supported_ty(&cfg.return_type)
+        || cfg.params.iter().any(|p| p.is_mut || !supported_ty(&p.ty))
         || cfg
             .params
             .iter()
@@ -302,6 +316,11 @@ fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<Strin
                 kind: ContractCheckKind::Requires | ContractCheckKind::Ensures,
                 ..
             } => true,
+            MirInst::ContractCheck {
+                kind: ContractCheckKind::Assert,
+                operand: Some(condition),
+                ..
+            } => op_supported(condition) && operand_ty(condition) == Some(Ty::Bool),
             MirInst::Drop { place, .. } | MirInst::Dup { place, .. } => place_supported(place),
             MirInst::CompoundAssign {
                 place, op, operand, ..
@@ -401,6 +420,16 @@ fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<Strin
                             && operand_ty(right) == Some(Ty::Bool)
                     }
                     MirRvalue::Call { callee, args } => call_supported(callee, args, false),
+                    MirRvalue::Unary { op, operand } => {
+                        op_supported(operand)
+                            && match op {
+                                avocet_parser::UnaryOp::Neg => operand_ty(operand) == Some(Ty::I64),
+                                avocet_parser::UnaryOp::Not => {
+                                    operand_ty(operand) == Some(Ty::Bool)
+                                }
+                                avocet_parser::UnaryOp::Await => false,
+                            }
+                    }
                     MirRvalue::Binary { op, left, right } => {
                         op_supported(left)
                             && op_supported(right)

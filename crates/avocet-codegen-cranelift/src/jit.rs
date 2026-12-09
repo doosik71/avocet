@@ -817,9 +817,10 @@ pub(crate) fn compile_and_run_tests(
         let _ = test_fn();
         let duration_ms = run_start.elapsed().as_secs_f64() * 1000.0;
         let audit = jit_scope.reclaim_and_finish();
-        check_jit_audit(&name, &audit)?;
+        let trap = take_trap();
+        check_jit_audit(&name, &audit, trap.is_some())?;
 
-        let diagnostic = take_trap().map(|(trap_id, cs)| traps.to_diagnostic(source, trap_id, cs));
+        let diagnostic = trap.map(|(trap_id, cs)| traps.to_diagnostic(source, trap_id, cs));
         let passed = diagnostic.is_none();
         outcomes.push(TestOutcome {
             name,
@@ -840,8 +841,15 @@ pub(crate) fn compile_and_run_tests(
     })
 }
 
-fn check_jit_audit(name: &str, audit: &avocet_rt::AuditReport) -> Result<(), String> {
-    let strict = std::env::var_os("AVOCET_STRICT_ALLOC_AUDIT").is_some_and(|value| value == "1");
+/// A trapped test unwinds without running its remaining `drop`s, so the values it still held
+/// are reclaimed at teardown by design; the strict gate only applies to tests that finished.
+fn check_jit_audit(
+    name: &str,
+    audit: &avocet_rt::AuditReport,
+    trapped: bool,
+) -> Result<(), String> {
+    let strict =
+        !trapped && std::env::var_os("AVOCET_STRICT_ALLOC_AUDIT").is_some_and(|value| value == "1");
     if audit.double_free_attempts > 0
         || audit.layout_mismatches > 0
         || (strict && audit.reclaimed_on_teardown > 0)
@@ -1123,10 +1131,10 @@ pub(crate) fn compile_and_run_project_tests(
         let _ = test_fn();
         let duration_ms = run_start.elapsed().as_secs_f64() * 1000.0;
         let audit = jit_scope.reclaim_and_finish();
-        check_jit_audit(&name, &audit)?;
+        let trap = take_trap();
+        check_jit_audit(&name, &audit, trap.is_some())?;
 
-        let diagnostic =
-            take_trap().map(|(trap_id, cs)| traps.to_diagnostic_multi(&sources, trap_id, cs));
+        let diagnostic = trap.map(|(trap_id, cs)| traps.to_diagnostic_multi(&sources, trap_id, cs));
         let passed = diagnostic.is_none();
         outcomes.push(TestOutcome {
             name,
@@ -1970,12 +1978,67 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
     string_src: StringSource<'_>,
     ptr_ty: Type,
 ) -> Result<(), String> {
-    let cfg: &MirCfgBody = &mir_fn.cfg;
+    compile_native_cfg_body(
+        module,
+        ctx,
+        builder_ctx,
+        func_id,
+        &mir_fn.cfg,
+        meta,
+        rt_funcs,
+        traps,
+        string_src,
+        ptr_ty,
+    )
+}
+
+/// Emits one CFG body (a function or an inline `test`) with native ownership lowering.
+#[allow(clippy::too_many_arguments)]
+fn compile_native_cfg_body<M: Module>(
+    module: &mut M,
+    ctx: &mut cranelift_codegen::Context,
+    builder_ctx: &mut FunctionBuilderContext,
+    func_id: FuncId,
+    cfg: &MirCfgBody,
+    meta: &ProgramMeta<'_>,
+    rt_funcs: &RtFuncs,
+    traps: &mut TrapTable,
+    string_src: StringSource<'_>,
+    ptr_ty: Type,
+) -> Result<(), String> {
     let ret_clif_ty = clif_val_ty(&cfg.return_type);
+    // A failed `assert` names its test, like the tree translator's assertion traps. The trap
+    // operands are registered up front, keyed by instruction address, because calls borrow
+    // the trap table while the body is emitted.
+    let assert_owner = cfg
+        .name
+        .strip_prefix("test \"")
+        .and_then(|name| name.strip_suffix('"'))
+        .unwrap_or("<function>");
+    let is_aot_src = matches!(string_src, StringSource::Aot(_));
+    let mut assert_traps: HashMap<*const MirInst, i64> = HashMap::new();
+    for inst in cfg.blocks.iter().flat_map(|bb| &bb.insts) {
+        if let MirInst::ContractCheck {
+            kind: avocet_mir::ContractCheckKind::Assert,
+            message,
+            span,
+            ..
+        } = inst
+        {
+            let trap_id =
+                traps.register_assertion(assert_owner.to_string(), *span, message.clone());
+            let operand = if is_aot_src {
+                traps.aot_operand(trap_id)
+            } else {
+                i64::from(trap_id)
+            };
+            assert_traps.insert(inst as *const MirInst, operand);
+        }
+    }
 
     ctx.clear();
     ctx.func.signature = module.make_signature();
-    for p in &mir_fn.sig.params {
+    for p in &cfg.params {
         let param_ty = if p.is_mut { ptr_ty } else { clif_val_ty(&p.ty) };
         ctx.func.signature.params.push(AbiParam::new(param_ty));
     }
@@ -2360,6 +2423,30 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
             };
             for inst in &bb.insts[..inst_limit] {
                 match inst {
+                    MirInst::ContractCheck {
+                        kind: avocet_mir::ContractCheckKind::Assert,
+                        operand: Some(condition),
+                        ..
+                    } => {
+                        let (cond, _) = eval_op(
+                            &mut builder,
+                            condition,
+                            &mut local_strings,
+                            &local_vars,
+                            &temp_vars,
+                        )?;
+                        let operand = assert_traps[&(inst as *const MirInst)];
+                        let pass = builder.create_block();
+                        let fail = builder.create_block();
+                        builder.set_cold_block(fail);
+                        builder.ins().brif(cond, pass, &[], fail, &[]);
+                        builder.switch_to_block(fail);
+                        let id = builder.ins().iconst(types::I64, operand);
+                        builder.ins().call(rt.trap, &[id]);
+                        let zero = builder.ins().iconst(ret_clif_ty, 0);
+                        builder.ins().return_(&[zero]);
+                        builder.switch_to_block(pass);
+                    }
                     MirInst::StorageLive { .. }
                     | MirInst::StorageDead { .. }
                     | MirInst::ContractCheck { .. }
@@ -2566,6 +2653,22 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
                                     &temp_vars,
                                 )?
                                 .0
+                            }
+                            MirRvalue::Unary { op, operand } => {
+                                let (value, _) = eval_op(
+                                    &mut builder,
+                                    operand,
+                                    &mut local_strings,
+                                    &local_vars,
+                                    &temp_vars,
+                                )?;
+                                match op {
+                                    UnaryOp::Neg => builder.ins().ineg(value),
+                                    UnaryOp::Not => builder.ins().bxor_imm(value, 1),
+                                    UnaryOp::Await => {
+                                        return Err("'await' in native CFG".to_string());
+                                    }
+                                }
                             }
                             MirRvalue::Binary {
                                 op: BinaryOp::Coalesce,
@@ -3047,12 +3150,9 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
         builder.finalize();
     }
 
-    module.define_function(func_id, ctx).map_err(|e| {
-        format!(
-            "failed to compile native CFG function '{}': {e}",
-            mir_fn.sig.name
-        )
-    })
+    module
+        .define_function(func_id, ctx)
+        .map_err(|e| format!("failed to compile native CFG function '{}': {e}", cfg.name))
 }
 
 fn emit_cfg_binop(
@@ -3428,6 +3528,21 @@ fn compile_test_fn(
     string_pool: &mut StringPool,
     ptr_ty: Type,
 ) -> Result<(), String> {
+    // A test body that only calls natively lowered functions releases its own heap values.
+    if jit_ownership::use_owned_cfg_test(&test.cfg, meta) {
+        return compile_native_cfg_body(
+            module,
+            ctx,
+            builder_ctx,
+            func_id,
+            &test.cfg,
+            meta,
+            rt_funcs,
+            traps,
+            StringSource::Jit(string_pool),
+            ptr_ty,
+        );
+    }
     ctx.clear();
     ctx.func.signature = module.make_signature();
     ctx.func.signature.returns.push(AbiParam::new(types::I64));
