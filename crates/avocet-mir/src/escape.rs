@@ -157,9 +157,11 @@ fn promote_non_escaping_in_body(
                     }
                     // Check rvalue escapes (calls, owning constructors, FBIP drop_reuse, maps/tuples)
                     check_rvalue_escapes(rvalue, callee_ownership, &mut escaped);
+                    mark_mutated_receiver(rvalue, body, &mut escaped);
                 }
                 MirInst::Eval { rvalue, .. } => {
                     check_rvalue_escapes(rvalue, callee_ownership, &mut escaped);
+                    mark_mutated_receiver(rvalue, body, &mut escaped);
                 }
                 // Objects crossing a `task.scope` / `s.spawn` thread boundary MUST stay on the
                 // heap with their 8-byte Perceus `ObjHeader` so `00 -> 01` atomic RC promotion
@@ -343,6 +345,32 @@ fn promote_non_escaping_in_body(
             }
         }
         bb.insts = new_insts;
+    }
+}
+
+/// A builtin list method that changes the list in place (`xs.push(v)`) reaches CFG MIR as a
+/// dynamic callee spelling its receiver (`"xs.push"`), not as an argument. Growing the list
+/// reallocates its element buffer, which a fixed-size stack object cannot provide, so the
+/// receiver stays on the heap. Same-named locals in different scopes are all kept on the
+/// heap, which only forgoes a promotion.
+fn mark_mutated_receiver(rvalue: &MirRvalue, body: &MirCfgBody, escaped: &mut HashSet<VarKey>) {
+    const MUTATING: [&str; 5] = ["push", "insert", "remove", "clear", "set"];
+    let MirRvalue::Call { callee, .. } = rvalue else {
+        return;
+    };
+    let Some((root, method)) = callee.split_once('.') else {
+        return;
+    };
+    if root.is_empty() || !MUTATING.contains(&method) {
+        return;
+    }
+    for l in body.locals.iter().filter(|l| l.name == root) {
+        escaped.insert(VarKey::Local(l.id.0));
+    }
+    for t in &body.temps {
+        if MirPlace::Temp(t.id).to_string() == root {
+            escaped.insert(VarKey::Temp(t.id.0));
+        }
     }
 }
 

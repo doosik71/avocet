@@ -341,6 +341,13 @@ enum LocalStringSource<'b> {
 }
 
 impl<'b> StringSource<'b> {
+    fn reborrow(&mut self) -> StringSource<'_> {
+        match self {
+            StringSource::Jit(pool) => StringSource::Jit(pool),
+            StringSource::Aot(ids) => StringSource::Aot(ids),
+        }
+    }
+
     fn bind_in_func<M: Module>(
         self,
         module: &mut M,
@@ -733,6 +740,7 @@ pub(crate) fn compile_and_run_tests(
                 f,
                 &meta,
                 &rt_funcs,
+                &mut traps,
                 StringSource::Jit(&mut string_pool),
                 ptr_ty,
             )?;
@@ -1958,6 +1966,7 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
     mir_fn: &MirFn,
     meta: &ProgramMeta<'_>,
     rt_funcs: &RtFuncs,
+    traps: &mut TrapTable,
     string_src: StringSource<'_>,
     ptr_ty: Type,
 ) -> Result<(), String> {
@@ -2003,19 +2012,31 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
         }
     }
     let mut callee_refs: HashMap<&str, FuncRef> = HashMap::new();
+    let mut core_refs: HashMap<&'static str, FuncRef> = HashMap::new();
     for inst in cfg.blocks.iter().flat_map(|bb| &bb.insts) {
         let (MirInst::Assign {
-            rvalue: MirRvalue::Call { callee, .. },
+            rvalue: MirRvalue::Call { callee, args },
             ..
         }
         | MirInst::Eval {
-            rvalue: MirRvalue::Call { callee, .. },
+            rvalue: MirRvalue::Call { callee, args },
             ..
         }) = inst
         else {
             continue;
         };
-        if let Some(&(id, _)) = meta.cfg_callees.get(callee)
+        let (normalized, _) = jit_ownership::native_call_parts(cfg, meta, callee, args);
+        if let Some(method) = normalized.strip_prefix('.') {
+            if let Some((jit_ownership::NativeMethod::Core(symbol), ..)) =
+                jit_ownership::native_method(&Ty::Str, method)
+                && !core_refs.contains_key(symbol)
+            {
+                let idx = avocet_rt::core_fn_index(symbol)
+                    .ok_or_else(|| format!("runtime symbol '{symbol}' is not in CORE_FNS"))?;
+                let id = rt_funcs.core[idx];
+                core_refs.insert(symbol, module.declare_func_in_func(id, &mut ctx.func));
+            }
+        } else if let Some(&(id, _)) = meta.cfg_callees.get(callee)
             && !callee_refs.contains_key(callee.as_str())
         {
             callee_refs.insert(callee, module.declare_func_in_func(id, &mut ctx.func));
@@ -2116,11 +2137,22 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
                         MirPlace::Temp(id) => &temp_vars[&id.0],
                         _ => return Err("unsupported CFG list base".to_string()),
                     };
-                    let (Ty::List(elem), MirOperand::ConstInt(raw)) = (ty, index.as_ref()) else {
+                    let Ty::List(elem) = ty else {
                         return Err("unsupported CFG list index".to_string());
                     };
                     let list = builder.use_var(*var);
-                    let index = builder.ins().iconst(types::I64, parse_int_literal(raw)?);
+                    let index = match index.as_ref() {
+                        MirOperand::ConstInt(raw) => {
+                            builder.ins().iconst(types::I64, parse_int_literal(raw)?)
+                        }
+                        MirOperand::Place(MirPlace::Local { id, .. }) => {
+                            builder.use_var(local_vars[&id.0].0)
+                        }
+                        MirOperand::Place(MirPlace::Temp(id)) => {
+                            builder.use_var(temp_vars[&id.0].0)
+                        }
+                        other => return Err(format!("unsupported CFG list index {other}")),
+                    };
                     let call = builder.ins().call(rt.list_get, &[list, index]);
                     Ok((builder.inst_results(call)[0], elem.as_ref().clone()))
                 }
@@ -2157,9 +2189,12 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
 
         // Callees borrow heap arguments and return an owned result (see `owned_cfg_functions`),
         // so the surrounding `dup`/`drop` instructions already balance every call.
-        let emit_call = |builder: &mut FunctionBuilder<'_>,
-                         callee: &str,
-                         args: &[(Value, Ty)]|
+        // In the JIT a callee reports a contract violation through the trap state; unwind
+        // like the tree translator does, leaving teardown to reclaim the live values.
+        let mut emit_call = |builder: &mut FunctionBuilder<'_>,
+                             callee: &str,
+                             args: &[(Value, Ty)],
+                             span: ByteSpan|
          -> Result<Value, String> {
             if callee == "print" {
                 let [(value, ty)] = args else {
@@ -2175,12 +2210,53 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
                 }
                 return Ok(builder.ins().iconst(types::I64, 0));
             }
+            if let Some(method) = callee.strip_prefix('.') {
+                use jit_ownership::NativeMethod;
+                let (kind, ..) = args
+                    .first()
+                    .and_then(|(_, recv_ty)| jit_ownership::native_method(recv_ty, method))
+                    .ok_or_else(|| format!("unsupported native CFG method '{method}'"))?;
+                let function = match kind {
+                    NativeMethod::StrLen => rt.str_len,
+                    NativeMethod::StrContains => rt.str_contains,
+                    NativeMethod::StrStartsWith => rt.str_starts_with,
+                    NativeMethod::ListLen => rt.list_len,
+                    NativeMethod::ListPush => rt.list_push,
+                    NativeMethod::Core(symbol) => *core_refs
+                        .get(symbol)
+                        .ok_or_else(|| format!("runtime symbol '{symbol}' was not imported"))?,
+                };
+                let values: Vec<Value> = args.iter().map(|(value, _)| *value).collect();
+                let call = builder.ins().call(function, &values);
+                return Ok(match builder.inst_results(call).first() {
+                    Some(&result) => result,
+                    None => builder.ins().iconst(types::I64, 0),
+                });
+            }
             let callee_ref = *callee_refs
                 .get(callee)
                 .ok_or_else(|| format!("unsupported native CFG callee '{callee}'"))?;
             let values: Vec<Value> = args.iter().map(|(value, _)| *value).collect();
+            if !is_aot {
+                let site = traps.register_call_site(span);
+                let site = builder.ins().iconst(types::I64, i64::from(site));
+                builder.ins().call(rt.set_cs, &[site]);
+            }
             let call = builder.ins().call(callee_ref, &values);
-            Ok(builder.inst_results(call)[0])
+            let result = builder.inst_results(call)[0];
+            if !is_aot {
+                let trapped = builder.ins().call(rt.has_trap, &[]);
+                let trapped = builder.inst_results(trapped)[0];
+                let abort = builder.create_block();
+                builder.set_cold_block(abort);
+                let resume = builder.create_block();
+                builder.ins().brif(trapped, abort, &[], resume, &[]);
+                builder.switch_to_block(abort);
+                let zero = builder.ins().iconst(ret_clif_ty, 0);
+                builder.ins().return_(&[zero]);
+                builder.switch_to_block(resume);
+            }
+            Ok(result)
         };
 
         for (bb_idx, bb) in cfg.blocks.iter().enumerate() {
@@ -2293,10 +2369,12 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
                     }
                     MirInst::Eval {
                         rvalue: MirRvalue::Call { callee, args },
-                        ..
+                        span,
                     } => {
+                        let (callee, args) =
+                            jit_ownership::native_call_parts(cfg, meta, callee, args);
                         let mut values = Vec::with_capacity(args.len());
-                        for arg in args {
+                        for arg in &args {
                             values.push(eval_op(
                                 &mut builder,
                                 &arg.operand,
@@ -2305,9 +2383,13 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
                                 &temp_vars,
                             )?);
                         }
-                        emit_call(&mut builder, callee, &values)?;
+                        emit_call(&mut builder, &callee, &values, *span)?;
                     }
-                    MirInst::Assign { place, rvalue, .. } => {
+                    MirInst::Assign {
+                        place,
+                        rvalue,
+                        span,
+                    } => {
                         let val = match rvalue {
                             MirRvalue::Use(op) => {
                                 eval_op(
@@ -2332,8 +2414,10 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
                                 builder.inst_results(call)[0]
                             }
                             MirRvalue::Call { callee, args } => {
+                                let (callee, args) =
+                                    jit_ownership::native_call_parts(cfg, meta, callee, args);
                                 let mut values = Vec::with_capacity(args.len());
-                                for arg in args {
+                                for arg in &args {
                                     values.push(eval_op(
                                         &mut builder,
                                         &arg.operand,
@@ -2342,7 +2426,7 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
                                         &temp_vars,
                                     )?);
                                 }
-                                emit_call(&mut builder, callee, &values)?
+                                emit_call(&mut builder, &callee, &values, *span)?
                             }
                             MirRvalue::Binary { op, left, right } => {
                                 let (lv, lty) = eval_op(
@@ -2781,21 +2865,50 @@ pub(crate) fn compile_user_fn<M: Module>(
     rt_funcs: &RtFuncs,
     const_values: &HashMap<String, ConstVal>,
     traps: &mut TrapTable,
-    string_src: StringSource<'_>,
+    mut string_src: StringSource<'_>,
     ptr_ty: Type,
 ) -> Result<(), String> {
+    let mut native_body = None;
     if meta.owned_cfg_fns.contains(&func_id) {
-        return compile_native_cfg_fn(
+        if mir_fn.contracts.is_empty() {
+            return compile_native_cfg_fn(
+                module,
+                ctx,
+                builder_ctx,
+                func_id,
+                mir_fn,
+                meta,
+                rt_funcs,
+                traps,
+                string_src,
+                ptr_ty,
+            );
+        }
+        // Contracts are HIR expressions that only the tree translator evaluates. It checks
+        // `requires`, snapshots `old(...)` and checks `ensures` around a call to the native
+        // body, which borrows the same arguments and returns the owned result.
+        let mut sig = module.make_signature();
+        for p in &mir_fn.sig.params {
+            sig.params.push(AbiParam::new(clif_val_ty(&p.ty)));
+        }
+        sig.returns
+            .push(AbiParam::new(clif_val_ty(&mir_fn.sig.return_type)));
+        let body_id = module
+            .declare_anonymous_function(&sig)
+            .map_err(|e| e.to_string())?;
+        compile_native_cfg_fn(
             module,
             ctx,
             builder_ctx,
-            func_id,
+            body_id,
             mir_fn,
             meta,
             rt_funcs,
-            string_src,
+            traps,
+            string_src.reborrow(),
             ptr_ty,
-        );
+        )?;
+        native_body = Some(body_id);
     }
     compile_tree_fn(
         module,
@@ -2809,7 +2922,7 @@ pub(crate) fn compile_user_fn<M: Module>(
         traps,
         string_src,
         ptr_ty,
-        None,
+        native_body,
     )
 }
 

@@ -26,6 +26,97 @@ fn heap_values_crossing_native_calls_are_released() {
     verify_memory_program("remediation_r2_calls", "1000013888890");
 }
 
+#[test]
+fn builtin_method_results_are_released() {
+    verify_memory_program("remediation_r2_methods", "246888890");
+}
+
+#[test]
+fn contracted_native_functions_release_heap_values() {
+    verify_memory_program("remediation_r2_contracts", "500005500000");
+}
+
+/// A violated contract or invariant in a natively lowered function must still fail: the
+/// inline test reports the diagnostic and the native executable exits with status 101.
+#[test]
+fn native_functions_keep_contract_and_invariant_checks() {
+    let source = fs::read_to_string(probe("remediation_r2_contracts")).unwrap();
+    let invariant = "struct Reading {
+    pub celsius: i64
+    pub label: str
+    invariant celsius >= -273
+}
+
+fn make(celsius: i64) -> i64 {
+    let label = \"t{celsius}\"
+    let reading = Reading { celsius: celsius, label: label }
+    return reading.celsius
+}
+
+pub fn main() {
+    print(make(0 - 300))
+}
+
+test \"construction checks the invariant\" {
+    assert make(0 - 300) == 0 - 300
+}
+";
+    let cases = [
+        (
+            "requires",
+            source
+                .replace("print(audit(1000000, 0))", "print(audit(3, 0 - 2))")
+                .replace("audit(1000, 0) == 505500", "audit(3, 0 - 2) == 0"),
+            "E3012",
+        ),
+        (
+            "ensures",
+            source.replace(
+                "ensures result.balance == deposit",
+                "ensures result.balance == deposit + 1",
+            ),
+            "E3013",
+        ),
+        ("invariant", invariant.to_string(), "E3014"),
+    ];
+    let avocet = env!("CARGO_BIN_EXE_avocet");
+    for (name, text, code) in cases {
+        assert_ne!(text, source, "{name}: case was not rewritten");
+        let base = std::env::temp_dir().join(format!("avocet_r2_{name}_{}", std::process::id()));
+        let input = base.with_extension("avo");
+        fs::write(&input, &text).unwrap();
+        let inline = Command::new(avocet)
+            .arg("test")
+            .arg(&input)
+            .output()
+            .unwrap();
+        let report = format!(
+            "{}{}",
+            String::from_utf8_lossy(&inline.stdout),
+            String::from_utf8_lossy(&inline.stderr)
+        );
+        assert!(!inline.status.success(), "{name}: {report}");
+        assert!(report.contains(code), "{name}: expected {code}\n{report}");
+
+        let executable = base.with_extension(if cfg!(windows) { "exe" } else { "" });
+        let build = Command::new(avocet)
+            .args(["build", "--release", "-o"])
+            .arg(&executable)
+            .arg(&input)
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = Command::new(&executable).output().unwrap();
+        fs::remove_file(&executable).unwrap();
+        fs::remove_file(&input).unwrap();
+        assert_eq!(run.status.code(), Some(101), "{name}");
+    }
+}
+
 fn verify_memory_program(name: &str, expected: &str) {
     let avocet = env!("CARGO_BIN_EXE_avocet");
     let fixture = probe(name);

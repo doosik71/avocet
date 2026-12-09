@@ -1,0 +1,59 @@
+fn normalize(raw: str) -> str {
+    let trimmed = raw.trim()
+    let lower = trimmed.to_lower()
+    return lower.replace("-", "_")
+}
+
+fn score(word: str) -> i64 {
+    let mut total = word.len()
+    if word.contains("_") {
+        total += 10
+    }
+    if word.starts_with("key") {
+        total += 100
+    }
+    if word.ends_with("9") {
+        total += 1000
+    }
+    return total
+}
+
+fn collect(rounds: i64) -> i64 {
+    let mut values: [i64] = []
+    let mut i = 0
+    while i < rounds {
+        values.push(i)
+        i += 1
+    }
+    return values.len() + values[rounds - 1]
+}
+
+fn churn(rounds: i64) -> i64 {
+    let mut i = 0
+    let mut total = 0
+    while i < rounds {
+        let word = normalize("  Key-Item{i}  ")
+        let padded = word.pad_left(16, ".")
+        total += score(word) + padded.len() + collect(4)
+        i += 1
+    }
+    return total
+}
+
+fn normalized_matches() -> bool {
+    let word = normalize("  Key-Item9  ")
+    if word == "key_item9" {
+        return score(word) == 1119
+    }
+    return false
+}
+
+pub fn main() {
+    print(churn(1000000))
+}
+
+test "builtin string and list methods release their results" {
+    assert normalized_matches()
+    assert collect(5) == 9
+    assert churn(10) == 2420
+}

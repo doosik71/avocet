@@ -324,6 +324,7 @@ pub(crate) fn compile_to_object(
                 f,
                 &meta,
                 &rt_funcs,
+                &mut traps,
                 StringSource::Aot(&string_data_ids),
                 ptr_ty,
             )?;
@@ -595,6 +596,7 @@ pub(crate) fn compile_module_object(
                 f,
                 &meta,
                 &rt_funcs,
+                &mut traps,
                 StringSource::Aot(&string_data_ids),
                 ptr_ty,
             )?;
@@ -871,6 +873,7 @@ pub(crate) fn compile_single_unit_object(
             target_fn,
             &meta,
             &rt_funcs,
+            &mut traps,
             StringSource::Aot(&string_data_ids),
             ptr_ty,
         )?;

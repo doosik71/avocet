@@ -1,0 +1,39 @@
+struct Account {
+    pub owner: str
+    pub balance: i64
+}
+
+fn open(owner: str, deposit: i64) -> Account
+    requires deposit >= 0
+    ensures result.balance == deposit
+{
+    let name = "{owner}"
+    return Account { owner: name, balance: deposit }
+}
+
+fn label(account: Account, suffix: str) -> str
+    requires suffix.len > 0
+    ensures result.len > account.owner.len
+{
+    return "{account.owner}{suffix}"
+}
+
+fn audit(rounds: i64, first: i64) -> i64 {
+    let mut i = 0
+    let mut total = 0
+    while i < rounds {
+        let account = open("acct", first + i)
+        let text = label(account, "-x")
+        total += text.len + account.balance
+        i += 1
+    }
+    return total
+}
+
+pub fn main() {
+    print(audit(1000000, 0))
+}
+
+test "contracted functions release heap values on the native path" {
+    assert audit(1000, 0) == 505500
+}

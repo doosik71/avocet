@@ -3,7 +3,7 @@ use super::{
     InstBuilder, MemFlags, MirFn, MirInst, MirOperand, MirPlace, MirRvalue, MirTerminator, Module,
     ProgramMeta, RtFuncs, StackSlotData, StackSlotKind, Ty, Type, Value, target_type_name, types,
 };
-use avocet_mir::ParamOwnership;
+use avocet_mir::{ContractCheckKind, ParamOwnership};
 use std::collections::{HashMap, HashSet};
 
 /// Selects the functions emitted from ownership-annotated CFG MIR.
@@ -85,8 +85,14 @@ fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<Strin
     fn place_supported(place: &MirPlace) -> bool {
         match place {
             MirPlace::Field { base, .. } => simple_place(base),
+            // Out-of-range reads yield 0 on both paths (`avocet_list_get`).
             MirPlace::Index { base, index } => {
-                simple_place(base) && matches!(**index, MirOperand::ConstInt(_))
+                simple_place(base)
+                    && matches!(
+                        **index,
+                        MirOperand::ConstInt(_)
+                            | MirOperand::Place(MirPlace::Local { .. } | MirPlace::Temp(_))
+                    )
             }
             _ => simple_place(place),
         }
@@ -148,8 +154,8 @@ fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<Strin
     };
     // Heap parameters must be borrowed: a tree-MIR caller neither duplicates an argument
     // nor stops using it, so a callee that consumed its argument could free live memory.
-    if !f.contracts.is_empty()
-        || f.sig.is_async
+    // `requires`/`ensures` run in a tree-MIR wrapper around the native body (`compile_user_fn`).
+    if f.sig.is_async
         || !supported_ty(&cfg.return_type)
         || f.sig
             .params
@@ -167,11 +173,55 @@ fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<Strin
     {
         return false;
     }
+    let has_stack_list = cfg.blocks.iter().flat_map(|bb| &bb.insts).any(|inst| {
+        matches!(
+            inst,
+            MirInst::Assign {
+                rvalue: MirRvalue::StackListInit(_),
+                ..
+            }
+        )
+    });
     let call_supported = |callee: &str, args: &[avocet_mir::MirCfgArg], discarded: bool| {
         if callee == "print" {
             return matches!(args, [arg]
                 if op_supported(&arg.operand)
                     && matches!(operand_ty(&arg.operand), Some(Ty::Str | Ty::I64 | Ty::Bool)));
+        }
+        if !callees.contains_key(callee) {
+            let Some((method, receiver, rest)) = method_call(cfg, meta, callee, args) else {
+                return false;
+            };
+            let Some(recv_ty) = operand_ty(&receiver.operand) else {
+                return false;
+            };
+            let Some((kind, params, ret)) = native_method(&recv_ty, method) else {
+                return false;
+            };
+            // `push` grows the list in place, which a stack-promoted list cannot do.
+            let receiver_ok = if kind == NativeMethod::ListPush {
+                matches!(receiver.operand, MirOperand::Place(MirPlace::Local { .. }))
+                    && !has_stack_list
+            } else {
+                !receiver.pass_by_mut && op_supported(&receiver.operand)
+            };
+            let elem = match &recv_ty {
+                Ty::List(elem) => Some(elem.as_ref().clone()),
+                _ => None,
+            };
+            return receiver_ok
+                && !(discarded && !scalar(&ret))
+                && rest.len() == params.len()
+                && rest.iter().zip(params).all(|(arg, param)| {
+                    let expected = match param {
+                        MethodArg::Str => Some(Ty::Str),
+                        MethodArg::Int => Some(Ty::I64),
+                        MethodArg::Element => elem.clone(),
+                    };
+                    !arg.pass_by_mut
+                        && op_supported(&arg.operand)
+                        && operand_ty(&arg.operand) == expected
+                });
         }
         // A discarded heap result would have no owner to release it.
         callees
@@ -187,13 +237,20 @@ fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<Strin
     let mut owned_definitions = HashSet::new();
     let struct_supported = |name: &str, fields: &[(String, MirOperand)]| {
         meta.struct_by_name.get(name).is_some_and(|&id| {
-            fields.len() == meta.structs[id].fields.len()
+            // Struct `invariant` checks run only in the tree-MIR translator.
+            meta.structs[id].invariants.is_empty()
+                && fields.len() == meta.structs[id].fields.len()
                 && fields.iter().all(|(_, op)| op_supported(op))
         })
     };
     cfg.blocks.iter().all(|bb| {
         bb.insts.iter().all(|inst| match inst {
-            MirInst::StorageLive { .. } | MirInst::StorageDead { .. } => true,
+            MirInst::StorageLive { .. }
+            | MirInst::StorageDead { .. }
+            | MirInst::ContractCheck {
+                kind: ContractCheckKind::Requires | ContractCheckKind::Ensures,
+                ..
+            } => true,
             MirInst::Drop { place, .. } | MirInst::Dup { place, .. } => place_supported(place),
             MirInst::CompoundAssign {
                 place, op, operand, ..
@@ -286,6 +343,128 @@ fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<Strin
             MirTerminator::SwitchBool { cond, .. } => op_supported(cond),
             _ => false,
         }
+    })
+}
+
+/// Splits a builtin method call into `(method, receiver, arguments)`.
+///
+/// A resolved method call reaches CFG MIR as callee `.method` with the receiver first.
+/// A builtin method on a `str` or list binding is a dynamic callee instead: the receiver is
+/// spelled inside the callee (`"s.trim"`) and the arguments omit it. The receiver is then
+/// recovered only when the spelling names exactly one binding of this body and no module
+/// function of the same path exists.
+pub(super) fn method_call<'a>(
+    cfg: &avocet_mir::MirCfgBody,
+    meta: &ProgramMeta<'_>,
+    callee: &'a str,
+    args: &'a [avocet_mir::MirCfgArg],
+) -> Option<(&'a str, avocet_mir::MirCfgArg, &'a [avocet_mir::MirCfgArg])> {
+    if let Some(method) = callee.strip_prefix('.') {
+        let (receiver, rest) = args.split_first()?;
+        return Some((method, receiver.clone(), rest));
+    }
+    let (root, method) = callee.split_once('.')?;
+    if root.is_empty()
+        || method.contains(['.', '['])
+        || meta
+            .imported_fns
+            .contains_key(&(root.to_string(), method.to_string()))
+        || meta.foreign_fns.keys().any(|(module, _)| module == root)
+    {
+        return None;
+    }
+    let mut named = cfg.locals.iter().filter(|l| l.name == root);
+    let place = match (named.next(), named.next()) {
+        (Some(local), None) => MirPlace::Local {
+            id: local.id,
+            name: local.name.clone(),
+        },
+        (None, None) => {
+            let id: usize = root.strip_prefix("_t")?.parse().ok()?;
+            cfg.temps.get(id)?;
+            let place = MirPlace::Temp(avocet_mir::TempId(id));
+            (place.to_string() == root).then_some(place)?
+        }
+        _ => return None,
+    };
+    let receiver = avocet_mir::MirCfgArg {
+        operand: MirOperand::Place(place),
+        pass_by_mut: false,
+    };
+    Some((method, receiver, args))
+}
+
+/// The callee and arguments a native call emits: builtin methods become `.method` with the
+/// receiver first (see [`method_call`]); every other call is unchanged.
+pub(super) fn native_call_parts(
+    cfg: &avocet_mir::MirCfgBody,
+    meta: &ProgramMeta<'_>,
+    callee: &str,
+    args: &[avocet_mir::MirCfgArg],
+) -> (String, Vec<avocet_mir::MirCfgArg>) {
+    if callee != "print"
+        && !meta.cfg_callees.contains_key(callee)
+        && let Some((method, receiver, rest)) = method_call(cfg, meta, callee, args)
+    {
+        let mut all = Vec::with_capacity(rest.len() + 1);
+        all.push(receiver);
+        all.extend_from_slice(rest);
+        return (format!(".{method}"), all);
+    }
+    (callee.to_string(), args.to_vec())
+}
+
+/// How a builtin `str` / list method is lowered on the native CFG path.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum NativeMethod {
+    StrLen,
+    StrContains,
+    StrStartsWith,
+    ListLen,
+    ListPush,
+    /// A `std.core` runtime function (see `avocet_rt::CORE_FNS`).
+    Core(&'static str),
+}
+
+/// Argument kinds of a builtin method after its receiver.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MethodArg {
+    Str,
+    Int,
+    Element,
+}
+
+/// Builtin methods the native CFG path lowers, with their extra arguments and result type.
+/// Every runtime function borrows its arguments; the ones returning `str` allocate a fresh
+/// string, so the result is owned exactly like a user function's return value. Only scalar
+/// lists are supported, matching the element types the native path stores.
+pub(super) fn native_method(
+    recv: &Ty,
+    method: &str,
+) -> Option<(NativeMethod, &'static [MethodArg], Ty)> {
+    use MethodArg::{Element, Int, Str};
+    use NativeMethod::{Core, ListLen, ListPush, StrContains, StrLen, StrStartsWith};
+    Some(match (recv, method) {
+        (Ty::Str, "len") => (StrLen, &[], Ty::I64),
+        (Ty::Str, "contains") => (StrContains, &[Str], Ty::Bool),
+        (Ty::Str, "starts_with") => (StrStartsWith, &[Str], Ty::Bool),
+        (Ty::Str, "ends_with") => (Core("avocet_str_ends_with"), &[Str], Ty::Bool),
+        (Ty::Str, "compare") => (Core("avocet_str_cmp"), &[Str], Ty::I64),
+        (Ty::Str, "trim") => (Core("avocet_str_trim"), &[], Ty::Str),
+        (Ty::Str, "trim_start") => (Core("avocet_str_trim_start"), &[], Ty::Str),
+        (Ty::Str, "trim_end") => (Core("avocet_str_trim_end"), &[], Ty::Str),
+        (Ty::Str, "to_upper") => (Core("avocet_str_to_upper"), &[], Ty::Str),
+        (Ty::Str, "to_lower") => (Core("avocet_str_to_lower"), &[], Ty::Str),
+        (Ty::Str, "replace") => (Core("avocet_str_replace"), &[Str, Str], Ty::Str),
+        (Ty::Str, "repeat") => (Core("avocet_str_repeat"), &[Int], Ty::Str),
+        (Ty::Str, "slice") => (Core("avocet_str_slice"), &[Int, Int], Ty::Str),
+        (Ty::Str, "pad_left") => (Core("avocet_str_pad_left"), &[Int, Str], Ty::Str),
+        (Ty::Str, "pad_right") => (Core("avocet_str_pad_right"), &[Int, Str], Ty::Str),
+        (Ty::List(elem), "len") if matches!(**elem, Ty::I64 | Ty::Bool) => (ListLen, &[], Ty::I64),
+        (Ty::List(elem), "push") if matches!(**elem, Ty::I64 | Ty::Bool) => {
+            (ListPush, &[Element], Ty::Unit)
+        }
+        _ => return None,
     })
 }
 
@@ -392,7 +571,35 @@ fn stack_values_stay_in_block(cfg: &avocet_mir::MirCfgBody) -> bool {
                     }
                 }
             }
-            let mentions = |inst: &MirInst| inst_roots(inst).iter().any(|r| aliases.contains(r));
+            // A builtin method spells its receiver inside the callee (see `method_call`).
+            let alias_names: HashSet<String> = aliases
+                .iter()
+                .map(|root| match *root {
+                    Root::Temp(id) => MirPlace::Temp(avocet_mir::TempId(id)).to_string(),
+                    Root::Local(id) => cfg
+                        .locals
+                        .iter()
+                        .find(|l| l.id.0 == id)
+                        .map_or_else(String::new, |l| l.name.clone()),
+                })
+                .collect();
+            let mentions = |inst: &MirInst| {
+                let spelled_receiver = match inst {
+                    MirInst::Assign {
+                        rvalue: MirRvalue::Call { callee, .. },
+                        ..
+                    }
+                    | MirInst::Eval {
+                        rvalue: MirRvalue::Call { callee, .. },
+                        ..
+                    } => callee
+                        .split(['.', '['])
+                        .next()
+                        .is_some_and(|root| alias_names.contains(root)),
+                    _ => false,
+                };
+                spelled_receiver || inst_roots(inst).iter().any(|r| aliases.contains(r))
+            };
             let term_mentions = |term: &MirTerminator| {
                 let mut roots = Vec::new();
                 match term {
