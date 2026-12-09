@@ -953,6 +953,24 @@ impl<'a> CfgFnBuilder<'a> {
                 for f in fields {
                     lowered_fields.push((f.name.clone(), self.lower_expr(&f.value)));
                 }
+                // Omitted fields take their declared default. Scalar literal defaults become
+                // explicit constant operands, so the record is complete in the CFG.
+                if enum_variant.is_none()
+                    && let Some(def) = struct_id.and_then(|sid| self.ctx.structs.get(sid.0))
+                {
+                    for field in &def.fields {
+                        if fields.iter().any(|f| f.name == field.name) {
+                            continue;
+                        }
+                        let constant = match field.default.as_ref().map(|d| &d.kind) {
+                            Some(HirExprKind::IntLit(raw)) => MirOperand::ConstInt(raw.clone()),
+                            Some(HirExprKind::FloatLit(raw)) => MirOperand::ConstFloat(raw.clone()),
+                            Some(HirExprKind::BoolLit(b)) => MirOperand::ConstBool(*b),
+                            _ => continue,
+                        };
+                        lowered_fields.push((field.name.clone(), constant));
+                    }
+                }
                 let type_name = if let Some(sid) = struct_id {
                     self.ctx
                         .structs

@@ -502,6 +502,35 @@ fn cfg_body_supported(
                     && operand_ty(op) == operand_ty(&MirOperand::Place(place.clone()))
                     && op_supported(op)
             }
+            // Value elements of a list change in place; out-of-range writes do nothing on
+            // both paths (`avocet_list_set`).
+            MirInst::Assign {
+                place: place @ MirPlace::Index { base, .. },
+                rvalue: MirRvalue::Use(op),
+                ..
+            } => {
+                place_supported(place)
+                    && matches!(**base, MirPlace::Local { .. })
+                    && matches!(binding_ty(base), Some(Ty::List(elem)) if value(&elem))
+                    && operand_ty(op) == operand_ty(&MirOperand::Place(place.clone()))
+                    && op_supported(op)
+            }
+            MirInst::CompoundAssign {
+                place: place @ MirPlace::Index { base, .. },
+                op,
+                operand,
+                ..
+            } => {
+                place_supported(place)
+                    && matches!(**base, MirPlace::Local { .. })
+                    && matches!(binding_ty(base), Some(Ty::List(elem)) if matches!(*elem, Ty::I64 | Ty::F64))
+                    && operand_ty(operand) == operand_ty(&MirOperand::Place(place.clone()))
+                    && matches!(
+                        op,
+                        AssignOp::AddAssign | AssignOp::SubAssign | AssignOp::MulAssign
+                    )
+                    && op_supported(operand)
+            }
             // Scalar fields of a heap record change in place, as in the tree translator.
             MirInst::CompoundAssign {
                 place: place @ MirPlace::Field { base, .. },

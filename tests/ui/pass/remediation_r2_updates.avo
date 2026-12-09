@@ -1,0 +1,65 @@
+pub struct Policy {
+    attempts: i64 = 3
+    scale: f64 = 1.5
+    strict: bool = false
+    name: str
+}
+
+fn histogram(i: i64) -> i64 {
+    let mut bins: [i64] = [0, 0, 0, 0, 0]
+    let mut weights: [f64] = [1.0, 1.0]
+    let mut k = 0
+    while k < 12 {
+        bins[(i + k) % 5] += k
+        weights[k % 2] *= 1.5
+        k += 1
+    }
+    bins[0] = bins[4] - 1
+    bins[9] = 100
+    let mut total = 0
+    for b in bins {
+        total += b
+    }
+    if weights[0] > 10.0 {
+        total += 1
+    }
+    return total
+}
+
+fn round(i: i64) -> i64 {
+    let p = Policy { name: "p{i % 4}" }
+    let q = Policy { attempts: i % 7, strict: true, name: "q" }
+    let mut n = p.attempts + q.attempts + p.name.len()
+    if q.strict and not p.strict {
+        n += 1
+    }
+    if p.scale == 1.5 {
+        n += 2
+    }
+    return n + histogram(i)
+}
+
+fn churn(rounds: i64) -> i64 {
+    let mut i = 0
+    let mut total = 0
+    while i < rounds {
+        total += round(i)
+        i += 1
+    }
+    return total
+}
+
+pub fn main() {
+    print(churn(1000000))
+}
+
+test "field defaults and list element updates release their values" {
+    let mut xs: [i64] = [1, 2, 3]
+    xs[1] = 20
+    xs[2] += 5
+    xs[7] = 9
+    assert xs[1] == 20
+    assert xs[2] == 8
+    assert xs.len == 3
+    assert churn(3) == 219
+}

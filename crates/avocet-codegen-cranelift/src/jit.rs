@@ -2729,6 +2729,48 @@ fn compile_native_cfg_body<M: Module>(
                             .store(MemFlags::new(), result, base_ptr, offset);
                     }
                     MirInst::CompoundAssign {
+                        place: place @ MirPlace::Index { base, index },
+                        op,
+                        operand,
+                        ..
+                    } => {
+                        let (lhs, elem_ty) =
+                            eval_place(&mut builder, place, &local_vars, &temp_vars)?;
+                        let (rhs, _) = eval_op(
+                            &mut builder,
+                            operand,
+                            &mut local_strings,
+                            &local_vars,
+                            &temp_vars,
+                        )?;
+                        let op = match op {
+                            AssignOp::AddAssign => BinaryOp::Add,
+                            AssignOp::SubAssign => BinaryOp::Sub,
+                            AssignOp::MulAssign => BinaryOp::Mul,
+                            _ => {
+                                return Err(
+                                    "unsupported CFG compound assignment operator".to_string()
+                                );
+                            }
+                        };
+                        let is_float = elem_ty == Ty::F64;
+                        let result = emit_cfg_binop(&mut builder, op, lhs, rhs, is_float)?;
+                        let (list, _) = eval_place(&mut builder, base, &local_vars, &temp_vars)?;
+                        let (index, _) = eval_op(
+                            &mut builder,
+                            index,
+                            &mut local_strings,
+                            &local_vars,
+                            &temp_vars,
+                        )?;
+                        let bits = if is_float {
+                            builder.ins().bitcast(types::I64, MemFlags::new(), result)
+                        } else {
+                            result
+                        };
+                        builder.ins().call(rt.list_set, &[list, index, bits]);
+                    }
+                    MirInst::CompoundAssign {
                         place, op, operand, ..
                     } => {
                         let MirPlace::Local { id, .. } = place else {
@@ -3333,8 +3375,23 @@ fn compile_native_cfg_body<M: Module>(
                                     (idx * 8) as i32,
                                 );
                             }
-                            other => {
-                                return Err(format!("unsupported FBIP assign target: {other}"));
+                            // A value element of a list (see `cfg_body_supported`).
+                            MirPlace::Index { base, index } => {
+                                let (list, list_ty) =
+                                    eval_place(&mut builder, base, &local_vars, &temp_vars)?;
+                                let (index, _) = eval_op(
+                                    &mut builder,
+                                    index,
+                                    &mut local_strings,
+                                    &local_vars,
+                                    &temp_vars,
+                                )?;
+                                let bits = if matches!(&list_ty, Ty::List(e) if **e == Ty::F64) {
+                                    builder.ins().bitcast(types::I64, MemFlags::new(), val)
+                                } else {
+                                    val
+                                };
+                                builder.ins().call(rt.list_set, &[list, index, bits]);
                             }
                         }
                     }
