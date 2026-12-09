@@ -1081,8 +1081,9 @@ pub(crate) fn compile_and_run_tests(
     }
 
     // Compile selected tests
+    let mut native_tests = Vec::with_capacity(test_func_ids.len());
     for ((_, test), (_, func_id)) in selected_tests.iter().zip(test_func_ids.iter()) {
-        compile_test_fn(
+        let native = compile_test_fn(
             &mut module,
             &mut ctx,
             &mut builder_ctx,
@@ -1095,6 +1096,7 @@ pub(crate) fn compile_and_run_tests(
             &mut string_pool,
             ptr_ty,
         )?;
+        native_tests.push(native);
     }
 
     module
@@ -1105,7 +1107,7 @@ pub(crate) fn compile_and_run_tests(
 
     // Execute every selected test natively (keeping `string_pool` alive throughout execution!)
     let mut outcomes = Vec::with_capacity(test_func_ids.len());
-    for (name, func_id) in test_func_ids {
+    for ((name, func_id), native) in test_func_ids.into_iter().zip(native_tests) {
         let code_ptr = module.get_finalized_function(func_id);
         #[allow(unsafe_code)]
         let test_fn: extern "C" fn() -> i64 = unsafe {
@@ -1120,7 +1122,7 @@ pub(crate) fn compile_and_run_tests(
         let duration_ms = run_start.elapsed().as_secs_f64() * 1000.0;
         let audit = jit_scope.reclaim_and_finish();
         let trap = take_trap();
-        check_jit_audit(&name, &audit, trap.is_some())?;
+        check_jit_audit(&name, &audit, trap.is_some(), native)?;
 
         let diagnostic = trap.map(|(trap_id, cs)| traps.to_diagnostic(source, trap_id, cs));
         let passed = diagnostic.is_none();
@@ -1143,15 +1145,26 @@ pub(crate) fn compile_and_run_tests(
     })
 }
 
+/// A test whose body is emitted natively releases every value it allocates: it calls only
+/// native, FBIP, scalar-only and `std.par` kernel functions, none of which leaks. Any
+/// allocation reclaimed at teardown is then a leak, so the strict gate is the default for it.
+/// A tree-MIR test body counts no references by design and is checked only on request.
+/// `AVOCET_STRICT_ALLOC_AUDIT=1` applies the gate to every test and `=0` to none.
+///
 /// A trapped test unwinds without running its remaining `drop`s, so the values it still held
 /// are reclaimed at teardown by design; the strict gate only applies to tests that finished.
 fn check_jit_audit(
     name: &str,
     audit: &avocet_rt::AuditReport,
     trapped: bool,
+    native: bool,
 ) -> Result<(), String> {
-    let strict =
-        !trapped && std::env::var_os("AVOCET_STRICT_ALLOC_AUDIT").is_some_and(|value| value == "1");
+    let requested = std::env::var_os("AVOCET_STRICT_ALLOC_AUDIT");
+    let strict = strict_alloc_gate(
+        requested.as_ref().and_then(|value| value.to_str()),
+        trapped,
+        native,
+    );
     if audit.double_free_attempts > 0
         || audit.layout_mismatches > 0
         || (strict && audit.reclaimed_on_teardown > 0)
@@ -1162,6 +1175,16 @@ fn check_jit_audit(
         ));
     }
     Ok(())
+}
+
+/// Whether a finished test must reclaim nothing at teardown (see `check_jit_audit`).
+fn strict_alloc_gate(requested: Option<&str>, trapped: bool, native: bool) -> bool {
+    !trapped
+        && match requested {
+            Some("1") => true,
+            Some("0") => false,
+            _ => native,
+        }
 }
 
 /// Compiles a multi-module/multi-package Avocet project in a single Cranelift `JITModule`
@@ -1333,6 +1356,7 @@ pub(crate) fn compile_and_run_project_tests(
     let mut builder_ctx = FunctionBuilderContext::new();
     let mut ctx = jit_mod.make_context();
     let mut test_func_ids: Vec<(String, FuncId)> = Vec::new();
+    let mut native_tests: Vec<bool> = Vec::new();
 
     // Pass 2: Compile every module's functions, impl methods, and selected tests.
     for (m_idx, (decl, mir)) in declared_modules
@@ -1394,7 +1418,7 @@ pub(crate) fn compile_and_run_project_tests(
         }
 
         for (display_name, func_id, test) in decl.selected_tests {
-            compile_test_fn(
+            let native = compile_test_fn(
                 &mut jit_mod,
                 &mut ctx,
                 &mut builder_ctx,
@@ -1408,6 +1432,7 @@ pub(crate) fn compile_and_run_project_tests(
                 ptr_ty,
             )?;
             test_func_ids.push((display_name, func_id));
+            native_tests.push(native);
         }
     }
 
@@ -1419,7 +1444,7 @@ pub(crate) fn compile_and_run_project_tests(
     let sources: Vec<&SourceFile> = modules.iter().map(|(_, s, _)| *s).collect();
 
     let mut outcomes = Vec::with_capacity(test_func_ids.len());
-    for (name, func_id) in test_func_ids {
+    for ((name, func_id), native) in test_func_ids.into_iter().zip(native_tests) {
         let code_ptr = jit_mod.get_finalized_function(func_id);
         #[allow(unsafe_code)]
         let test_fn: extern "C" fn() -> i64 = unsafe {
@@ -1434,7 +1459,7 @@ pub(crate) fn compile_and_run_project_tests(
         let duration_ms = run_start.elapsed().as_secs_f64() * 1000.0;
         let audit = jit_scope.reclaim_and_finish();
         let trap = take_trap();
-        check_jit_audit(&name, &audit, trap.is_some())?;
+        check_jit_audit(&name, &audit, trap.is_some(), native)?;
 
         let diagnostic = trap.map(|(trap_id, cs)| traps.to_diagnostic_multi(&sources, trap_id, cs));
         let passed = diagnostic.is_none();
@@ -4892,8 +4917,41 @@ pub(crate) fn compile_tree_fn<M: Module>(
         .map_err(|e| format!("failed to JIT compile function '{}': {e}", mir_fn.sig.name))
 }
 
+/// Compiles one inline `test` and returns whether its body was emitted natively (see
+/// `check_jit_audit`).
 #[allow(clippy::too_many_arguments)]
 fn compile_test_fn(
+    module: &mut JITModule,
+    ctx: &mut cranelift_codegen::Context,
+    builder_ctx: &mut FunctionBuilderContext,
+    func_id: FuncId,
+    test: &MirTest,
+    meta: &ProgramMeta<'_>,
+    rt_funcs: &RtFuncs,
+    const_values: &HashMap<String, ConstVal>,
+    traps: &mut TrapTable,
+    string_pool: &mut StringPool,
+    ptr_ty: Type,
+) -> Result<bool, String> {
+    let native = jit_ownership::use_owned_cfg_test(&test.cfg, meta);
+    compile_test_body(
+        module,
+        ctx,
+        builder_ctx,
+        func_id,
+        test,
+        meta,
+        rt_funcs,
+        const_values,
+        traps,
+        string_pool,
+        ptr_ty,
+    )?;
+    Ok(native)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_test_body(
     module: &mut JITModule,
     ctx: &mut cranelift_codegen::Context,
     builder_ctx: &mut FunctionBuilderContext,
@@ -10366,4 +10424,23 @@ fn match_reduce_add_expr(body: &MirExpr, acc_id: LocalId, x_id: LocalId) -> bool
                 if (*l == acc_id && *r == x_id) || (*l == x_id && *r == acc_id)
         )
     )
+}
+
+#[cfg(test)]
+mod strict_gate_tests {
+    use super::strict_alloc_gate;
+
+    #[test]
+    fn native_tests_are_strict_by_default() {
+        assert!(strict_alloc_gate(None, false, true));
+        assert!(!strict_alloc_gate(None, false, false));
+        assert!(!strict_alloc_gate(None, true, true));
+    }
+
+    #[test]
+    fn the_environment_overrides_the_default() {
+        assert!(strict_alloc_gate(Some("1"), false, false));
+        assert!(!strict_alloc_gate(Some("0"), false, true));
+        assert!(!strict_alloc_gate(Some("1"), true, false));
+    }
 }
