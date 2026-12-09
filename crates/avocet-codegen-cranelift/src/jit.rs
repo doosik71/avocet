@@ -65,6 +65,17 @@ pub(crate) fn prepare_program(raw: &MirProgram) -> MirProgram {
                 .collect()
         })
         .unwrap_or_default();
+    let structs = mir.structs.clone();
+    let params: HashMap<String, Vec<Ty>> = mir
+        .functions
+        .iter()
+        .map(|f| {
+            (
+                f.cfg.name.clone(),
+                f.cfg.params.iter().map(|p| p.ty.clone()).collect(),
+            )
+        })
+        .collect();
     let bodies = mir
         .functions
         .iter_mut()
@@ -73,6 +84,7 @@ pub(crate) fn prepare_program(raw: &MirProgram) -> MirProgram {
         .chain(mir.tests.iter_mut().map(|t| &mut t.cfg));
     for cfg in bodies {
         jit_ownership::widen_int_types(cfg);
+        jit_ownership::type_f32_literals(cfg, &structs, &params);
         jit_ownership::for_each_operand_mut(cfg, &mut |op| {
             if let avocet_mir::MirOperand::ConstRef(name) = op
                 && let Some(literal) = literals.get(name.as_str())
@@ -661,6 +673,31 @@ pub(crate) fn signed_magic_i64(d: i64) -> (i64, u32, bool) {
     let shift = p - 64;
     let add_lhs = m >= two63;
     (m as i64, shift, add_lhs)
+}
+
+/// `v` as the 64-bit word lists, tagged boxes and runtime helpers store: an `f64` as its bit
+/// pattern and an `f32` as its zero-extended bit pattern, as in the tree translator.
+pub(crate) fn float_to_word(builder: &mut FunctionBuilder<'_>, v: Value) -> Value {
+    match builder.func.dfg.value_type(v) {
+        types::F64 => builder.ins().bitcast(types::I64, MemFlags::new(), v),
+        types::F32 => {
+            let bits = builder.ins().bitcast(types::I32, MemFlags::new(), v);
+            builder.ins().uextend(types::I64, bits)
+        }
+        _ => v,
+    }
+}
+
+/// The value of type `ty` stored in the 64-bit word `bits` (see [`float_to_word`]).
+pub(crate) fn word_to_value(builder: &mut FunctionBuilder<'_>, bits: Value, ty: &Ty) -> Value {
+    match ty {
+        Ty::F64 => builder.ins().bitcast(types::F64, MemFlags::new(), bits),
+        Ty::F32 => {
+            let low = builder.ins().ireduce(types::I32, bits);
+            builder.ins().bitcast(types::F32, MemFlags::new(), low)
+        }
+        _ => bits,
+    }
 }
 
 pub(crate) fn clif_val_ty(ty: &Ty) -> Type {
@@ -2735,11 +2772,7 @@ fn compile_native_cfg_body<M: Module>(
             };
             let call = builder.ins().call(rt.list_get, &[list, index]);
             let bits = builder.inst_results(call)[0];
-            let value = if **elem == Ty::F64 {
-                builder.ins().bitcast(types::F64, MemFlags::new(), bits)
-            } else {
-                bits
-            };
+            let value = word_to_value(builder, bits, elem);
             Ok((value, elem.as_ref().clone()))
         };
 
@@ -2989,11 +3022,17 @@ fn compile_native_cfg_body<M: Module>(
                 let print = match ty {
                     Ty::Str => rt.print_str,
                     Ty::Bool => rt.print_bool,
-                    Ty::F64 => rt.print_f64,
+                    Ty::F64 | Ty::F32 => rt.print_f64,
                     _ => rt.print_i64,
                 };
+                // The tree translator prints an `f32` through its `f64` value.
+                let value = if *ty == Ty::F32 {
+                    builder.ins().fpromote(types::F64, *value)
+                } else {
+                    *value
+                };
                 if let Some(print) = print {
-                    builder.ins().call(print, &[*value]);
+                    builder.ins().call(print, &[value]);
                 }
                 return Ok(builder.ins().iconst(types::I64, 0));
             }
@@ -3034,14 +3073,9 @@ fn compile_native_cfg_body<M: Module>(
                         let call = builder.ins().call(f, vals);
                         builder.inst_results(call).first().copied()
                     };
-                    // Pools store 64-bit words; `f64` travels as its bit pattern.
-                    let word = |builder: &mut FunctionBuilder<'_>, v: Value| {
-                        if builder.func.dfg.value_type(v) == types::F64 {
-                            builder.ins().bitcast(types::I64, MemFlags::new(), v)
-                        } else {
-                            v
-                        }
-                    };
+                    // Pools store 64-bit words; floats travel as their bit patterns.
+                    let word =
+                        |builder: &mut FunctionBuilder<'_>, v: Value| float_to_word(builder, v);
                     let pool = args[0].0;
                     let zero = builder.ins().iconst(types::I64, 0);
                     return Ok(match op {
@@ -3182,10 +3216,12 @@ fn compile_native_cfg_body<M: Module>(
                     .map(|(i, &(value, ref ty))| {
                         let float_abi =
                             matches!(float_params.get(i), Some(avocet_rt::CoreAbi::F64));
-                        if *ty == Ty::F64 && !float_abi {
-                            builder.ins().bitcast(types::I64, MemFlags::new(), value)
-                        } else {
+                        if float_abi && *ty == Ty::F32 {
+                            builder.ins().fpromote(types::F64, value)
+                        } else if float_abi {
                             value
+                        } else {
+                            float_to_word(builder, value)
                         }
                     })
                     .collect();
@@ -3400,7 +3436,7 @@ fn compile_native_cfg_body<M: Module>(
                                 );
                             }
                         };
-                        let result = emit_cfg_binop(&mut builder, op, lhs, rhs, fty == Ty::F64)?;
+                        let result = emit_cfg_binop(&mut builder, op, lhs, rhs, fty.is_float())?;
                         builder
                             .ins()
                             .store(MemFlags::new(), result, base_ptr, offset);
@@ -3430,7 +3466,7 @@ fn compile_native_cfg_body<M: Module>(
                                 );
                             }
                         };
-                        let is_float = elem_ty == Ty::F64;
+                        let is_float = elem_ty.is_float();
                         let result = emit_cfg_binop(&mut builder, op, lhs, rhs, is_float)?;
                         let (list, _) = eval_place(&mut builder, base, &local_vars, &temp_vars)?;
                         let (index, _) = eval_op(
@@ -3440,11 +3476,7 @@ fn compile_native_cfg_body<M: Module>(
                             &local_vars,
                             &temp_vars,
                         )?;
-                        let bits = if is_float {
-                            builder.ins().bitcast(types::I64, MemFlags::new(), result)
-                        } else {
-                            result
-                        };
+                        let bits = float_to_word(&mut builder, result);
                         builder.ins().call(rt.list_set, &[list, index, bits]);
                     }
                     MirInst::CompoundAssign {
@@ -3454,7 +3486,7 @@ fn compile_native_cfg_body<M: Module>(
                             return Err("unsupported CFG compound assignment target".to_string());
                         };
                         let (dst, _, ref dst_ty) = local_vars[&id.0];
-                        let is_float = *dst_ty == Ty::F64;
+                        let is_float = dst_ty.is_float();
                         let lhs = builder.use_var(dst);
                         let (rhs, _) = eval_op(
                             &mut builder,
@@ -3533,18 +3565,14 @@ fn compile_native_cfg_body<M: Module>(
                             MirRvalue::Call { callee, args }
                                 if matches!(callee.as_str(), "Some" | "Ok" | "Err") =>
                             {
-                                let (value, value_ty) = eval_op(
+                                let (value, _) = eval_op(
                                     &mut builder,
                                     &args[0].operand,
                                     &mut local_strings,
                                     &local_vars,
                                     &temp_vars,
                                 )?;
-                                let value = if value_ty == Ty::F64 {
-                                    builder.ins().bitcast(types::I64, MemFlags::new(), value)
-                                } else {
-                                    value
-                                };
+                                let value = float_to_word(&mut builder, value);
                                 let dest_ty = match place {
                                     MirPlace::Local { id, .. } => Some(&local_vars[&id.0].2),
                                     MirPlace::Temp(id) => Some(&temp_vars[&id.0].2),
@@ -3673,7 +3701,7 @@ fn compile_native_cfg_body<M: Module>(
                                 )?;
                                 match op {
                                     UnaryOp::Neg
-                                        if builder.func.dfg.value_type(value) == types::F64 =>
+                                        if builder.func.dfg.value_type(value).is_float() =>
                                     {
                                         builder.ins().fneg(value)
                                     }
@@ -3814,9 +3842,14 @@ fn compile_native_cfg_body<M: Module>(
                                     (Ty::I64, Ty::F64) => {
                                         builder.ins().fcvt_from_sint(types::F64, v)
                                     }
-                                    (Ty::F64, Ty::I64) => {
+                                    (Ty::I64, Ty::F32) => {
+                                        builder.ins().fcvt_from_sint(types::F32, v)
+                                    }
+                                    (Ty::F64 | Ty::F32, Ty::I64) => {
                                         builder.ins().fcvt_to_sint_sat(types::I64, v)
                                     }
+                                    (Ty::F64, Ty::F32) => builder.ins().fdemote(types::F32, v),
+                                    (Ty::F32, Ty::F64) => builder.ins().fpromote(types::F64, v),
                                     _ => v,
                                 }
                             }
@@ -4043,6 +4076,12 @@ fn compile_native_cfg_body<M: Module>(
                                         &local_vars,
                                         &temp_vars,
                                     )?;
+                                    let value = if builder.func.dfg.value_type(value) == types::F32
+                                    {
+                                        float_to_word(&mut builder, value)
+                                    } else {
+                                        value
+                                    };
                                     builder.ins().store(
                                         MemFlags::new(),
                                         value,
@@ -4065,10 +4104,16 @@ fn compile_native_cfg_body<M: Module>(
                                         &local_vars,
                                         &temp_vars,
                                     )?;
+                                    // The tree translator formats an `f32` through its `f64` value.
+                                    let value = if ty == Ty::F32 {
+                                        builder.ins().fpromote(types::F64, value)
+                                    } else {
+                                        value
+                                    };
                                     let conversion = match ty {
                                         Ty::Str => None,
                                         Ty::I64 => Some(rt.str_from_i64),
-                                        Ty::F64 => Some(rt.str_from_f64),
+                                        Ty::F64 | Ty::F32 => Some(rt.str_from_f64),
                                         Ty::Bool => Some(rt.str_from_bool),
                                         _ => {
                                             return Err(
@@ -4216,9 +4261,8 @@ fn compile_native_cfg_body<M: Module>(
                                         let old = builder.inst_results(call)[0];
                                         emit_value_drop(&mut builder, old, e);
                                     }
-                                    Ty::List(e) if **e == Ty::F64 => {
-                                        let bits =
-                                            builder.ins().bitcast(types::I64, MemFlags::new(), val);
+                                    Ty::List(e) if e.is_float() => {
+                                        let bits = float_to_word(&mut builder, val);
                                         builder.ins().call(rt.list_set, &[list, index, bits]);
                                     }
                                     _ => {

@@ -1,8 +1,8 @@
 // `==` on optionals, results and lists compares structurally when it decides a branch, as
-// it does as a value. Each function has an `f32` binding, which keeps it on the tree MIR path.
+// it does as a value. Each function has a `u64` binding, which keeps it on the tree MIR path.
 
 fn same_opt(a: i64, b: i64) -> bool {
-    let w: f32 = 1.0
+    let w: u64 = 1
     let x: i64? = Some(a)
     let y: i64? = Some(b)
     if x == y {
@@ -12,7 +12,7 @@ fn same_opt(a: i64, b: i64) -> bool {
 }
 
 fn same_name(i: i64) -> bool {
-    let w: f32 = 1.0
+    let w: u64 = 1
     let names = ["0", "x"]
     if names.first() == Some("{i}") {
         return true
@@ -21,7 +21,7 @@ fn same_name(i: i64) -> bool {
 }
 
 fn same_list(n: i64) -> bool {
-    let w: f32 = 1.0
+    let w: u64 = 1
     if [1, 2, n] == [1, 2, 3] {
         return true
     }
@@ -29,7 +29,7 @@ fn same_list(n: i64) -> bool {
 }
 
 fn not_ok(n: i64) -> bool {
-    let w: f32 = 1.0
+    let w: u64 = 1
     let r: Result<i64, str> = Ok(n)
     if r != Ok(5) {
         return true

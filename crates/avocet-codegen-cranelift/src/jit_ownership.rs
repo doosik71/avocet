@@ -27,11 +27,19 @@ pub(super) fn owned_cfg_functions(
     let scalar_only: HashSet<usize> = (0..candidates.len())
         .filter(|&idx| !fbip.contains(&idx) && scalar_only_fn(candidates[idx].2))
         .collect();
+    // `std.par` kernels stay on the tree path, which keeps their SIMD and GPU lowering; they
+    // borrow their lists and return a fresh list or a scalar, as native callees do.
+    let par_kernels: HashSet<usize> = (0..candidates.len())
+        .filter(|&idx| !fbip.contains(&idx) && par_kernel_fn(candidates[idx].2))
+        .collect();
     let mut selected: HashSet<usize> = (0..candidates.len())
-        .filter(|idx| !fbip.contains(idx))
+        .filter(|idx| !fbip.contains(idx) && !par_kernels.contains(idx))
         .collect();
     let callable = |selected: &HashSet<usize>, idx: usize| {
-        selected.contains(&idx) || fbip.contains(&idx) || scalar_only.contains(&idx)
+        selected.contains(&idx)
+            || fbip.contains(&idx)
+            || scalar_only.contains(&idx)
+            || par_kernels.contains(&idx)
     };
     loop {
         let callees: HashMap<String, Ty> = (0..candidates.len())
@@ -176,9 +184,240 @@ pub(super) fn widen_int_types(cfg: &mut avocet_mir::MirCfgBody) {
 pub(super) fn numeric_cast(callee: &str) -> Option<Ty> {
     match callee {
         "f64" => Some(Ty::F64),
+        "f32" => Some(Ty::F32),
         "i64" | "i32" | "i16" | "i8" | "u32" | "u16" | "u8" => Some(Ty::I64),
         _ => None,
     }
+}
+
+/// Wraps every float literal that `cfg` uses as an `f32` in an `f32(...)` conversion, so the
+/// native path sees typed operands. The tree translator also rounds an `f32` literal from its
+/// `f64` value, so the result is the same. `params` maps a function name to its parameter types.
+pub(super) fn type_f32_literals(
+    cfg: &mut avocet_mir::MirCfgBody,
+    structs: &[HirStruct],
+    params: &HashMap<String, Vec<Ty>>,
+) {
+    let f32_ty = Ty::F32;
+    let uses_f32 = |ty: &Ty| ty.to_string().contains("f32");
+    if !cfg
+        .locals
+        .iter()
+        .map(|l| &l.ty)
+        .chain(cfg.temps.iter().map(|t| &t.ty))
+        .any(uses_f32)
+        && !uses_f32(&cfg.return_type)
+    {
+        return;
+    }
+    let struct_field = |name: &str, field: &str| {
+        structs
+            .iter()
+            .find(|s| s.name == name)
+            .and_then(|s| s.fields.iter().find(|f| f.name == field))
+            .map(|f| f.ty.clone())
+    };
+    let mut temps = std::mem::take(&mut cfg.temps);
+    let locals: HashMap<usize, Ty> = cfg.locals.iter().map(|l| (l.id.0, l.ty.clone())).collect();
+    let return_type = cfg.return_type.clone();
+    // Locals by name, for receivers CFG MIR names in a callee (`xs.push`); a shadowed name
+    // whose bindings differ in type is left untyped.
+    let mut locals_named: HashMap<String, Option<Ty>> = HashMap::new();
+    for l in &cfg.locals {
+        locals_named
+            .entry(l.name.clone())
+            .and_modify(|t| {
+                if t.as_ref() != Some(&l.ty) {
+                    *t = None;
+                }
+            })
+            .or_insert_with(|| Some(l.ty.clone()));
+    }
+    fn cfg_locals_named(named: &HashMap<String, Option<Ty>>, name: &str) -> Option<Ty> {
+        named.get(name).cloned().flatten()
+    }
+    fn place_ty(
+        place: &MirPlace,
+        locals: &HashMap<usize, Ty>,
+        temps: &[avocet_mir::MirTempInfo],
+        return_type: &Ty,
+        struct_field: &dyn Fn(&str, &str) -> Option<Ty>,
+    ) -> Option<Ty> {
+        match place {
+            MirPlace::Local { id, .. } => locals.get(&id.0).cloned(),
+            MirPlace::Temp(id) => temps.get(id.0).map(|t| t.ty.clone()),
+            MirPlace::ReturnSlot => Some(return_type.clone()),
+            MirPlace::Field { base, field } => {
+                match place_ty(base, locals, temps, return_type, struct_field)? {
+                    Ty::Named { name, .. } => struct_field(&name, field),
+                    Ty::Tuple(tys) => field
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| tys.get(i).cloned()),
+                    _ => None,
+                }
+            }
+            MirPlace::Index { base, .. } => {
+                match place_ty(base, locals, temps, return_type, struct_field)? {
+                    Ty::List(elem) => Some(*elem),
+                    _ => None,
+                }
+            }
+        }
+    }
+    for bb in &mut cfg.blocks {
+        let mut out = Vec::with_capacity(bb.insts.len());
+        for mut inst in std::mem::take(&mut bb.insts) {
+            // `(operand, expected type)` pairs of this instruction.
+            let mut wrap: Vec<(&mut MirOperand, Ty)> = Vec::new();
+            let ty_of = |place: &MirPlace, temps: &[avocet_mir::MirTempInfo]| {
+                place_ty(place, &locals, temps, &return_type, &struct_field)
+            };
+            let operand_ty = |op: &MirOperand, temps: &[avocet_mir::MirTempInfo]| match op {
+                MirOperand::Place(p) => ty_of(p, temps),
+                _ => None,
+            };
+            let span;
+            match &mut inst {
+                MirInst::Assign {
+                    place,
+                    rvalue,
+                    span: s,
+                } => {
+                    span = *s;
+                    let dest = ty_of(place, &temps);
+                    match rvalue {
+                        MirRvalue::Use(op) | MirRvalue::Unary { operand: op, .. } => {
+                            if let Some(d) = dest {
+                                wrap.push((op, d));
+                            }
+                        }
+                        MirRvalue::Binary { left, right, .. } => {
+                            // `a ?? 1.0` reads the fallback as the optional's payload.
+                            let payload = |t: Option<Ty>| match t {
+                                Some(Ty::Optional(inner)) => Some(*inner),
+                                other => other,
+                            };
+                            let lt = payload(operand_ty(left, &temps));
+                            let rt = payload(operand_ty(right, &temps));
+                            if let Some(t) = rt.or(dest.clone()) {
+                                wrap.push((left, t));
+                            }
+                            if let Some(t) = lt.or(dest) {
+                                wrap.push((right, t));
+                            }
+                        }
+                        MirRvalue::Call { callee, args } => {
+                            let expected: Vec<Ty> = match (callee.as_str(), dest) {
+                                ("Some", Some(Ty::Optional(inner))) => vec![*inner],
+                                ("Ok", Some(Ty::Result { ok, .. })) => vec![*ok],
+                                ("Err", Some(Ty::Result { err, .. })) => vec![*err],
+                                (name, _) => params.get(name).cloned().unwrap_or_default(),
+                            };
+                            for (arg, t) in args.iter_mut().zip(expected) {
+                                wrap.push((&mut arg.operand, t));
+                            }
+                        }
+                        MirRvalue::StructInit {
+                            type_name, fields, ..
+                        }
+                        | MirRvalue::StackStructInit {
+                            type_name, fields, ..
+                        }
+                        | MirRvalue::AllocAt {
+                            type_name, fields, ..
+                        } => {
+                            for (name, op) in fields.iter_mut() {
+                                if let Some(t) = struct_field(type_name, name) {
+                                    wrap.push((op, t));
+                                }
+                            }
+                        }
+                        MirRvalue::ListInit(ops) | MirRvalue::StackListInit(ops) => {
+                            if let Some(Ty::List(elem)) = dest {
+                                for op in ops.iter_mut() {
+                                    wrap.push((op, elem.as_ref().clone()));
+                                }
+                            }
+                        }
+                        MirRvalue::TupleInit(ops) => {
+                            if let Some(Ty::Tuple(tys)) = dest {
+                                for (op, t) in ops.iter_mut().zip(tys) {
+                                    wrap.push((op, t));
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                MirInst::Eval {
+                    rvalue: MirRvalue::Call { callee, args },
+                    span: s,
+                } => {
+                    span = *s;
+                    // `xs.push(1.0)` pushes an element of the receiver list, which CFG MIR
+                    // names in the callee.
+                    let push_elem = callee.strip_suffix(".push").and_then(|recv| {
+                        cfg_locals_named(&locals_named, recv).and_then(|ty| match ty {
+                            Ty::List(elem) => Some(*elem),
+                            _ => None,
+                        })
+                    });
+                    if let Some(elem) = push_elem {
+                        if let [arg] = args.as_mut_slice() {
+                            wrap.push((&mut arg.operand, elem));
+                        }
+                    } else {
+                        let expected = params.get(callee.as_str()).cloned().unwrap_or_default();
+                        for (arg, t) in args.iter_mut().zip(expected) {
+                            wrap.push((&mut arg.operand, t));
+                        }
+                    }
+                }
+                MirInst::CompoundAssign {
+                    place,
+                    operand,
+                    span: s,
+                    ..
+                } => {
+                    span = *s;
+                    if let Some(t) = ty_of(place, &temps) {
+                        wrap.push((operand, t));
+                    }
+                }
+                _ => {
+                    out.push(inst);
+                    continue;
+                }
+            }
+            for (op, expected) in wrap {
+                if expected != f32_ty || !matches!(op, MirOperand::ConstFloat(_)) {
+                    continue;
+                }
+                let id = avocet_mir::TempId(temps.len());
+                temps.push(avocet_mir::MirTempInfo {
+                    id,
+                    ty: Ty::F32,
+                    stack_promoted: false,
+                });
+                let literal = std::mem::replace(op, MirOperand::Place(MirPlace::Temp(id)));
+                out.push(MirInst::Assign {
+                    place: MirPlace::Temp(id),
+                    rvalue: MirRvalue::Call {
+                        callee: "f32".to_string(),
+                        args: vec![avocet_mir::MirCfgArg {
+                            operand: literal,
+                            pass_by_mut: false,
+                        }],
+                    },
+                    span,
+                });
+            }
+            out.push(inst);
+        }
+        bb.insts = out;
+    }
+    cfg.temps = temps;
 }
 
 /// Calls `f` on every operand of an instruction or terminator of `cfg` (not on the index
@@ -246,6 +485,78 @@ pub(super) fn for_each_operand_mut(
     }
 }
 
+/// A function whose body only checks its `requires`, reads scalar fields of its parameters
+/// into locals and returns `std.par.map` / `zip_map` / `reduce` over its parameters with a
+/// lambda. The tree translator compiles the call into a fresh result list (or a scalar) and
+/// allocates nothing else, so native callers may treat the result as their own.
+fn par_kernel_fn(f: &MirFn) -> bool {
+    let cfg = &f.cfg;
+    let scalar = |ty: &Ty| matches!(ty, Ty::I64 | Ty::F64 | Ty::F32 | Ty::Bool);
+    let result_ok = match &cfg.return_type {
+        Ty::List(elem) => scalar(elem),
+        other => scalar(other),
+    };
+    let is_param = |place: &MirPlace| matches!(place, MirPlace::Local { id, .. } if cfg.params.iter().any(|p| p.local == *id));
+    let [bb] = cfg.blocks.as_slice() else {
+        return false;
+    };
+    let mut lambda = None;
+    let mut result = None;
+    let insts_ok = bb.insts.iter().all(|inst| match inst {
+        MirInst::StorageLive { .. } | MirInst::StorageDead { .. } => true,
+        MirInst::ContractCheck {
+            kind: ContractCheckKind::Requires,
+            ..
+        } => true,
+        MirInst::Assign {
+            place: MirPlace::Local { id, .. },
+            rvalue: MirRvalue::Use(MirOperand::Place(MirPlace::Field { base, .. })),
+            ..
+        } => is_param(base) && cfg.locals.iter().any(|l| l.id == *id && scalar(&l.ty)),
+        MirInst::Assign {
+            place: MirPlace::Temp(id),
+            rvalue: MirRvalue::Lambda { .. },
+            ..
+        } if lambda.is_none() => {
+            lambda = Some(*id);
+            true
+        }
+        MirInst::Assign {
+            place: MirPlace::Temp(id),
+            rvalue: MirRvalue::Call { callee, args },
+            ..
+        } if result.is_none()
+            && matches!(
+                callee.as_str(),
+                "std.par.map" | "std.par.zip_map" | "std.par.reduce"
+            ) =>
+        {
+            result = Some(*id);
+            args.iter().all(|arg| match &arg.operand {
+                MirOperand::Place(MirPlace::Temp(t)) => Some(*t) == lambda,
+                MirOperand::Place(place) => is_param(place),
+                MirOperand::ConstInt(_) | MirOperand::ConstFloat(_) => true,
+                _ => false,
+            })
+        }
+        MirInst::Drop {
+            place: MirPlace::Temp(id),
+            ..
+        } => Some(*id) == lambda,
+        MirInst::Assign {
+            place: MirPlace::ReturnSlot,
+            rvalue: MirRvalue::Use(MirOperand::Place(MirPlace::Temp(id))),
+            ..
+        } => Some(*id) == result,
+        _ => false,
+    });
+    !f.sig.is_async
+        && result_ok
+        && insts_ok
+        && result.is_some()
+        && matches!(bb.terminator, MirTerminator::Return { .. })
+}
+
 fn scalar_only_fn(f: &MirFn) -> bool {
     let scalar = |ty: &Ty| matches!(ty, Ty::I64 | Ty::Bool | Ty::Unit);
     !f.sig.is_async
@@ -304,7 +615,7 @@ fn cfg_body_supported(
     }
     /// A plain value without a heap part: the words and `f64`.
     fn value(ty: &Ty) -> bool {
-        word(ty) || *ty == Ty::F64
+        word(ty) || matches!(ty, Ty::F64 | Ty::F32)
     }
     fn simple_place(place: &MirPlace) -> bool {
         matches!(
@@ -557,7 +868,7 @@ fn cfg_body_supported(
         if callee == "print" {
             return matches!(args, [arg]
                 if op_supported(&arg.operand)
-                    && matches!(operand_ty(&arg.operand), Some(Ty::Str | Ty::I64 | Ty::F64 | Ty::Bool)));
+                    && matches!(operand_ty(&arg.operand), Some(Ty::Str | Ty::I64 | Ty::F64 | Ty::F32 | Ty::Bool)));
         }
         // `Pool.new<T>()` / `Pool.with_capacity<T>(n)` allocate a pool that owns its values.
         if pool_ctor(callee).is_some() {
@@ -581,7 +892,7 @@ fn cfg_body_supported(
                 && matches!(args, [arg]
                     if !arg.pass_by_mut
                         && op_supported(&arg.operand)
-                        && matches!(operand_ty(&arg.operand), Some(Ty::I64 | Ty::F64)));
+                        && matches!(operand_ty(&arg.operand), Some(Ty::I64 | Ty::F64 | Ty::F32)));
         }
         if let Some((_, payloads)) = enum_ctor(callee) {
             // Perceus treats the arguments as borrowed; the emitter duplicates heap payloads.
@@ -785,7 +1096,7 @@ fn cfg_body_supported(
             } => {
                 place_supported(place)
                     && matches!(**base, MirPlace::Local { .. })
-                    && matches!(binding_ty(base), Some(Ty::List(elem)) if matches!(*elem, Ty::I64 | Ty::F64))
+                    && matches!(binding_ty(base), Some(Ty::List(elem)) if matches!(*elem, Ty::I64 | Ty::F64 | Ty::F32))
                     && operand_ty(operand) == operand_ty(&MirOperand::Place(place.clone()))
                     && matches!(
                         op,
@@ -804,7 +1115,7 @@ fn cfg_body_supported(
                     && binding_ty(base).is_some_and(|ty| meta.struct_def(&ty).is_some())
                     && matches!(
                         operand_ty(&MirOperand::Place(place.clone())),
-                        Some(Ty::I64 | Ty::F64)
+                        Some(Ty::I64 | Ty::F64 | Ty::F32)
                     )
                     && operand_ty(operand) == operand_ty(&MirOperand::Place(place.clone()))
                     && matches!(
@@ -817,7 +1128,7 @@ fn cfg_body_supported(
                 place, op, operand, ..
             } => {
                 matches!(place, MirPlace::Local { .. })
-                    && matches!(binding_ty(place), Some(Ty::I64 | Ty::F64))
+                    && matches!(binding_ty(place), Some(Ty::I64 | Ty::F64 | Ty::F32))
                     && operand_ty(operand) == binding_ty(place)
                     && matches!(
                         op,
@@ -990,7 +1301,7 @@ fn cfg_body_supported(
                         op_supported(operand)
                             && match op {
                                 avocet_parser::UnaryOp::Neg => {
-                                    matches!(operand_ty(operand), Some(Ty::I64 | Ty::F64))
+                                    matches!(operand_ty(operand), Some(Ty::I64 | Ty::F64 | Ty::F32))
                                 }
                                 avocet_parser::UnaryOp::Not => {
                                     operand_ty(operand) == Some(Ty::Bool)
@@ -1019,7 +1330,7 @@ fn cfg_body_supported(
                                     matches!(op, BinaryOp::Add | BinaryOp::Eq | BinaryOp::Ne)
                                 }
                                 // IEEE division needs no trap; `%` is not lowered for floats.
-                                (Some(Ty::F64), Some(Ty::F64)) => matches!(
+                                (Some(Ty::F64), Some(Ty::F64)) | (Some(Ty::F32), Some(Ty::F32)) => matches!(
                                     op,
                                     BinaryOp::Add
                                         | BinaryOp::Sub
@@ -1082,7 +1393,7 @@ fn cfg_body_supported(
                         op_supported(op)
                             && matches!(
                                 operand_ty(op),
-                                Some(Ty::Str | Ty::I64 | Ty::F64 | Ty::Bool)
+                                Some(Ty::Str | Ty::I64 | Ty::F64 | Ty::F32 | Ty::Bool)
                             )
                     }),
                     _ => false,
@@ -1314,7 +1625,7 @@ pub(super) fn list_field(ty: &Ty) -> Option<bool> {
     match ty {
         Ty::List(elem) => match elem.as_ref() {
             Ty::Str => Some(true),
-            Ty::I64 | Ty::F64 | Ty::Bool => Some(false),
+            Ty::I64 | Ty::F64 | Ty::F32 | Ty::Bool => Some(false),
             other if plain_word(other) => Some(false),
             _ => None,
         },
@@ -1769,7 +2080,7 @@ pub(super) fn stack_object(builder: &mut FunctionBuilder<'_>, ptr_ty: Type, size
 /// value or a `str`.
 pub(super) fn native_tuple(ty: &Ty) -> bool {
     matches!(ty, Ty::Tuple(elems) if !elems.is_empty()
-        && elems.iter().all(|e| matches!(e, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Str)))
+        && elems.iter().all(|e| matches!(e, Ty::I64 | Ty::F64 | Ty::F32 | Ty::Bool | Ty::Str)))
 }
 
 /// Compiles the child scanner that releases the `str` elements of a tuple when the tuple box
@@ -1827,8 +2138,10 @@ pub(super) fn native_record(meta: &ProgramMeta<'_>, def: &HirStruct, depth: usiz
     depth < 8
         && def.generic_params.is_empty()
         && def.fields.iter().all(|f| {
-            matches!(f.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit | Ty::Str)
-                || word_or_list_field(&f.ty)
+            matches!(
+                f.ty,
+                Ty::I64 | Ty::F64 | Ty::F32 | Ty::Bool | Ty::Unit | Ty::Str
+            ) || word_or_list_field(&f.ty)
                 || is_recursive_field(&f.ty, &def.name)
                 || nested_record(meta, &f.ty, &def.name)
                     .is_some_and(|child| native_record(meta, child, depth + 1))
@@ -1949,8 +2262,10 @@ pub(super) enum Payload {
 pub(super) fn supported_record(def: &HirStruct) -> bool {
     def.generic_params.is_empty()
         && def.fields.iter().all(|f| {
-            matches!(f.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit | Ty::Str)
-                || is_recursive_field(&f.ty, &def.name)
+            matches!(
+                f.ty,
+                Ty::I64 | Ty::F64 | Ty::F32 | Ty::Bool | Ty::Unit | Ty::Str
+            ) || is_recursive_field(&f.ty, &def.name)
         })
 }
 
@@ -1960,9 +2275,12 @@ pub(super) fn leaf_enum<'a>(meta: &ProgramMeta<'a>, name: &str) -> Option<&'a av
     let leaf = def.generic_params.is_empty()
         && def.variants.iter().all(|v| match &v.kind {
             avocet_hir::HirEnumVariantKind::Unit => true,
-            avocet_hir::HirEnumVariantKind::Tuple(tys) => tys
-                .iter()
-                .all(|t| matches!(t, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit | Ty::Str)),
+            avocet_hir::HirEnumVariantKind::Tuple(tys) => tys.iter().all(|t| {
+                matches!(
+                    t,
+                    Ty::I64 | Ty::F64 | Ty::F32 | Ty::Bool | Ty::Unit | Ty::Str
+                )
+            }),
             avocet_hir::HirEnumVariantKind::Struct(_) => false,
         });
     leaf.then_some(def)
@@ -1970,10 +2288,10 @@ pub(super) fn leaf_enum<'a>(meta: &ProgramMeta<'a>, name: &str) -> Option<&'a av
 
 pub(super) fn payload_kind(meta: &ProgramMeta<'_>, ty: &Ty) -> Option<Payload> {
     match ty {
-        Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit => Some(Payload::Scalar),
+        Ty::I64 | Ty::F64 | Ty::F32 | Ty::Bool | Ty::Unit => Some(Payload::Scalar),
         Ty::Str => Some(Payload::Str),
         Ty::List(elem) => match elem.as_ref() {
-            Ty::I64 | Ty::F64 | Ty::Bool => Some(Payload::List(false)),
+            Ty::I64 | Ty::F64 | Ty::F32 | Ty::Bool => Some(Payload::List(false)),
             Ty::Str => Some(Payload::List(true)),
             _ => None,
         },
