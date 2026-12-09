@@ -137,11 +137,12 @@ pub(super) fn user_method_key(
 
 /// A synchronous function whose parameters, return value, locals and temporaries are all
 /// `i64`, `bool` or `()`. Constants it passes on are literals, which callees only borrow.
+/// A `mut` parameter takes the caller's slot address on both paths (`spill_mut_args`).
 fn scalar_only_fn(f: &MirFn) -> bool {
     let scalar = |ty: &Ty| matches!(ty, Ty::I64 | Ty::Bool | Ty::Unit);
     !f.sig.is_async
         && scalar(&f.cfg.return_type)
-        && f.cfg.params.iter().all(|p| !p.is_mut && scalar(&p.ty))
+        && f.cfg.params.iter().all(|p| scalar(&p.ty))
         && f.cfg.locals.iter().all(|l| scalar(&l.ty))
         && f.cfg.temps.iter().all(|t| scalar(&t.ty))
 }
@@ -286,11 +287,16 @@ fn cfg_body_supported(
     // nor stops using it, so a callee that consumed its argument could free live memory.
     // `requires`/`ensures` run in a tree-MIR wrapper around the native body (`compile_user_fn`).
     if !supported_ty(&cfg.return_type)
-        || cfg.params.iter().any(|p| p.is_mut || !supported_ty(&p.ty))
-        || cfg
-            .params
-            .iter()
-            .any(|p| !value(&p.ty) && p.ownership != ParamOwnership::Borrowed)
+        || cfg.params.iter().any(|p| !supported_ty(&p.ty))
+        || cfg.params.iter().any(|p| {
+            !value(&p.ty)
+                && p.ownership
+                    != if p.is_mut {
+                        ParamOwnership::MutRef
+                    } else {
+                        ParamOwnership::Borrowed
+                    }
+        })
         || cfg.locals.iter().any(|l| !supported_ty(&l.ty))
         || cfg.temps.iter().any(|t| !supported_ty(&t.ty))
         || (scalar(&cfg.return_type)
@@ -319,6 +325,14 @@ fn cfg_body_supported(
                 if callee == "print" || callees.contains_key(callee) || callee.ends_with(".push")
         )
     });
+    // A `mut` argument is a local the emitter passes by address (`spill_mut_args`).
+    let arg_supported = |arg: &avocet_mir::MirCfgArg| {
+        if arg.pass_by_mut {
+            matches!(arg.operand, MirOperand::Place(MirPlace::Local { .. }))
+        } else {
+            op_supported(&arg.operand)
+        }
+    };
     let call_supported = |callee: &str, args: &[avocet_mir::MirCfgArg], discarded: bool| {
         if callee == "print" {
             return matches!(args, [arg]
@@ -336,13 +350,10 @@ fn cfg_body_supported(
                 });
         }
         if let Some(key) = user_method_key(cfg, callee, args, |k| callees.contains_key(k)) {
-            // A `mut self` receiver would need the caller's slot address.
             return callees
                 .get(&key)
                 .is_some_and(|ret| !(discarded && !value(ret)))
-                && args
-                    .iter()
-                    .all(|arg| !arg.pass_by_mut && op_supported(&arg.operand));
+                && args.iter().all(arg_supported);
         }
         if !callees.contains_key(callee) {
             let Some((method, receiver, rest)) = method_call(cfg, meta, callee, args) else {
@@ -383,14 +394,18 @@ fn cfg_body_supported(
         callees
             .get(callee)
             .is_some_and(|ret| !(discarded && !value(ret)))
-            && args
-                .iter()
-                .all(|arg| !arg.pass_by_mut && op_supported(&arg.operand))
+            && args.iter().all(arg_supported)
     };
 
     // A stack site owns one frame slot, which a loop overwrites on every iteration.
     let allow_stack = cfg.blocks.len() == 1 || stack_values_stay_in_block(cfg);
     let mut owned_definitions = HashSet::new();
+    // Perceus does not release the old value of a reassigned `mut` parameter, which the
+    // caller owns; such bodies stay on the tree path.
+    let heap_mut_param = |place: &MirPlace| {
+        matches!(place, MirPlace::Local { id, .. }
+            if cfg.params.iter().any(|p| p.is_mut && p.local == *id && !value(&p.ty)))
+    };
     let struct_supported = |name: &str, fields: &[(String, MirOperand)]| {
         meta.struct_by_name.get(name).is_some_and(|&id| {
             native_invariants(&meta.structs[id])
@@ -437,6 +452,40 @@ fn cfg_body_supported(
                         .is_some_and(|&id| native_invariants(&meta.structs[id]))
             }
             MirInst::Drop { place, .. } | MirInst::Dup { place, .. } => place_supported(place),
+            // CFG MIR lowers each `defer` body inline after this marker.
+            MirInst::DeferCleanup { .. } => true,
+            // Scalar fields of a heap record change in place, as in the tree translator.
+            MirInst::Assign {
+                place: place @ MirPlace::Field { base, .. },
+                rvalue: MirRvalue::Use(op),
+                ..
+            } => {
+                matches!(**base, MirPlace::Local { .. })
+                    && binding_ty(base).is_some_and(|ty| meta.struct_def(&ty).is_some())
+                    && operand_ty(&MirOperand::Place(place.clone())).is_some_and(|ty| value(&ty))
+                    && operand_ty(op) == operand_ty(&MirOperand::Place(place.clone()))
+                    && op_supported(op)
+            }
+            // Scalar fields of a heap record change in place, as in the tree translator.
+            MirInst::CompoundAssign {
+                place: place @ MirPlace::Field { base, .. },
+                op,
+                operand,
+                ..
+            } => {
+                matches!(**base, MirPlace::Local { .. })
+                    && binding_ty(base).is_some_and(|ty| meta.struct_def(&ty).is_some())
+                    && matches!(
+                        operand_ty(&MirOperand::Place(place.clone())),
+                        Some(Ty::I64 | Ty::F64)
+                    )
+                    && operand_ty(operand) == operand_ty(&MirOperand::Place(place.clone()))
+                    && matches!(
+                        op,
+                        AssignOp::AddAssign | AssignOp::SubAssign | AssignOp::MulAssign
+                    )
+                    && op_supported(operand)
+            }
             MirInst::CompoundAssign {
                 place, op, operand, ..
             } => {
@@ -451,6 +500,7 @@ fn cfg_body_supported(
             }
             MirInst::Assign { place, rvalue, .. }
                 if simple_place(place)
+                    && !heap_mut_param(place)
                     && binding_ty(place).is_some_and(|ty| {
                         // Perceus drops the previous value of a reassigned local, so a
                         // later definition may move another binding's value into it.

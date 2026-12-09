@@ -2250,14 +2250,30 @@ fn compile_native_cfg_body<M: Module>(
         let ret_var = Variable::from_u32(next_var);
         builder.declare_var(ret_var, ret_clif_ty);
 
-        // Bind incoming parameters in bb0.
+        // Bind incoming parameters in bb0. A `mut` parameter arrives as the address of the
+        // caller's slot: the body works on a copy that every `return` writes back.
         builder.switch_to_block(blocks[0]);
         let entry_params: Vec<Value> = builder.block_params(blocks[0]).to_vec();
+        let mut mut_params: Vec<(Variable, Value)> = Vec::new();
         for (idx, p) in cfg.params.iter().enumerate() {
-            if let Some(&(v, _, _)) = local_vars.get(&p.local.0) {
-                builder.def_var(v, entry_params[idx]);
+            if let Some(&(v, ct, _)) = local_vars.get(&p.local.0) {
+                if p.is_mut {
+                    let value = builder
+                        .ins()
+                        .load(ct, MemFlags::new(), entry_params[idx], 0);
+                    builder.def_var(v, value);
+                    mut_params.push((v, entry_params[idx]));
+                } else {
+                    builder.def_var(v, entry_params[idx]);
+                }
             }
         }
+        let write_back = |builder: &mut FunctionBuilder<'_>| {
+            for &(v, ptr) in &mut_params {
+                let value = builder.use_var(v);
+                builder.ins().store(MemFlags::new(), value, ptr, 0);
+            }
+        };
 
         let eval_place = |builder: &mut FunctionBuilder<'_>,
                           place: &MirPlace,
@@ -2637,6 +2653,51 @@ fn compile_native_cfg_body<M: Module>(
                         }
                     }
                     MirInst::CompoundAssign {
+                        place:
+                            MirPlace::Field {
+                                base: field_base,
+                                field,
+                            },
+                        op,
+                        operand,
+                        ..
+                    } => {
+                        let (base_ptr, base_ty) =
+                            eval_place(&mut builder, field_base, &local_vars, &temp_vars)?;
+                        let (idx, fty) = meta
+                            .struct_field_index(&target_type_name(&base_ty), field)
+                            .ok_or_else(|| format!("unknown field '{field}' of {base_ty}"))?;
+                        let fty = fty.clone();
+                        let offset = (idx * 8) as i32;
+                        let lhs = builder.ins().load(
+                            clif_val_ty(&fty),
+                            MemFlags::new(),
+                            base_ptr,
+                            offset,
+                        );
+                        let (rhs, _) = eval_op(
+                            &mut builder,
+                            operand,
+                            &mut local_strings,
+                            &local_vars,
+                            &temp_vars,
+                        )?;
+                        let op = match op {
+                            AssignOp::AddAssign => BinaryOp::Add,
+                            AssignOp::SubAssign => BinaryOp::Sub,
+                            AssignOp::MulAssign => BinaryOp::Mul,
+                            _ => {
+                                return Err(
+                                    "unsupported CFG compound assignment operator".to_string()
+                                );
+                            }
+                        };
+                        let result = emit_cfg_binop(&mut builder, op, lhs, rhs, fty == Ty::F64)?;
+                        builder
+                            .ins()
+                            .store(MemFlags::new(), result, base_ptr, offset);
+                    }
+                    MirInst::CompoundAssign {
                         place, op, operand, ..
                     } => {
                         let MirPlace::Local { id, .. } = place else {
@@ -2685,7 +2746,10 @@ fn compile_native_cfg_body<M: Module>(
                                 &temp_vars,
                             )?);
                         }
+                        let spills =
+                            spill_mut_args(&mut builder, &args, &mut values, &local_vars, ptr_ty)?;
                         emit_call(&mut builder, &callee, &values, *span)?;
+                        reload_mut_args(&mut builder, &spills);
                     }
                     MirInst::Assign {
                         place,
@@ -2938,7 +3002,16 @@ fn compile_native_cfg_body<M: Module>(
                                         &temp_vars,
                                     )?);
                                 }
-                                emit_call(&mut builder, &callee, &values, *span)?
+                                let spills = spill_mut_args(
+                                    &mut builder,
+                                    &args,
+                                    &mut values,
+                                    &local_vars,
+                                    ptr_ty,
+                                )?;
+                                let result = emit_call(&mut builder, &callee, &values, *span)?;
+                                reload_mut_args(&mut builder, &spills);
+                                result
                             }
                             MirRvalue::Binary { op, left, right } => {
                                 let (lv, lty) = eval_op(
@@ -3207,6 +3280,22 @@ fn compile_native_cfg_body<M: Module>(
                             MirPlace::ReturnSlot => {
                                 builder.def_var(ret_var, val);
                             }
+                            // A scalar field of a heap record (see `cfg_body_supported`).
+                            MirPlace::Field { base, field } => {
+                                let (base_ptr, base_ty) =
+                                    eval_place(&mut builder, base, &local_vars, &temp_vars)?;
+                                let (idx, _) = meta
+                                    .struct_field_index(&target_type_name(&base_ty), field)
+                                    .ok_or_else(|| {
+                                        format!("unknown field '{field}' of {base_ty}")
+                                    })?;
+                                builder.ins().store(
+                                    MemFlags::new(),
+                                    val,
+                                    base_ptr,
+                                    (idx * 8) as i32,
+                                );
+                            }
                             other => {
                                 return Err(format!("unsupported FBIP assign target: {other}"));
                             }
@@ -3318,9 +3407,11 @@ fn compile_native_cfg_body<M: Module>(
                 MirTerminator::Return { value: Some(v) } => {
                     let (rv, _) =
                         eval_op(&mut builder, v, &mut local_strings, &local_vars, &temp_vars)?;
+                    write_back(&mut builder);
                     builder.ins().return_(&[rv]);
                 }
                 MirTerminator::Return { value: None } | MirTerminator::Unreachable => {
+                    write_back(&mut builder);
                     let z = zero_value(&mut builder, ret_clif_ty);
                     builder.ins().return_(&[z]);
                 }
@@ -3405,6 +3496,42 @@ fn emit_invariant_condition(
         }
         _ => return Err("unsupported invariant expression in native CFG".to_string()),
     })
+}
+
+/// Passes `mut` arguments by address: each one, a local, is copied into a fresh stack slot
+/// whose address replaces its value. [`reload_mut_args`] copies the callee's writes back;
+/// MVS gives the callee exclusive access, so nothing observes the copy in between.
+fn spill_mut_args(
+    builder: &mut FunctionBuilder<'_>,
+    args: &[avocet_mir::MirCfgArg],
+    values: &mut [(Value, Ty)],
+    local_vars: &HashMap<usize, (Variable, Type, Ty)>,
+    ptr_ty: Type,
+) -> Result<Vec<(Variable, StackSlot, Type)>, String> {
+    let mut spills = Vec::new();
+    for (arg, value) in args.iter().zip(values.iter_mut()) {
+        if !arg.pass_by_mut {
+            continue;
+        }
+        let MirOperand::Place(MirPlace::Local { id, .. }) = &arg.operand else {
+            return Err(format!("unsupported native 'mut' argument {}", arg.operand));
+        };
+        let (var, ct, _) = local_vars[&id.0];
+        let slot =
+            builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
+        builder.ins().stack_store(value.0, slot, 0);
+        value.0 = builder.ins().stack_addr(ptr_ty, slot, 0);
+        spills.push((var, slot, ct));
+    }
+    Ok(spills)
+}
+
+/// Reads back the `mut` arguments [`spill_mut_args`] passed by address.
+fn reload_mut_args(builder: &mut FunctionBuilder<'_>, spills: &[(Variable, StackSlot, Type)]) {
+    for &(var, slot, ct) in spills {
+        let value = builder.ins().stack_load(ct, slot, 0);
+        builder.def_var(var, value);
+    }
 }
 
 /// The zero of a Cranelift value type: what an aborted or valueless return yields.
@@ -3511,9 +3638,11 @@ pub(crate) fn compile_user_fn<M: Module>(
         // Contracts are HIR expressions that only the tree translator evaluates. It checks
         // `requires`, snapshots `old(...)` and checks `ensures` around a call to the native
         // body, which borrows the same arguments and returns the owned result.
+        // A `mut` parameter is forwarded as the address the wrapper received.
         let mut sig = module.make_signature();
         for p in &mir_fn.sig.params {
-            sig.params.push(AbiParam::new(clif_val_ty(&p.ty)));
+            let param_ty = if p.is_mut { ptr_ty } else { clif_val_ty(&p.ty) };
+            sig.params.push(AbiParam::new(param_ty));
         }
         sig.returns
             .push(AbiParam::new(clif_val_ty(&mir_fn.sig.return_type)));

@@ -1,0 +1,67 @@
+pub struct Tally {
+    label: str
+    hits: i64
+    weight: f64
+}
+
+impl Tally {
+    pub fn record(mut self, amount: i64) {
+        self.hits += amount
+        self.weight *= 1.5
+    }
+
+    pub fn reset(mut self) {
+        self.hits = 0
+    }
+}
+
+fn fill(log: mut [i64], n: i64) -> i64 {
+    defer log.push(n * 10)
+    log.push(n)
+    return log.len
+}
+
+fn bump(count: mut i64, by: i64) {
+    count += by
+}
+
+fn round(i: i64) -> i64 {
+    let mut log: [i64] = []
+    let mut count = 0
+    let mut tally = Tally { label: "t{i % 9}", hits: 1, weight: 1.0 }
+    let first = fill(log, i % 5)
+    bump(count, first + log.len)
+    tally.record(i % 3)
+    if tally.hits > 2 {
+        tally.reset()
+    }
+    return count + tally.hits + log[1] + tally.label.len()
+}
+
+fn churn(rounds: i64) -> i64 {
+    let mut i = 0
+    let mut total = 0
+    while i < rounds {
+        total += round(i)
+        i += 1
+    }
+    return total
+}
+
+pub fn main() {
+    print(churn(1000000))
+}
+
+test "mut parameters, mut self and defer release their values" {
+    let mut log: [i64] = []
+    assert fill(log, 4) == 1
+    assert log.len == 2
+    assert log[1] == 40
+    let mut t = Tally { label: "x", hits: 1, weight: 2.0 }
+    t.record(2)
+    assert t.hits == 3
+    assert t.weight == 3.0
+    t.reset()
+    assert t.hits == 0
+    assert churn(5) == 131
+}
