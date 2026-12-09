@@ -2211,7 +2211,9 @@ fn compile_native_cfg_body<M: Module>(
                     other => match meta.struct_def(other) {
                         Some(def) => {
                             let scan = if def.fields.iter().any(|f| avocet_mir::needs_rc(&f.ty)) {
-                                Some(compile_record_scanners(module, rt_funcs, def, ptr_ty)?.0)
+                                Some(
+                                    compile_record_scanners(module, rt_funcs, meta, def, ptr_ty)?.0,
+                                )
                             } else {
                                 None
                             };
@@ -2261,7 +2263,7 @@ fn compile_native_cfg_body<M: Module>(
         if (matches!(ty, Ty::Optional(_)) || s.fields.iter().any(|f| avocet_mir::needs_rc(&f.ty)))
             && !struct_scanners.contains_key(&s.name)
         {
-            let (record, optional) = compile_record_scanners(module, rt_funcs, s, ptr_ty)?;
+            let (record, optional) = compile_record_scanners(module, rt_funcs, meta, s, ptr_ty)?;
             struct_scanners.insert(
                 s.name.clone(),
                 (
@@ -2398,7 +2400,14 @@ fn compile_native_cfg_body<M: Module>(
                 }
                 MirPlace::ReturnSlot => Ok((builder.use_var(ret_var), cfg.return_type.clone())),
                 MirPlace::Field { base, field } => {
-                    let (base_ptr, base_ty) = match base.as_ref() {
+                    // `r.size.x`: load each record on the path from the root binding.
+                    let mut path = Vec::new();
+                    let mut root = base.as_ref();
+                    while let MirPlace::Field { base, field } = root {
+                        path.push(field);
+                        root = base;
+                    }
+                    let (mut base_ptr, mut base_ty) = match root {
                         MirPlace::Local { id, .. } => {
                             let (v, _, ref ty) = local_vars[&id.0];
                             (builder.use_var(v), ty.clone())
@@ -2408,9 +2417,20 @@ fn compile_native_cfg_body<M: Module>(
                             (builder.use_var(v), ty.clone())
                         }
                         other => {
-                            return Err(format!("nested FBIP field base unsupported: {other}"));
+                            return Err(format!("unsupported CFG field base: {other}"));
                         }
                     };
+                    for step in path.into_iter().rev() {
+                        let sname = target_type_name(&base_ty);
+                        let (idx, fty) = meta
+                            .struct_field_index(&sname, step)
+                            .ok_or_else(|| format!("unknown field '{sname}.{step}' in CFG"))?;
+                        base_ptr =
+                            builder
+                                .ins()
+                                .load(ptr_ty, MemFlags::new(), base_ptr, (idx * 8) as i32);
+                        base_ty = fty.clone();
+                    }
                     let sname = target_type_name(&base_ty);
                     if field == "len" {
                         let function = match base_ty {

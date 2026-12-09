@@ -81,6 +81,11 @@ fn character_loops_and_checked_field_updates_are_released() {
     verify_memory_program("remediation_r2_checked", "64999994");
 }
 
+#[test]
+fn nested_records_are_released() {
+    verify_memory_program("remediation_r2_nested", "29777786");
+}
+
 /// A violated contract or invariant in a natively lowered function must still fail: the
 /// inline test reports the diagnostic and the native executable exits with status 101.
 #[test]

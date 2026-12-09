@@ -185,7 +185,11 @@ fn cfg_body_supported(
     }
     fn place_supported(place: &MirPlace) -> bool {
         match place {
-            MirPlace::Field { base, .. } => simple_place(base),
+            // A path of fields from a binding, such as `r.size.x`.
+            MirPlace::Field { base, .. } => match base.as_ref() {
+                MirPlace::Field { .. } => place_supported(base),
+                other => simple_place(other),
+            },
             // Out-of-range reads yield 0 on both paths (`avocet_list_get`).
             MirPlace::Index { base, index } => {
                 simple_place(base)
@@ -221,9 +225,25 @@ fn cfg_body_supported(
         MirPlace::ReturnSlot => Some(cfg.return_type.clone()),
         _ => None,
     };
+    // The type of a binding or of a field path from one.
+    let path_ty = |place: &MirPlace| {
+        let mut path = Vec::new();
+        let mut root = place;
+        while let MirPlace::Field { base, field } = root {
+            path.push(field);
+            root = base;
+        }
+        let mut ty = binding_ty(root)?;
+        for step in path.into_iter().rev() {
+            ty = meta
+                .struct_field_index(&target_type_name(&ty), step)
+                .map(|(_, fty)| fty.clone())?;
+        }
+        Some(ty)
+    };
     let operand_ty = |op: &MirOperand| match op {
         MirOperand::Place(MirPlace::Field { base, field }) => {
-            let base_ty = binding_ty(base)?;
+            let base_ty = path_ty(base)?;
             if field == "len" && matches!(base_ty, Ty::Str | Ty::List(_)) {
                 Some(Ty::I64)
             } else if let Ty::Tuple(elems) = &base_ty {
@@ -254,21 +274,17 @@ fn cfg_body_supported(
     let boxed_elem = |ty: &Ty| {
         native_tuple(ty)
             || matches!(ty, Ty::Named { args, .. } if args.is_empty())
-                && meta.struct_def(ty).is_some_and(|s| {
-                    s.generic_params.is_empty()
-                        && s.fields.iter().all(|f| value(&f.ty) || f.ty == Ty::Str)
-                })
+                && meta
+                    .struct_def(ty)
+                    .is_some_and(|s| native_record(meta, s, 0))
     };
     let supported_ty = |ty: &Ty| {
         value(ty)
             || *ty == Ty::Str
             || matches!(ty, Ty::List(elem) if value(elem) || **elem == Ty::Str || boxed_elem(elem))
-            || meta.struct_def(optional_inner(ty)).is_some_and(|s| {
-                s.generic_params.is_empty()
-                    && s.fields.iter().all(|f| {
-                        value(&f.ty) || f.ty == Ty::Str || is_recursive_field(&f.ty, &s.name)
-                    })
-            })
+            || meta
+                .struct_def(optional_inner(ty))
+                .is_some_and(|s| native_record(meta, s, 0))
             || tagged_variants(meta, ty).is_some()
             || native_tuple(ty)
     };
@@ -884,11 +900,11 @@ pub(super) fn method_call<'a>(
     {
         return None;
     }
-    // `s.label.len` reads field `label` of the record in `s`; Perceus keeps `s` live.
-    let (field, method) = match rest.split_once('.') {
-        Some((field, method)) if !method.contains('.') => (Some(field), method),
-        Some(_) => return None,
-        None => (None, rest),
+    // `s.label.len` reads field `label` of the record in `s`, and `e.from.name.len` a path of
+    // fields; Perceus keeps `s` live.
+    let (fields, method) = match rest.rsplit_once('.') {
+        Some((fields, method)) => (fields.split('.').collect::<Vec<_>>(), method),
+        None => (Vec::new(), rest),
     };
     let mut named = cfg.locals.iter().filter(|l| l.name == root);
     let place = match (named.next(), named.next()) {
@@ -904,13 +920,12 @@ pub(super) fn method_call<'a>(
         }
         _ => return None,
     };
-    let place = match field {
-        Some(field) => MirPlace::Field {
-            base: Box::new(place),
+    let place = fields
+        .into_iter()
+        .fold(place, |base, field| MirPlace::Field {
+            base: Box::new(base),
             field: field.to_string(),
-        },
-        None => place,
-    };
+        });
     let receiver = avocet_mir::MirCfgArg {
         operand: MirOperand::Place(place),
         pass_by_mut: false,
@@ -1248,12 +1263,51 @@ pub(super) fn compile_tuple_scanner<M: Module>(
     Ok(id)
 }
 
+/// A record field that holds another record by value-less reference: a non-generic struct
+/// other than the record itself.
+fn nested_record<'a>(meta: &ProgramMeta<'a>, ty: &Ty, owner: &str) -> Option<&'a HirStruct> {
+    match ty {
+        Ty::Named { name, args } if args.is_empty() && name != owner => meta.struct_def(ty),
+        _ => None,
+    }
+}
+
+/// A record the native path builds, reads and releases: no type parameters, and every field a
+/// value, a `str`, an optional reference to the record itself, or another such record.
+/// `depth` bounds the nesting so mutually nested records are rejected.
+pub(super) fn native_record(meta: &ProgramMeta<'_>, def: &HirStruct, depth: usize) -> bool {
+    depth < 8
+        && def.generic_params.is_empty()
+        && def.fields.iter().all(|f| {
+            matches!(f.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit | Ty::Str)
+                || is_recursive_field(&f.ty, &def.name)
+                || nested_record(meta, &f.ty, &def.name)
+                    .is_some_and(|child| native_record(meta, child, depth + 1))
+        })
+}
+
 pub(super) fn compile_record_scanners<M: Module>(
     module: &mut M,
     rt: &RtFuncs,
+    meta: &ProgramMeta<'_>,
     def: &HirStruct,
     ptr_ty: Type,
 ) -> Result<(FuncId, FuncId), String> {
+    // Nested records release their own children: their scanners are compiled first.
+    let mut nested: HashMap<String, (i64, Option<FuncId>)> = HashMap::new();
+    for field in &def.fields {
+        if let Some(child) = nested_record(meta, &field.ty, &def.name)
+            && !nested.contains_key(&child.name)
+        {
+            let scan = if child.fields.iter().any(|f| avocet_mir::needs_rc(&f.ty)) {
+                Some(compile_record_scanners(module, rt, meta, child, ptr_ty)?.0)
+            } else {
+                None
+            };
+            let size = (child.fields.len().max(1) * 8) as i64;
+            nested.insert(child.name.clone(), (size, scan));
+        }
+    }
     let mut sig = module.make_signature();
     sig.params.push(AbiParam::new(ptr_ty));
     let record = module
@@ -1269,6 +1323,13 @@ pub(super) fn compile_record_scanners<M: Module>(
         let enqueue = module.declare_func_in_func(rt.enqueue_deferred_child, &mut ctx.func);
         let child_scan =
             module.declare_func_in_func(if is_optional { record } else { optional }, &mut ctx.func);
+        let nested_refs: HashMap<String, (i64, Option<cranelift_codegen::ir::FuncRef>)> = nested
+            .iter()
+            .map(|(name, &(size, scan))| {
+                let scan = scan.map(|id| module.declare_func_in_func(id, &mut ctx.func));
+                (name.clone(), (size, scan))
+            })
+            .collect();
         let mut builder_ctx = FunctionBuilderContext::new();
         let mut builder = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
         let entry = builder.create_block();
@@ -1292,6 +1353,16 @@ pub(super) fn compile_record_scanners<M: Module>(
                     builder.ins().call(drop_str, &[child]);
                 } else if is_recursive_field(&field.ty, &def.name) {
                     queue_child(&mut builder, offset, 16);
+                } else if let Some(child_def) = nested_record(meta, &field.ty, &def.name) {
+                    let (size, scan) = nested_refs[&child_def.name];
+                    let child = builder.ins().load(ptr_ty, MemFlags::new(), payload, offset);
+                    let size = builder.ins().iconst(types::I64, size);
+                    let align = builder.ins().iconst(types::I64, 8);
+                    let scan = match scan {
+                        Some(func) => builder.ins().func_addr(ptr_ty, func),
+                        None => builder.ins().iconst(ptr_ty, 0),
+                    };
+                    builder.ins().call(enqueue, &[child, size, align, scan]);
                 }
             }
         }
@@ -1448,7 +1519,7 @@ pub(super) fn compile_tagged_scanner<M: Module>(
             Payload::Record(name) if !child_scanners.contains_key(name) => {
                 let def = &meta.structs[meta.struct_by_name[name]];
                 let scanner = if def.fields.iter().any(|f| avocet_mir::needs_rc(&f.ty)) {
-                    Some(compile_record_scanners(module, rt, def, ptr_ty)?.0)
+                    Some(compile_record_scanners(module, rt, meta, def, ptr_ty)?.0)
                 } else {
                     None
                 };

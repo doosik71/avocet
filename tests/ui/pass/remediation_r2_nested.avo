@@ -1,0 +1,43 @@
+pub struct Tag {
+    name: str
+    weight: i64
+}
+
+pub struct Edge {
+    from: Tag
+    to: Tag
+    cost: f64
+}
+
+impl Edge {
+    fn span(self) -> i64 {
+        return self.from.name.len() + self.to.name.len() + self.to.weight - self.from.weight
+    }
+}
+
+fn make(i: i64) -> Edge {
+    return Edge { from: Tag { name: "a{i}", weight: i % 5 }, to: Tag { name: "bb", weight: 7 }, cost: 1.5 }
+}
+
+fn churn(n: i64) -> i64 {
+    let mut i = 0
+    let mut total = 0
+    while i < n {
+        let e = make(i)
+        let edges = [e, make(i + 1)]
+        for x in edges {
+            total += x.span()
+        }
+        total += e.from.weight
+        i += 1
+    }
+    return total
+}
+
+pub fn main() {
+    print(churn(1000000))
+}
+
+test "records holding records release their children" {
+    assert churn(3) == 60
+}
