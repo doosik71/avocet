@@ -1,0 +1,112 @@
+use std.arena
+
+struct Cell {
+    name: str
+    hits: [i64]
+}
+
+struct Link {
+    value: i64
+    prev: Id<Link>?
+    next: Id<Link>?
+}
+
+fn touch(pool: mut Pool<Cell>, id: Id<Cell>, n: i64) -> bool {
+    let prev = pool.get(id) ?? Cell { name: "?", hits: [] }
+    let mut hits = prev.hits
+    hits.push(n)
+    return pool.set(id, Cell { name: "{prev.name}!", hits: hits })
+}
+
+fn take(pool: mut Pool<Cell>, id: Id<Cell>) -> i64 {
+    let c = pool.remove(id) ?? Cell { name: "", hits: [] }
+    return c.name.len() + c.hits.len()
+}
+
+fn cells(n: i64) -> i64 {
+    let mut pool = Pool.new<Cell>()
+    let a = pool.insert(Cell { name: "a", hits: [] })
+    let b = pool.insert(Cell { name: "bb", hits: [1] })
+    let mut i = 0
+    while i < n {
+        touch(pool, a, i)
+        i += 1
+    }
+    let stale = pool.insert(Cell { name: "c", hits: [] })
+    let t = take(pool, stale)
+    let gone = touch(pool, stale, 9)
+    let mut total = take(pool, a) + t + pool.len()
+    if gone == false {
+        total += 100
+    }
+    return total
+}
+
+fn chain(n: i64) -> i64 {
+    let mut l = Pool.new<Link>()
+    let first = l.insert(Link { value: 1, prev: none, next: none })
+    let mut tail = first
+    let mut v = 2
+    while v <= n {
+        let node = l.insert(Link { value: v, prev: Some(tail), next: none })
+        let p = l.get(tail) ?? Link { value: 0, prev: none, next: none }
+        l.set(tail, Link { value: p.value, prev: p.prev, next: Some(node) })
+        tail = node
+        v += 1
+    }
+    let mut total = 0
+    let mut cur: Id<Link>? = Some(first)
+    while cur != none {
+        let id = cur ?? first
+        let link = l.get(id) ?? Link { value: 0, prev: none, next: none }
+        total += link.value
+        cur = link.next
+    }
+    return total + i64(tail.index)
+}
+
+fn labels(n: i64) -> i64 {
+    let mut names = Pool.with_capacity<str>(4)
+    let mut ids: [Id<str>] = []
+    let mut i = 0
+    while i < n {
+        ids.push(names.insert("item-{i}"))
+        i += 1
+    }
+    let mut total = 0
+    for id in ids {
+        let s = names.get(id) ?? ""
+        total += s.len()
+    }
+    if n > 0 {
+        let _removed = names.remove(ids[0])
+        let _replaced = names.set(ids[n - 1], "z")
+    }
+    total += names.len()
+    names.clear()
+    return total + names.len()
+}
+
+fn churn(rounds: i64) -> i64 {
+    let mut i = 0
+    let mut total = 0
+    while i < rounds {
+        total += cells(i % 7) + chain(i % 9 + 1) + labels(i % 5)
+        i += 1
+    }
+    return total
+}
+
+pub fn main() {
+    print(churn(100000))
+}
+
+test "pools release the values they own" {
+    assert cells(0) == 103
+    assert cells(3) == 109
+    assert chain(1) == 1
+    assert chain(4) == 13
+    assert labels(0) == 0
+    assert labels(3) == 20
+    assert churn(2) == 103 + 1 + 0 + 105 + 4 + 6
+}

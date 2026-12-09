@@ -740,6 +740,49 @@ pub(crate) fn emit_boxed_eq(
     }
 }
 
+/// The heap fields `(index, type)` a record reused through the token `tok` releases: those
+/// no `alloc_at` on the token keeps in place.
+fn reuse_released_fields(
+    cfg: &MirCfgBody,
+    meta: &ProgramMeta<'_>,
+    tok: &MirPlace,
+    type_name: &str,
+) -> Vec<(usize, Ty)> {
+    let preserved: HashSet<&str> = cfg
+        .blocks
+        .iter()
+        .flat_map(|bb| &bb.insts)
+        .filter_map(|inst| match inst {
+            MirInst::Assign {
+                rvalue:
+                    MirRvalue::AllocAt {
+                        token: Some(MirOperand::Place(t)),
+                        preserved_fields,
+                        ..
+                    },
+                ..
+            } if t == tok => Some(preserved_fields),
+            _ => None,
+        })
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    meta.struct_by_name
+        .get(type_name)
+        .map(|&id| {
+            meta.structs[id]
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| {
+                    avocet_mir::needs_rc(&f.ty) && !preserved.contains(f.name.as_str())
+                })
+                .map(|(i, f)| (i, f.ty.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Equality of two tagged boxes `[tag][payload]`. With `nullable`, `0` is a payload-less
 /// variant (`none`). Payloads compare at `payload_ty(tag)` for tags 0 and 1.
 fn emit_tagged_eq(
@@ -2432,33 +2475,26 @@ fn compile_native_cfg_body<M: Module>(
             _ => {}
         }
     }
-    // Reusing a record in place keeps its children; release them through scanners only
-    // when no reused type has heap fields.
-    let use_scanners = cfg
+    // Records released through their scanners: the types of `drop`s, and optional records,
+    // whose boxes `unwrap_try` releases. A reused record's heap fields were released when it
+    // was reused (see `MirRvalue::DropReuse`).
+    let drop_types: Vec<&Ty> = cfg
         .blocks
         .iter()
         .flat_map(|bb| &bb.insts)
-        .all(|inst| match inst {
-            MirInst::Assign {
-                rvalue: MirRvalue::DropReuse { type_name, .. },
-                ..
-            } => meta.struct_by_name.get(type_name).is_some_and(|&idx| {
-                meta.structs[idx]
-                    .fields
-                    .iter()
-                    .all(|f| !avocet_mir::needs_rc(&f.ty))
-            }),
-            _ => true,
-        });
-    for inst in cfg
-        .blocks
-        .iter()
-        .flat_map(|bb| &bb.insts)
-        .filter(|_| use_scanners)
-    {
-        let MirInst::Drop { ty, .. } = inst else {
-            continue;
-        };
+        .filter_map(|inst| match inst {
+            MirInst::Drop { ty, .. } => Some(ty),
+            _ => None,
+        })
+        .chain(
+            cfg.locals
+                .iter()
+                .map(|l| &l.ty)
+                .chain(cfg.temps.iter().map(|t| &t.ty))
+                .filter(|ty| matches!(ty, Ty::Optional(_))),
+        )
+        .collect();
+    for ty in drop_types {
         let Some(s) = meta.struct_def(optional_inner(ty)) else {
             continue;
         };
@@ -2546,6 +2582,75 @@ fn compile_native_cfg_body<M: Module>(
         {
             let func_ref = module.declare_func_in_func(id, &mut ctx.func);
             callee_refs.insert(normalized, func_ref);
+        }
+    }
+
+    // A native pool records how it releases its values: `(kind, size, scanner)` per value type
+    // (see `avocet_arena_new_owned`).
+    let mut pool_layouts: HashMap<String, (i64, i64, Option<FuncRef>)> = HashMap::new();
+    let pool_types = cfg
+        .locals
+        .iter()
+        .map(|l| &l.ty)
+        .chain(cfg.temps.iter().map(|t| &t.ty))
+        .chain(cfg.params.iter().map(|p| &p.ty));
+    let mut uses_pools = false;
+    for ty in pool_types {
+        let Some(elem) = jit_ownership::pool_elem(ty) else {
+            continue;
+        };
+        uses_pools = true;
+        if pool_layouts.contains_key(&elem.to_string()) {
+            continue;
+        }
+        let layout = if elem == Ty::Str {
+            (1, 0, None)
+        } else if let Ty::Tuple(tys) = &elem {
+            let scan = if tys.contains(&Ty::Str) {
+                Some(jit_ownership::compile_tuple_scanner(
+                    module, rt_funcs, tys, ptr_ty,
+                )?)
+            } else {
+                None
+            };
+            (2, (tys.len() * 8) as i64, scan)
+        } else if matches!(elem, Ty::Optional(_) | Ty::Result { .. })
+            && !jit_ffi::is_niche_optional(&elem)
+            && jit_ownership::tagged_variants(meta, &elem).is_some()
+        {
+            let scan =
+                jit_ownership::compile_tagged_scanner(module, rt_funcs, meta, &elem, ptr_ty)?;
+            (2, 16, scan)
+        } else if let Some(def) = meta.struct_def(&elem) {
+            let scan = if def.fields.iter().any(|f| avocet_mir::needs_rc(&f.ty)) {
+                Some(compile_record_scanners(module, rt_funcs, meta, def, ptr_ty)?.0)
+            } else {
+                None
+            };
+            (2, meta.struct_payload_size(&def.name) as i64, scan)
+        } else {
+            (0, 0, None)
+        };
+        let (kind, size, scan) = layout;
+        let scan = scan.map(|id| module.declare_func_in_func(id, &mut ctx.func));
+        pool_layouts.insert(elem.to_string(), (kind, size, scan));
+    }
+    if uses_pools {
+        for symbol in [
+            "avocet_arena_new_owned",
+            "avocet_arena_drop",
+            "avocet_arena_set",
+            "avocet_arena_contains",
+            "avocet_arena_owns",
+        ] {
+            if !core_refs.contains_key(symbol) {
+                let idx = avocet_rt::core_fn_index(symbol)
+                    .ok_or_else(|| format!("runtime symbol '{symbol}' is not in CORE_FNS"))?;
+                core_refs.insert(
+                    symbol,
+                    module.declare_func_in_func(rt_funcs.core[idx], &mut ctx.func),
+                );
+            }
         }
     }
 
@@ -2690,6 +2795,15 @@ fn compile_native_cfg_body<M: Module>(
                         base_ty = fty.clone();
                     }
                     let sname = target_type_name(&base_ty);
+                    // `Id<T>` packs `(generation << 32) | index`.
+                    if jit_ownership::arena_id(&base_ty) {
+                        let val = match field.as_str() {
+                            "index" => builder.ins().band_imm(base_ptr, 0xffff_ffff),
+                            "generation" => builder.ins().ushr_imm(base_ptr, 32),
+                            other => return Err(format!("unknown arena handle field '{other}'")),
+                        };
+                        return Ok((val, Ty::I64));
+                    }
                     if field == "len" {
                         let function = match base_ty {
                             Ty::Str => Some(rt.str_len),
@@ -2800,6 +2914,11 @@ fn compile_native_cfg_body<M: Module>(
 
         // Releases one reference to `val`, a heap value of type `ty`, through its layout.
         let emit_value_drop = |builder: &mut FunctionBuilder<'_>, val: Value, ty: &Ty| {
+            if jit_ownership::pool_elem(ty).is_some() {
+                let drop = core_refs["avocet_arena_drop"];
+                builder.ins().call(drop, &[val]);
+                return;
+            }
             if emit_tagged_drop(builder, val, ty) {
                 return;
             }
@@ -2900,6 +3019,134 @@ fn compile_native_cfg_body<M: Module>(
                     let values: Vec<Value> = args.iter().map(|(value, _)| *value).collect();
                     return jit_sys::emit_sys_op(builder, op, &values, sys_ref(op)?);
                 }
+                if let NativeMethod::Arena(op) = kind {
+                    use jit_ownership::ArenaOp;
+                    let elem = jit_ownership::pool_elem(&args[0].1)
+                        .ok_or("arena method without a pool receiver")?;
+                    let rc = avocet_mir::needs_rc(&elem);
+                    let runtime = |symbol: &str| {
+                        core_refs
+                            .get(symbol)
+                            .copied()
+                            .ok_or_else(|| format!("runtime symbol '{symbol}' was not imported"))
+                    };
+                    let call = |builder: &mut FunctionBuilder<'_>, f: FuncRef, vals: &[Value]| {
+                        let call = builder.ins().call(f, vals);
+                        builder.inst_results(call).first().copied()
+                    };
+                    // Pools store 64-bit words; `f64` travels as its bit pattern.
+                    let word = |builder: &mut FunctionBuilder<'_>, v: Value| {
+                        if builder.func.dfg.value_type(v) == types::F64 {
+                            builder.ins().bitcast(types::I64, MemFlags::new(), v)
+                        } else {
+                            v
+                        }
+                    };
+                    let pool = args[0].0;
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    return Ok(match op {
+                        ArenaOp::Insert => {
+                            let value = word(builder, args[1].0);
+                            if rc {
+                                builder.ins().call(rt.dup, &[value]);
+                            }
+                            call(builder, runtime(op.symbol())?, &[pool, value]).unwrap_or(zero)
+                        }
+                        ArenaOp::Set if rc => {
+                            let id = args[1].0;
+                            let value = args[2].0;
+                            let live =
+                                call(builder, runtime("avocet_arena_contains")?, &[pool, id])
+                                    .unwrap_or(zero);
+                            builder.ins().call(rt.dup, &[value]);
+                            let old = call(builder, runtime(op.symbol())?, &[pool, id, value])
+                                .unwrap_or(zero);
+                            // A stale handle hands `value` back; a pool that does not own its
+                            // values (one from tree code) keeps the old value's reference.
+                            let owns = call(builder, runtime("avocet_arena_owns")?, &[pool])
+                                .unwrap_or(zero);
+                            let owns = builder.ins().icmp_imm(IntCC::NotEqual, owns, 0);
+                            let stale = builder.ins().icmp_imm(IntCC::Equal, live, 0);
+                            let release = builder.ins().bor(owns, stale);
+                            let release_bb = builder.create_block();
+                            let done_bb = builder.create_block();
+                            builder.ins().brif(release, release_bb, &[], done_bb, &[]);
+                            builder.switch_to_block(release_bb);
+                            emit_value_drop(builder, old, &elem);
+                            builder.ins().jump(done_bb, &[]);
+                            builder.switch_to_block(done_bb);
+                            live
+                        }
+                        ArenaOp::Set => {
+                            let value = word(builder, args[2].0);
+                            call(
+                                builder,
+                                runtime("avocet_arena_set")?,
+                                &[pool, args[1].0, value],
+                            )
+                            .unwrap_or(zero)
+                        }
+                        ArenaOp::Get | ArenaOp::Remove => {
+                            let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                                StackSlotKind::ExplicitSlot,
+                                8,
+                                3,
+                            ));
+                            let out = builder.ins().stack_addr(ptr_ty, slot, 0);
+                            let live =
+                                call(builder, runtime(op.symbol())?, &[pool, args[1].0, out])
+                                    .unwrap_or(zero);
+                            let raw = builder.ins().stack_load(types::I64, slot, 0);
+                            let optional = Ty::Optional(Box::new(elem.clone()));
+                            if jit_ffi::is_niche_optional(&optional) {
+                                builder.ins().select(live, raw, zero)
+                            } else {
+                                let some_bb = builder.create_block();
+                                let merge_bb = builder.create_block();
+                                builder.append_block_param(merge_bb, types::I64);
+                                builder.ins().brif(live, some_bb, &[], merge_bb, &[zero]);
+                                builder.switch_to_block(some_bb);
+                                // `get` shares the pool's value; `remove` moves it out of a pool
+                                // that owns it and shares it with one that does not.
+                                if rc && op == ArenaOp::Get {
+                                    builder.ins().call(rt.dup, &[raw]);
+                                } else if rc {
+                                    let owns =
+                                        call(builder, runtime("avocet_arena_owns")?, &[pool])
+                                            .unwrap_or(zero);
+                                    let share_bb = builder.create_block();
+                                    let boxed_bb = builder.create_block();
+                                    builder.ins().brif(owns, boxed_bb, &[], share_bb, &[]);
+                                    builder.switch_to_block(share_bb);
+                                    builder.ins().call(rt.dup, &[raw]);
+                                    builder.ins().jump(boxed_bb, &[]);
+                                    builder.switch_to_block(boxed_bb);
+                                }
+                                let tag = builder.ins().iconst(types::I64, 1);
+                                let boxed = builder.ins().call(rt.tagged_new1, &[tag, raw]);
+                                let boxed = builder.inst_results(boxed)[0];
+                                builder.ins().jump(merge_bb, &[boxed]);
+                                builder.switch_to_block(merge_bb);
+                                builder.block_params(merge_bb)[0]
+                            }
+                        }
+                        ArenaOp::Contains => {
+                            call(builder, runtime(op.symbol())?, &[pool, args[1].0]).unwrap_or(zero)
+                        }
+                        ArenaOp::Len => {
+                            call(builder, runtime(op.symbol())?, &[pool]).unwrap_or(zero)
+                        }
+                        ArenaOp::IsEmpty => {
+                            let len = call(builder, runtime(op.symbol())?, &[pool]).unwrap_or(zero);
+                            let empty = builder.ins().icmp_imm(IntCC::Equal, len, 0);
+                            builder.ins().uextend(types::I64, empty)
+                        }
+                        ArenaOp::Clear => {
+                            builder.ins().call(runtime(op.symbol())?, &[pool]);
+                            zero
+                        }
+                    });
+                }
                 let function = match kind {
                     NativeMethod::StrLen => rt.str_len,
                     NativeMethod::StrContains => rt.str_contains,
@@ -2909,7 +3156,9 @@ fn compile_native_cfg_body<M: Module>(
                     NativeMethod::Core(symbol) | NativeMethod::CoreShared(symbol) => *core_refs
                         .get(symbol)
                         .ok_or_else(|| format!("runtime symbol '{symbol}' was not imported"))?,
-                    NativeMethod::Sys(_) => unreachable!("handled above"),
+                    NativeMethod::Sys(_) | NativeMethod::Arena(_) => {
+                        unreachable!("handled above")
+                    }
                 };
                 // `f64` parameters of a runtime function take the float itself.
                 let float_params: &[avocet_rt::CoreAbi] = match kind {
@@ -2990,7 +3239,11 @@ fn compile_native_cfg_body<M: Module>(
                 if let (
                     Some(MirInst::Assign {
                         place: tok_place,
-                        rvalue: MirRvalue::DropReuse { place: old_p, .. },
+                        rvalue:
+                            MirRvalue::DropReuse {
+                                place: old_p,
+                                type_name,
+                            },
                         ..
                     }),
                     MirTerminator::SwitchReuse {
@@ -3000,7 +3253,11 @@ fn compile_native_cfg_body<M: Module>(
                     },
                 ) = (bb.insts.last(), &bb.terminator)
                 {
-                    if sw_place == tok_place {
+                    // A reused record releases the heap fields it does not keep, which the
+                    // unfused `DropReuse` emission does.
+                    if sw_place == tok_place
+                        && reuse_released_fields(cfg, meta, tok_place, type_name).is_empty()
+                    {
                         Some((tok_place, old_p, *reuse_bb, *cow_bb))
                     } else {
                         None
@@ -3288,10 +3545,19 @@ fn compile_native_cfg_body<M: Module>(
                                 } else {
                                     value
                                 };
-                                let tag = i64::from(callee != "Ok");
-                                let tag = builder.ins().iconst(types::I64, tag);
-                                let call = builder.ins().call(rt.tagged_new1, &[tag, value]);
-                                builder.inst_results(call)[0]
+                                let dest_ty = match place {
+                                    MirPlace::Local { id, .. } => Some(&local_vars[&id.0].2),
+                                    MirPlace::Temp(id) => Some(&temp_vars[&id.0].2),
+                                    _ => None,
+                                };
+                                if dest_ty.is_some_and(jit_ffi::is_niche_optional) {
+                                    value
+                                } else {
+                                    let tag = i64::from(callee != "Ok");
+                                    let tag = builder.ins().iconst(types::I64, tag);
+                                    let call = builder.ins().call(rt.tagged_new1, &[tag, value]);
+                                    builder.inst_results(call)[0]
+                                }
                             }
                             // Enum constructors borrow their arguments, so heap payloads are
                             // duplicated into the new box.
@@ -3340,19 +3606,21 @@ fn compile_native_cfg_body<M: Module>(
                                     Ty::Result { ok, .. } => ok.as_ref().clone(),
                                     other => return Err(format!("cannot unwrap {other}")),
                                 };
-                                let payload = builder.ins().load(
-                                    clif_val_ty(&payload_ty),
-                                    MemFlags::new(),
-                                    boxed,
-                                    8,
-                                );
-                                if avocet_mir::needs_rc(&payload_ty) {
-                                    builder.ins().call(rt.dup, &[payload]);
-                                    if !emit_tagged_drop(&mut builder, boxed, &box_ty) {
-                                        return Err(format!("cannot release unwrapped {box_ty}"));
+                                if jit_ffi::is_niche_optional(&box_ty) {
+                                    boxed
+                                } else {
+                                    let payload = builder.ins().load(
+                                        clif_val_ty(&payload_ty),
+                                        MemFlags::new(),
+                                        boxed,
+                                        8,
+                                    );
+                                    if avocet_mir::needs_rc(&payload_ty) {
+                                        builder.ins().call(rt.dup, &[payload]);
+                                        emit_value_drop(&mut builder, boxed, &box_ty);
                                     }
+                                    payload
                                 }
-                                payload
                             }
                             MirRvalue::VariantTag(op) => {
                                 let (boxed, _) = eval_op(
@@ -3365,7 +3633,7 @@ fn compile_native_cfg_body<M: Module>(
                                 builder.ins().load(types::I64, MemFlags::new(), boxed, 0)
                             }
                             MirRvalue::VariantField { operand, index } => {
-                                let (boxed, _) = eval_op(
+                                let (boxed, boxed_ty) = eval_op(
                                     &mut builder,
                                     operand,
                                     &mut local_strings,
@@ -3377,8 +3645,12 @@ fn compile_native_cfg_body<M: Module>(
                                     MirPlace::Temp(id) => temp_vars[&id.0].1,
                                     _ => clif_val_ty(&cfg.return_type),
                                 };
-                                let offset = ((1 + index) * 8) as i32;
-                                builder.ins().load(dest_ty, MemFlags::new(), boxed, offset)
+                                if jit_ffi::is_niche_optional(&boxed_ty) {
+                                    boxed
+                                } else {
+                                    let offset = ((1 + index) * 8) as i32;
+                                    builder.ins().load(dest_ty, MemFlags::new(), boxed, offset)
+                                }
                             }
                             // The `none`/`Err` box becomes the caller's result unchanged.
                             MirRvalue::PropagateTry(op) => {
@@ -3446,8 +3718,11 @@ fn compile_native_cfg_body<M: Module>(
                                     .ins()
                                     .brif(present, some_bb, &[], merge_bb, &[fallback]);
                                 builder.switch_to_block(some_bb);
-                                let payload =
-                                    builder.ins().load(clif_ty, MemFlags::new(), boxed, 8);
+                                let payload = if jit_ffi::is_niche_optional(&box_ty) {
+                                    boxed
+                                } else {
+                                    builder.ins().load(clif_ty, MemFlags::new(), boxed, 8)
+                                };
                                 builder.ins().jump(merge_bb, &[payload]);
                                 builder.switch_to_block(merge_bb);
                                 let result = builder.block_params(merge_bb)[0];
@@ -3481,6 +3756,46 @@ fn compile_native_cfg_body<M: Module>(
                                 } else {
                                     builder.ins().bor(lv, rv)
                                 }
+                            }
+                            MirRvalue::Call { callee, args }
+                                if jit_ownership::pool_ctor(callee).is_some() =>
+                            {
+                                let dest_ty = match place {
+                                    MirPlace::Local { id, .. } => local_vars[&id.0].2.clone(),
+                                    MirPlace::Temp(id) => temp_vars[&id.0].2.clone(),
+                                    _ => cfg.return_type.clone(),
+                                };
+                                let elem = jit_ownership::pool_elem(&dest_ty)
+                                    .ok_or("Pool constructor outside a Pool binding")?;
+                                let (kind, size, scan) = pool_layouts[&elem.to_string()];
+                                // A negative capacity request is treated as "no pre-allocation".
+                                let cap = match args.first() {
+                                    Some(arg) => {
+                                        let (v, _) = eval_op(
+                                            &mut builder,
+                                            &arg.operand,
+                                            &mut local_strings,
+                                            &local_vars,
+                                            &temp_vars,
+                                        )?;
+                                        let zero = builder.ins().iconst(types::I64, 0);
+                                        let neg =
+                                            builder.ins().icmp(IntCC::SignedLessThan, v, zero);
+                                        builder.ins().select(neg, zero, v)
+                                    }
+                                    None => builder.ins().iconst(types::I64, 0),
+                                };
+                                let kind = builder.ins().iconst(types::I64, kind);
+                                let size = builder.ins().iconst(types::I64, size);
+                                let scan = match scan {
+                                    Some(f) => builder.ins().func_addr(ptr_ty, f),
+                                    None => builder.ins().iconst(ptr_ty, 0),
+                                };
+                                let call = builder.ins().call(
+                                    core_refs["avocet_arena_new_owned"],
+                                    &[cap, kind, size, scan],
+                                );
+                                builder.inst_results(call)[0]
                             }
                             MirRvalue::Call { callee, args }
                                 if jit_ownership::numeric_cast(callee).is_some() =>
@@ -3581,10 +3896,15 @@ fn compile_native_cfg_body<M: Module>(
                                     emit_cfg_binop(&mut builder, *op, lv, rv, lty.is_float())?
                                 }
                             }
-                            MirRvalue::DropReuse { place: old_p, .. } => {
+                            MirRvalue::DropReuse {
+                                place: old_p,
+                                type_name,
+                            } => {
                                 let (old_ptr, _) =
                                     eval_place(&mut builder, old_p, &local_vars, &temp_vars)?;
-                                if is_aot {
+                                let heap_fields =
+                                    reuse_released_fields(cfg, meta, place, type_name);
+                                let token = if is_aot {
                                     // Inline RFC-0001 §4.1 Perceus uniqueness check:
                                     // `*(old_ptr - 8) == 0` iff `rc == 0 && kind == ThreadLocal && !pinned`.
                                     let fast_bb = builder.create_block();
@@ -3615,7 +3935,25 @@ fn compile_native_cfg_body<M: Module>(
                                 } else {
                                     let call = builder.ins().call(rt.drop_reuse, &[old_ptr]);
                                     builder.inst_results(call)[0]
+                                };
+                                if !heap_fields.is_empty() {
+                                    let release_bb = builder.create_block();
+                                    let done_bb = builder.create_block();
+                                    builder.ins().brif(token, release_bb, &[], done_bb, &[]);
+                                    builder.switch_to_block(release_bb);
+                                    for (index, ty) in &heap_fields {
+                                        let child = builder.ins().load(
+                                            ptr_ty,
+                                            MemFlags::new(),
+                                            token,
+                                            (index * 8) as i32,
+                                        );
+                                        emit_value_drop(&mut builder, child, ty);
+                                    }
+                                    builder.ins().jump(done_bb, &[]);
+                                    builder.switch_to_block(done_bb);
                                 }
+                                token
                             }
                             MirRvalue::StructInit {
                                 type_name, fields, ..

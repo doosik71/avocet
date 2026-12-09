@@ -20,8 +20,9 @@ use std::cmp::Ordering;
 use std::ptr;
 
 use crate::arena::{
-    avocet_arena_clear, avocet_arena_contains, avocet_arena_get, avocet_arena_insert,
-    avocet_arena_len, avocet_arena_new, avocet_arena_remove, avocet_arena_set,
+    avocet_arena_clear, avocet_arena_contains, avocet_arena_drop, avocet_arena_get,
+    avocet_arena_insert, avocet_arena_len, avocet_arena_new, avocet_arena_new_owned,
+    avocet_arena_owns, avocet_arena_remove, avocet_arena_replace, avocet_arena_set,
 };
 use crate::collections::{
     AvocetList, avocet_par_alloc_list, avocet_str_bytes, avocet_str_new, list_elems_raw,
@@ -121,6 +122,10 @@ core_fns! {
     avocet_arena_remove(I64, I64, I64) -> I64;
     avocet_arena_len(I64) -> I64;
     avocet_arena_clear(I64);
+    avocet_arena_new_owned(I64, I64, I64, I64) -> I64;
+    avocet_arena_replace(I64, I64, I64) -> I64;
+    avocet_arena_drop(I64);
+    avocet_arena_owns(I64) -> I64;
     // Week 50 `std.fs` / `std.path` / `std.time` (`crate::sys`).
     avocet_fs_read_text(I64) -> I64;
     avocet_fs_read_lines(I64) -> I64;

@@ -106,6 +106,11 @@ fn refutable_loops_are_released() {
     verify_memory_program("remediation_r2_patterns", "11749994");
 }
 
+#[test]
+fn arena_pools_release_their_values() {
+    verify_memory_program("remediation_r2_arena", "14453302");
+}
+
 /// A violated contract or invariant in a natively lowered function must still fail: the
 /// inline test reports the diagnostic and the native executable exits with status 101.
 #[test]

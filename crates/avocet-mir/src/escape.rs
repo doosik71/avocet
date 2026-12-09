@@ -94,6 +94,9 @@ fn promote_non_escaping_in_body(
     //    - variables defined by non-promotable sources (calls, AllocAt, large lists, maps, etc.)
     let mut alloc_roots: HashSet<VarKey> = HashSet::new();
     let mut copy_edges: Vec<(VarKey, VarKey)> = Vec::new();
+    // `(dst, src)`: `dst` may hold a pointer into `src` without being a copy of it: the result
+    // of `a ?? b`, or a heap field read out of `src`. When `dst` escapes, so does `src`.
+    let mut alias_edges: Vec<(VarKey, VarKey)> = Vec::new();
     let mut alloc_children: HashMap<VarKey, Vec<MirOperand>> = HashMap::new();
 
     for bb in &body.blocks {
@@ -122,6 +125,25 @@ fn promote_non_escaping_in_body(
                         } else {
                             // Loaded from field/index/ReturnSlot -> not a fresh local allocation
                             non_promotable.insert(dst_key);
+                            if let Some(src_key) = root_key(rhs_place)
+                                && var_types.get(&dst_key).is_some_and(needs_rc)
+                            {
+                                alias_edges.push((dst_key, src_key));
+                            }
+                        }
+                    }
+                    MirRvalue::Binary {
+                        op: avocet_parser::BinaryOp::Coalesce,
+                        left,
+                        right,
+                    } => {
+                        non_promotable.insert(dst_key);
+                        for op in [left, right] {
+                            if let MirOperand::Place(p) = op
+                                && let Some(src_key) = root_key(p)
+                            {
+                                alias_edges.push((dst_key, src_key));
+                            }
                         }
                     }
                     _ => {
@@ -138,6 +160,54 @@ fn promote_non_escaping_in_body(
 
     // 3. Direct escape seeds: mark variables that escape the function frame or require heap RC.
     let mut escaped: HashSet<VarKey> = non_promotable.clone();
+    // Values that really leave the frame or are mutated, as opposed to merely not being fresh
+    // allocations; through `alias_edges` they take what they point into along.
+    let mut leaving: HashSet<VarKey> = HashSet::new();
+    for bb in &body.blocks {
+        for inst in &bb.insts {
+            match inst {
+                MirInst::Assign { place, rvalue, .. } => {
+                    // Returned values and values stored into a field or element.
+                    if matches!(
+                        place,
+                        MirPlace::ReturnSlot | MirPlace::Field { .. } | MirPlace::Index { .. }
+                    ) {
+                        mark_rvalue_vars(rvalue, &mut leaving);
+                    }
+                    check_rvalue_escapes(rvalue, callee_ownership, &mut leaving);
+                    mark_mutated_receiver(rvalue, body, &mut leaving);
+                }
+                MirInst::Eval { rvalue, .. } => {
+                    check_rvalue_escapes(rvalue, callee_ownership, &mut leaving);
+                    mark_mutated_receiver(rvalue, body, &mut leaving);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for &(dst, src) in &copy_edges {
+            if leaving.contains(&dst) && leaving.insert(src) {
+                grew = true;
+            }
+            if leaving.contains(&src) && leaving.insert(dst) {
+                grew = true;
+            }
+        }
+        for &(dst, src) in &alias_edges {
+            if leaving.contains(&dst) && leaving.insert(src) {
+                grew = true;
+            }
+        }
+    }
+    escaped.extend(
+        alias_edges
+            .iter()
+            .map(|&(_, src)| src)
+            .filter(|k| leaving.contains(k)),
+    );
 
     for bb in &body.blocks {
         for inst in &bb.insts {

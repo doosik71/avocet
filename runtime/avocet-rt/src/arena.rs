@@ -312,9 +312,63 @@ impl<T> Pool<T> {
 
 struct AvocetArenaBox {
     pool: Pool<i64>,
+    /// How the pool releases the values it owns (see [`avocet_arena_new_owned`]).
+    release: ElemRelease,
+}
+
+/// The release of one pool value: nothing for plain words (and for pools the tree translator
+/// creates, which never count references), the string drop, or a heap box of `size` bytes
+/// whose children `scan` releases on the deferred free-list.
+#[derive(Clone, Copy)]
+struct ElemRelease {
+    kind: i64,
+    size: usize,
+    scan: Option<crate::deferred::ChildScanFn>,
+}
+
+const RELEASE_NONE: i64 = 0;
+const RELEASE_STR: i64 = 1;
+const RELEASE_BOX: i64 = 2;
+
+impl ElemRelease {
+    const NONE: ElemRelease = ElemRelease {
+        kind: RELEASE_NONE,
+        size: 0,
+        scan: None,
+    };
+
+    /// Drops the pool's reference to `value`; a box that dies waits on the deferred list.
+    unsafe fn release(self, value: i64) {
+        match self.kind {
+            RELEASE_STR => unsafe {
+                crate::collections::avocet_str_drop(value as *mut u8);
+            },
+            RELEASE_BOX => unsafe {
+                crate::deferred::avocet_enqueue_deferred_child(
+                    value as *mut u8,
+                    self.size,
+                    8,
+                    self.scan,
+                );
+            },
+            _ => {}
+        }
+    }
+
+    /// Releases every live value of `pool`.
+    unsafe fn release_all(self, pool: &Pool<i64>) {
+        if self.kind == RELEASE_NONE {
+            return;
+        }
+        for (_, &value) in pool.iter() {
+            unsafe { self.release(value) };
+        }
+    }
 }
 
 unsafe extern "C" fn drop_arena_box(payload: *mut u8) {
+    let a = unsafe { &*(payload as *const AvocetArenaBox) };
+    unsafe { a.release.release_all(&a.pool) };
     unsafe { ptr::drop_in_place(payload as *mut AvocetArenaBox) };
 }
 
@@ -327,11 +381,61 @@ pub extern "C" fn avocet_arena_new(initial_cap: usize) -> *mut u8 {
             payload as *mut AvocetArenaBox,
             AvocetArenaBox {
                 pool: Pool::with_capacity(initial_cap),
+                release: ElemRelease::NONE,
             },
         );
     }
     crate::alloc::register_alloc_dtor(payload, drop_arena_box);
     payload
+}
+
+/// Whether `arena` owns references to its values (see [`avocet_arena_new_owned`]). A pool the
+/// tree translator created does not: native code that receives one must neither release a
+/// value it replaces nor take over the reference of a value it removes.
+///
+/// # Safety
+/// `arena` must be null or a valid pointer returned by [`avocet_arena_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_arena_owns(arena: *mut u8) -> i64 {
+    i64::from(
+        !arena.is_null()
+            && unsafe { (*(arena as *const AvocetArenaBox)).release.kind } != RELEASE_NONE,
+    )
+}
+
+/// Allocates a `std.arena.Pool` that owns one reference to each value it holds, for native
+/// code that counts references. `kind` is `0` for plain words, `1` for strings and `2` for
+/// heap boxes of `size` bytes released through `scan`. Clearing or dropping the pool and
+/// [`avocet_arena_replace`] release the values it lets go of.
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_arena_new_owned(
+    initial_cap: usize,
+    kind: i64,
+    size: usize,
+    scan: Option<crate::deferred::ChildScanFn>,
+) -> *mut u8 {
+    let arena = avocet_arena_new(initial_cap);
+    let a = unsafe { &mut *(arena as *mut AvocetArenaBox) };
+    a.release = ElemRelease { kind, size, scan };
+    arena
+}
+
+/// Stores `val` at `raw_id` and returns the value it displaces, which the caller owns. A
+/// stale handle stores nothing and returns `val` itself, so the caller releases the returned
+/// word either way.
+///
+/// # Safety
+/// `arena` must be null or a valid pointer returned by [`avocet_arena_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_arena_replace(arena: *mut u8, raw_id: u64, val: i64) -> i64 {
+    if arena.is_null() {
+        return val;
+    }
+    let a = unsafe { &mut *(arena as *mut AvocetArenaBox) };
+    match a.pool.get_mut(Id::from_raw_u64(raw_id)) {
+        Some(slot) => std::mem::replace(slot, val),
+        None => val,
+    }
 }
 
 /// Inserts a 64-bit slot value into `arena` and returns its packed 64-bit `Id<T>` handle.
@@ -444,7 +548,9 @@ pub unsafe extern "C" fn avocet_arena_clear(arena: *mut u8) {
         return;
     }
     let a = unsafe { &mut *(arena as *mut AvocetArenaBox) };
+    unsafe { a.release.release_all(&a.pool) };
     a.pool.clear();
+    crate::deferred::avocet_drain_deferred(usize::MAX);
 }
 
 /// Drops a Perceus-managed `std.arena.Pool`, freeing its backing slots when the last owner drops.
@@ -453,12 +559,15 @@ pub unsafe extern "C" fn avocet_arena_clear(arena: *mut u8) {
 /// `arena` must be null or a valid pointer returned by [`avocet_arena_new`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn avocet_arena_drop(arena: *mut u8) -> bool {
-    unsafe {
+    let freed = unsafe {
         avocet_drop_with_dtor(
             arena,
             size_of::<AvocetArenaBox>(),
             align_of::<AvocetArenaBox>(),
             Some(drop_arena_box),
         )
-    }
+    };
+    // The values the pool released wait on the deferred list.
+    crate::deferred::avocet_drain_deferred(usize::MAX);
+    freed
 }

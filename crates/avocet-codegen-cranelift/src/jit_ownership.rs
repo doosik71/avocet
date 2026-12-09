@@ -298,9 +298,9 @@ fn cfg_body_supported(
     fn scalar(ty: &Ty) -> bool {
         matches!(ty, Ty::I64 | Ty::Bool | Ty::Unit)
     }
-    /// A machine word without a heap part: the scalars and `std.time` values.
+    /// A machine word without a heap part: the scalars, `std.time` values and arena handles.
     fn word(ty: &Ty) -> bool {
-        scalar(ty) || time_value(ty)
+        scalar(ty) || plain_word(ty)
     }
     /// A plain value without a heap part: the words and `f64`.
     fn value(ty: &Ty) -> bool {
@@ -380,7 +380,10 @@ fn cfg_body_supported(
     let operand_ty = |op: &MirOperand| match op {
         MirOperand::Place(MirPlace::Field { base, field }) => {
             let base_ty = path_ty(base)?;
-            if field == "len" && matches!(base_ty, Ty::Str | Ty::List(_)) {
+            if arena_id(&base_ty) {
+                // `id.index` / `id.generation` unpack the handle's two 32-bit halves.
+                matches!(field.as_str(), "index" | "generation").then_some(Ty::I64)
+            } else if field == "len" && matches!(base_ty, Ty::Str | Ty::List(_)) {
                 Some(Ty::I64)
             } else if let Ty::Tuple(elems) = &base_ty {
                 elems.get(field.parse::<usize>().ok()?).cloned()
@@ -417,8 +420,11 @@ fn cfg_body_supported(
                     .struct_def(ty)
                     .is_some_and(|s| native_record(meta, s, 0))
     };
+    // Values a native `Pool<T>` stores and releases (see `pool_release`).
+    let storable = |ty: &Ty| value(ty) || *ty == Ty::Str || boxed_elem(ty);
     let supported_ty = |ty: &Ty| {
-        value(ty)
+        pool_elem(ty).is_some_and(|elem| storable(&elem))
+            || value(ty)
             || *ty == Ty::Str
             || matches!(ty, Ty::List(elem) if value(elem) || **elem == Ty::Str || boxed_elem(elem))
             || meta
@@ -465,23 +471,18 @@ fn cfg_body_supported(
             _ => None,
         })
         .collect();
-    // Reuse keeps the old record's fields, so it is limited to records without heap fields,
-    // and to bodies without stack values, whose headers `drop_reuse` must never inspect.
-    let has_stack_values = cfg.blocks.iter().flat_map(|bb| &bb.insts).any(|inst| {
-        matches!(
-            inst,
-            MirInst::Assign {
-                rvalue: MirRvalue::StackStructInit { .. } | MirRvalue::StackListInit(_),
-                ..
-            }
-        )
-    });
+    // Reuse keeps the old record's memory; the emitter releases its string and list fields
+    // when the record is reused. A stack record has a static header, for which
+    // `avocet_drop_reuse` returns no token, so its fields are never released.
     let reusable = |type_name: &str| {
-        !has_stack_values
-            && meta.struct_by_name.get(type_name).is_some_and(|&id| {
-                let def = &meta.structs[id];
-                def.generic_params.is_empty() && def.fields.iter().all(|f| value(&f.ty))
-            })
+        meta.struct_by_name.get(type_name).is_some_and(|&id| {
+            let def = &meta.structs[id];
+            def.generic_params.is_empty()
+                && def
+                    .fields
+                    .iter()
+                    .all(|f| value(&f.ty) || f.ty == Ty::Str || list_field(&f.ty).is_some())
+        })
     };
     let token = |op: &MirOperand| matches!(op, MirOperand::Place(MirPlace::Temp(id)) if reuse_tokens.contains(&id.0));
     // Heap parameters must be borrowed: a tree-MIR caller neither duplicates an argument
@@ -558,6 +559,15 @@ fn cfg_body_supported(
                 if op_supported(&arg.operand)
                     && matches!(operand_ty(&arg.operand), Some(Ty::Str | Ty::I64 | Ty::F64 | Ty::Bool)));
         }
+        // `Pool.new<T>()` / `Pool.with_capacity<T>(n)` allocate a pool that owns its values.
+        if pool_ctor(callee).is_some() {
+            return !discarded
+                && args.iter().all(|arg| {
+                    !arg.pass_by_mut
+                        && op_supported(&arg.operand)
+                        && operand_ty(&arg.operand) == Some(Ty::I64)
+                });
+        }
         // The runtime borrows its arguments and returns a fresh box or string.
         if native_sys_call(callee).is_some() {
             return args.iter().all(|arg| {
@@ -600,15 +610,26 @@ fn cfg_body_supported(
                 return false;
             };
             // `push` grows the list in place, which a stack-promoted list cannot do.
-            let receiver_ok = if kind == NativeMethod::ListPush {
-                matches!(&receiver.operand, MirOperand::Place(place @ MirPlace::Local { .. })
-                    if !stack_lists.contains(&format!("{place:?}")))
-            } else {
-                !receiver.pass_by_mut && op_supported(&receiver.operand)
+            // `push` grows the list object in place, so a list in a record field may grow too.
+            // A pool also changes in place: its `mut` receiver passes the pool itself.
+            let receiver_ok = match kind {
+                NativeMethod::ListPush => match &receiver.operand {
+                    MirOperand::Place(place @ MirPlace::Local { .. }) => {
+                        !stack_lists.contains(&format!("{place:?}"))
+                    }
+                    MirOperand::Place(place @ MirPlace::Field { .. }) => {
+                        place_supported(place) && place_root_local(place)
+                    }
+                    _ => false,
+                },
+                NativeMethod::Arena(_) => {
+                    matches!(&receiver.operand, MirOperand::Place(place) if simple_place(place))
+                }
+                _ => !receiver.pass_by_mut && op_supported(&receiver.operand),
             };
             let elem = match &recv_ty {
                 Ty::List(elem) => Some(elem.as_ref().clone()),
-                _ => None,
+                _ => pool_elem(&recv_ty),
             };
             // `d.div(n)` traps on a zero divisor, which the native path does not lower.
             let divisor_ok = kind != NativeMethod::Sys(SysOp::DivBy)
@@ -626,6 +647,10 @@ fn cfg_body_supported(
                         MethodArg::Element => elem.clone(),
                         MethodArg::Same => Some(recv_ty.clone()),
                         MethodArg::Duration => Some(time_ty(DURATION)),
+                        MethodArg::Id => elem.clone().map(|t| Ty::Named {
+                            name: super::jit_core::ARENA_ID.to_string(),
+                            args: vec![t],
+                        }),
                     };
                     // `none` is the null element of an optional list.
                     let none_elem = matches!(arg.operand, MirOperand::ConstNone)
@@ -861,6 +886,7 @@ fn cfg_body_supported(
                             && unwrapped_ty(op).is_some_and(|ty| {
                                 supported_ty(&ty)
                                     && (!avocet_mir::needs_rc(&ty)
+                                        || meta.struct_def(&ty).is_some()
                                         || operand_ty(op)
                                             .is_some_and(|t| tagged_variants(meta, &t).is_some()))
                             })
@@ -892,6 +918,12 @@ fn cfg_body_supported(
                                     native_invariants(&meta.structs[id])
                                         && fields.len() + preserved_fields.len()
                                             == meta.structs[id].fields.len()
+                                        // The reused record's heap fields were released.
+                                        && (preserved_fields.is_empty()
+                                            || meta.structs[id]
+                                                .fields
+                                                .iter()
+                                                .all(|f| !avocet_mir::needs_rc(&f.ty)))
                                         && fields.iter().all(|(_, op)| op_supported(op))
                                 })
                     }
@@ -1107,19 +1139,37 @@ pub(super) fn method_call<'a>(
         Some((fields, method)) => (fields.split('.').collect::<Vec<_>>(), method),
         None => (Vec::new(), rest),
     };
-    let mut named = cfg.locals.iter().filter(|l| l.name == root);
-    let place = match (named.next(), named.next()) {
-        (Some(local), None) => MirPlace::Local {
-            id: local.id,
-            name: local.name.clone(),
-        },
-        (None, None) => {
-            let id: usize = root.strip_prefix("_t")?.parse().ok()?;
-            cfg.temps.get(id)?;
-            let place = MirPlace::Temp(avocet_mir::TempId(id));
-            (place.to_string() == root).then_some(place)?
+    // A binding by its unique name, or a temp by its `_tN` spelling.
+    let binding = |name: &str| {
+        let mut named = cfg.locals.iter().filter(|l| l.name == name);
+        match (named.next(), named.next()) {
+            (Some(local), None) => Some(MirPlace::Local {
+                id: local.id,
+                name: local.name.clone(),
+            }),
+            (None, None) => {
+                let id: usize = name.strip_prefix("_t")?.parse().ok()?;
+                cfg.temps.get(id)?;
+                let place = MirPlace::Temp(avocet_mir::TempId(id));
+                (place.to_string() == name).then_some(place)
+            }
+            _ => None,
         }
-        _ => return None,
+    };
+    // `cols[1].trim` and `rows[i].name.len` index the root binding by a literal or a binding.
+    let place = match root.strip_suffix(']').and_then(|r| r.split_once('[')) {
+        Some((list, index)) => {
+            let index = if !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()) {
+                MirOperand::ConstInt(index.to_string())
+            } else {
+                MirOperand::Place(binding(index)?)
+            };
+            MirPlace::Index {
+                base: Box::new(binding(list)?),
+                index: Box::new(index),
+            }
+        }
+        None => binding(root)?,
     };
     let place = fields
         .into_iter()
@@ -1150,11 +1200,31 @@ pub(super) fn native_call_parts(
         && let Some((method, receiver, rest)) = method_call(cfg, meta, callee, args)
     {
         let mut all = Vec::with_capacity(rest.len() + 1);
+        let mut receiver = receiver;
+        if let MirOperand::Place(place) = &receiver.operand
+            && let Some(ty) = cfg_binding_ty(cfg, place)
+            && pool_elem(&ty).is_some()
+        {
+            receiver.pass_by_mut = false;
+        }
         all.push(receiver);
         all.extend_from_slice(rest);
         return (format!(".{method}"), all);
     }
     (callee.to_string(), args.to_vec())
+}
+
+/// The type of a binding of `cfg`.
+fn cfg_binding_ty(cfg: &avocet_mir::MirCfgBody, place: &MirPlace) -> Option<Ty> {
+    match place {
+        MirPlace::Local { id, .. } => cfg
+            .locals
+            .iter()
+            .find(|l| l.id == *id)
+            .map(|l| l.ty.clone()),
+        MirPlace::Temp(id) => cfg.temps.get(id.0).map(|t| t.ty.clone()),
+        _ => None,
+    }
 }
 
 /// How a builtin `str` / list method is lowered on the native CFG path.
@@ -1172,6 +1242,92 @@ pub(super) enum NativeMethod {
     CoreShared(&'static str),
     /// A `Duration` / `Instant` method (see [`SysOp`]).
     Sys(SysOp),
+    /// A `std.arena.Pool` method on a pool that owns its values.
+    Arena(ArenaOp),
+}
+
+/// `std.arena.Pool<T>` methods on the native path. The pool owns one reference to each value:
+/// `insert` and `set` take a reference for it, `set` releases the value it replaces, `get`
+/// returns a fresh reference in its `Some` box and `remove` moves the pool's reference out.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ArenaOp {
+    Insert,
+    Get,
+    Set,
+    Remove,
+    Contains,
+    Len,
+    IsEmpty,
+    Clear,
+}
+
+impl ArenaOp {
+    pub(super) fn symbol(self) -> &'static str {
+        match self {
+            ArenaOp::Insert => "avocet_arena_insert",
+            ArenaOp::Get => "avocet_arena_get",
+            ArenaOp::Set => "avocet_arena_replace",
+            ArenaOp::Remove => "avocet_arena_remove",
+            ArenaOp::Contains => "avocet_arena_contains",
+            ArenaOp::Len | ArenaOp::IsEmpty => "avocet_arena_len",
+            ArenaOp::Clear => "avocet_arena_clear",
+        }
+    }
+}
+
+/// `std.arena.Id<T>`: a packed `(generation << 32) | index` word.
+pub(super) fn arena_id(ty: &Ty) -> bool {
+    matches!(ty, Ty::Named { name, .. } if name == super::jit_core::ARENA_ID)
+}
+
+/// Machine words Perceus does not count: `std.time` values, arena handles and optional arena
+/// handles, whose `none` is 0 (see `jit_ffi::is_niche_optional`).
+pub(super) fn plain_word(ty: &Ty) -> bool {
+    time_value(ty) || arena_id(ty) || matches!(ty, Ty::Optional(inner) if arena_id(inner))
+}
+
+/// The value type of a `std.arena.Pool<T>`.
+pub(super) fn pool_elem(ty: &Ty) -> Option<Ty> {
+    match ty {
+        Ty::Named { name, args } if name == super::jit_core::ARENA_POOL => args.first().cloned(),
+        _ => None,
+    }
+}
+
+/// `Pool.new` (`false`) or `Pool.with_capacity` (`true`).
+pub(super) fn pool_ctor(callee: &str) -> Option<bool> {
+    match callee {
+        "std.arena.Pool.new" => Some(false),
+        "std.arena.Pool.with_capacity" => Some(true),
+        _ => None,
+    }
+}
+
+/// A record field the native path stores as a word or a list it releases with the record:
+/// plain words and lists of numbers, strings or plain words.
+pub(super) fn word_or_list_field(ty: &Ty) -> bool {
+    plain_word(ty) || list_field(ty).is_some()
+}
+
+/// For a list field: whether its elements are strings.
+pub(super) fn list_field(ty: &Ty) -> Option<bool> {
+    match ty {
+        Ty::List(elem) => match elem.as_ref() {
+            Ty::Str => Some(true),
+            Ty::I64 | Ty::F64 | Ty::Bool => Some(false),
+            other if plain_word(other) => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn place_root_local(place: &MirPlace) -> bool {
+    match place {
+        MirPlace::Local { .. } => true,
+        MirPlace::Field { base, .. } => place_root_local(base),
+        _ => false,
+    }
 }
 
 impl NativeMethod {
@@ -1180,6 +1336,7 @@ impl NativeMethod {
         match self {
             NativeMethod::Core(symbol) | NativeMethod::CoreShared(symbol) => Some(symbol),
             NativeMethod::Sys(op) => op.symbol(),
+            NativeMethod::Arena(op) => Some(op.symbol()),
             _ => None,
         }
     }
@@ -1280,6 +1437,10 @@ pub(super) static CORE_RECEIVERS: std::sync::LazyLock<Vec<Ty>> = std::sync::Lazy
         Ty::List(Box::new(Ty::Str)),
         time_ty(DURATION),
         time_ty(INSTANT),
+        Ty::Named {
+            name: super::jit_core::ARENA_POOL.to_string(),
+            args: vec![Ty::I64],
+        },
     ]
 });
 
@@ -1291,6 +1452,8 @@ pub(super) enum MethodArg {
     Element,
     /// A `std.time.Duration`.
     Duration,
+    /// An `Id<T>` of the receiver pool.
+    Id,
     /// A value of the receiver's own type (`a.concat(b)`).
     Same,
 }
@@ -1303,7 +1466,25 @@ pub(super) fn native_method(
     recv: &Ty,
     method: &str,
 ) -> Option<(NativeMethod, &'static [MethodArg], Ty)> {
-    use MethodArg::{Duration, Element, Int, Same, Str};
+    use MethodArg::{Duration, Element, Id, Int, Same, Str};
+    if let Some(elem) = pool_elem(recv) {
+        let id = Ty::Named {
+            name: super::jit_core::ARENA_ID.to_string(),
+            args: vec![elem.clone()],
+        };
+        let optional = Ty::Optional(Box::new(elem));
+        return Some(match method {
+            "insert" => (NativeMethod::Arena(ArenaOp::Insert), &[Element], id),
+            "get" => (NativeMethod::Arena(ArenaOp::Get), &[Id], optional),
+            "set" => (NativeMethod::Arena(ArenaOp::Set), &[Id, Element], Ty::Bool),
+            "remove" => (NativeMethod::Arena(ArenaOp::Remove), &[Id], optional),
+            "contains" => (NativeMethod::Arena(ArenaOp::Contains), &[Id], Ty::Bool),
+            "len" => (NativeMethod::Arena(ArenaOp::Len), &[], Ty::I64),
+            "is_empty" => (NativeMethod::Arena(ArenaOp::IsEmpty), &[], Ty::Bool),
+            "clear" => (NativeMethod::Arena(ArenaOp::Clear), &[], Ty::Unit),
+            _ => return None,
+        });
+    }
     use NativeMethod::{
         Core, CoreShared, ListLen, ListPush, StrContains, StrLen, StrStartsWith, Sys,
     };
@@ -1647,6 +1828,7 @@ pub(super) fn native_record(meta: &ProgramMeta<'_>, def: &HirStruct, depth: usiz
         && def.generic_params.is_empty()
         && def.fields.iter().all(|f| {
             matches!(f.ty, Ty::I64 | Ty::F64 | Ty::Bool | Ty::Unit | Ty::Str)
+                || word_or_list_field(&f.ty)
                 || is_recursive_field(&f.ty, &def.name)
                 || nested_record(meta, &f.ty, &def.name)
                     .is_some_and(|child| native_record(meta, child, depth + 1))
@@ -1687,6 +1869,8 @@ pub(super) fn compile_record_scanners<M: Module>(
         let mut ctx = module.make_context();
         ctx.func.signature = sig.clone();
         let drop_str = module.declare_func_in_func(rt.str_drop, &mut ctx.func);
+        let drop_list = module.declare_func_in_func(rt.list_drop, &mut ctx.func);
+        let drop_str_list = module.declare_func_in_func(rt.list_drop_str, &mut ctx.func);
         let enqueue = module.declare_func_in_func(rt.enqueue_deferred_child, &mut ctx.func);
         let child_scan =
             module.declare_func_in_func(if is_optional { record } else { optional }, &mut ctx.func);
@@ -1718,6 +1902,10 @@ pub(super) fn compile_record_scanners<M: Module>(
                 if field.ty == Ty::Str {
                     let child = builder.ins().load(ptr_ty, MemFlags::new(), payload, offset);
                     builder.ins().call(drop_str, &[child]);
+                } else if let Some(strings) = list_field(&field.ty) {
+                    let child = builder.ins().load(ptr_ty, MemFlags::new(), payload, offset);
+                    let drop = if strings { drop_str_list } else { drop_list };
+                    builder.ins().call(drop, &[child]);
                 } else if is_recursive_field(&field.ty, &def.name) {
                     queue_child(&mut builder, offset, 16);
                 } else if let Some(child_def) = nested_record(meta, &field.ty, &def.name) {
