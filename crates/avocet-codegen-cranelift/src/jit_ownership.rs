@@ -338,10 +338,13 @@ fn cfg_body_supported(
                     && binding_ty(place).is_some_and(|ty| {
                         // Perceus drops the previous value of a reassigned local, so a
                         // later definition may move another binding's value into it.
-                        // Every `return` writes the return slot once, right before leaving.
+                        // Every `return` writes the return slot once, right before leaving, and
+                        // each arm of an `if`/`match` expression writes its result temp once.
                         scalar(&ty)
                             || matches!(place, MirPlace::ReturnSlot)
-                            || owned_definitions.insert(place.to_string())
+                            || matches!(place, MirPlace::Temp(_))
+                                && matches!(rvalue, MirRvalue::Use(_))
+                            || owned_definitions.insert(format!("{place:?}"))
                             || matches!(place, MirPlace::Local { .. })
                                 && matches!(
                                     rvalue,
@@ -393,6 +396,39 @@ fn cfg_body_supported(
                                         || operand_ty(op)
                                             .is_some_and(|t| tagged_variants(meta, &t).is_some()))
                             })
+                    }
+                    // Pattern tests read the tag of a non-null enum box.
+                    MirRvalue::VariantTag(op) => {
+                        op_supported(op)
+                            && binding_ty(place) == Some(Ty::I64)
+                            && operand_ty(op).is_some_and(|ty| {
+                                matches!(ty, Ty::Named { .. })
+                                    && tagged_variants(meta, &ty).is_some()
+                            })
+                    }
+                    // Pattern bindings load a payload slot; Perceus duplicates heap payloads.
+                    MirRvalue::VariantField { operand, index } => {
+                        let dest = binding_ty(place);
+                        op_supported(operand)
+                            && dest.as_ref().is_some_and(supported_ty)
+                            && match operand_ty(operand) {
+                                Some(Ty::Optional(inner)) => {
+                                    *index == 0 && dest.as_ref() == Some(inner.as_ref())
+                                }
+                                Some(Ty::Result { ok, err }) => {
+                                    *index == 0
+                                        && (dest.as_ref() == Some(ok.as_ref())
+                                            || dest.as_ref() == Some(err.as_ref()))
+                                }
+                                Some(ty @ Ty::Named { .. }) => {
+                                    tagged_variants(meta, &ty).is_some_and(|variants| {
+                                        variants.iter().any(|(_, slots)| *index < slots.len())
+                                    }) && dest
+                                        .as_ref()
+                                        .is_some_and(|ty| scalar(ty) || *ty == Ty::Str)
+                                }
+                                _ => false,
+                            }
                     }
                     MirRvalue::PropagateTry(op) => {
                         matches!(place, MirPlace::ReturnSlot)
@@ -677,7 +713,10 @@ fn rvalue_roots(rvalue: &MirRvalue, out: &mut Vec<Root>) {
             items.iter().for_each(|op| operand_roots(op, out));
         }
         MirRvalue::StringInterp { parts, .. } => parts.iter().for_each(|op| operand_roots(op, out)),
-        MirRvalue::UnwrapTry(op) | MirRvalue::PropagateTry(op) => operand_roots(op, out),
+        MirRvalue::UnwrapTry(op)
+        | MirRvalue::PropagateTry(op)
+        | MirRvalue::VariantTag(op)
+        | MirRvalue::VariantField { operand: op, .. } => operand_roots(op, out),
         _ => {}
     }
 }

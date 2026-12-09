@@ -1,0 +1,115 @@
+pub enum Shape {
+    Dot
+    Square(i64)
+    Label(str, i64)
+}
+
+pub enum Fault {
+    Empty
+    Bad(str)
+}
+
+fn make(i: i64) -> Shape {
+    if i % 3 == 0 {
+        return Shape.Dot
+    }
+    if i % 3 == 1 {
+        return Shape.Square(i % 7)
+    }
+    return Shape.Label("shape-{i}", i % 5)
+}
+
+fn area(shape: Shape) -> i64 {
+    return match shape {
+        Shape.Dot => 1
+        Shape.Square(side) if side > 3 => side * side
+        Shape.Square(side) => side
+        Shape.Label(name, weight) => name.len() + weight
+    }
+}
+
+fn parse(word: str) -> Result<i64, Fault> {
+    if word.len() == 0 {
+        return Err(Fault.Empty)
+    }
+    if word.starts_with("x") {
+        return Err(Fault.Bad("bad {word}"))
+    }
+    return Ok(word.len())
+}
+
+fn describe(word: str) -> str {
+    return match parse(word) {
+        Ok(n) if n > 3 => "long"
+        Ok(_) => "short"
+        Err(Fault.Empty) => "empty"
+        Err(Fault.Bad(reason)) => reason
+    }
+}
+
+fn keyword(word: str) -> i64 {
+    return match word {
+        "let" => 1
+        "fn" => 2
+        _ => 0
+    }
+}
+
+fn first_upper(n: i64) -> str? {
+    if n % 2 == 0 {
+        return none
+    }
+    return Some("odd-{n}")
+}
+
+fn upper_len(n: i64) -> i64 {
+    return match first_upper(n) {
+        Some(text) => text.len()
+        none => 0
+    }
+}
+
+fn pick(i: i64) -> str {
+    return match i % 4 {
+        0 => ""
+        1 => "x1"
+        2 => "fn"
+        _ => "word"
+    }
+}
+
+fn checked(word: str) -> bool {
+    return word.len() > 0 and keyword(word) == 0 or word == "fn"
+}
+
+fn churn(rounds: i64) -> i64 {
+    let mut i = 0
+    let mut total = 0
+    while i < rounds {
+        let word = pick(i)
+        total += area(make(i)) + describe(word).len() + upper_len(i) + keyword(word)
+        if checked(word) {
+            total += 1
+        }
+        i += 1
+    }
+    return total
+}
+
+pub fn main() {
+    print(churn(1000000))
+}
+
+test "match releases bound payloads and boxes" {
+    assert area(Shape.Label("abc", 2)) == 5
+    assert area(Shape.Square(5)) == 25
+    assert area(Shape.Square(2)) == 2
+    assert describe("x9") == "bad x9"
+    assert describe("hello") == "long"
+    assert describe("") == "empty"
+    assert keyword("fn") == 2
+    assert upper_len(3) == 5
+    assert upper_len(4) == 0
+    assert checked("fn")
+    assert churn(12) == 165
+}

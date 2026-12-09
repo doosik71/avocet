@@ -167,6 +167,14 @@ pub enum MirRvalue {
     OldSnapshot(String),
     UnwrapTry(MirOperand),
     PropagateTry(MirOperand),
+    /// Discriminant of a non-null tagged box (`Result`: `Ok` 0 / `Err` 1; enum: variant index).
+    VariantTag(MirOperand),
+    /// Payload slot `index` of a non-null tagged box (`Some`/`Ok`/`Err` use slot 0). The
+    /// result borrows from the box; Perceus duplicates it into an RC-managed destination.
+    VariantField {
+        operand: MirOperand,
+        index: usize,
+    },
     IterNext(MirOperand),
     AsyncSpawn(String),
     /// Perceus FBIP `drop_reuse(old)` returning a live reuse token (`!= 0`) if `rc == 1 && !pinned`.
@@ -287,6 +295,10 @@ impl fmt::Display for MirRvalue {
                 }
             }
             MirRvalue::UnwrapTry(op) => write!(f, "unwrap_try({op})"),
+            MirRvalue::VariantTag(op) => write!(f, "variant_tag({op})"),
+            MirRvalue::VariantField { operand, index } => {
+                write!(f, "variant_field({operand}, {index})")
+            }
             MirRvalue::PropagateTry(op) => write!(f, "propagate_try({op})"),
             MirRvalue::IterNext(op) => write!(f, "iter_next({op})"),
             MirRvalue::AsyncSpawn(desc) => write!(f, "async({desc})"),

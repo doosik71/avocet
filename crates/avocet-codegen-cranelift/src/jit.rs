@@ -2643,6 +2643,32 @@ fn compile_native_cfg_body<M: Module>(
                                 }
                                 payload
                             }
+                            MirRvalue::VariantTag(op) => {
+                                let (boxed, _) = eval_op(
+                                    &mut builder,
+                                    op,
+                                    &mut local_strings,
+                                    &local_vars,
+                                    &temp_vars,
+                                )?;
+                                builder.ins().load(types::I64, MemFlags::new(), boxed, 0)
+                            }
+                            MirRvalue::VariantField { operand, index } => {
+                                let (boxed, _) = eval_op(
+                                    &mut builder,
+                                    operand,
+                                    &mut local_strings,
+                                    &local_vars,
+                                    &temp_vars,
+                                )?;
+                                let dest_ty = match place {
+                                    MirPlace::Local { id, .. } => local_vars[&id.0].1,
+                                    MirPlace::Temp(id) => temp_vars[&id.0].1,
+                                    _ => clif_val_ty(&cfg.return_type),
+                                };
+                                let offset = ((1 + index) * 8) as i32;
+                                builder.ins().load(dest_ty, MemFlags::new(), boxed, offset)
+                            }
                             // The `none`/`Err` box becomes the caller's result unchanged.
                             MirRvalue::PropagateTry(op) => {
                                 eval_op(

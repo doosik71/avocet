@@ -480,7 +480,9 @@ fn mark_rvalue_vars(rvalue: &MirRvalue, set: &mut HashSet<VarKey>) {
         | MirRvalue::Unary { operand: op, .. }
         | MirRvalue::UnwrapTry(op)
         | MirRvalue::PropagateTry(op)
-        | MirRvalue::IterNext(op) => {
+        | MirRvalue::IterNext(op)
+        | MirRvalue::VariantTag(op)
+        | MirRvalue::VariantField { operand: op, .. } => {
             mark_operand_var(op, set);
         }
         MirRvalue::Binary { left, right, .. } => {

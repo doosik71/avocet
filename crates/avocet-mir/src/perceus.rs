@@ -59,10 +59,32 @@ pub fn needs_rc(ty: &Ty) -> bool {
             false
         }
         Ty::Str | Ty::List(_) | Ty::Map { .. } | Ty::Named { .. } | Ty::Fn { .. } => true,
-        Ty::Optional(inner) => needs_rc(inner),
-        Ty::Result { ok, err } => needs_rc(ok) || needs_rc(err),
+        // `Some`/`Ok`/`Err` allocate a tagged box even around a plain scalar payload.
+        Ty::Optional(inner) => needs_rc(inner) || is_plain_scalar(inner),
+        Ty::Result { ok, err } => {
+            needs_rc(ok) || needs_rc(err) || (is_plain_scalar(ok) && is_plain_scalar(err))
+        }
         Ty::Tuple(elems) => elems.iter().any(needs_rc),
     }
+}
+
+/// Numbers, `bool` and `()`: payloads that a tagged box stores inline.
+fn is_plain_scalar(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::I8
+            | Ty::I16
+            | Ty::I32
+            | Ty::I64
+            | Ty::U8
+            | Ty::U16
+            | Ty::U32
+            | Ty::U64
+            | Ty::F32
+            | Ty::F64
+            | Ty::Bool
+            | Ty::Unit
+    )
 }
 
 /// Ordered key identifying an RC-tracked local or compiler temporary inside a [`MirCfgBody`].
@@ -534,6 +556,20 @@ fn transform_body(
             if let Some(drop_old) = post_overwrite_drop {
                 new_insts.push(drop_old);
             }
+            // A pattern binding borrows a payload out of its box; the destination owns a copy.
+            if let MirInst::Assign {
+                place,
+                rvalue: MirRvalue::VariantField { .. },
+                ..
+            } = inst
+                && let Some(ty) = resolve_place_ty(place, &vars, struct_fields)
+                && needs_rc(&ty)
+            {
+                new_insts.push(MirInst::Dup {
+                    place: place.clone(),
+                    ty,
+                });
+            }
 
             // Exact Liveness Rule: drop every owned RC variable read by this instruction
             // that was NOT moved/consumed and is dead immediately after this instruction!
@@ -739,7 +775,9 @@ fn collect_rvalue_uses(
         | MirRvalue::Unary { operand: op, .. }
         | MirRvalue::UnwrapTry(op)
         | MirRvalue::PropagateTry(op)
-        | MirRvalue::IterNext(op) => collect_operand_uses(op, vars, out),
+        | MirRvalue::IterNext(op)
+        | MirRvalue::VariantTag(op)
+        | MirRvalue::VariantField { operand: op, .. } => collect_operand_uses(op, vars, out),
         MirRvalue::Binary { left, right, .. } => {
             collect_operand_uses(left, vars, out);
             collect_operand_uses(right, vars, out);

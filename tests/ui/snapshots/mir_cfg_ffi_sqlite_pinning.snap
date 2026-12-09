@@ -28,17 +28,17 @@ fn query_version(db_path: str) -> Result<str, DbError> {
     StorageDead(db)
     return _ret
   bb3 (coalesce.some):
-    _t9 = unwrap_try(_t6)
+    _t10 = unwrap_try(_t6)
     StorageLive(raw_ver)
-    raw_ver = _t9
-    _t10 = ffi.c_str_view(raw_ver)
+    raw_ver = _t10
+    _t11 = ffi.c_str_view(raw_ver)
     StorageLive(view)
-    view = _t10
-    _t11 = .to_owned(view)
-    _t12 = Ok(_t11)
-    _ret = _t12
+    view = _t11
+    _t12 = .to_owned(view)
+    _t13 = Ok(_t12)
+    _ret = _t13
     defer_run[scope=0, #0]: ffi { sqlite.sqlite3_close(handle) }
-    _t13 = c:sqlite3.h.sqlite3_close(handle)
+    _t14 = c:sqlite3.h.sqlite3_close(handle)
     StorageDead(view)
     StorageDead(raw_ver)
     StorageDead(handle)
@@ -46,10 +46,11 @@ fn query_version(db_path: str) -> Result<str, DbError> {
     StorageDead(db)
     return _ret
   bb4 (coalesce.none):
-    _t7 = Err(DbError.Unknown)
-    _ret = _t7
+    _t7 = DbError.Unknown
+    _t8 = Err(_t7)
+    _ret = _t8
     defer_run[scope=0, #0]: ffi { sqlite.sqlite3_close(handle) }
-    _t8 = c:sqlite3.h.sqlite3_close(handle)
+    _t9 = c:sqlite3.h.sqlite3_close(handle)
     StorageDead(handle)
     StorageDead(rc)
     StorageDead(db)

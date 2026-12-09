@@ -804,9 +804,15 @@ impl<'a> CfgFnBuilder<'a> {
                     .enums
                     .get(enum_id.0)
                     .map_or("Enum", |e| e.name.as_str());
-                MirOperand::EnumVariant {
+                let variant = MirOperand::EnumVariant {
                     enum_id: *enum_id,
                     name: format!("{enum_name}.{variant}"),
+                };
+                // A unit variant allocates a box: give it a temporary Perceus can release.
+                if crate::perceus::needs_rc(&expr.ty) && !matches!(expr.ty, Ty::Fn { .. }) {
+                    self.assign_temp(expr.ty.clone(), MirRvalue::Use(variant), expr.span)
+                } else {
+                    variant
                 }
             }
             MirExprKind::StringInterp(parts) => {
@@ -945,6 +951,47 @@ impl<'a> CfgFnBuilder<'a> {
                 let _ = self.lower_expr(right);
                 self.switch_to(some_bb);
                 self.assign_temp(expr.ty.clone(), MirRvalue::UnwrapTry(scrutinee), expr.span)
+            }
+            // `and`/`or` evaluate their right operand only when it decides the result.
+            MirExprKind::Binary {
+                op: op @ (BinaryOp::And | BinaryOp::Or),
+                left,
+                right,
+            } => {
+                let lhs = self.lower_expr(left);
+                if self.terminated {
+                    return MirOperand::ConstUnit;
+                }
+                let result = self.new_temp(Ty::Bool);
+                self.push_inst(MirInst::Assign {
+                    place: MirPlace::Temp(result),
+                    rvalue: MirRvalue::Use(lhs.clone()),
+                    span: expr.span,
+                });
+                let rhs_bb = self.new_block("logic.rhs");
+                let merge_bb = self.new_block("logic.merge");
+                let (then_bb, else_bb) = if *op == BinaryOp::And {
+                    (rhs_bb, merge_bb)
+                } else {
+                    (merge_bb, rhs_bb)
+                };
+                self.set_terminator(MirTerminator::SwitchBool {
+                    cond: lhs,
+                    then_bb,
+                    else_bb,
+                });
+                self.switch_to(rhs_bb);
+                let rhs = self.lower_expr(right);
+                if !self.terminated {
+                    self.push_inst(MirInst::Assign {
+                        place: MirPlace::Temp(result),
+                        rvalue: MirRvalue::Use(rhs),
+                        span: expr.span,
+                    });
+                    self.set_terminator(MirTerminator::Goto { target: merge_bb });
+                }
+                self.switch_to(merge_bb);
+                MirOperand::Place(MirPlace::Temp(result))
             }
             MirExprKind::Binary { op, left, right } => {
                 let lhs = self.lower_expr(left);
@@ -1174,6 +1221,71 @@ impl<'a> CfgFnBuilder<'a> {
                     MirOperand::Place(MirPlace::Temp(t))
                 })
             }
+            // Patterns over literals, optionals, `Result`s and tuple enum variants lower to an
+            // explicit test chain whose bindings are real assignments, so ownership passes and
+            // native emitters see every read of the scrutinee.
+            MirExprKind::Match { scrutinee, arms }
+                if arms
+                    .iter()
+                    .all(|arm| self.pattern_lowerable(&arm.pattern, &scrutinee.ty)) =>
+            {
+                let scr_op = self.lower_expr(scrutinee);
+                if self.terminated {
+                    return MirOperand::ConstUnit;
+                }
+                let result_tmp = (expr.ty != Ty::Unit).then(|| self.new_temp(expr.ty.clone()));
+                let merge_bb = self.new_block("match.merge");
+                let mut any_fell_through = false;
+                for (i, arm) in arms.iter().enumerate() {
+                    let next_bb = self.new_block(format!("match.arm{i}.next"));
+                    self.lower_pattern_test(
+                        &arm.pattern,
+                        &scr_op,
+                        &scrutinee.ty,
+                        next_bb,
+                        arm.span,
+                    );
+                    self.push_scope();
+                    self.lower_pattern_bindings(&arm.pattern, &scr_op, &scrutinee.ty, arm.span);
+                    if let Some(guard) = &arm.guard {
+                        let guard_op = self.lower_expr(guard);
+                        if !self.terminated {
+                            let body_bb = self.new_block(format!("match.arm{i}.body"));
+                            let miss = self.miss_block(next_bb);
+                            self.set_terminator(MirTerminator::SwitchBool {
+                                cond: guard_op,
+                                then_bb: body_bb,
+                                else_bb: miss,
+                            });
+                            self.switch_to(body_bb);
+                        }
+                    }
+                    let val = self.lower_expr(&arm.body);
+                    self.pop_scope_normal();
+                    if !self.terminated {
+                        any_fell_through = true;
+                        if let Some(tmp) = result_tmp {
+                            self.push_inst(MirInst::Assign {
+                                place: MirPlace::Temp(tmp),
+                                rvalue: MirRvalue::Use(val),
+                                span: arm.span,
+                            });
+                        }
+                        self.set_terminator(MirTerminator::Goto { target: merge_bb });
+                    }
+                    self.switch_to(next_bb);
+                }
+                // The checker proved the match exhaustive.
+                self.set_terminator(MirTerminator::Unreachable);
+                self.switch_to(merge_bb);
+                if !any_fell_through {
+                    self.set_terminator(MirTerminator::Unreachable);
+                    return MirOperand::ConstUnit;
+                }
+                result_tmp.map_or(MirOperand::ConstUnit, |t| {
+                    MirOperand::Place(MirPlace::Temp(t))
+                })
+            }
             MirExprKind::Match { scrutinee, arms } => {
                 let scr_op = self.lower_expr(scrutinee);
                 if self.terminated {
@@ -1263,6 +1375,284 @@ impl<'a> CfgFnBuilder<'a> {
             }
             MirExprKind::Error => MirOperand::ConstUnit,
         }
+    }
+
+    /// Tag index and payload types of `enum_name.variant` for a non-generic enum.
+    fn enum_variant_layout(&self, enum_name: &str, variant: &str) -> Option<(i64, Vec<Ty>)> {
+        let def = self
+            .ctx
+            .enums
+            .iter()
+            .find(|e| e.name == enum_name && e.generic_params.is_empty())?;
+        let (tag, v) = def
+            .variants
+            .iter()
+            .enumerate()
+            .find(|(_, v)| v.name == variant)?;
+        match &v.kind {
+            avocet_hir::HirEnumVariantKind::Unit => Some((tag as i64, Vec::new())),
+            avocet_hir::HirEnumVariantKind::Tuple(tys) => Some((tag as i64, tys.clone())),
+            avocet_hir::HirEnumVariantKind::Struct(_) => None,
+        }
+    }
+
+    /// Whether `pat`, matched against a value of type `ty`, can be lowered to an explicit test.
+    fn pattern_lowerable(&self, pat: &HirPattern, ty: &Ty) -> bool {
+        match (&pat.kind, ty) {
+            (HirPatternKind::Wildcard | HirPatternKind::Binding(_), _)
+            | (HirPatternKind::IntLit(_), Ty::I64)
+            | (HirPatternKind::BoolLit(_), Ty::Bool)
+            | (HirPatternKind::StringLit(_), Ty::Str)
+            | (HirPatternKind::NoneLit, Ty::Optional(_)) => true,
+            (HirPatternKind::Some(inner), Ty::Optional(inner_ty)) => {
+                self.pattern_lowerable(inner, inner_ty)
+            }
+            (HirPatternKind::Ok(inner), Ty::Result { ok, .. }) => self.pattern_lowerable(inner, ok),
+            (HirPatternKind::Err(inner), Ty::Result { err, .. }) => {
+                self.pattern_lowerable(inner, err)
+            }
+            (
+                HirPatternKind::EnumVariant {
+                    enum_name,
+                    variant,
+                    args,
+                    ..
+                },
+                Ty::Named {
+                    name,
+                    args: ty_args,
+                },
+            ) if name == enum_name && ty_args.is_empty() => self
+                .enum_variant_layout(enum_name, variant)
+                .is_some_and(|(_, tys)| {
+                    tys.len() == args.len()
+                        && args
+                            .iter()
+                            .zip(&tys)
+                            .all(|(arg, ty)| self.pattern_lowerable(arg, ty))
+                }),
+            _ => false,
+        }
+    }
+
+    /// A block that only jumps to `target`, so a failed test leaves through a block with a
+    /// single predecessor (where Perceus releases values that are dead on that path).
+    fn miss_block(&mut self, target: BlockId) -> BlockId {
+        let miss = self.new_block("match.miss");
+        self.blocks[miss.0].terminator = MirTerminator::Goto { target };
+        miss
+    }
+
+    /// Emits the tests of `pat` against `value`, continuing in a block reached only on a match
+    /// and branching to `fail` otherwise. Requires [`Self::pattern_lowerable`].
+    fn lower_pattern_test(
+        &mut self,
+        pat: &HirPattern,
+        value: &MirOperand,
+        ty: &Ty,
+        fail: BlockId,
+        span: ByteSpan,
+    ) {
+        if self.terminated {
+            return;
+        }
+        let literal = match &pat.kind {
+            HirPatternKind::IntLit(raw) => Some(MirOperand::ConstInt(raw.clone())),
+            HirPatternKind::BoolLit(b) => Some(MirOperand::ConstBool(*b)),
+            HirPatternKind::StringLit(text) => Some(MirOperand::ConstStr(text.clone())),
+            _ => None,
+        };
+        if let Some(literal) = literal {
+            let cond = self.assign_temp(
+                Ty::Bool,
+                MirRvalue::Binary {
+                    op: BinaryOp::Eq,
+                    left: value.clone(),
+                    right: literal,
+                },
+                span,
+            );
+            self.branch_on(cond, fail);
+            return;
+        }
+        let (present, payload) = match (&pat.kind, ty) {
+            (HirPatternKind::NoneLit, _) => (false, None),
+            (HirPatternKind::Some(inner), Ty::Optional(inner_ty)) => {
+                (true, Some((inner.as_ref(), inner_ty.as_ref().clone())))
+            }
+            (HirPatternKind::Ok(inner), Ty::Result { ok, .. }) => {
+                (true, Some((inner.as_ref(), ok.as_ref().clone())))
+            }
+            (HirPatternKind::Err(inner), Ty::Result { err, .. }) => {
+                (false, Some((inner.as_ref(), err.as_ref().clone())))
+            }
+            (
+                HirPatternKind::EnumVariant {
+                    enum_name,
+                    variant,
+                    args,
+                    ..
+                },
+                _,
+            ) => {
+                let Some((tag, tys)) = self.enum_variant_layout(enum_name, variant) else {
+                    return;
+                };
+                let tag_v = self.assign_temp(Ty::I64, MirRvalue::VariantTag(value.clone()), span);
+                let cond = self.assign_temp(
+                    Ty::Bool,
+                    MirRvalue::Binary {
+                        op: BinaryOp::Eq,
+                        left: tag_v,
+                        right: MirOperand::ConstInt(tag.to_string()),
+                    },
+                    span,
+                );
+                self.branch_on(cond, fail);
+                for (index, (arg, arg_ty)) in args.iter().zip(tys).enumerate() {
+                    self.lower_payload_test(arg, value, index, &arg_ty, fail, span);
+                }
+                return;
+            }
+            _ => return,
+        };
+        // `SwitchTry` takes its `ok` edge for `Some`/`Ok` and its `err` edge for `none`/`Err`.
+        let pass = self.new_block("match.case");
+        let miss = self.miss_block(fail);
+        let (ok_bb, err_bb) = if present { (pass, miss) } else { (miss, pass) };
+        self.set_terminator(MirTerminator::SwitchTry {
+            scrutinee: value.clone(),
+            ok_bb,
+            err_bb,
+        });
+        self.switch_to(pass);
+        if let Some((inner, inner_ty)) = payload {
+            self.lower_payload_test(inner, value, 0, &inner_ty, fail, span);
+        }
+    }
+
+    /// Continues in a fresh block when `cond` holds and leaves for `fail` otherwise.
+    fn branch_on(&mut self, cond: MirOperand, fail: BlockId) {
+        let pass = self.new_block("match.test");
+        let miss = self.miss_block(fail);
+        self.set_terminator(MirTerminator::SwitchBool {
+            cond,
+            then_bb: pass,
+            else_bb: miss,
+        });
+        self.switch_to(pass);
+    }
+
+    fn lower_payload_test(
+        &mut self,
+        pat: &HirPattern,
+        parent: &MirOperand,
+        index: usize,
+        ty: &Ty,
+        fail: BlockId,
+        span: ByteSpan,
+    ) {
+        if matches!(
+            pat.kind,
+            HirPatternKind::Wildcard | HirPatternKind::Binding(_)
+        ) {
+            return;
+        }
+        let payload = self.assign_temp(
+            ty.clone(),
+            MirRvalue::VariantField {
+                operand: parent.clone(),
+                index,
+            },
+            span,
+        );
+        self.lower_pattern_test(pat, &payload, ty, fail, span);
+    }
+
+    /// Binds the variables of an already matched `pat`.
+    fn lower_pattern_bindings(
+        &mut self,
+        pat: &HirPattern,
+        value: &MirOperand,
+        ty: &Ty,
+        span: ByteSpan,
+    ) {
+        match (&pat.kind, ty) {
+            (HirPatternKind::Binding(id), _) => {
+                self.bind_pattern_local(*id, MirRvalue::Use(value.clone()), span);
+            }
+            (HirPatternKind::Some(inner), Ty::Optional(payload_ty))
+            | (HirPatternKind::Ok(inner), Ty::Result { ok: payload_ty, .. })
+            | (
+                HirPatternKind::Err(inner),
+                Ty::Result {
+                    err: payload_ty, ..
+                },
+            ) => {
+                let payload_ty = payload_ty.as_ref().clone();
+                self.lower_payload_bindings(inner, value, 0, &payload_ty, span);
+            }
+            (
+                HirPatternKind::EnumVariant {
+                    enum_name,
+                    variant,
+                    args,
+                    ..
+                },
+                _,
+            ) => {
+                let Some((_, tys)) = self.enum_variant_layout(enum_name, variant) else {
+                    return;
+                };
+                for (index, (arg, arg_ty)) in args.iter().zip(tys).enumerate() {
+                    self.lower_payload_bindings(arg, value, index, &arg_ty, span);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn lower_payload_bindings(
+        &mut self,
+        pat: &HirPattern,
+        parent: &MirOperand,
+        index: usize,
+        ty: &Ty,
+        span: ByteSpan,
+    ) {
+        let field = MirRvalue::VariantField {
+            operand: parent.clone(),
+            index,
+        };
+        match &pat.kind {
+            HirPatternKind::Binding(id) => self.bind_pattern_local(*id, field, span),
+            HirPatternKind::Some(_)
+            | HirPatternKind::Ok(_)
+            | HirPatternKind::Err(_)
+            | HirPatternKind::EnumVariant { .. }
+                if pattern_binds(pat) =>
+            {
+                let payload = self.assign_temp(ty.clone(), field, span);
+                self.lower_pattern_bindings(pat, &payload, ty, span);
+            }
+            _ => {}
+        }
+    }
+
+    fn bind_pattern_local(&mut self, id: LocalId, rvalue: MirRvalue, span: ByteSpan) {
+        let name = self.local_name(id);
+        self.push_inst(MirInst::StorageLive {
+            local: id,
+            name: name.clone(),
+        });
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.locals.push((id, name.clone()));
+        }
+        self.push_inst(MirInst::Assign {
+            place: MirPlace::Local { id, name },
+            rvalue,
+            span,
+        });
     }
 
     fn assign_temp(&mut self, ty: Ty, rvalue: MirRvalue, span: ByteSpan) -> MirOperand {
@@ -1375,6 +1765,22 @@ fn collect_old_exprs(expr: &HirExpr, out: &mut Vec<(String, Ty, ByteSpan)>) {
             }
         }
         _ => {}
+    }
+}
+
+/// Whether `pat` introduces any variable.
+fn pattern_binds(pat: &HirPattern) -> bool {
+    match &pat.kind {
+        HirPatternKind::Binding(_) => true,
+        HirPatternKind::Some(inner) | HirPatternKind::Ok(inner) | HirPatternKind::Err(inner) => {
+            pattern_binds(inner)
+        }
+        HirPatternKind::EnumVariant { args, .. } => args.iter().any(pattern_binds),
+        HirPatternKind::Tuple(items) => items.iter().any(pattern_binds),
+        HirPatternKind::StructVariant { fields, .. } => {
+            fields.iter().any(|(_, p)| pattern_binds(p))
+        }
+        _ => false,
     }
 }
 

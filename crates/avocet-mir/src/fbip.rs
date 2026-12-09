@@ -503,7 +503,9 @@ fn rvalue_is_safe_for_rc_elision(
         | MirRvalue::OldSnapshot(_)
         | MirRvalue::Lambda { .. }
         | MirRvalue::AsyncSpawn(_)
-        | MirRvalue::IterNext(_) => true,
+        | MirRvalue::IterNext(_)
+        | MirRvalue::VariantTag(_)
+        | MirRvalue::VariantField { .. } => true,
 
         // Storing into a return slot, struct, list, tuple, map, or another variable consumes
         // ownership — block elision if it directly moves a tracked place!
@@ -565,7 +567,9 @@ fn inst_reads_place(inst: &MirInst, target: &MirPlace) -> bool {
         | MirRvalue::Unary { operand: op, .. }
         | MirRvalue::UnwrapTry(op)
         | MirRvalue::PropagateTry(op)
-        | MirRvalue::IterNext(op) => op_reads(op),
+        | MirRvalue::IterNext(op)
+        | MirRvalue::VariantTag(op)
+        | MirRvalue::VariantField { operand: op, .. } => op_reads(op),
         MirRvalue::Binary { left, right, .. } => op_reads(left) || op_reads(right),
         MirRvalue::Call { args, .. } => args.iter().any(|a| op_reads(&a.operand)),
         MirRvalue::StructInit { fields, .. } | MirRvalue::StackStructInit { fields, .. } => {

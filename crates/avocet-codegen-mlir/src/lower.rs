@@ -922,6 +922,29 @@ impl<'a> FnLowerer<'a> {
                 });
                 (res, res_ty)
             }
+            MirRvalue::VariantTag(op) => {
+                let (v, ty) = self.lower_operand(op, ops);
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.variant_tag".to_string(),
+                    result: Some((res.clone(), MlirType::I64)),
+                    operands: vec![(v, ty)],
+                    attrs: Vec::new(),
+                });
+                (res, MlirType::I64)
+            }
+            MirRvalue::VariantField { operand, index } => {
+                let (v, ty) = self.lower_operand(operand, ops);
+                let out_ty = expected_ty.cloned().unwrap_or(MlirType::AvocetObj);
+                let res = self.fresh_val();
+                ops.push(MlirOp::AvocetGeneric {
+                    op_name: "avocet.variant_field".to_string(),
+                    result: Some((res.clone(), out_ty.clone())),
+                    operands: vec![(v, ty)],
+                    attrs: vec![("index".to_string(), MlirAttr::Int(*index as i64))],
+                });
+                (res, out_ty)
+            }
             MirRvalue::UnwrapTry(op) => {
                 let (v, ty) = self.lower_operand(op, ops);
                 let out_ty = expected_ty.cloned().unwrap_or(MlirType::AvocetObj);
@@ -2350,7 +2373,11 @@ fn collect_rvalue_slot_uses(
         | MirRvalue::Unary { operand: op, .. }
         | MirRvalue::UnwrapTry(op)
         | MirRvalue::PropagateTry(op)
-        | MirRvalue::IterNext(op) => collect_operand_slot_uses(op, bb_idx, used_blocks),
+        | MirRvalue::IterNext(op)
+        | MirRvalue::VariantTag(op)
+        | MirRvalue::VariantField { operand: op, .. } => {
+            collect_operand_slot_uses(op, bb_idx, used_blocks)
+        }
         MirRvalue::Binary { left, right, .. } => {
             collect_operand_slot_uses(left, bb_idx, used_blocks);
             collect_operand_slot_uses(right, bb_idx, used_blocks);
