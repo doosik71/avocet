@@ -1436,7 +1436,24 @@ impl<'a> Parser<'a> {
     fn parse_let_stmt(&mut self) -> Option<LetStmt> {
         let let_tok = self.expect(&TokenKind::Let, ErrorCode::E1020)?;
         let is_mut = self.eat(&TokenKind::Mut).is_some();
-        let name = self.parse_ident("variable name after 'let'")?;
+        // `let (a, b) = …` / `let Some(x) = …`: a pattern in place of a single name. HIR
+        // accepts the irrefutable ones (tuples, bindings, `_`).
+        let destructures = matches!(self.peek_kind(), TokenKind::LParen)
+            || matches!(self.peek_kind(), TokenKind::Ident(_))
+                && matches!(
+                    self.peek_offset_kind(1),
+                    TokenKind::LParen | TokenKind::Dot | TokenKind::LBrace
+                );
+        let (name, pattern) = if destructures {
+            let pattern = self.parse_pattern();
+            let name = Ident {
+                name: String::new(),
+                span: pattern.span,
+            };
+            (name, Some(pattern))
+        } else {
+            (self.parse_ident("variable name after 'let'")?, None)
+        };
         let ty = if self.eat(&TokenKind::Colon).is_some() {
             Some(self.parse_type())
         } else {
@@ -1457,6 +1474,7 @@ impl<'a> Parser<'a> {
                 span: let_tok.span.merge(name.span),
                 is_mut,
                 name,
+                pattern,
                 ty,
                 value: Expr {
                     kind: ExprKind::Error,
@@ -1469,6 +1487,7 @@ impl<'a> Parser<'a> {
         Some(LetStmt {
             is_mut,
             name,
+            pattern,
             ty,
             value,
             span,
@@ -1753,6 +1772,11 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.expect_closing(&TokenKind::Gt, lt_open.span, "'<'");
+                // `Box<str> { value: "a" }`: a struct literal with explicit type arguments.
+                if self.check(&TokenKind::LBrace) {
+                    let path = expr_to_path(&lhs)?;
+                    return Some(self.parse_struct_lit_body(path, generic_args));
+                }
                 let open = self.expect(&TokenKind::LParen, ErrorCode::E1020)?;
                 let mut args = Vec::new();
                 while !self.is_eof() && !self.check(&TokenKind::RParen) {
@@ -1830,35 +1854,44 @@ impl<'a> Parser<'a> {
                     && self.looks_like_struct_lit_body() =>
             {
                 let path = expr_to_path(&lhs)?;
-                let open = self.bump();
-                let prev_allow = self.allow_struct_lit;
-                self.allow_struct_lit = true;
-                let mut fields = Vec::new();
-                while !self.is_eof() && !self.check(&TokenKind::RBrace) {
-                    let before = self.pos;
-                    if let Some(field_name) = self.parse_ident("struct field name") {
-                        self.expect(&TokenKind::Colon, ErrorCode::E1020);
-                        let value = self.parse_expr();
-                        let fspan = field_name.span.merge(value.span);
-                        fields.push(StructLitField {
-                            name: field_name,
-                            value,
-                            span: fspan,
-                        });
-                        self.eat(&TokenKind::Comma);
-                    } else if self.pos == before {
-                        self.bump();
-                    }
-                }
-                self.allow_struct_lit = prev_allow;
-                let close = self.expect_closing(&TokenKind::RBrace, open.span, "'{'");
-                let span = path.span.merge(close);
-                Some(Expr {
-                    kind: ExprKind::StructLit { path, fields },
-                    span,
-                })
+                Some(self.parse_struct_lit_body(path, Vec::new()))
             }
             _ => None,
+        }
+    }
+
+    /// The `{ field: value, ... }` of a struct literal, at its `{`.
+    fn parse_struct_lit_body(&mut self, path: Path, generic_args: Vec<TypeExpr>) -> Expr {
+        let open = self.bump();
+        let prev_allow = self.allow_struct_lit;
+        self.allow_struct_lit = true;
+        let mut fields = Vec::new();
+        while !self.is_eof() && !self.check(&TokenKind::RBrace) {
+            let before = self.pos;
+            if let Some(field_name) = self.parse_ident("struct field name") {
+                self.expect(&TokenKind::Colon, ErrorCode::E1020);
+                let value = self.parse_expr();
+                let fspan = field_name.span.merge(value.span);
+                fields.push(StructLitField {
+                    name: field_name,
+                    value,
+                    span: fspan,
+                });
+                self.eat(&TokenKind::Comma);
+            } else if self.pos == before {
+                self.bump();
+            }
+        }
+        self.allow_struct_lit = prev_allow;
+        let close = self.expect_closing(&TokenKind::RBrace, open.span, "'{'");
+        let span = path.span.merge(close);
+        Expr {
+            kind: ExprKind::StructLit {
+                path,
+                generic_args,
+                fields,
+            },
+            span,
         }
     }
 
@@ -1894,11 +1927,23 @@ impl<'a> Parser<'a> {
                             return false;
                         }
                         let after = self.tokens.get(self.pos + offset + 1);
-                        return matches!(
-                            after,
-                            Some(tok)
-                                if tok.kind == TokenKind::LParen && !tok.leading_newline
-                        );
+                        return match after {
+                            Some(tok) if tok.leading_newline => false,
+                            Some(tok) if tok.kind == TokenKind::LParen => true,
+                            // `Box<str> { value: … }` / `Empty<T> {}`
+                            Some(tok) if tok.kind == TokenKind::LBrace => {
+                                self.allow_struct_lit
+                                    && match self.peek_offset_kind(offset + 2) {
+                                        TokenKind::RBrace => true,
+                                        TokenKind::Ident(_) => matches!(
+                                            self.peek_offset_kind(offset + 3),
+                                            TokenKind::Colon
+                                        ),
+                                        _ => false,
+                                    }
+                            }
+                            _ => false,
+                        };
                     }
                 }
                 TokenKind::Ident(_)

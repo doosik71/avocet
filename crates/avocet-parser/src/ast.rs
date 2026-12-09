@@ -273,7 +273,10 @@ pub enum Stmt {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LetStmt {
     pub is_mut: bool,
+    /// The bound name; for a destructuring `let` it is empty and spans the pattern.
     pub name: Ident,
+    /// `let (a, b) = …`: a destructuring pattern in place of a single name.
+    pub pattern: Option<Pattern>,
     pub ty: Option<TypeExpr>,
     pub value: Expr,
     pub span: ByteSpan,
@@ -424,6 +427,8 @@ pub enum ExprKind {
     TupleLit(Vec<Expr>),
     StructLit {
         path: Path,
+        /// Explicit type arguments: `Box<str> { value: "a" }`.
+        generic_args: Vec<TypeExpr>,
         fields: Vec<StructLitField>,
     },
     Lambda {

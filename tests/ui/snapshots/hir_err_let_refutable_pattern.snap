@@ -1,0 +1,33 @@
+---
+source: crates/avocet-hir/tests/ui_hir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E4012",
+      "severity": "error",
+      "category": "non_exhaustive_match",
+      "message": "This pattern may not match, so 'let' cannot use it; 'let' takes tuple, binding and '_' patterns. Use 'match' to handle the other cases.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_let_refutable_pattern.avo",
+          "line": 9,
+          "col_start": 9,
+          "col_end": 16,
+          "snippet": "let Some(v) = find(3)",
+          "label": "refutable pattern in 'let'"
+        }
+      ]
+    }
+  ]
+}

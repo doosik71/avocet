@@ -50,6 +50,28 @@ enum EnumVariantMetaKind {
     Struct(Vec<StructFieldMeta>),
 }
 
+impl EnumVariantMetaKind {
+    /// The payload types of an instance of a generic enum (`T` → `i64` in `Maybe<i64>`).
+    fn substitute(self, subst: &HashMap<String, Ty>) -> Self {
+        if subst.is_empty() {
+            return self;
+        }
+        match self {
+            Self::Unit => Self::Unit,
+            Self::Tuple(tys) => Self::Tuple(tys.iter().map(|t| t.substitute(subst)).collect()),
+            Self::Struct(fields) => Self::Struct(
+                fields
+                    .into_iter()
+                    .map(|f| StructFieldMeta {
+                        ty: f.ty.substitute(subst),
+                        ..f
+                    })
+                    .collect(),
+            ),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct EnumVariantMeta {
     name: String,
@@ -60,6 +82,7 @@ struct EnumVariantMeta {
 struct EnumMeta {
     id: EnumId,
     name: String,
+    generic_params: Vec<String>,
     variants: Vec<EnumVariantMeta>,
     span: ByteSpan,
 }
@@ -334,6 +357,7 @@ impl<'a> Lowerer<'a> {
                     self.enums.push(EnumMeta {
                         id,
                         name: e.name.name.clone(),
+                        generic_params: e.generic_params.iter().map(|g| g.name.clone()).collect(),
                         variants,
                         span: e.name.span,
                     });
@@ -586,9 +610,12 @@ impl<'a> Lowerer<'a> {
                 .map(|v| {
                     let shape = match &v.kind {
                         EnumVariantMetaKind::Unit => VariantPatternShape::Unit,
-                        EnumVariantMetaKind::Tuple(tys) => VariantPatternShape::Tuple(tys.len()),
+                        EnumVariantMetaKind::Tuple(tys) => VariantPatternShape::Tuple(tys.clone()),
                         EnumVariantMetaKind::Struct(fields) => VariantPatternShape::Struct(
-                            fields.iter().map(|f| f.name.clone()).collect(),
+                            fields
+                                .iter()
+                                .map(|f| (f.name.clone(), f.ty.clone()))
+                                .collect(),
                         ),
                     };
                     (v.name.clone(), shape)
@@ -596,6 +623,7 @@ impl<'a> Lowerer<'a> {
                 .collect();
             return Some(EnumShape {
                 display_name: emeta.name.clone(),
+                generic_params: emeta.generic_params.clone(),
                 variants,
             });
         }
@@ -616,9 +644,12 @@ impl<'a> Lowerer<'a> {
                 .map(|v| {
                     let shape = match &v.kind {
                         HirEnumVariantKind::Unit => VariantPatternShape::Unit,
-                        HirEnumVariantKind::Tuple(tys) => VariantPatternShape::Tuple(tys.len()),
+                        HirEnumVariantKind::Tuple(tys) => VariantPatternShape::Tuple(tys.clone()),
                         HirEnumVariantKind::Struct(fields) => VariantPatternShape::Struct(
-                            fields.iter().map(|f| f.name.clone()).collect(),
+                            fields
+                                .iter()
+                                .map(|f| (f.name.clone(), f.ty.clone()))
+                                .collect(),
                         ),
                     };
                     (v.name.clone(), shape)
@@ -626,6 +657,7 @@ impl<'a> Lowerer<'a> {
                 .collect();
             return Some(EnumShape {
                 display_name: display_prefix,
+                generic_params: he.generic_params.clone(),
                 variants,
             });
         }
@@ -1463,6 +1495,12 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         self.push_scope();
         let mut stmts = Vec::with_capacity(block.stmts.len());
         for stmt in &block.stmts {
+            if let ast::Stmt::Let(l) = stmt
+                && let Some(pattern) = &l.pattern
+            {
+                self.check_let_pattern(l, pattern, &mut stmts);
+                continue;
+            }
             stmts.push(self.check_stmt(stmt));
         }
         let tail_expr = block
@@ -1477,6 +1515,75 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             tail_expr,
             ty,
             span: block.span,
+        }
+    }
+
+    /// `let (a, (b, _)) = value`: binds the value to a hidden local, then each name of the
+    /// pattern to the tuple element it names (`let a = tmp.0`, `let b = tmp.1.0`), so later
+    /// passes see only ordinary `let`s. Only irrefutable patterns are accepted: tuples,
+    /// bindings and `_`; a pattern that may not match (`Some(x)`, a literal, an enum variant)
+    /// raises `E4012` and asks for a `match`. `let mut` makes every binding mutable.
+    fn check_let_pattern(
+        &mut self,
+        l: &ast::LetStmt,
+        pattern: &ast::Pattern,
+        out: &mut Vec<HirStmt>,
+    ) {
+        let annotated = l.ty.as_ref().map(|t| self.lowerer.resolve_type(t));
+        let value = self.check_expr(&l.value, annotated.as_ref());
+        let ty = if let Some(ann) = annotated {
+            self.expect_assignable(&ann, &value.ty, value.span, "variable initializer");
+            ann
+        } else {
+            value.ty.clone()
+        };
+        let tmp = self.add_local(
+            format!("__let{}", pattern.span.start),
+            false,
+            ty.clone(),
+            pattern.span,
+            BindingOrigin::Let {
+                insert_mut_at: pattern.span.start,
+            },
+        );
+        let checked = self.check_pattern(pattern, &ty);
+        out.push(HirStmt::Let {
+            local_id: tmp,
+            value,
+            span: l.span,
+        });
+
+        let mut refutable = None;
+        let mut bindings = Vec::new();
+        let source = HirExpr {
+            kind: HirExprKind::Local(tmp),
+            ty,
+            span: pattern.span,
+        };
+        collect_let_bindings(&checked, source, &mut bindings, &mut refutable);
+        if let Some(span) = refutable {
+            self.lowerer.emit_error(
+                ErrorCode::E4012,
+                "This pattern may not match, so 'let' cannot use it; 'let' takes tuple, binding and '_' patterns. Use 'match' to handle the other cases.",
+                span,
+                "refutable pattern in 'let'",
+            );
+            return;
+        }
+        for (local_id, value) in bindings {
+            // A destructured name is made mutable by `let mut (…)`, since `mut` is not part
+            // of a pattern.
+            let info = &mut self.locals[local_id.0];
+            info.is_mut = l.is_mut;
+            info.origin = BindingOrigin::Let {
+                insert_mut_at: pattern.span.start,
+            };
+            let span = info.decl_span;
+            out.push(HirStmt::Let {
+                local_id,
+                value,
+                span,
+            });
         }
     }
 
@@ -1876,9 +1983,11 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     span: expr.span,
                 }
             }
-            ast::ExprKind::StructLit { path, fields } => {
-                self.check_struct_lit(path, fields, expr.span)
-            }
+            ast::ExprKind::StructLit {
+                path,
+                generic_args,
+                fields,
+            } => self.check_struct_lit(path, generic_args, fields, expect_ty, expr.span),
             ast::ExprKind::Lambda { params, body } => {
                 self.check_lambda(params, body, expect_ty, expr.span)
             }
@@ -2243,16 +2352,16 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         span,
                     };
                 };
-                let enum_ty = Ty::Named {
-                    name: format!("{mod_path}.{}", he.name),
-                    args: Vec::new(),
-                };
+                let enum_name = format!("{mod_path}.{}", he.name);
                 let ty = match &variant.kind {
-                    HirEnumVariantKind::Unit => enum_ty,
-                    HirEnumVariantKind::Tuple(params) => Ty::Fn {
-                        params: params.clone(),
-                        ret: Box::new(enum_ty),
-                    },
+                    HirEnumVariantKind::Unit => self.enum_instance(&enum_name, expect_ty, false).0,
+                    HirEnumVariantKind::Tuple(params) => {
+                        let (enum_ty, subst) = self.enum_instance(&enum_name, None, true);
+                        Ty::Fn {
+                            params: params.iter().map(|p| p.substitute(&subst)).collect(),
+                            ret: Box::new(enum_ty),
+                        }
+                    }
                     HirEnumVariantKind::Struct(_) => {
                         self.lowerer.emit_error(
                             ErrorCode::E4001,
@@ -2263,7 +2372,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                             span,
                             "expected struct literal fields '{ ... }'",
                         );
-                        enum_ty
+                        self.enum_instance(&enum_name, expect_ty, false).0
                     }
                 };
                 return HirExpr {
@@ -2374,16 +2483,16 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     span,
                 };
             };
-            let enum_ty = Ty::Named {
-                name: emeta.name.clone(),
-                args: Vec::new(),
-            };
+            let (enum_ty, _) = self.enum_instance(&emeta.name, expect_ty, false);
             let ty = match &variant.kind {
                 EnumVariantMetaKind::Unit => enum_ty,
-                EnumVariantMetaKind::Tuple(params) => Ty::Fn {
-                    params: params.clone(),
-                    ret: Box::new(enum_ty),
-                },
+                EnumVariantMetaKind::Tuple(params) => {
+                    let (open_ty, subst) = self.enum_instance(&emeta.name, None, true);
+                    Ty::Fn {
+                        params: params.iter().map(|p| p.substitute(&subst)).collect(),
+                        ret: Box::new(open_ty),
+                    }
+                }
                 EnumVariantMetaKind::Struct(_) => {
                     self.lowerer.emit_error(
                         ErrorCode::E4001,
@@ -2493,10 +2602,60 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         }
     }
 
+    /// The type arguments a literal of generic type `type_name` starts from: the explicit ones
+    /// (`Box<str> { … }`), else those of the expected type (`let b: Box<str> = Box { … }`).
+    /// Field values and constructor arguments bind the rest.
+    fn seed_generic_args(
+        &mut self,
+        type_name: &str,
+        generic_params: &[String],
+        explicit: &[ast::TypeExpr],
+        expect_ty: Option<&Ty>,
+        span: ByteSpan,
+    ) -> HashMap<String, Ty> {
+        let mut seeded = HashMap::new();
+        if !explicit.is_empty() {
+            if explicit.len() != generic_params.len() {
+                self.lowerer.emit_error(
+                    ErrorCode::E4003,
+                    format!(
+                        "'{type_name}' takes {} type argument(s), found {}.",
+                        generic_params.len(),
+                        explicit.len()
+                    ),
+                    span,
+                    format!("expected {} type argument(s)", generic_params.len()),
+                );
+            }
+            for (g, arg) in generic_params.iter().zip(explicit) {
+                let ty = self.lowerer.resolve_type(arg);
+                seeded.insert(g.clone(), ty);
+            }
+            return seeded;
+        }
+        let expect_ty = match expect_ty {
+            Some(Ty::Optional(inner)) => Some(inner.as_ref()),
+            other => other,
+        };
+        if let Some(Ty::Named { name, args }) = expect_ty
+            && name == type_name
+            && args.len() == generic_params.len()
+        {
+            for (g, arg) in generic_params.iter().zip(args) {
+                if !arg.is_error() {
+                    seeded.insert(g.clone(), arg.clone());
+                }
+            }
+        }
+        seeded
+    }
+
     fn check_struct_lit(
         &mut self,
         path: &ast::Path,
+        generic_args: &[ast::TypeExpr],
         fields: &[ast::StructLitField],
+        expect_ty: Option<&Ty>,
         span: ByteSpan,
     ) -> HirExpr {
         // Resolve `StructName`, `alias.StructName`, `EnumName.VariantName`, or `alias.EnumName.VariantName`
@@ -2618,7 +2777,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                             None,
                             Some((eid, vmeta.name.clone())),
                             emeta.name,
-                            Vec::new(),
+                            emeta.generic_params.clone(),
                             sfields.clone(),
                         ),
                         _ => {
@@ -2734,7 +2893,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                             None,
                             Some((he.id, vmeta.name.clone())),
                             format!("{mod_path}.{}", he.name),
-                            Vec::new(),
+                            he.generic_params.clone(),
                             fmetas,
                         )
                     }
@@ -2773,7 +2932,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
 
         let mut seen: HashMap<String, ByteSpan> = HashMap::new();
         let mut lowered_fields = Vec::with_capacity(fields.len());
-        let mut inferred_generics: HashMap<String, Ty> = HashMap::new();
+        let mut inferred_generics =
+            self.seed_generic_args(&type_name, &generic_params, generic_args, expect_ty, span);
 
         for f in fields {
             if let Some(&prev) = seen.get(&f.name.name) {
@@ -4236,6 +4396,23 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
 
         // Case 3: Indirect / function-value / enum-tuple-variant call
         let checked_callee = self.check_expr(callee, None);
+        if matches!(checked_callee.kind, HirExprKind::EnumVariant { .. })
+            && let Ty::Fn { params, ret } = checked_callee.ty.clone()
+            && let Ty::Named {
+                name: enum_name,
+                args: enum_args,
+            } = *ret
+            && !enum_args.is_empty()
+        {
+            return self.check_enum_constructor_call(
+                checked_callee,
+                &enum_name,
+                &params,
+                args,
+                expect_ty,
+                span,
+            );
+        }
         let mut lowered_args = Vec::with_capacity(args.len());
         match checked_callee.ty.clone() {
             Ty::Fn { params, ret } => {
@@ -4822,10 +4999,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     };
                 };
 
-                let enum_ty = Ty::Named {
-                    name: enum_name.clone(),
-                    args: Vec::new(),
-                };
+                let (enum_ty, subst) = self.enum_instance(&enum_name, Some(expected), false);
+                let vkind = vkind.substitute(&subst);
                 self.expect_assignable(expected, &enum_ty, pat.span, "enum variant pattern");
 
                 let lowered_args = match vkind {
@@ -4898,10 +5073,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     };
                 };
 
-                let enum_ty = Ty::Named {
-                    name: enum_name.clone(),
-                    args: Vec::new(),
-                };
+                let (enum_ty, subst) = self.enum_instance(&enum_name, Some(expected), false);
+                let vkind = vkind.substitute(&subst);
                 self.expect_assignable(expected, &enum_ty, pat.span, "struct variant pattern");
 
                 let EnumVariantMetaKind::Struct(sfields) = vkind else {
@@ -4971,6 +5144,136 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 ty: Ty::Error,
                 span: pat.span,
             },
+        }
+    }
+
+    /// The generic parameters of enum `name`: a local enum or an imported `mod.Enum`.
+    fn enum_generic_params(&self, name: &str) -> Vec<String> {
+        if let Some(&id) = self.lowerer.enum_map.get(name) {
+            return self.lowerer.enums[id.0].generic_params.clone();
+        }
+        if let Some((mod_path, enum_name)) = name.rsplit_once('.')
+            && let Some(export) = self.lowerer.registry.and_then(|r| r.get(mod_path))
+            && let Some((_, he)) = export.enums.get(enum_name)
+        {
+            return he.generic_params.clone();
+        }
+        Vec::new()
+    }
+
+    /// The instance of enum `name` that `expected` names (`Maybe<i64>` for `Maybe`), with the
+    /// binding of each generic parameter. A parameter `expected` leaves open stays a
+    /// placeholder named after it when `open_as_param`, for constructor arguments to bind
+    /// (see `check_enum_constructor_call`), and is `Ty::Error` otherwise.
+    fn enum_instance(
+        &self,
+        name: &str,
+        expected: Option<&Ty>,
+        open_as_param: bool,
+    ) -> (Ty, HashMap<String, Ty>) {
+        let generics = self.enum_generic_params(name);
+        let expected = match expected {
+            Some(Ty::Optional(inner)) => Some(inner.as_ref()),
+            other => other,
+        };
+        let args: Vec<Ty> = match expected {
+            Some(Ty::Named { name: n, args }) if n == name && args.len() == generics.len() => {
+                args.clone()
+            }
+            _ => generics
+                .iter()
+                .map(|g| {
+                    if open_as_param {
+                        Ty::Named {
+                            name: g.clone(),
+                            args: Vec::new(),
+                        }
+                    } else {
+                        Ty::Error
+                    }
+                })
+                .collect(),
+        };
+        let subst = generics.into_iter().zip(args.iter().cloned()).collect();
+        (
+            Ty::Named {
+                name: name.to_string(),
+                args,
+            },
+            subst,
+        )
+    }
+
+    /// `Maybe.Just(5)`: a tuple-variant constructor of a generic enum. Its arguments bind the
+    /// enum's type parameters, after those of the expected type (`let m: Maybe<i64> = …`), so
+    /// the value has type `Maybe<i64>` rather than the bare `Maybe`.
+    fn check_enum_constructor_call(
+        &mut self,
+        mut callee: HirExpr,
+        enum_name: &str,
+        params: &[Ty],
+        args: &[ast::Expr],
+        expect_ty: Option<&Ty>,
+        span: ByteSpan,
+    ) -> HirExpr {
+        let generics = self.enum_generic_params(enum_name);
+        let mut bindings = self.seed_generic_args(enum_name, &generics, &[], expect_ty, span);
+        if args.len() != params.len() {
+            self.lowerer.emit_error(
+                ErrorCode::E4003,
+                format!(
+                    "Expected {} argument(s), found {}.",
+                    params.len(),
+                    args.len()
+                ),
+                span,
+                format!("expected {} argument(s)", params.len()),
+            );
+        }
+        let mut lowered = Vec::with_capacity(args.len());
+        for (i, arg) in args.iter().enumerate() {
+            let Some(param) = params.get(i) else {
+                lowered.push(self.check_expr(arg, None));
+                continue;
+            };
+            let hint = param.substitute(&bindings);
+            let open = hint
+                .named_type_name()
+                .is_some_and(|n| generics.iter().any(|g| g == n));
+            let checked = self.check_expr(arg, (!open).then_some(&hint));
+            Ty::infer_generic_bindings(param, &checked.ty, &generics, &mut bindings);
+            self.expect_assignable(
+                &param.substitute(&bindings),
+                &checked.ty,
+                checked.span,
+                "call argument",
+            );
+            lowered.push(checked);
+        }
+        let ret_args: Vec<Ty> = generics
+            .iter()
+            .map(|g| bindings.get(g).cloned().unwrap_or(Ty::Error))
+            .collect();
+        let instance: HashMap<String, Ty> = generics
+            .iter()
+            .cloned()
+            .zip(ret_args.iter().cloned())
+            .collect();
+        let ret = Ty::Named {
+            name: enum_name.to_string(),
+            args: ret_args,
+        };
+        callee.ty = Ty::Fn {
+            params: params.iter().map(|p| p.substitute(&instance)).collect(),
+            ret: Box::new(ret.clone()),
+        };
+        HirExpr {
+            kind: HirExprKind::Call {
+                callee: HirCallee::Dynamic(Box::new(callee)),
+                args: lowered,
+            },
+            ty: ret,
+            span,
         }
     }
 
@@ -5124,5 +5427,41 @@ fn expr_always_returns(expr: &HirExpr) -> bool {
             ..
         } => module == "std.process" && name == "exit",
         _ => false,
+    }
+}
+
+/// The names an irrefutable `let` pattern binds, each with the part of `source` it takes
+/// (`tmp.1.0` for `b` in `(a, (b, _))`). The span of the first part that may not match goes to
+/// `refutable`.
+fn collect_let_bindings(
+    pat: &HirPattern,
+    source: HirExpr,
+    bindings: &mut Vec<(LocalId, HirExpr)>,
+    refutable: &mut Option<ByteSpan>,
+) {
+    match &pat.kind {
+        HirPatternKind::Wildcard | HirPatternKind::Error => {}
+        HirPatternKind::Binding(id) => bindings.push((*id, source)),
+        HirPatternKind::Tuple(elems) => {
+            let elem_tys = match &source.ty {
+                Ty::Tuple(tys) => tys.clone(),
+                _ => Vec::new(),
+            };
+            for (i, elem) in elems.iter().enumerate() {
+                let field = HirExpr {
+                    kind: HirExprKind::Field {
+                        base: Box::new(source.clone()),
+                        field: i.to_string(),
+                        field_span: elem.span,
+                    },
+                    ty: elem_tys.get(i).cloned().unwrap_or(Ty::Error),
+                    span: elem.span,
+                };
+                collect_let_bindings(elem, field, bindings, refutable);
+            }
+        }
+        _ => {
+            refutable.get_or_insert(pat.span);
+        }
     }
 }

@@ -196,6 +196,7 @@ pub(super) fn user_method_key(
 /// Types the CFG bindings of `cfg` as `i64` wherever they hold an integer of another width,
 /// and as `()` wherever they hold an empty tuple (see `prepare_program`).
 pub(super) fn widen_int_types(cfg: &mut avocet_mir::MirCfgBody) {
+    check_narrow_results(cfg);
     fn widen(ty: &mut Ty) {
         match ty {
             // `u64` keeps its own formatting and ordering (`__fmt`, `__sorted_u64`).
@@ -222,6 +223,70 @@ pub(super) fn widen_int_types(cfg: &mut avocet_mir::MirCfgBody) {
         {
             *rvalue = MirRvalue::Use(MirOperand::ConstUnit);
         }
+    }
+}
+
+/// Follows each arithmetic result of a sized integer narrower than 64 bits (`+ - * /`, a
+/// negation, or a compound assignment) with a conversion of the result to its own type, so
+/// that a value outside the type's range raises `E3021` once `widen_int_types` has made every
+/// width a 64-bit word. A struct field keeps its declared type in the program metadata and
+/// the native translator checks a compound assignment to it there.
+fn check_narrow_results(cfg: &mut avocet_mir::MirCfgBody) {
+    fn declared_ty(cfg: &avocet_mir::MirCfgBody, place: &MirPlace) -> Option<Ty> {
+        match place {
+            MirPlace::Field { base, field } => match declared_ty(cfg, base)? {
+                Ty::Tuple(elems) => elems.get(field.parse::<usize>().ok()?).cloned(),
+                _ => None,
+            },
+            MirPlace::Index { base, .. } => match declared_ty(cfg, base)? {
+                Ty::List(elem) => Some(*elem),
+                _ => None,
+            },
+            _ => cfg_binding_ty(cfg, place),
+        }
+    }
+    let mut checks = Vec::new();
+    for (b, bb) in cfg.blocks.iter().enumerate() {
+        for (i, inst) in bb.insts.iter().enumerate() {
+            let (place, span) = match inst {
+                MirInst::Assign {
+                    place,
+                    rvalue:
+                        MirRvalue::Binary {
+                            op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div,
+                            ..
+                        }
+                        | MirRvalue::Unary {
+                            op: avocet_parser::UnaryOp::Neg,
+                            ..
+                        },
+                    span,
+                }
+                | MirInst::CompoundAssign { place, span, .. } => (place, *span),
+                _ => continue,
+            };
+            if let Some(ty) = declared_ty(cfg, place)
+                && ty.narrow_int_range().is_some()
+            {
+                checks.push((b, i, place.clone(), ty, span));
+            }
+        }
+    }
+    for (b, i, place, ty, span) in checks.into_iter().rev() {
+        cfg.blocks[b].insts.insert(
+            i + 1,
+            MirInst::Assign {
+                place: place.clone(),
+                rvalue: MirRvalue::Call {
+                    callee: ty.to_string(),
+                    args: vec![avocet_mir::MirCfgArg {
+                        operand: MirOperand::Place(place),
+                        pass_by_mut: false,
+                    }],
+                },
+                span,
+            },
+        );
     }
 }
 
@@ -811,8 +876,14 @@ fn cfg_body_supported(
             .enumerate()
             .find(|(_, v)| v.name == variant)?;
         match &v.kind {
-            avocet_hir::HirEnumVariantKind::Unit => Some((tag, Vec::new())),
-            avocet_hir::HirEnumVariantKind::Tuple(tys) => Some((tag, tys.clone())),
+            avocet_hir::HirEnumVariantKind::Unit => Some((tag, Vec::<Option<Ty>>::new())),
+            // `None` stands for a type parameter, which any scalar or `str` instantiates.
+            avocet_hir::HirEnumVariantKind::Tuple(tys) => Some((
+                tag,
+                tys.iter()
+                    .map(|t| (!enum_type_param(def, t)).then(|| t.clone()))
+                    .collect::<Vec<_>>(),
+            )),
             avocet_hir::HirEnumVariantKind::Struct(_) => None,
         }
     };
@@ -989,13 +1060,17 @@ fn cfg_body_supported(
                 && args.iter().zip(&payloads).all(|(arg, ty)| {
                     !arg.pass_by_mut
                         && op_supported(&arg.operand)
-                        && operand_ty(&arg.operand).as_ref() == Some(ty)
+                        && match (operand_ty(&arg.operand), ty) {
+                            (Some(actual), Some(ty)) => actual == *ty,
+                            (Some(actual), None) => leaf_payload(&actual),
+                            (None, _) => false,
+                        }
                 });
         }
         if let Some(key) = user_method_key(cfg, callee, args, |k| callees.contains_key(k)) {
             return callees
                 .get(&key)
-                .is_some_and(|ret| !(discarded && !value(ret)))
+                .is_some_and(|ret| !discarded || value(ret))
                 && args.iter().all(arg_supported);
         }
         if !callees.contains_key(callee) {
@@ -1037,7 +1112,7 @@ fn cfg_body_supported(
                         .is_ok_and(|d| d != 0 && d != -1)));
             return receiver_ok
                 && divisor_ok
-                && !(discarded && !value(&ret))
+                && (!discarded || value(&ret))
                 && rest.len() == params.len()
                 && rest.iter().zip(params).all(|(arg, param)| {
                     let expected = match param {
@@ -1062,7 +1137,7 @@ fn cfg_body_supported(
         // A discarded heap result would have no owner to release it.
         callees
             .get(callee)
-            .is_some_and(|ret| !(discarded && !value(ret)))
+            .is_some_and(|ret| !discarded || value(ret))
             && args.iter().all(arg_supported)
     };
 
@@ -1161,7 +1236,7 @@ fn cfg_body_supported(
             } => {
                 let field_ty = operand_ty(&MirOperand::Place(place.clone()));
                 matches!(**base, MirPlace::Local { .. })
-                    && binding_ty(base).is_some_and(|ty| meta.struct_def(&ty).is_some())
+                    && binding_ty(base).is_some_and(|ty| record_ty(meta, &ty))
                     && field_ty.as_ref().is_some_and(|ty| {
                         value(ty)
                             || supported_ty(ty)
@@ -1216,7 +1291,7 @@ fn cfg_body_supported(
                 ..
             } => {
                 matches!(**base, MirPlace::Local { .. })
-                    && binding_ty(base).is_some_and(|ty| meta.struct_def(&ty).is_some())
+                    && binding_ty(base).is_some_and(|ty| record_ty(meta, &ty))
                     && matches!(
                         operand_ty(&MirOperand::Place(place.clone())),
                         Some(Ty::I64 | Ty::F64 | Ty::F32)
@@ -1268,11 +1343,24 @@ fn cfg_body_supported(
                     // A unit enum variant allocates a fresh box that the destination owns.
                     MirRvalue::Use(MirOperand::EnumVariant { name, .. }) => {
                         enum_ctor(name).is_some_and(|(_, payloads)| payloads.is_empty())
-                            && binding_ty(place)
-                                == operand_ty(&MirOperand::EnumVariant {
+                            && match (
+                                binding_ty(place),
+                                operand_ty(&MirOperand::EnumVariant {
                                     enum_id: avocet_hir::EnumId(0),
                                     name: name.clone(),
-                                })
+                                }),
+                            ) {
+                                // `Maybe.Nothing` into a `Maybe<i64>` binding: the variant
+                                // names the enum without its instance.
+                                (
+                                    Some(dest @ Ty::Named { .. }),
+                                    Some(Ty::Named { name: enum_name, .. }),
+                                ) => {
+                                    dest.named_type_name() == Some(enum_name.as_str())
+                                        && tagged_variants(meta, &dest).is_some()
+                                }
+                                (dest, variant) => dest == variant,
+                            }
                     }
                     MirRvalue::Use(op) => op_supported(op),
                     MirRvalue::Call { callee, args }
@@ -1622,6 +1710,12 @@ pub(super) fn native_call_parts(
         return (format!(".{method}"), all);
     }
     (callee.to_string(), args.to_vec())
+}
+
+/// Whether a binding of type `ty` is a heap record whose fields change in place: a struct or
+/// a non-empty tuple (`t.0 = v`). Stack promotion only applies to structs.
+fn record_ty(meta: &ProgramMeta<'_>, ty: &Ty) -> bool {
+    meta.struct_def(ty).is_some() || matches!(ty, Ty::Tuple(elems) if !elems.is_empty())
 }
 
 /// The type of the value in `place`: a binding of `cfg` or a path of fields and elements from
@@ -2400,21 +2494,60 @@ pub(super) fn supported_record(def: &HirStruct) -> bool {
         })
 }
 
-/// A non-generic enum whose variants are unit or tuple variants of scalars and `str`.
+/// A payload a native enum box holds in one slot: a scalar or a `str`.
+pub(super) fn leaf_payload(ty: &Ty) -> bool {
+    matches!(
+        ty,
+        Ty::I64 | Ty::F64 | Ty::F32 | Ty::Bool | Ty::Unit | Ty::Str
+    )
+}
+
+/// Whether `ty` is one of the type parameters of `def` (`T` in `Maybe<T>`).
+pub(super) fn enum_type_param(def: &avocet_hir::HirEnum, ty: &Ty) -> bool {
+    matches!(ty, Ty::Named { name, args } if args.is_empty() && def.generic_params.contains(name))
+}
+
+/// An enum whose variants are unit or tuple variants of scalars, `str` and its own type
+/// parameters. A generic one is native only in instances that bind each parameter to a
+/// scalar or `str` (see [`leaf_enum_instance`]).
 pub(super) fn leaf_enum<'a>(meta: &ProgramMeta<'a>, name: &str) -> Option<&'a avocet_hir::HirEnum> {
     let def = meta.enums.get(*meta.enum_by_name.get(name)?)?;
-    let leaf = def.generic_params.is_empty()
-        && def.variants.iter().all(|v| match &v.kind {
-            avocet_hir::HirEnumVariantKind::Unit => true,
-            avocet_hir::HirEnumVariantKind::Tuple(tys) => tys.iter().all(|t| {
-                matches!(
-                    t,
-                    Ty::I64 | Ty::F64 | Ty::F32 | Ty::Bool | Ty::Unit | Ty::Str
-                )
-            }),
-            avocet_hir::HirEnumVariantKind::Struct(_) => false,
-        });
+    let leaf = def.variants.iter().all(|v| match &v.kind {
+        avocet_hir::HirEnumVariantKind::Unit => true,
+        avocet_hir::HirEnumVariantKind::Tuple(tys) => tys
+            .iter()
+            .all(|t| leaf_payload(t) || enum_type_param(def, t)),
+        avocet_hir::HirEnumVariantKind::Struct(_) => false,
+    });
     leaf.then_some(def)
+}
+
+/// The payload types of each variant of the enum type `ty` (`Maybe<str>`: `[str]` and `[]`),
+/// with its type arguments substituted, if every payload is a scalar or a `str`.
+pub(super) fn leaf_enum_instance(meta: &ProgramMeta<'_>, ty: &Ty) -> Option<Vec<Vec<Ty>>> {
+    let Ty::Named { name, args } = ty else {
+        return None;
+    };
+    let def = leaf_enum(meta, name)?;
+    if args.len() != def.generic_params.len() {
+        return None;
+    }
+    let subst: HashMap<String, Ty> = def
+        .generic_params
+        .iter()
+        .cloned()
+        .zip(args.iter().cloned())
+        .collect();
+    def.variants
+        .iter()
+        .map(|v| match &v.kind {
+            avocet_hir::HirEnumVariantKind::Tuple(tys) => {
+                let tys: Vec<Ty> = tys.iter().map(|t| t.substitute(&subst)).collect();
+                tys.iter().all(leaf_payload).then_some(tys)
+            }
+            _ => Some(Vec::new()),
+        })
+        .collect()
 }
 
 pub(super) fn payload_kind(meta: &ProgramMeta<'_>, ty: &Ty) -> Option<Payload> {
@@ -2430,7 +2563,7 @@ pub(super) fn payload_kind(meta: &ProgramMeta<'_>, ty: &Ty) -> Option<Payload> {
             if meta.struct_def(ty).is_some_and(supported_record) {
                 Some(Payload::Record(name.clone()))
             } else {
-                leaf_enum(meta, name).map(|_| Payload::Enum(name.clone()))
+                leaf_enum_instance(meta, ty).map(|_| Payload::Enum(name.clone()))
             }
         }
         _ => None,
@@ -2450,26 +2583,21 @@ pub(super) fn tagged_variants(meta: &ProgramMeta<'_>, ty: &Ty) -> Option<Vec<(i6
             (0, vec![payload_kind(meta, ok)?]),
             (1, vec![payload_kind(meta, err)?]),
         ]),
-        Ty::Named { name, args } if args.is_empty() && meta.struct_def(ty).is_none() => {
-            let def = leaf_enum(meta, name)?;
-            let variants = def
-                .variants
-                .iter()
+        Ty::Named { .. } if meta.struct_def(ty).is_none() => {
+            let variants = leaf_enum_instance(meta, ty)?
+                .into_iter()
                 .enumerate()
-                .map(|(tag, v)| {
-                    let payloads = match &v.kind {
-                        avocet_hir::HirEnumVariantKind::Tuple(tys) => tys
-                            .iter()
-                            .map(|t| {
-                                if *t == Ty::Str {
-                                    Payload::Str
-                                } else {
-                                    Payload::Scalar
-                                }
-                            })
-                            .collect(),
-                        _ => Vec::new(),
-                    };
+                .map(|(tag, tys)| {
+                    let payloads = tys
+                        .iter()
+                        .map(|t| {
+                            if *t == Ty::Str {
+                                Payload::Str
+                            } else {
+                                Payload::Scalar
+                            }
+                        })
+                        .collect();
                     (tag as i64, payloads)
                 })
                 .collect();

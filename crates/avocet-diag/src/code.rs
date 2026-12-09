@@ -8,7 +8,7 @@ use crate::ai_json::Severity;
 ///
 /// - `E1xxx`: Lexical & syntax errors (including forbidden patterns)
 /// - `E2xxx`: Memory / MVS aliasing (`E2041`) & mutability (`E2042`)
-/// - `E3xxx`: Contract and runtime-check violations (`E3012`, `E3013`, `E3014`, `E3020`, `E3099`)
+/// - `E3xxx`: Contract and runtime-check violations (`E3012`, `E3013`, `E3014`, `E3020`, `E3021`, `E3099`)
 /// - `E4xxx`: Type system errors
 /// - `E5xxx`: GPU / parallel kernel safety (`E5010`)
 /// - `E6xxx` / `W6xxx`: FFI safety rules
@@ -51,6 +51,7 @@ pub enum ErrorCode {
     E3013,
     E3014,
     E3020,
+    E3021,
     E3099,
 
     // E4xxx: Type Checker & Name Resolution
@@ -123,6 +124,7 @@ impl ErrorCode {
             Self::E3013 => "E3013",
             Self::E3014 => "E3014",
             Self::E3020 => "E3020",
+            Self::E3021 => "E3021",
             Self::E3099 => "E3099",
             Self::E4001 => "E4001",
             Self::E4002 => "E4002",
@@ -187,6 +189,7 @@ impl ErrorCode {
             Self::E3013 => "postcondition_failed",
             Self::E3014 => "invariant_violated",
             Self::E3020 => "division_by_zero",
+            Self::E3021 => "integer_overflow",
             Self::E3099 => "assertion_failed",
             Self::E4001 => "type_mismatch",
             Self::E4002 => "undefined_symbol",

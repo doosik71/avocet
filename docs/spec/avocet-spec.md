@@ -31,8 +31,9 @@ Avocet is a statically typed, natively compiled, heterogeneous language (CPU, WA
 | Concept | Avocet Syntax | Notes |
 | :--- | :--- | :--- |
 | Immutable / Mutable | `let x = 10` / `let mut y = 0` | Immutable by default |
+| Destructuring | `let (a, b) = pair` / `let (x, (y, _)) = f()` | Tuple, name and `_` patterns, nested freely. A pattern that may not match (`Some(v)`, a variant, a literal) is `E4012`: use `match` |
 | Constant | `const MAX: u32 = 100` | Explicit type required |
-| Primitives | `i8..i64`, `u8..u64`, `f32`, `f64`, `bool`, `str` | UTF-8 strings. An integer literal must fit its type (`E4001`); `-` directly before a literal is part of it, so `-9223372036854775808` is `i64`'s minimum |
+| Primitives | `i8..i64`, `u8..u64`, `f32`, `f64`, `bool`, `str` | UTF-8 strings. An integer literal must fit its type (`E4001`); `-` directly before a literal is part of it, so `-9223372036854775808` is `i64`'s minimum. `+ - * /`, negation and compound assignment on `i8`–`i32`/`u8`–`u32`, and conversions to them (`u8(n)`), trap with `E3021` when the result does not fit the type |
 | Collections | `[T]` (list), `{K: V}` (map), `(A, B)` (tuple) | `[1, 2]`, `{"a": 1}`, empty map `{:}` |
 | Interpolation | `"val={x}, fmt={y:.2}"` | Native in string literals (`{{`/`}}` escapes) |
 | String escapes | `\n` `\r` `\t` `\0` `\"` `\'` `\\` `\{` `\}`, `\x41`, `\u{AC00}` | `\xHH` is ASCII only (`00`–`7F`); `\u{...}` takes 1–6 hex digits of a Unicode scalar value. Any other escape is `E1005`. `\0` is an ordinary character, but C sees a string end there (`as_c_str`) |
@@ -59,6 +60,18 @@ pub enum Status {
     Active
     Suspended(str)
 }
+
+pub enum Maybe<T> {              // Generic enums: `Maybe.Just(5)` is `Maybe<i64>`
+    Just(T)
+    Nothing
+}
+
+pub struct Box<T> {
+    value: T
+}
+let b = Box<str> { value: "a" } // Explicit type arguments on a struct literal
+let mut t = (1, "one")
+t.0 = 2                          // Tuple element assignment (copy-on-write when shared)
 
 pub trait Display {
     fn show(self) -> str
@@ -143,7 +156,7 @@ Avocet uses **Mutable Value Semantics (MVS)** and compiler-managed **Perceus** r
 - **No exceptions:** `try`, `catch`, `throw`, `finally` do not exist.
 - **`?` propagation:** Unwraps `Ok(v)` / `Some(v)` or returns `Err(e)` / `none` immediately.
 - **`??` coalescing:** `let port = opt_port ?? 8080`
-- **Exhaustive `match`:** All enum variants (or `_`) must be handled.
+- **Exhaustive `match`:** All enum variants (or `_`) must be handled. `E4012` names each missing case down to nested patterns, e.g. `Some(Ev.Key(_))`.
 
 ```avocet
 pub fn read_port(path: str) -> Result<i32, AppError> {
@@ -161,6 +174,7 @@ pub fn read_port(path: str) -> Result<i32, AppError> {
 - `ensures <expr>`: Postcondition. Reference entry values with `old(expr)` and return value with `result`.
 - `invariant <expr>`: Checked when a native program constructs the struct or assigns directly to one of its fields, including assignments inside methods. A violation raises `E3014`.
 - Integer `/`, `%` and `/=` raise `E3020` for a zero divisor in native code.
+- Arithmetic on a sized integer narrower than 64 bits (`i8`–`i32`, `u8`–`u32`) and a conversion to one raise `E3021` (`integer_overflow`) when the result is outside the type's range.
 - `test "<name>" { ... }`: Co-located unit tests using `assert <expr>`.
 
 ```avocet

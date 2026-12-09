@@ -87,6 +87,20 @@ impl Ty {
         })
     }
 
+    /// The values of a sized integer type narrower than 64 bits. Native code keeps such values
+    /// in 64-bit registers and checks each arithmetic result against this range (`E3021`).
+    pub const fn narrow_int_range(&self) -> Option<(i64, i64)> {
+        Some(match self {
+            Self::I8 => (i8::MIN as i64, i8::MAX as i64),
+            Self::I16 => (i16::MIN as i64, i16::MAX as i64),
+            Self::I32 => (i32::MIN as i64, i32::MAX as i64),
+            Self::U8 => (0, u8::MAX as i64),
+            Self::U16 => (0, u16::MAX as i64),
+            Self::U32 => (0, u32::MAX as i64),
+            _ => return None,
+        })
+    }
+
     pub fn from_primitive_name(name: &str) -> Option<Self> {
         match name {
             "i8" => Some(Self::I8),

@@ -855,6 +855,23 @@ pub fn build_division_by_zero(source: &SourceFile, op_span: ByteSpan) -> Diagnos
         .build()
 }
 
+/// Builds an `E3021` (`integer_overflow`) diagnostic for arithmetic on a sized integer type
+/// (`u8`, `i32`, …) or a conversion to one (`u8(n)`) whose value does not fit the declared
+/// width; `op_span` covers the operation.
+pub fn build_integer_overflow(source: &SourceFile, op_span: ByteSpan, ty: &str) -> Diagnostic {
+    Diagnostic::builder(
+        ErrorCode::E3021,
+        format!("Integer overflow: the value does not fit in '{ty}'."),
+    )
+    .with_span(source.diagnostic_span(
+        op_span,
+        SpanRole::Primary,
+        Some(format!("this value is outside the range of '{ty}'")),
+        true,
+    ))
+    .build()
+}
+
 /// Builds an RFC-0002 `W9001` (`contract_weakened`) guardrail warning when an agent attempts
 /// to delete or weaken an existing `requires`, `ensures`, or `invariant` clause.
 ///

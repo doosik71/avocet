@@ -611,7 +611,10 @@ impl Formatter<'_> {
         if l.is_mut {
             self.push("mut ");
         }
-        self.push(&l.name.name);
+        match &l.pattern {
+            Some(pattern) => self.fmt_pattern(pattern),
+            None => self.push(&l.name.name),
+        }
         if let Some(ty) = &l.ty {
             self.push(": ");
             self.fmt_type(ty);
@@ -734,8 +737,22 @@ impl Formatter<'_> {
                 }
                 self.push_char(')');
             }
-            ExprKind::StructLit { path, fields } => {
+            ExprKind::StructLit {
+                path,
+                generic_args,
+                fields,
+            } => {
                 self.fmt_path(path);
+                if !generic_args.is_empty() {
+                    self.push_char('<');
+                    for (i, g) in generic_args.iter().enumerate() {
+                        if i > 0 {
+                            self.push(", ");
+                        }
+                        self.fmt_type(g);
+                    }
+                    self.push_char('>');
+                }
                 if fields.is_empty() {
                     self.push(" {}");
                 } else {

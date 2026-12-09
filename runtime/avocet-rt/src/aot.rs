@@ -66,6 +66,7 @@ pub extern "C" fn avocet_aot_set_call_site(call_site: i64) {
 pub enum AotTrapKind {
     Invariant = 3014,
     DivisionByZero = 3020,
+    IntegerOverflow = 3021,
 }
 
 impl AotTrapKind {
@@ -82,6 +83,7 @@ pub extern "C" fn avocet_aot_trap(trap: i64) {
     let cause = match (trap >> 32) as u32 {
         code if code == AotTrapKind::Invariant as u32 => "E3014: struct invariant failed",
         code if code == AotTrapKind::DivisionByZero as u32 => "E3020: integer division by zero",
+        code if code == AotTrapKind::IntegerOverflow as u32 => "E3021: integer overflow",
         _ => "contract or assertion failed",
     };
     eprintln!("avocet runtime error: {cause} (trap_id={trap_id}, call_site={cs})");

@@ -1,0 +1,15 @@
+enum Ev {
+    Key(i64)
+    Click
+}
+
+fn code(e: Ev?) -> i64 {
+    match e {
+        Some(Ev.Click) => 1
+        none => 0
+    }
+}
+
+fn main() {
+    print(code(none))
+}

@@ -7,6 +7,10 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
 
 ### Fixed
 
+- **Sized integer overflow traps (`E3021`, `integer_overflow`).** `+ - * /`, negation and compound assignment on `i8`–`i32`/`u8`–`u32`, and conversions to them (`u8(n)`), raise `E3021` when the result does not fit the type, instead of keeping a 64-bit result (`let b: u8 = 250 + x` could hold 260). JIT, AOT and `--release` executables (exit code 101) report the operation.
+- **Generic enums** work: `Maybe.Just(5)` is `Maybe<i64>`, a unit variant takes its type arguments from the expected type, and patterns substitute the payload types, also for an enum from another module. Native code matches and constructs generic enum instances.
+- Tuple element assignment (`t.0 = v`, `t.1 += 1`) compiles on every path with copy-on-write, instead of failing in the JIT with an internal error.
+- `E4012` lists missing cases down to nested patterns (`Some(Ev.Key(_))` instead of `Some(_)`), and a `match` whose nested patterns cover every case is no longer reported.
 - **Mutable value semantics under in-place updates.** Assignment shares one object, but field and element assignments, `push` and pool updates wrote into the shared object. So `let b = a; a.x = 2` changed `b.x`, and `a.next = Some(a)` built a pointer cycle that reference counting could never reclaim. An update now copies each shared record, tuple, list or pool on its path first (copy-on-write: MIR `make_unique`, and the runtime `avocet_cow_record`/`avocet_cow_list`/`avocet_cow_pool`). A unique value is still updated in place. The fix covers every execution path: JIT, AOT, `--release` and WebAssembly. Supporting changes:
   - The `dup`/`drop` pair elision no longer cancels a pair across `push` on an alias.
   - Escape analysis keeps updated-and-shared values, and records that take heap fields, on the heap. No existing stack promotion is lost.
@@ -21,6 +25,8 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
 
 ### Added
 
+- **`let` patterns**: `let (a, (b, _)) = pair` destructures tuples, nested and with `mut`. A pattern that may not match (`Some(v)`, a variant, a literal) is `E4012`.
+- **Explicit type arguments on struct literals**: `Box<str> { value: "a" }`. A wrong number of type arguments is `E4003`. `grammar-ebnf.md` now defines `StructLit` and tuple patterns.
 - **String escapes `\xHH` (ASCII) and `\u{...}`** in string literals; `fmt` prints other control characters as `\u{...}`.
 - **`std.env`, `std.io`, `std.process`**: `env.args()` (UTF-8, from the UTF-16 command line on Windows), `env.var(name)`, `io.eprint`/`io.eprintln` to standard error, and `process.exit(code)`, which a body may end with instead of `return`. `avocet run FILE -- ARGS` passes the arguments on.
 - **`std.fs.write_new` and `std.fs.rename_new`**: create or move a file without replacing an existing target (`AlreadyExists: `).

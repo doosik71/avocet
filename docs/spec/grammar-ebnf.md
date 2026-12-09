@@ -59,7 +59,7 @@ TypeList       = Type { "," Type } ;
 Block          = "{" { Stmt } [ Expr ] "}" ;
 Stmt           = LetStmt | ReturnStmt | WhileStmt | ForStmt | DeferStmt | ExprStmt ;
 
-LetStmt        = "let" [ "mut" ] Pattern [ ":" Type ] "=" Expr ;
+LetStmt        = "let" [ "mut" ] Pattern [ ":" Type ] "=" Expr ;   (* 반드시 매치되는 패턴만: 튜플·이름·`_`, 그 외 E4012 *)
 ReturnStmt     = "return" [ Expr ] ;
 WhileStmt      = "while" Expr Block ;
 ForStmt        = "for" Pattern "in" Expr Block ;
@@ -95,9 +95,13 @@ FfiExpr        = "ffi" Block ;                          (* C/Python 호출 경�
 ReturnExpr     = "return" [ Expr ] ;                    (* 발산 식: `x ?? return none` *)
 OldExpr        = "old" "(" Expr ")" ;                   (* ensures 계약 내 이전 상태 참조 *)
 LambdaExpr     = "|" [ ParamList ] "|" ( Expr | Block ) ;
+StructLit      = Path [ GenericArgs ] "{" [ FieldInit { [ "," ] FieldInit } [ "," ] ] "}" ;
+FieldInit      = IDENT ":" Expr ;                       (* `Box<str> { value: "a" }` *)
 
 (* 7. 패턴 및 어휘 요소 *)
-Pattern        = "_" | LITERAL | IDENT | Path [ "(" PatternList ")" ] ;
+Pattern        = "_" | LITERAL | IDENT | "(" PatternList ")"
+               | Path [ "(" PatternList ")" ] ;
+PatternList    = Pattern { "," Pattern } ;
 Path           = IDENT { "." IDENT } ;
 IDENT          = ( LETTER | "_" ) { LETTER | DIGIT | "_" } ;
 LITERAL        = INT_LIT | FLOAT_LIT | STRING_LIT | "true" | "false" | "none" ;

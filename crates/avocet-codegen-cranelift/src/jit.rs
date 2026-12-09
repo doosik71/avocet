@@ -643,6 +643,20 @@ impl<'a> ProgramMeta<'a> {
             .map(|(i, f)| (i, &f.ty))
     }
 
+    /// The slot of `field` in a value of type `record`: a struct field or a tuple element
+    /// (`t.0`), with the type it holds. Both keep one 8-byte word per slot.
+    fn record_slot(&self, record: &Ty, field: &str) -> Option<(usize, Ty)> {
+        match record {
+            Ty::Tuple(elems) => {
+                let idx = field.parse::<usize>().ok()?;
+                elems.get(idx).map(|ty| (idx, ty.clone()))
+            }
+            ty => self
+                .struct_field_index(&target_type_name(ty), field)
+                .map(|(i, ty)| (i, ty.clone())),
+        }
+    }
+
     fn enum_variant_tag(
         &self,
         enum_id: Option<EnumId>,
@@ -2405,11 +2419,14 @@ pub(crate) fn use_fbip_cfg_path(f: &MirFn) -> bool {
     if cfg.rc_stats().reuse_sites == 0 || !f.contracts.is_empty() {
         return false;
     }
-    let is_tuple = |ty: &Ty| matches!(ty, Ty::Tuple(elems) if !elems.is_empty());
-    if is_tuple(&cfg.return_type)
-        || cfg.params.iter().any(|p| is_tuple(&p.ty))
-        || cfg.locals.iter().any(|l| is_tuple(&l.ty))
-        || cfg.temps.iter().any(|t| is_tuple(&t.ty))
+    // Sized integers narrower than 64 bits need the general translator's range check (E3021).
+    let excluded = |ty: &Ty| {
+        matches!(ty, Ty::Tuple(elems) if !elems.is_empty()) || ty.narrow_int_range().is_some()
+    };
+    if excluded(&cfg.return_type)
+        || cfg.params.iter().any(|p| excluded(&p.ty))
+        || cfg.locals.iter().any(|l| excluded(&l.ty))
+        || cfg.temps.iter().any(|t| excluded(&t.ty))
     {
         return false;
     }
@@ -2496,6 +2513,8 @@ fn compile_native_cfg_body<M: Module>(
         .unwrap_or("<function>");
     let is_aot_src = matches!(string_src, StringSource::Aot(_));
     let mut assert_traps: HashMap<*const MirInst, i64> = HashMap::new();
+    // Sized integer arithmetic and conversions: the trap operand and the type's range.
+    let mut narrow_checks: HashMap<*const MirInst, (i64, i64, i64)> = HashMap::new();
     // A violated `invariant` names the struct literal that built the value, like the tree
     // translator's `construct` traps.
     let mut invariant_checks: HashMap<
@@ -2574,6 +2593,31 @@ fn compile_native_cfg_body<M: Module>(
                 i64::from(trap_id)
             };
             assert_traps.insert(inst as *const MirInst, operand);
+        }
+        // A conversion to a sized integer narrower than 64 bits (`u8(n)`, also inserted after
+        // narrow arithmetic by `check_narrow_results`) and a compound assignment to a narrow
+        // struct field raise `E3021` for a value outside the type's range.
+        let checked: Option<(Ty, ByteSpan)> = match inst {
+            MirInst::Assign {
+                rvalue: MirRvalue::Call { callee, .. },
+                span,
+                ..
+            } => Ty::from_primitive_name(callee).map(|ty| (ty, *span)),
+            MirInst::CompoundAssign { place, span, .. } => {
+                jit_ownership::cfg_place_ty(cfg, meta, place).map(|ty| (ty, *span))
+            }
+            _ => None,
+        };
+        if let Some((ty, span)) = checked
+            && let Some((min, max)) = ty.narrow_int_range()
+        {
+            let trap_id = traps.register_integer_overflow(span, ty.to_string());
+            let operand = if is_aot_src {
+                traps.aot_operand(trap_id)
+            } else {
+                i64::from(trap_id)
+            };
+            narrow_checks.insert(inst as *const MirInst, (operand, min, max));
         }
     }
 
@@ -3603,9 +3647,8 @@ fn compile_native_cfg_body<M: Module>(
                         let (base_ptr, base_ty) =
                             eval_place(&mut builder, field_base, &local_vars, &temp_vars)?;
                         let (idx, fty) = meta
-                            .struct_field_index(&target_type_name(&base_ty), field)
+                            .record_slot(&base_ty, field)
                             .ok_or_else(|| format!("unknown field '{field}' of {base_ty}"))?;
-                        let fty = fty.clone();
                         let offset = (idx * 8) as i32;
                         let lhs = builder.ins().load(
                             clif_val_ty(&fty),
@@ -3630,7 +3673,20 @@ fn compile_native_cfg_body<M: Module>(
                                 );
                             }
                         };
-                        let result = emit_cfg_binop(&mut builder, op, lhs, rhs, fty.is_float())?;
+                        let mut result =
+                            emit_cfg_binop(&mut builder, op, lhs, rhs, fty.is_float())?;
+                        if let Some(&check) = narrow_checks.get(&(inst as *const MirInst)) {
+                            emit_native_narrow_check(
+                                &mut builder,
+                                rt.trap,
+                                ret_clif_ty,
+                                result,
+                                check,
+                            );
+                        }
+                        if matches!(base_ty, Ty::Tuple(_)) {
+                            result = float_to_word(&mut builder, result);
+                        }
                         builder
                             .ins()
                             .store(MemFlags::new(), result, base_ptr, offset);
@@ -3662,6 +3718,15 @@ fn compile_native_cfg_body<M: Module>(
                         };
                         let is_float = elem_ty.is_float();
                         let result = emit_cfg_binop(&mut builder, op, lhs, rhs, is_float)?;
+                        if let Some(&check) = narrow_checks.get(&(inst as *const MirInst)) {
+                            emit_native_narrow_check(
+                                &mut builder,
+                                rt.trap,
+                                ret_clif_ty,
+                                result,
+                                check,
+                            );
+                        }
                         let (list, _) = eval_place(&mut builder, base, &local_vars, &temp_vars)?;
                         let (index, _) = eval_op(
                             &mut builder,
@@ -3700,6 +3765,15 @@ fn compile_native_cfg_body<M: Module>(
                             }
                         };
                         let result = emit_cfg_binop(&mut builder, op, lhs, rhs, is_float)?;
+                        if let Some(&check) = narrow_checks.get(&(inst as *const MirInst)) {
+                            emit_native_narrow_check(
+                                &mut builder,
+                                rt.trap,
+                                ret_clif_ty,
+                                result,
+                                check,
+                            );
+                        }
                         builder.def_var(dst, result);
                     }
                     MirInst::PromoteAtomic { place, .. } => {
@@ -4041,7 +4115,7 @@ fn compile_native_cfg_body<M: Module>(
                                     &local_vars,
                                     &temp_vars,
                                 )?;
-                                match (from, target) {
+                                let converted = match (from, target) {
                                     (Ty::I64, Ty::F64) => {
                                         builder.ins().fcvt_from_sint(types::F64, v)
                                     }
@@ -4054,7 +4128,17 @@ fn compile_native_cfg_body<M: Module>(
                                     (Ty::F64, Ty::F32) => builder.ins().fdemote(types::F32, v),
                                     (Ty::F32, Ty::F64) => builder.ins().fpromote(types::F64, v),
                                     _ => v,
+                                };
+                                if let Some(&check) = narrow_checks.get(&(inst as *const MirInst)) {
+                                    emit_native_narrow_check(
+                                        &mut builder,
+                                        rt.trap,
+                                        ret_clif_ty,
+                                        converted,
+                                        check,
+                                    );
                                 }
+                                converted
                             }
                             MirRvalue::Call { callee, args } => {
                                 let (callee, args) =
@@ -4446,20 +4530,25 @@ fn compile_native_cfg_body<M: Module>(
                             MirPlace::Field { base, field } => {
                                 let (base_ptr, base_ty) =
                                     eval_place(&mut builder, base, &local_vars, &temp_vars)?;
-                                let (idx, field_ty) = meta
-                                    .struct_field_index(&target_type_name(&base_ty), field)
-                                    .ok_or_else(|| {
+                                let (idx, field_ty) =
+                                    meta.record_slot(&base_ty, field).ok_or_else(|| {
                                         format!("unknown field '{field}' of {base_ty}")
                                     })?;
                                 let offset = (idx * 8) as i32;
-                                let displaced = avocet_mir::needs_rc(field_ty).then(|| {
+                                let displaced = avocet_mir::needs_rc(&field_ty).then(|| {
                                     builder
                                         .ins()
                                         .load(ptr_ty, MemFlags::new(), base_ptr, offset)
                                 });
+                                // Tuple elements are whole words (see `float_to_word`).
+                                let val = if matches!(base_ty, Ty::Tuple(_)) {
+                                    float_to_word(&mut builder, val)
+                                } else {
+                                    val
+                                };
                                 builder.ins().store(MemFlags::new(), val, base_ptr, offset);
                                 if let Some(old) = displaced {
-                                    emit_value_drop(&mut builder, old, field_ty);
+                                    emit_value_drop(&mut builder, old, &field_ty);
                                 }
                             }
                             // An element of a list (see `cfg_body_supported`).
@@ -4728,6 +4817,31 @@ fn reload_mut_args(builder: &mut FunctionBuilder<'_>, spills: &[(Variable, Stack
 }
 
 /// The zero of a Cranelift value type: what an aborted or valueless return yields.
+/// Traps with `E3021` (the pre-registered operand of `check`) when `val` lies outside the
+/// sized integer range `check` carries, then returns a zero of `ret_ty` from the cold path.
+fn emit_native_narrow_check(
+    builder: &mut FunctionBuilder<'_>,
+    trap: FuncRef,
+    ret_ty: Type,
+    val: Value,
+    (operand, min, max): (i64, i64, i64),
+) {
+    let offset = builder.ins().iadd_imm(val, min.wrapping_neg());
+    let fits = builder
+        .ins()
+        .icmp_imm(IntCC::UnsignedLessThanOrEqual, offset, max - min);
+    let pass = builder.create_block();
+    let fail = builder.create_block();
+    builder.set_cold_block(fail);
+    builder.ins().brif(fits, pass, &[], fail, &[]);
+    builder.switch_to_block(fail);
+    let id = builder.ins().iconst(types::I64, operand);
+    builder.ins().call(trap, &[id]);
+    let zero = zero_value(builder, ret_ty);
+    builder.ins().return_(&[zero]);
+    builder.switch_to_block(pass);
+}
+
 fn zero_value(builder: &mut FunctionBuilder<'_>, ty: Type) -> Value {
     match ty {
         types::F64 => builder.ins().f64const(0.0),
@@ -6436,8 +6550,31 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
         }
     }
 
+    /// Raises `E3021` unless `val`, the exact result of arithmetic on `ty`, lies in its range.
+    /// Values of a sized integer type narrower than 64 bits live in 64-bit registers, where
+    /// `+`, `-`, `*`, `/` and negation of in-range operands never wrap (an unsigned 32-bit
+    /// product is exact as an unsigned 64-bit value), so one unsigned comparison of
+    /// `val - min` against `max - min` decides it. Other types are left alone.
+    fn emit_narrow_int_check(&mut self, val: Value, ty: &Ty, span: ByteSpan) {
+        let Some((min, max)) = ty.narrow_int_range() else {
+            return;
+        };
+        if self.terminated {
+            return;
+        }
+        let trap_id = self.traps.register_integer_overflow(span, ty.to_string());
+        let offset = self.builder.ins().iadd_imm(val, min.wrapping_neg());
+        let in_range =
+            self.builder
+                .ins()
+                .icmp_imm(IntCC::UnsignedLessThanOrEqual, offset, max - min);
+        self.emit_check_or_trap(in_range, trap_id);
+    }
+
     /// [`Self::apply_assign_op`] for statement sites that know the right-hand side's span, so
-    /// an integer `/=` gets the divide-by-zero check of [`Self::emit_checked_idiv`].
+    /// an integer `/=` gets the divide-by-zero check of [`Self::emit_checked_idiv`]. `target`
+    /// is the assigned place's type and the statement's span: a compound assignment to a sized
+    /// integer gets the range check of [`Self::emit_narrow_int_check`].
     fn apply_assign_op_at(
         &mut self,
         op: AssignOp,
@@ -6445,12 +6582,17 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
         rhs: Value,
         is_float: bool,
         rhs_span: ByteSpan,
+        target: (&Ty, ByteSpan),
     ) -> Value {
-        if op == AssignOp::DivAssign && !is_float {
+        let val = if op == AssignOp::DivAssign && !is_float {
             self.emit_checked_idiv(lhs, rhs, false, rhs_span)
         } else {
             self.apply_assign_op(op, lhs, rhs, is_float)
+        };
+        if op != AssignOp::Assign {
+            self.emit_narrow_int_check(val, target.0, target.1);
         }
+        val
     }
 
     fn emit_check_or_trap(&mut self, cond: Value, trap_id: u32) {
@@ -6583,7 +6725,14 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                         } else {
                             self.load_local(*local_id)
                         };
-                        let new_val = self.apply_assign_op_at(*op, lhs, rhs, is_float, value.span);
+                        let new_val = self.apply_assign_op_at(
+                            *op,
+                            lhs,
+                            rhs,
+                            is_float,
+                            value.span,
+                            (&target.ty, target.span.merge(value.span)),
+                        );
                         self.store_local(*local_id, new_val);
                     }
                     MirExprKind::Field { base, field } => {
@@ -6593,11 +6742,11 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                         }
                         let sname = target_type_name(&base.ty);
                         let (fidx, fty) =
-                            self.meta.struct_field_index(&sname, field).ok_or_else(|| {
+                            self.meta.record_slot(&base.ty, field).ok_or_else(|| {
                                 format!("unknown field '{sname}.{field}' in JIT assign")
                             })?;
                         let offset = (fidx * 8) as i32;
-                        let fclif = clif_val_ty(fty);
+                        let fclif = clif_val_ty(&fty);
                         let is_float = fclif == types::F32 || fclif == types::F64;
                         let lhs = if *op == AssignOp::Assign {
                             rhs
@@ -6606,11 +6755,31 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                                 .ins()
                                 .load(fclif, MemFlags::new(), base_ptr, offset)
                         };
-                        let new_val = self.apply_assign_op_at(*op, lhs, rhs, is_float, value.span);
-                        self.builder
-                            .ins()
-                            .store(MemFlags::new(), new_val, base_ptr, offset);
-                        self.emit_invariant_checks(&sname, base_ptr, target.span, "field_assign")?;
+                        let new_val = self.apply_assign_op_at(
+                            *op,
+                            lhs,
+                            rhs,
+                            is_float,
+                            value.span,
+                            (&target.ty, target.span.merge(value.span)),
+                        );
+                        if matches!(base.ty, Ty::Tuple(_)) {
+                            // Tuple elements are whole words (see `box_to_i64`).
+                            let word = self.box_to_i64(new_val, &fty);
+                            self.builder
+                                .ins()
+                                .store(MemFlags::new(), word, base_ptr, offset);
+                        } else {
+                            self.builder
+                                .ins()
+                                .store(MemFlags::new(), new_val, base_ptr, offset);
+                            self.emit_invariant_checks(
+                                &sname,
+                                base_ptr,
+                                target.span,
+                                "field_assign",
+                            )?;
+                        }
                     }
                     MirExprKind::Index { base, index } => {
                         let cached = if let MirExprKind::Local(id) = base.kind {
@@ -6654,7 +6823,14 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                                 self.emit_list_get_inline(list_ptr, idx_val)
                             };
                             let cur = self.unbox_from_i64(raw, &elem_ty);
-                            self.apply_assign_op_at(*op, cur, rhs, is_float, value.span)
+                            self.apply_assign_op_at(
+                                *op,
+                                cur,
+                                rhs,
+                                is_float,
+                                value.span,
+                                (&target.ty, target.span.merge(value.span)),
+                            )
                         };
                         let boxed = self.box_to_i64(new_val, &elem_ty);
                         if let Some((len, data)) = cached {
@@ -7275,7 +7451,9 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                         if operand.ty.is_float() {
                             Ok(self.builder.ins().fneg(val))
                         } else {
-                            Ok(self.builder.ins().ineg(val))
+                            let neg = self.builder.ins().ineg(val);
+                            self.emit_narrow_int_check(neg, &operand.ty, expr.span);
+                            Ok(neg)
                         }
                     }
                     UnaryOp::Not => {
@@ -7708,7 +7886,8 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
             return Ok(Value::from_u32(0));
         }
 
-        self.emit_binary_values(op, lhs, rhs, &left.ty, right.span)
+        let op_span = left.span.merge(right.span);
+        self.emit_binary_values(op, lhs, rhs, &left.ty, right.span, op_span)
     }
 
     fn emit_binary_values(
@@ -7718,6 +7897,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
         rhs: Value,
         left_ty: &Ty,
         divisor_span: ByteSpan,
+        op_span: ByteSpan,
     ) -> Result<Value, String> {
         // String equality / inequality / concatenation
         if *left_ty == Ty::Str {
@@ -7752,7 +7932,14 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
             return Ok(self.builder.ins().uextend(types::I64, ne));
         }
 
-        self.emit_scalar_binary(op, lhs, rhs, left_ty.is_float(), divisor_span)
+        let val = self.emit_scalar_binary(op, lhs, rhs, left_ty.is_float(), divisor_span)?;
+        if matches!(
+            op,
+            BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div
+        ) {
+            self.emit_narrow_int_check(val, left_ty, op_span);
+        }
+        Ok(val)
     }
 
     /// Does `==` on `ty` need a structural comparison rather than comparing the 8-byte value?
@@ -7887,7 +8074,18 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
         }
     }
 
-    fn emit_numeric_cast(&mut self, val: Value, from_ty: &Ty, to_ty: &Ty) -> Value {
+    /// `u8(n)`, `f64(n)`, …: integers convert to floats exactly and floats to integers with
+    /// saturation. A value that does not fit a sized integer target narrower than 64 bits
+    /// raises `E3021`, so such values always lie in their type's range.
+    fn emit_numeric_cast(&mut self, val: Value, from_ty: &Ty, to_ty: &Ty, span: ByteSpan) -> Value {
+        let converted = self.emit_numeric_conversion(val, from_ty, to_ty);
+        if from_ty != to_ty {
+            self.emit_narrow_int_check(converted, to_ty, span);
+        }
+        converted
+    }
+
+    fn emit_numeric_conversion(&mut self, val: Value, from_ty: &Ty, to_ty: &Ty) -> Value {
         let from_clif = clif_val_ty(from_ty);
         let to_clif = clif_val_ty(to_ty);
         match (from_clif, to_clif) {
@@ -8114,7 +8312,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     if self.terminated {
                         return Ok(Value::from_u32(0));
                     }
-                    Ok(self.emit_numeric_cast(val, &arg.expr.ty, target_ty))
+                    Ok(self.emit_numeric_cast(val, &arg.expr.ty, target_ty, call_span))
                 } else {
                     Ok(self.zero_val(clif_val_ty(target_ty)))
                 }
@@ -9330,7 +9528,7 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     .first()
                     .ok_or_else(|| "cast in contract requires 1 argument".to_string())?;
                 let val = self.translate_hir_expr(arg)?;
-                Ok(self.emit_numeric_cast(val, &arg.ty, target_ty))
+                Ok(self.emit_numeric_cast(val, &arg.ty, target_ty, arg.span))
             }
             other => Err(format!(
                 "unsupported expression in contract clause: {other:?}"
@@ -9376,7 +9574,8 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
 
         let lhs = self.translate_hir_expr(left)?;
         let rhs = self.translate_hir_expr(right)?;
-        self.emit_binary_values(op, lhs, rhs, &left.ty, right.span)
+        let op_span = left.span.merge(right.span);
+        self.emit_binary_values(op, lhs, rhs, &left.ty, right.span, op_span)
     }
 }
 
@@ -9581,6 +9780,8 @@ fn extract_simple_scalar_assign(block: &MirBlock) -> Option<(LocalId, AssignOp, 
     } = &block.stmts[0]
         && let MirExprKind::Local(id) = target.kind
         && *op != AssignOp::DivAssign
+        // A sized integer's range check traps, so it must not run speculatively.
+        && (*op == AssignOp::Assign || target.ty.narrow_int_range().is_none())
     {
         return Some((id, *op, value));
     }
@@ -9593,12 +9794,16 @@ fn is_pure_cheap_scalar_expr(expr: &MirExpr) -> bool {
         | MirExprKind::IntLit(_)
         | MirExprKind::FloatLit(_)
         | MirExprKind::BoolLit(_) => true,
-        MirExprKind::Unary { operand, .. } => is_pure_cheap_scalar_expr(operand),
+        // Arithmetic on a sized integer may trap (`E3021`), so it is not speculated.
+        MirExprKind::Unary { operand, .. } => {
+            operand.ty.narrow_int_range().is_none() && is_pure_cheap_scalar_expr(operand)
+        }
         MirExprKind::Binary { op, left, right } => {
             !matches!(
                 op,
                 BinaryOp::Div | BinaryOp::Mod | BinaryOp::And | BinaryOp::Or | BinaryOp::Coalesce
             ) && left.ty != Ty::Str
+                && left.ty.narrow_int_range().is_none()
                 && is_pure_cheap_scalar_expr(left)
                 && is_pure_cheap_scalar_expr(right)
         }

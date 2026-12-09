@@ -1,0 +1,8 @@
+fn add(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+test "u8 arithmetic overflow emits E3021" {
+    let level: u8 = 250
+    assert add(level, 10) == 4
+}

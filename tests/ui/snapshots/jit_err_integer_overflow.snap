@@ -1,0 +1,33 @@
+---
+source: crates/avocet-codegen-cranelift/tests/ui_jit_tests.rs
+expression: ai_json
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E3021",
+      "severity": "error",
+      "category": "integer_overflow",
+      "message": "Integer overflow: the value does not fit in 'u8'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_runtime/err_integer_overflow.avo",
+          "line": 2,
+          "col_start": 5,
+          "col_end": 10,
+          "snippet": "a + b",
+          "label": "this value is outside the range of 'u8'"
+        }
+      ]
+    }
+  ]
+}

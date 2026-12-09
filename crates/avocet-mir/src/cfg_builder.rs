@@ -1582,12 +1582,31 @@ impl<'a> CfgFnBuilder<'a> {
     }
 
     /// Tag index and payload types of `enum_name.variant` for a non-generic enum.
-    fn enum_variant_layout(&self, enum_name: &str, variant: &str) -> Option<(i64, Vec<Ty>)> {
-        let def = self
-            .ctx
-            .enums
-            .iter()
-            .find(|e| e.name == enum_name && e.generic_params.is_empty())?;
+    /// The tag and payload types of `variant` in a value of type `ty`. A generic enum needs
+    /// the instance (`Maybe<i64>`) whose type arguments replace its parameters.
+    fn enum_variant_layout(
+        &self,
+        enum_name: &str,
+        variant: &str,
+        ty: &Ty,
+    ) -> Option<(i64, Vec<Ty>)> {
+        let def = self.ctx.enums.iter().find(|e| e.name == enum_name)?;
+        let subst: HashMap<String, Ty> = if def.generic_params.is_empty() {
+            HashMap::new()
+        } else {
+            match ty {
+                Ty::Named { name, args }
+                    if name == enum_name && args.len() == def.generic_params.len() =>
+                {
+                    def.generic_params
+                        .iter()
+                        .cloned()
+                        .zip(args.iter().cloned())
+                        .collect()
+                }
+                _ => return None,
+            }
+        };
         let (tag, v) = def
             .variants
             .iter()
@@ -1595,7 +1614,10 @@ impl<'a> CfgFnBuilder<'a> {
             .find(|(_, v)| v.name == variant)?;
         match &v.kind {
             avocet_hir::HirEnumVariantKind::Unit => Some((tag as i64, Vec::new())),
-            avocet_hir::HirEnumVariantKind::Tuple(tys) => Some((tag as i64, tys.clone())),
+            avocet_hir::HirEnumVariantKind::Tuple(tys) => Some((
+                tag as i64,
+                tys.iter().map(|t| t.substitute(&subst)).collect(),
+            )),
             avocet_hir::HirEnumVariantKind::Struct(_) => None,
         }
     }
@@ -1622,12 +1644,9 @@ impl<'a> CfgFnBuilder<'a> {
                     args,
                     ..
                 },
-                Ty::Named {
-                    name,
-                    args: ty_args,
-                },
-            ) if name == enum_name && ty_args.is_empty() => self
-                .enum_variant_layout(enum_name, variant)
+                Ty::Named { name, .. },
+            ) if name == enum_name => self
+                .enum_variant_layout(enum_name, variant, ty)
                 .is_some_and(|(_, tys)| {
                     tys.len() == args.len()
                         && args
@@ -1699,7 +1718,7 @@ impl<'a> CfgFnBuilder<'a> {
                 },
                 _,
             ) => {
-                let Some((tag, tys)) = self.enum_variant_layout(enum_name, variant) else {
+                let Some((tag, tys)) = self.enum_variant_layout(enum_name, variant, ty) else {
                     return;
                 };
                 let tag_v = self.assign_temp(Ty::I64, MirRvalue::VariantTag(value.clone()), span);
@@ -1805,7 +1824,7 @@ impl<'a> CfgFnBuilder<'a> {
                 },
                 _,
             ) => {
-                let Some((_, tys)) = self.enum_variant_layout(enum_name, variant) else {
+                let Some((_, tys)) = self.enum_variant_layout(enum_name, variant, ty) else {
                     return;
                 };
                 for (index, (arg, arg_ty)) in args.iter().zip(tys).enumerate() {

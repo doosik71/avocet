@@ -1,0 +1,34 @@
+// Week 51 (R3-1, LANG-12): a struct literal names its type arguments (`Box<str> { … }`) or
+// takes them from the expected type. Generic records are not emitted natively yet (MEM-8,
+// Week 53), so these tests run on the tree path without the strict allocation audit.
+struct Box<T> {
+    value: T
+}
+
+struct Pair<A, B> {
+    first: A
+    second: B
+}
+
+fn unbox(b: Box<i64>) -> i64 {
+    b.value
+}
+
+test "explicit type arguments" {
+    let b = Box<i64> { value: 4 }
+    let c: Box<i64> = Box { value: 6 }
+    assert unbox(b) + unbox(c) == 10
+    let p = Pair<i64, str> { first: 1, second: "x" }
+    assert p.first == 1
+    assert p.second == "x"
+}
+
+fn main() {
+    let b = Box<str> { value: "boxed" }
+    let n: Box<i64> = Box { value: 4 }
+    let p = Pair<i64, str> { first: 1, second: "x" }
+    print("{b.value} {n.value} {p.first} {p.second}")
+    if n.value < 5 {
+        print("small")
+    }
+}

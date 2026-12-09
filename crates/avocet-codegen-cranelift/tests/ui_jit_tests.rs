@@ -53,6 +53,8 @@ fn jit_executes_all_passing_inline_test_files() {
         "tests/ui/pass/remediation_r1_runtime.avo",
         "tests/ui/pass/mvs_value_independence.avo",
         "tests/ui/pass/remediation_r2_cow.avo",
+        "tests/ui/pass/remediation_r3_lang.avo",
+        "tests/ui/pass/remediation_r3_generic_struct.avo",
     ];
 
     for rel in pass_files {

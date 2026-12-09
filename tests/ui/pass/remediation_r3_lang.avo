@@ -1,0 +1,149 @@
+// Week 51 (R3-1): language features that `check` accepted but did not run correctly:
+// generic enums (LANG-6), sized integer arithmetic (LANG-7), `let` patterns (LANG-11),
+// nested match exhaustiveness (LANG-13) and tuple element assignment with copy-on-write
+// (LANG-15). `remediation_r3_generic_struct.avo` covers LANG-12. Every test here passes the
+// strict allocation audit (`AVOCET_STRICT_ALLOC_AUDIT=1`), and `main` prints the same lines
+// from a Debug and a Release build.
+enum Maybe<T> {
+    Just(T)
+    Nothing
+}
+
+enum Either<L, R> {
+    Left(L)
+    Right(R)
+}
+
+enum Ev {
+    Key(i64)
+    Click
+}
+
+fn or_else<T>(m: Maybe<T>, fallback: T) -> T {
+    match m {
+        Maybe.Just(v) => v
+        Maybe.Nothing => fallback
+    }
+}
+
+fn half(n: i64) -> Maybe<f64> {
+    if n % 2 == 0 {
+        Maybe.Just(f64(n) / 2.0)
+    } else {
+        Maybe.Nothing
+    }
+}
+
+fn side(e: Either<i64, str>) -> i64 {
+    match e {
+        Either.Left(n) => n
+        Either.Right(s) => s.len()
+    }
+}
+
+fn add_u8(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+fn scale_i16(a: i16, k: i16) -> i16 {
+    a * k
+}
+
+fn min_max(xs: [i64]) -> (i64, i64) {
+    let mut lo = xs[0]
+    let mut hi = xs[0]
+    for x in xs {
+        if x < lo {
+            lo = x
+        }
+        if x > hi {
+            hi = x
+        }
+    }
+    (lo, hi)
+}
+
+fn key_code(e: Ev?) -> i64 {
+    match e {
+        Some(Ev.Key(code)) => code
+        Some(Ev.Click) => -1
+        none => 0
+    }
+}
+
+fn bump(t: (i64, str)) -> (i64, str) {
+    let mut u = t
+    u.0 += 100
+    u
+}
+
+test "generic enum constructors and patterns" {
+    let a = Maybe.Just(5)
+    let b: Maybe<i64> = Maybe.Nothing
+    assert or_else(a, 0) == 5
+    assert or_else(b, 7) == 7
+    let h = or_else(half(9), -1.0)
+    assert h == -1.0
+    assert or_else(half(10), 0.0) == 5.0
+    assert side(Either.Left(41)) == 41
+    assert side(Either.Right("abc")) == 3
+}
+
+test "sized integers stay in range" {
+    assert add_u8(250, 5) == 255
+    assert scale_i16(-1000, 32) == -32000
+    let mut c: u16 = 65000
+    c += 535
+    assert c == 65535
+}
+
+test "let destructures tuples" {
+    let (lo, hi) = min_max([4, -2, 9, 3])
+    assert lo == -2
+    assert hi == 9
+    let mut (x, _) = (1, 2)
+    x += 10
+    assert x == 11
+    let (n, m, k) = (1, 2, 3)
+    assert n + m + k == 6
+}
+
+test "nested patterns are exhaustive" {
+    assert key_code(Some(Ev.Key(13))) == 13
+    assert key_code(Some(Ev.Click)) == -1
+    assert key_code(none) == 0
+}
+
+test "tuple elements change in place without aliasing" {
+    let mut t = (1, 2)
+    let saved = t
+    t.0 = 5
+    t.1 *= 3
+    assert t.0 == 5
+    assert t.1 == 6
+    assert saved.0 == 1
+    assert saved.1 == 2
+    let word = "w"
+    let u = bump((1, word))
+    assert u.0 == 101
+    assert u.1 == "w"
+}
+
+fn main() {
+    let a = Maybe.Just(5)
+    print("maybe {or_else(a, 0)} {or_else(half(10), 0.0)}")
+    let right = side(Either.Right("abc"))
+    print("either {side(Either.Left(41))} {right}")
+    print("u8 {add_u8(250, 5)}")
+    let (lo, hi) = min_max([4, -2, 9, 3])
+    print("range {lo} {hi}")
+    let (n, (word, ratio)) = (1, ("deep", 2.5))
+    print("nested {n} {word} {ratio * 2.0}")
+    print("keys {key_code(Some(Ev.Key(13)))} {key_code(none)}")
+    let mut t = (1, "one")
+    let saved = t
+    t.0 = 2
+    let two = "two"
+    t.1 = two
+    print("tuple {t.0} {t.1} {saved.0} {saved.1}")
+}
