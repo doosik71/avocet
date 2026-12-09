@@ -254,6 +254,8 @@ pub(crate) fn build_project_native(
     let mut total_obj_bytes = 0usize;
     let mut total_compile_ms = 0.0f64;
 
+    // Modules arrive dependencies first, so each sees the native exports of what it imports.
+    let mut native_exports = std::collections::HashMap::new();
     for (mod_name, mir) in modules {
         let is_entry = mod_name == entry_module;
         let obj = compile_module_object(
@@ -267,7 +269,9 @@ pub(crate) fn build_project_native(
                 target_triple: opts.target_triple.clone(),
             },
             fat,
+            &native_exports,
         )?;
+        native_exports.extend(obj.native_exports.clone());
         total_obj_bytes += obj.bytes.len();
         total_compile_ms += obj.compile_ms;
 

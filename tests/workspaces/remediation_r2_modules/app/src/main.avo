@@ -1,0 +1,23 @@
+use geo
+
+// Strings and lists returned by another package are released on every iteration.
+fn churn(n: i64) -> i64 {
+    let mut total = 0
+    let mut i = 0
+    while i < n {
+        let s = geo.label(i % 1000)
+        let w = geo.widen(s)
+        let xs = geo.squares(4)
+        total += w.len() + xs[3]
+        i += 1
+    }
+    return total
+}
+
+pub fn main() {
+    print(churn(1000000))
+}
+
+test "values from another package are released" {
+    assert churn(3) == 3 + 9 + 3 + 9 + 3 + 9
+}

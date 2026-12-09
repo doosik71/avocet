@@ -1,0 +1,19 @@
+// Functions a dependent package calls from its native loop: each borrows its arguments and
+// returns a value the caller owns.
+pub fn label(n: i64) -> str {
+    return "n{n}"
+}
+
+pub fn widen(s: str) -> str {
+    return "{s}!"
+}
+
+pub fn squares(n: i64) -> [i64] {
+    let mut out: [i64] = []
+    let mut i = 0
+    while i < n {
+        out.push(i * i)
+        i += 1
+    }
+    return out
+}

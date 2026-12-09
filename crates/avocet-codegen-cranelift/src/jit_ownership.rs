@@ -18,10 +18,13 @@ pub(super) fn owned_cfg_functions(
     candidates: &[(String, FuncId, &MirFn)],
     meta: &ProgramMeta<'_>,
 ) -> (HashSet<FuncId>, HashMap<String, (FuncId, Ty)>) {
+    // An FBIP body is emitted natively, so it may call only imports that follow the native
+    // calling convention.
     let fbip: HashSet<usize> = (0..candidates.len())
         .filter(|&idx| {
-            super::use_fbip_cfg_path(candidates[idx].2)
-                || super::contracted_fbip_general(candidates[idx].2).is_some()
+            (super::use_fbip_cfg_path(candidates[idx].2)
+                || super::contracted_fbip_general(candidates[idx].2).is_some())
+                && imports_native(&candidates[idx].2.cfg, meta)
         })
         .collect();
     // Functions that never hold a heap value stay on the tree path, where they need no
@@ -44,6 +47,18 @@ pub(super) fn owned_cfg_functions(
             || scalar_only.contains(&idx)
             || par_kernels.contains(&idx)
     };
+    // Functions of modules compiled earlier that follow the native calling convention.
+    let imported: Vec<(String, FuncId, Ty)> = meta
+        .imported_native
+        .iter()
+        .filter_map(|(spelling, ty)| {
+            let (module, name) = spelling.split_once('.')?;
+            let id = meta
+                .imported_fns
+                .get(&(module.to_string(), name.to_string()))?;
+            Some((spelling.clone(), *id, ty.clone()))
+        })
+        .collect();
     loop {
         let callees: HashMap<String, Ty> = (0..candidates.len())
             .filter(|&idx| callable(&selected, idx))
@@ -53,6 +68,11 @@ pub(super) fn owned_cfg_functions(
                     candidates[idx].2.sig.return_type.clone(),
                 )
             })
+            .chain(
+                imported
+                    .iter()
+                    .map(|(name, _, ty)| (name.clone(), ty.clone())),
+            )
             .collect();
         let before = selected.len();
         selected.retain(|&idx| use_owned_cfg_path(candidates[idx].2, meta, &callees));
@@ -66,9 +86,33 @@ pub(super) fn owned_cfg_functions(
             let (name, id, f) = &candidates[idx];
             (name.clone(), (*id, f.sig.return_type.clone()))
         })
+        .chain(imported.into_iter().map(|(name, id, ty)| (name, (id, ty))))
         .collect();
     let selected = selected.into_iter().map(|idx| candidates[idx].1).collect();
     (selected, callees)
+}
+
+/// Whether every call in `cfg` to a function of another module names one that follows the
+/// native calling convention (`ProgramMeta::imported_native`).
+fn imports_native(cfg: &avocet_mir::MirCfgBody, meta: &ProgramMeta<'_>) -> bool {
+    cfg.blocks.iter().flat_map(|bb| &bb.insts).all(|inst| {
+        let (MirInst::Assign {
+            rvalue: MirRvalue::Call { callee, .. },
+            ..
+        }
+        | MirInst::Eval {
+            rvalue: MirRvalue::Call { callee, .. },
+            ..
+        }) = inst
+        else {
+            return true;
+        };
+        let imported = callee.split_once('.').is_some_and(|(module, name)| {
+            meta.imported_fns
+                .contains_key(&(module.to_string(), name.to_string()))
+        });
+        !imported || meta.imported_native.contains_key(callee.as_str())
+    })
 }
 
 /// Whether every `invariant` of `def` is a condition the native emitter evaluates (see

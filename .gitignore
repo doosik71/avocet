@@ -6,3 +6,6 @@ commit_message.txt
 
 # Release archives produced by tools/package-release.py
 /dist/
+
+# Lockfiles `avocet` writes next to workspace test fixtures.
+tests/workspaces/**/Avocet.lock

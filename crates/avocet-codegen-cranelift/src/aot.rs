@@ -112,6 +112,9 @@ pub struct AotObjectArtifact {
     pub bytes: Vec<u8>,
     pub has_main: bool,
     pub compile_ms: f64,
+    /// The module's functions that native bodies of dependent modules may call
+    /// (see `ProgramMeta::native_exports`).
+    pub native_exports: HashMap<String, Ty>,
 }
 
 type ImportedFnSigs = HashMap<(String, String), (Vec<(Ty, bool)>, Ty)>;
@@ -273,6 +276,7 @@ pub(crate) fn compile_to_object(
         cfg_callees: HashMap::new(),
         owned_params: Vec::new(),
         owned_method_params: HashMap::new(),
+        imported_native: HashMap::new(),
     };
     meta.select_owned_cfg(&mir.functions, &mir.impls);
 
@@ -390,6 +394,7 @@ pub(crate) fn compile_to_object(
         bytes,
         has_main,
         compile_ms,
+        native_exports: HashMap::new(),
     })
 }
 
@@ -402,12 +407,14 @@ fn safe_symbol_segment(name: &str) -> String {
 /// Exports every concrete function under `avocet_mod_<mod>_fn_<name>`, imports cross-module
 /// calls (`MirCallee::ImportedFunction`) under the matching symbol convention, and emits
 /// `avocet_user_main` (plus optional C `main`) only when `is_entry` is `true`.
+/// `imported_native` holds the native exports of the modules compiled before this one.
 pub(crate) fn compile_module_object(
     module_name: &str,
     raw_mir: &MirProgram,
     is_entry: bool,
     opts: &ObjectOptions,
     fat: Option<&avocet_hal::FatBinary>,
+    imported_native: &HashMap<String, Ty>,
 ) -> Result<AotObjectArtifact, String> {
     let start = Instant::now();
     let mir = crate::jit::prepare_program(raw_mir);
@@ -577,8 +584,10 @@ pub(crate) fn compile_module_object(
         cfg_callees: HashMap::new(),
         owned_params: Vec::new(),
         owned_method_params: HashMap::new(),
+        imported_native: imported_native.clone(),
     };
     meta.select_owned_cfg(&mir.functions, &mir.impls);
+    let native_exports = meta.native_exports(module_name, &mir.functions);
 
     let mut traps = TrapTable::default();
     let mut builder_ctx = FunctionBuilderContext::new();
@@ -590,7 +599,11 @@ pub(crate) fn compile_module_object(
         };
         let mut fn_imports = HashMap::new();
         collect_imported_calls_in_block(&f.body, &mut fn_imports);
-        if use_fbip_cfg_path(f) && fn_imports.is_empty() {
+        // An FBIP body calls only imports that follow the native calling convention.
+        let imports_native = fn_imports
+            .keys()
+            .all(|(m, n)| meta.imported_native.contains_key(&format!("{m}.{n}")));
+        if use_fbip_cfg_path(f) && imports_native {
             compile_native_cfg_fn(
                 &mut module,
                 &mut ctx,
@@ -662,6 +675,7 @@ pub(crate) fn compile_module_object(
         bytes,
         has_main,
         compile_ms,
+        native_exports,
     })
 }
 
@@ -862,6 +876,7 @@ pub(crate) fn compile_single_unit_object(
         cfg_callees: HashMap::new(),
         owned_params: Vec::new(),
         owned_method_params: HashMap::new(),
+        imported_native: HashMap::new(),
     };
     meta.select_owned_cfg(&mir.functions, &mir.impls);
 

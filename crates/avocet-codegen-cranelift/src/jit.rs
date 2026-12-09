@@ -503,6 +503,10 @@ pub(crate) struct ProgramMeta<'a> {
     pub(crate) owned_params: Vec<Vec<bool>>,
     /// The same for impl methods, by `(type name, method name)`; the receiver comes first.
     pub(crate) owned_method_params: HashMap<(String, String), Vec<bool>>,
+    /// Functions of modules compiled earlier that follow the native calling convention (see
+    /// [`ProgramMeta::native_exports`]), by their call spelling `module.fn`, with their return
+    /// types. Native bodies of this module may call them.
+    pub(crate) imported_native: HashMap<String, Ty>,
 }
 
 impl<'a> ProgramMeta<'a> {
@@ -575,6 +579,35 @@ impl<'a> ProgramMeta<'a> {
         let (selected, callees) = jit_ownership::owned_cfg_functions(&candidates, self);
         self.owned_cfg_fns = selected;
         self.cfg_callees = callees;
+    }
+
+    /// The functions of `module_name` that a native body in another module may call, by their
+    /// call spelling `module.fn`, with their return types. They borrow their heap arguments
+    /// and return a value the caller owns: native and FBIP bodies without `owned` heap
+    /// parameters, scalar-only functions and `std.par` kernels.
+    pub(crate) fn native_exports(
+        &self,
+        module_name: &str,
+        functions: &[MirFn],
+    ) -> HashMap<String, Ty> {
+        functions
+            .iter()
+            .zip(&self.fn_ids)
+            .zip(&self.owned_params)
+            .filter_map(|((f, id), owned)| {
+                let id = (*id)?;
+                let callable = self
+                    .cfg_callees
+                    .get(&f.sig.name)
+                    .is_some_and(|(callee, _)| *callee == id);
+                (callable && !owned.contains(&true)).then(|| {
+                    (
+                        format!("{module_name}.{}", f.sig.name),
+                        f.sig.return_type.clone(),
+                    )
+                })
+            })
+            .collect()
     }
 
     fn struct_def(&self, ty: &Ty) -> Option<&'a HirStruct> {
@@ -1027,6 +1060,7 @@ pub(crate) fn compile_and_run_tests(
         cfg_callees: HashMap::new(),
         owned_params: Vec::new(),
         owned_method_params: HashMap::new(),
+        imported_native: HashMap::new(),
     };
     meta.select_owned_cfg(&mir.functions, &mir.impls);
 
@@ -1383,6 +1417,8 @@ pub(crate) fn compile_and_run_project_tests(
     let mut ctx = jit_mod.make_context();
     let mut test_func_ids: Vec<(String, FuncId)> = Vec::new();
     let mut native_tests: Vec<bool> = Vec::new();
+    // Modules arrive dependencies first, so each sees the native exports of what it imports.
+    let mut native_exports: HashMap<String, Ty> = HashMap::new();
 
     // Pass 2: Compile every module's functions, impl methods, and selected tests.
     for (m_idx, (decl, mir)) in declared_modules
@@ -1390,7 +1426,6 @@ pub(crate) fn compile_and_run_project_tests(
         .zip(mono_mirs.iter())
         .enumerate()
     {
-        let _ = decl.mod_name;
         traps.set_current_module(m_idx);
         let mut meta = ProgramMeta {
             gpu_sites: HashMap::new(),
@@ -1407,8 +1442,10 @@ pub(crate) fn compile_and_run_project_tests(
             cfg_callees: HashMap::new(),
             owned_params: Vec::new(),
             owned_method_params: HashMap::new(),
+            imported_native: native_exports.clone(),
         };
         meta.select_owned_cfg(&mir.functions, &mir.impls);
+        native_exports.extend(meta.native_exports(decl.mod_name, &mir.functions));
 
         for (idx, f) in mir.functions.iter().enumerate() {
             let Some(func_id) = meta.fn_ids[idx] else {

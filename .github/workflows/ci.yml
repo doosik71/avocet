@@ -98,6 +98,12 @@ jobs:
             echo "Peak resident set (${name}): ${peak_kib} KiB"
             test "$peak_kib" -le 10240
           done
+          target/debug/avocet build --release --manifest-path tests/workspaces/remediation_r2_modules/Avocet.toml \
+            -p app -o "$probe_dir/native_probe"
+          /usr/bin/time -f '%M' -o "$probe_dir/peak_kib" "$probe_dir/native_probe"
+          peak_kib=$(cat "$probe_dir/peak_kib")
+          echo "Peak resident set (modules): ${peak_kib} KiB"
+          test "$peak_kib" -le 10240
           CARGO_TARGET_DIR="$probe_dir/runtime" RUSTFLAGS="-Zsanitizer=address -Zexternal-clangrt" \
             cargo build -Zbuild-std --target x86_64-unknown-linux-gnu -p avocet-rt
           cat > "$probe_dir/main.c" <<'EOF'

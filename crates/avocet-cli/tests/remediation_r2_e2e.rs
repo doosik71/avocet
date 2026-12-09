@@ -121,6 +121,68 @@ fn consumed_receivers_are_released() {
     verify_memory_program("remediation_r2_receivers", "4000101");
 }
 
+/// A native loop in one package releases the strings and lists that functions of a package
+/// it depends on return.
+#[test]
+fn values_returned_across_packages_are_released() {
+    let avocet = env!("CARGO_BIN_EXE_avocet");
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/workspaces/remediation_r2_modules");
+    let root = std::env::temp_dir().join(format!("avocet_r2_modules_{}", std::process::id()));
+    for file in [
+        "Avocet.toml",
+        "geo/Avocet.toml",
+        "geo/src/lib.avo",
+        "app/Avocet.toml",
+        "app/src/main.avo",
+    ] {
+        let dest = root.join(file);
+        fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        fs::copy(fixture.join(file), dest).unwrap();
+    }
+    let manifest = root.join("Avocet.toml");
+    let inline = Command::new(avocet)
+        .env("AVOCET_STRICT_ALLOC_AUDIT", "1")
+        .arg("test")
+        .arg("--manifest-path")
+        .arg(&manifest)
+        .output()
+        .unwrap();
+    assert!(
+        inline.status.success(),
+        "{}
+{}",
+        String::from_utf8_lossy(&inline.stdout),
+        String::from_utf8_lossy(&inline.stderr),
+    );
+    let path = root.join(format!("app{}", std::env::consts::EXE_SUFFIX));
+    for flags in [&[][..], &["--release"][..]] {
+        let build = Command::new(avocet)
+            .arg("build")
+            .args(flags)
+            .arg("--manifest-path")
+            .arg(&manifest)
+            .args(["-p", "app", "-o"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = Command::new(&path).output().unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&run.stdout);
+        assert_eq!(stdout.lines().last().unwrap_or_default().trim(), "13890000");
+    }
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// A violated contract or invariant in a natively lowered function must still fail: the
 /// inline test reports the diagnostic and the native executable exits with status 101.
 #[test]
