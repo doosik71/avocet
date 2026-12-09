@@ -225,8 +225,8 @@ pub fn emit_wasm_component(
 ) -> Result<WasmComponentReport, String> {
     if let Some(what) = wasm_unsupported_std_use(program) {
         return Err(format!(
-            "{what} is not available on wasm32-wasip2 yet (no WASI file or clock imports); \
-             `std.fs`, `std.path` and `std.time` run on native targets"
+            "{what} is not available on wasm32-wasip2 yet (no WASI imports); `std.fs`, \
+             `std.path`, `std.time`, `std.env`, `std.io` and `std.process` run on native targets"
         ));
     }
     let wit = generate_wit(program, &WitOptions::for_module(&options.module_name))?;
@@ -426,7 +426,14 @@ pub fn emit_gpu_kernels(
 /// The first `std.fs` / `std.path` / `std.time` use in `program`, which the WebAssembly
 /// backend cannot implement yet (it has no WASI imports and would otherwise emit `0`).
 fn wasm_unsupported_std_use(program: &MirProgram) -> Option<String> {
-    const MODULES: [&str; 3] = ["std.fs.", "std.path.", "std.time."];
+    const MODULES: [&str; 6] = [
+        "std.fs.",
+        "std.path.",
+        "std.time.",
+        "std.env.",
+        "std.io.",
+        "std.process.",
+    ];
     let fns = program
         .functions
         .iter()
@@ -449,6 +456,10 @@ fn wasm_unsupported_std_use(program: &MirProgram) -> Option<String> {
         for bb in &cfg.blocks {
             for inst in &bb.insts {
                 if let avocet_mir::MirInst::Assign {
+                    rvalue: avocet_mir::MirRvalue::Call { callee, .. },
+                    ..
+                }
+                | avocet_mir::MirInst::Eval {
                     rvalue: avocet_mir::MirRvalue::Call { callee, .. },
                     ..
                 } = inst

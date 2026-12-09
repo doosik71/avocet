@@ -1,0 +1,40 @@
+// A minus sign directly before an integer literal belongs to the literal, so each type's
+// minimum is writable; HIR checks every literal against its type's range.
+const I64_MIN: i64 = -9223372036854775808
+const I64_MAX: i64 = 9223372036854775807
+
+fn min_i64() -> i64 {
+    return -9223372036854775808
+}
+
+fn neg(x: i64) -> i64 {
+    return -x
+}
+
+test "minimum and maximum literals" {
+    assert min_i64() == I64_MIN
+    assert I64_MIN + 1 == -9223372036854775807
+    assert I64_MAX - I64_MAX == 0
+    assert -0x8000_0000_0000_0000 == I64_MIN
+    let a: i32 = -2147483648
+    let b: i8 = -128
+    let c: u8 = 255
+    let d: i16 = -32768
+    assert a == -2147483648
+    assert b + 1 == -127
+    assert c == 255
+    assert d == -32768
+}
+
+test "negation of a non-literal is unchanged" {
+    assert neg(5) == -5
+    assert -(3) == -3
+    assert neg(-7) == 7
+}
+
+pub fn main() {
+    print(I64_MIN)
+    print(min_i64() == I64_MIN)
+    let big: u64 = 18446744073709551615
+    print(big == 18446744073709551615)
+}

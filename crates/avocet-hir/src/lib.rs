@@ -27,7 +27,7 @@ pub use index::{
     estimate_tokens, module_name_from_path,
 };
 pub use modules::{ExportedMethod, ModuleExport, ModuleRegistry, ProjectHirResult};
-pub use ty::Ty;
+pub use ty::{Ty, int_literal_value};
 
 /// Output of lowering an AST `Program` into typed HIR.
 #[derive(Clone, Debug)]

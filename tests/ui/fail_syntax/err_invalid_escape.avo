@@ -1,0 +1,8 @@
+pub fn main() {
+    print("unknown \q escape")
+    print("non-ASCII \xFF byte")
+    print("short \x4 hex")
+    print("surrogate \u{D800}")
+    print("too long \u{1234567}")
+    print("no braces \u0041")
+}

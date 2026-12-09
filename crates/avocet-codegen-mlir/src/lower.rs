@@ -19,6 +19,13 @@ use std::collections::{HashMap, HashSet};
 
 use avocet_diag::ByteSpan;
 use avocet_hir::{HirLambdaParam, Ty};
+
+/// The 64-bit word of an integer literal (`u64` values above `i64::MAX` as their bit pattern).
+fn literal_word(raw: &str) -> i64 {
+    avocet_hir::int_literal_value(raw).map_or(0, |v| {
+        i64::try_from(v).unwrap_or_else(|_| u64::try_from(v).map_or(0, |u| u as i64))
+    })
+}
 use avocet_mir::{
     BlockId, ContractCheckKind, MirBlock, MirCallee, MirCfgBody, MirExpr, MirExprKind, MirInst,
     MirOperand, MirPlace, MirProgram, MirRvalue, MirStmt, MirTerminator, ParamOwnership,
@@ -597,7 +604,7 @@ impl<'a> FnLowerer<'a> {
             MirOperand::Place(place) => self.lower_place_read(place, ops),
             MirOperand::ConstInt(raw) => {
                 let cleaned: String = raw.chars().filter(|&c| c != '_').collect();
-                let v = cleaned.parse::<i64>().unwrap_or(0);
+                let v = literal_word(&cleaned);
                 let res = self.fresh_val();
                 ops.push(MlirOp::ConstInt {
                     result: res.clone(),
@@ -1416,7 +1423,7 @@ impl<'a> FnLowerer<'a> {
                 (v, t)
             }
             MirExprKind::IntLit(raw) => {
-                let v = raw.replace('_', "").parse::<i64>().unwrap_or(0);
+                let v = literal_word(raw);
                 let res = self.fresh_val();
                 let ty = if matches!(mty, MlirType::F32 | MlirType::F64) {
                     body_ops.push(MlirOp::ConstFloat {

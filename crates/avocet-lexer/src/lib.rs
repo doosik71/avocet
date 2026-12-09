@@ -14,6 +14,100 @@ pub struct LexResult {
     pub comments: Vec<ByteSpan>,
 }
 
+/// Decodes the escape sequence after a `\` in a string literal. `rest` starts right after the
+/// backslash; the result is the character and the number of bytes of `rest` it spans.
+///
+/// The escapes are `\n`, `\r`, `\t`, `\0`, `\"`, `\'`, `\\`, `\{`, `\}`, `\xHH` (an ASCII
+/// character, `00`-`7F`) and `\u{H...}` (one to six hex digits naming a Unicode scalar value).
+/// Any other escape is an error (`E1005`): its message is the `Err` value, and the `usize` is
+/// the length of `rest` to skip.
+pub fn decode_escape(rest: &str) -> Result<(char, usize), (String, usize)> {
+    let Some(first) = rest.chars().next() else {
+        return Err((
+            "Incomplete escape sequence at the end of the string.".to_string(),
+            0,
+        ));
+    };
+    let simple = match first {
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        't' => Some('\t'),
+        '0' => Some('\0'),
+        '"' => Some('"'),
+        '\'' => Some('\''),
+        '\\' => Some('\\'),
+        '{' => Some('{'),
+        '}' => Some('}'),
+        _ => None,
+    };
+    if let Some(ch) = simple {
+        return Ok((ch, 1));
+    }
+    match first {
+        'x' => {
+            let digits: String = rest[1..]
+                .chars()
+                .take_while(char::is_ascii_hexdigit)
+                .take(2)
+                .collect();
+            let valid = digits.len() == 2;
+            match u8::from_str_radix(&digits, 16) {
+                Ok(byte) if valid && byte <= 0x7F => Ok((char::from(byte), 3)),
+                Ok(_) if valid => Err((
+                    format!(
+                        "Escape '\\x{digits}' is out of range; '\\x' names an ASCII character \
+                         (00-7F). Write a non-ASCII character as '\\u{{...}}'."
+                    ),
+                    3,
+                )),
+                _ => Err((
+                    "Invalid '\\x' escape; expected two hex digits such as '\\x41'.".to_string(),
+                    1 + digits.len(),
+                )),
+            }
+        }
+        'u' => {
+            if !rest[1..].starts_with('{') {
+                return Err((
+                    "Invalid '\\u' escape; expected braces such as '\\u{AC00}'.".to_string(),
+                    1,
+                ));
+            }
+            let Some(close) = rest[2..]
+                .find(['}', '"'])
+                .filter(|&i| rest[2 + i..].starts_with('}'))
+            else {
+                return Err((
+                    "Unclosed '\\u{' escape; expected '}' after the hex digits.".to_string(),
+                    2,
+                ));
+            };
+            let digits = &rest[2..2 + close];
+            let len = 3 + close;
+            let scalar = (1..=6)
+                .contains(&digits.len())
+                .then(|| u32::from_str_radix(digits, 16).ok())
+                .flatten()
+                .and_then(char::from_u32);
+            scalar.map(|ch| (ch, len)).ok_or_else(|| {
+                (
+                    format!(
+                        "Invalid '\\u{{{digits}}}' escape; expected one to six hex digits naming a \
+                         Unicode scalar value (not a surrogate, at most 10FFFF)."
+                    ),
+                    len,
+                )
+            })
+        }
+        other => Err((
+            format!(
+                "Unknown escape '\\{other}'; supported escapes are \\n \\r \\t \\0 \\\" \\' \\\\ \\{{ \\}} \\xHH \\u{{...}}."
+            ),
+            other.len_utf8(),
+        )),
+    }
+}
+
 /// Tokenizes an Avocet source file without panicking on malformed input.
 pub fn lex(source: &SourceFile) -> LexResult {
     lex_range(source, 0, source.content().len())
@@ -728,19 +822,33 @@ impl<'a> Lexer<'a> {
                     break;
                 }
                 '\\' => {
+                    let escape_start = self.pos;
                     self.bump();
-                    match self.bump() {
-                        Some('n') => value.push('\n'),
-                        Some('r') => value.push('\r'),
-                        Some('t') => value.push('\t'),
-                        Some('0') => value.push('\0'),
-                        Some('"') => value.push('"'),
-                        Some('\\') => value.push('\\'),
-                        Some(other) => {
-                            value.push('\\');
-                            value.push(other);
+                    // A line break ends the literal (unterminated string) rather than the escape.
+                    let line_end = self.text[self.pos..self.end]
+                        .find(['\n', '\r'])
+                        .map_or(self.end, |i| self.pos + i);
+                    match decode_escape(&self.text[self.pos..line_end]) {
+                        Ok((ch, len)) => {
+                            value.push(ch);
+                            self.pos += len;
                         }
-                        None => break,
+                        Err((_, 0)) => break,
+                        Err((message, len)) => {
+                            self.pos += len;
+                            let span = ByteSpan::new(escape_start, self.pos);
+                            value.push_str(&self.text[escape_start..self.pos]);
+                            self.diagnostics.push(
+                                Diagnostic::builder(ErrorCode::E1005, message)
+                                    .with_span(self.source.diagnostic_span(
+                                        span,
+                                        SpanRole::Primary,
+                                        Some("invalid escape sequence".to_string()),
+                                        true,
+                                    ))
+                                    .build(),
+                            );
+                        }
                     }
                 }
                 other => {
@@ -783,6 +891,65 @@ impl<'a> Lexer<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_supported_escapes() {
+        for (rest, ch, len) in [
+            ("n", '\n', 1),
+            ("t", '\t', 1),
+            ("0", '\0', 1),
+            ("'", '\'', 1),
+            ("{", '{', 1),
+            ("x41rest", 'A', 3),
+            ("x00", '\0', 3),
+            ("x7F", '\u{7F}', 3),
+            ("u{AC00}", '\u{AC00}', 7),
+            ("u{1F600}\"", '\u{1F600}', 8),
+            ("u{0041}", 'A', 7),
+        ] {
+            assert_eq!(decode_escape(rest), Ok((ch, len)), "escape {rest}");
+        }
+    }
+
+    #[test]
+    fn rejects_other_escapes_with_their_length() {
+        for (rest, len) in [
+            ("q", 1),
+            ("xFF", 3),
+            ("x4\"", 2),
+            ("xZZ", 1),
+            ("u0041", 1),
+            ("u{D800}", 7),
+            ("u{110000}", 9),
+            ("u{1234567}", 10),
+            ("u{}", 3),
+            ("u{41\"", 2),
+        ] {
+            let result = decode_escape(rest);
+            assert!(
+                matches!(result, Err((_, l)) if l == len),
+                "escape {rest}: {result:?}"
+            );
+        }
+        assert!(matches!(decode_escape(""), Err((_, 0))));
+    }
+
+    #[test]
+    fn invalid_escapes_are_e1005_and_keep_the_literal_lexing() {
+        let src = SourceFile::new("esc.avo", r#"let s = "a\qb" + "\u{AC00}""#.to_string());
+        let lexed = lex(&src);
+        let codes: Vec<_> = lexed.diagnostics.iter().map(|d| d.code.clone()).collect();
+        assert_eq!(codes, vec!["E1005".to_string()]);
+        let strings: Vec<_> = lexed
+            .tokens
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TokenKind::StringLit(v) => Some(v.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(strings, vec![r"a\qb".to_string(), "\u{AC00}".to_string()]);
+    }
 
     #[test]
     fn lexes_core_week1_tokens() {

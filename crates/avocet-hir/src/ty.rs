@@ -43,7 +43,50 @@ pub enum Ty {
     Error,
 }
 
+/// The value of an integer literal's text: digits with optional `_` separators, an optional
+/// `0x`/`0b`/`0o` prefix, and an optional leading `-` (a negated literal, see
+/// [`Ty::int_range`]). `None` if the text is not a literal or does not fit in 128 bits.
+pub fn int_literal_value(raw: &str) -> Option<i128> {
+    let cleaned = raw.replace('_', "");
+    let (negative, digits) = match cleaned.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, cleaned.as_str()),
+    };
+    let prefixed = |p: &str| {
+        digits
+            .strip_prefix(p)
+            .or_else(|| digits.strip_prefix(&p.to_ascii_uppercase()))
+    };
+    let magnitude = if let Some(hex) = prefixed("0x") {
+        i128::from_str_radix(hex, 16)
+    } else if let Some(bin) = prefixed("0b") {
+        i128::from_str_radix(bin, 2)
+    } else if let Some(oct) = prefixed("0o") {
+        i128::from_str_radix(oct, 8)
+    } else {
+        digits.parse::<i128>()
+    }
+    .ok()
+    .filter(|m| *m >= 0)?;
+    Some(if negative { -magnitude } else { magnitude })
+}
+
 impl Ty {
+    /// The values of an integer type, inclusive.
+    pub const fn int_range(&self) -> Option<(i128, i128)> {
+        Some(match self {
+            Self::I8 => (i8::MIN as i128, i8::MAX as i128),
+            Self::I16 => (i16::MIN as i128, i16::MAX as i128),
+            Self::I32 => (i32::MIN as i128, i32::MAX as i128),
+            Self::I64 => (i64::MIN as i128, i64::MAX as i128),
+            Self::U8 => (0, u8::MAX as i128),
+            Self::U16 => (0, u16::MAX as i128),
+            Self::U32 => (0, u32::MAX as i128),
+            Self::U64 => (0, u64::MAX as i128),
+            _ => return None,
+        })
+    }
+
     pub fn from_primitive_name(name: &str) -> Option<Self> {
         match name {
             "i8" => Some(Self::I8),

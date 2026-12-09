@@ -20,6 +20,7 @@ pub enum ErrorCode {
     E1002,
     E1003,
     E1004,
+    E1005,
     E1010,
     E1011,
     E1012,
@@ -95,6 +96,7 @@ impl ErrorCode {
             Self::E1002 => "E1002",
             Self::E1003 => "E1003",
             Self::E1004 => "E1004",
+            Self::E1005 => "E1005",
             Self::E1010 => "E1010",
             Self::E1011 => "E1011",
             Self::E1012 => "E1012",
@@ -158,7 +160,7 @@ impl ErrorCode {
 
     pub const fn category(self) -> &'static str {
         match self {
-            Self::E1001 | Self::E1002 | Self::E1003 | Self::E1004 => "lexical_error",
+            Self::E1001 | Self::E1002 | Self::E1003 | Self::E1004 | Self::E1005 => "lexical_error",
             Self::E1010
             | Self::E1011
             | Self::E1012

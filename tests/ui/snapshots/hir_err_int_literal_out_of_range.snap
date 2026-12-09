@@ -1,0 +1,105 @@
+---
+source: crates/avocet-hir/tests/ui_hir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 5,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Integer literal '9223372036854775808' does not fit in 'i64' (-9223372036854775808..=9223372036854775807).",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_int_literal_out_of_range.avo",
+          "line": 2,
+          "col_start": 13,
+          "col_end": 32,
+          "snippet": "let a = 9223372036854775808",
+          "label": "out of range for 'i64'"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Integer literal '256' does not fit in 'u8' (0..=255).",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_int_literal_out_of_range.avo",
+          "line": 3,
+          "col_start": 17,
+          "col_end": 20,
+          "snippet": "let b: u8 = 256",
+          "label": "out of range for 'u8'"
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Integer literal '-129' does not fit in 'i8' (-128..=127).",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_int_literal_out_of_range.avo",
+          "line": 4,
+          "col_start": 17,
+          "col_end": 21,
+          "snippet": "let c: i8 = -129",
+          "label": "out of range for 'i8'"
+        }
+      ]
+    },
+    {
+      "id": "diag_04",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Integer literal '-1' does not fit in 'u32' (0..=4294967295).",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_int_literal_out_of_range.avo",
+          "line": 5,
+          "col_start": 18,
+          "col_end": 20,
+          "snippet": "let d: u32 = -1",
+          "label": "out of range for 'u32'"
+        }
+      ]
+    },
+    {
+      "id": "diag_05",
+      "code": "E4001",
+      "severity": "error",
+      "category": "type_mismatch",
+      "message": "Integer literal '-9223372036854775809' does not fit in 'i64' (-9223372036854775808..=9223372036854775807).",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_int_literal_out_of_range.avo",
+          "line": 6,
+          "col_start": 13,
+          "col_end": 33,
+          "snippet": "let e = -9223372036854775809",
+          "label": "out of range for 'i64'"
+        }
+      ]
+    }
+  ]
+}

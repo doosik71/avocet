@@ -2178,9 +2178,40 @@ fn builtin_std_symbols() -> Vec<IndexedSymbol> {
     symbols
 }
 
-/// `std.fs`, `std.path` and `std.time` (Week 50), as typed in `lower/std_sys.rs`.
+/// `std.fs`, `std.path`, `std.time`, `std.env`, `std.io` and `std.process`, as typed in
+/// `lower/std_sys.rs`.
 fn std_sys_symbols() -> Vec<IndexedSymbol> {
     const ENTRIES: &[(&str, &str, &str, &str)] = &[
+        (
+            "std.env",
+            "args",
+            "pub fn args() -> [str]",
+            "let argv = env.args() // argv[0] is the program",
+        ),
+        (
+            "std.env",
+            "var",
+            "pub fn var(name: str) -> str?",
+            "let home = env.var(\"HOME\") ?? \".\"",
+        ),
+        (
+            "std.io",
+            "eprint",
+            "pub fn eprint(text: str)",
+            "io.eprint(\"progress: \")",
+        ),
+        (
+            "std.io",
+            "eprintln",
+            "pub fn eprintln(text: str)",
+            "io.eprintln(\"error: {msg}\")",
+        ),
+        (
+            "std.process",
+            "exit",
+            "pub fn exit(code: i64)",
+            "process.exit(2)",
+        ),
         (
             "std.fs",
             "read_text",
@@ -2198,6 +2229,18 @@ fn std_sys_symbols() -> Vec<IndexedSymbol> {
             "write_text",
             "pub fn write_text(path: str, text: str) -> Result<(), str>",
             "fs.write_text(\"out.txt\", \"hello\")?",
+        ),
+        (
+            "std.fs",
+            "write_new",
+            "pub fn write_new(path: str, text: str) -> Result<(), str>",
+            "fs.write_new(\"out.txt\", \"hello\")? // AlreadyExists if present",
+        ),
+        (
+            "std.fs",
+            "rename_new",
+            "pub fn rename_new(from: str, to: str) -> Result<(), str>",
+            "fs.rename_new(tmp, \"out.txt\")? // never replaces \"out.txt\"",
         ),
         (
             "std.fs",

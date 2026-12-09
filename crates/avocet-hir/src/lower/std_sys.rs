@@ -1,4 +1,4 @@
-//! `std.fs`, `std.path` and `std.time` built-in modules (Week 50).
+//! `std.fs`, `std.path`, `std.time`, `std.env`, `std.io` and `std.process` built-in modules.
 //!
 //! The functions are called as `std.fs.read_text(p)` or through a `use std.fs` alias
 //! (`fs.read_text(p)`) and lower to `HirCallee::ImportedFunction { module: "std.fs", .. }`,
@@ -24,7 +24,14 @@ pub(crate) const DURATION: &str = "std.time.Duration";
 pub(crate) const INSTANT: &str = "std.time.Instant";
 
 /// Built-in modules handled here.
-const MODULES: &[&str] = &["std.fs", "std.path", "std.time"];
+const MODULES: &[&str] = &[
+    "std.fs",
+    "std.path",
+    "std.time",
+    "std.env",
+    "std.io",
+    "std.process",
+];
 
 pub(crate) fn duration_ty() -> Ty {
     Ty::Named {
@@ -67,6 +74,7 @@ fn functions(module: &str) -> &'static [&'static str] {
             "read_text",
             "read_lines",
             "write_text",
+            "write_new",
             "append_text",
             "exists",
             "is_file",
@@ -77,6 +85,7 @@ fn functions(module: &str) -> &'static [&'static str] {
             "modified_ms",
             "copy",
             "rename",
+            "rename_new",
             "remove_file",
             "remove_dir",
             "remove_dir_all",
@@ -99,6 +108,9 @@ fn functions(module: &str) -> &'static [&'static str] {
         "std.time" => &[
             "now", "unix_ms", "sleep", "sec", "ms", "us", "ns", "secs_f64",
         ],
+        "std.env" => &["args", "var"],
+        "std.io" => &["eprint", "eprintln"],
+        "std.process" => &["exit"],
         _ => &[],
     }
 }
@@ -109,9 +121,11 @@ pub(crate) fn signature(module: &str, name: &str) -> Option<(Vec<Ty>, Ty)> {
     Some(match (module, name) {
         ("std.fs", "read_text") => (vec![s()], io(s())),
         ("std.fs", "read_lines") | ("std.fs", "list_dir") => (vec![s()], io(strs())),
-        ("std.fs", "write_text") | ("std.fs", "append_text") | ("std.fs", "rename") => {
-            (vec![s(), s()], io(Ty::Unit))
-        }
+        ("std.fs", "write_text")
+        | ("std.fs", "write_new")
+        | ("std.fs", "append_text")
+        | ("std.fs", "rename")
+        | ("std.fs", "rename_new") => (vec![s(), s()], io(Ty::Unit)),
         ("std.fs", "exists") | ("std.fs", "is_file") | ("std.fs", "is_dir") => {
             (vec![s()], Ty::Bool)
         }
@@ -139,6 +153,10 @@ pub(crate) fn signature(module: &str, name: &str) -> Option<(Vec<Ty>, Ty)> {
             (vec![Ty::I64], duration_ty())
         }
         ("std.time", "secs_f64") => (vec![Ty::F64], duration_ty()),
+        ("std.env", "args") => (vec![], strs()),
+        ("std.env", "var") => (vec![s()], opt(s())),
+        ("std.io", "eprint") | ("std.io", "eprintln") => (vec![s()], Ty::Unit),
+        ("std.process", "exit") => (vec![Ty::I64], Ty::Unit),
         _ => return None,
     })
 }

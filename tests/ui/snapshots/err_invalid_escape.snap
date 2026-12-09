@@ -1,0 +1,123 @@
+---
+source: crates/avocet-parser/tests/ui_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 6,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E1005",
+      "severity": "error",
+      "category": "lexical_error",
+      "message": "Unknown escape '\\q'; supported escapes are \\n \\r \\t \\0 \\\" \\' \\\\ \\{ \\} \\xHH \\u{...}.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_invalid_escape.avo",
+          "line": 2,
+          "col_start": 20,
+          "col_end": 22,
+          "snippet": "print(\"unknown \\q escape\")",
+          "label": "invalid escape sequence"
+        }
+      ]
+    },
+    {
+      "id": "diag_02",
+      "code": "E1005",
+      "severity": "error",
+      "category": "lexical_error",
+      "message": "Escape '\\xFF' is out of range; '\\x' names an ASCII character (00-7F). Write a non-ASCII character as '\\u{...}'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_invalid_escape.avo",
+          "line": 3,
+          "col_start": 22,
+          "col_end": 26,
+          "snippet": "print(\"non-ASCII \\xFF byte\")",
+          "label": "invalid escape sequence"
+        }
+      ]
+    },
+    {
+      "id": "diag_03",
+      "code": "E1005",
+      "severity": "error",
+      "category": "lexical_error",
+      "message": "Invalid '\\x' escape; expected two hex digits such as '\\x41'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_invalid_escape.avo",
+          "line": 4,
+          "col_start": 18,
+          "col_end": 21,
+          "snippet": "print(\"short \\x4 hex\")",
+          "label": "invalid escape sequence"
+        }
+      ]
+    },
+    {
+      "id": "diag_04",
+      "code": "E1005",
+      "severity": "error",
+      "category": "lexical_error",
+      "message": "Invalid '\\u{D800}' escape; expected one to six hex digits naming a Unicode scalar value (not a surrogate, at most 10FFFF).",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_invalid_escape.avo",
+          "line": 5,
+          "col_start": 22,
+          "col_end": 30,
+          "snippet": "print(\"surrogate \\u{D800}\")",
+          "label": "invalid escape sequence"
+        }
+      ]
+    },
+    {
+      "id": "diag_05",
+      "code": "E1005",
+      "severity": "error",
+      "category": "lexical_error",
+      "message": "Invalid '\\u{1234567}' escape; expected one to six hex digits naming a Unicode scalar value (not a surrogate, at most 10FFFF).",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_invalid_escape.avo",
+          "line": 6,
+          "col_start": 21,
+          "col_end": 32,
+          "snippet": "print(\"too long \\u{1234567}\")",
+          "label": "invalid escape sequence"
+        }
+      ]
+    },
+    {
+      "id": "diag_06",
+      "code": "E1005",
+      "severity": "error",
+      "category": "lexical_error",
+      "message": "Invalid '\\u' escape; expected braces such as '\\u{AC00}'.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_invalid_escape.avo",
+          "line": 7,
+          "col_start": 22,
+          "col_end": 24,
+          "snippet": "print(\"no braces \\u0041\")",
+          "label": "invalid escape sequence"
+        }
+      ]
+    }
+  ]
+}

@@ -628,21 +628,22 @@ pub(super) fn use_owned_cfg_test(cfg: &avocet_mir::MirCfgBody, meta: &ProgramMet
     cfg_body_supported(cfg, meta, &callees)
 }
 
-/// Whether a call in `cfg` passes a string literal. The tree translator allocates such an
-/// argument and never releases it, so even an otherwise scalar body is emitted natively.
+/// Whether a call in `cfg` passes a string literal or an operator reads one (`s == "ok"`).
+/// The tree translator allocates such a literal and never releases it, so even an otherwise
+/// scalar body is emitted natively.
 fn passes_str_literal(cfg: &avocet_mir::MirCfgBody) -> bool {
-    cfg.blocks.iter().flat_map(|bb| &bb.insts).any(|inst| {
-        matches!(
-            inst,
-            MirInst::Assign {
-                rvalue: MirRvalue::Call { args, .. },
-                ..
-            } | MirInst::Eval {
-                rvalue: MirRvalue::Call { args, .. },
-                ..
-            } if args.iter().any(|a| matches!(a.operand, MirOperand::ConstStr(_)))
-        )
-    })
+    let literal = |op: &MirOperand| matches!(op, MirOperand::ConstStr(_));
+    cfg.blocks
+        .iter()
+        .flat_map(|bb| &bb.insts)
+        .any(|inst| match inst {
+            MirInst::Assign { rvalue, .. } | MirInst::Eval { rvalue, .. } => match rvalue {
+                MirRvalue::Call { args, .. } => args.iter().any(|a| literal(&a.operand)),
+                MirRvalue::Binary { left, right, .. } => literal(left) || literal(right),
+                _ => false,
+            },
+            _ => false,
+        })
 }
 
 /// Restricts general CFG emission to operations with complete native and ownership semantics.
@@ -1765,8 +1766,15 @@ pub(super) fn native_sys_call(callee: &str) -> Option<SysOp> {
     if let Some(name) = callee.strip_prefix("std.fs.") {
         return runtime("avocet_fs_", name);
     }
-    if let Some(name) = callee.strip_prefix("std.path.") {
-        return runtime("avocet_path_", name);
+    for (module, prefix) in [
+        ("std.path.", "avocet_path_"),
+        ("std.env.", "avocet_env_"),
+        ("std.io.", "avocet_io_"),
+        ("std.process.", "avocet_process_"),
+    ] {
+        if let Some(name) = callee.strip_prefix(module) {
+            return runtime(prefix, name);
+        }
     }
     Some(match callee.strip_prefix("std.time.")? {
         "now" => SysOp::Core("avocet_time_now_ns"),

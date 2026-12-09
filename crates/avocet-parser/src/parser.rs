@@ -2745,22 +2745,15 @@ impl<'a> Parser<'a> {
             let ch = inner[i..].chars().next().unwrap();
             match ch {
                 '\\' => {
-                    i += 1;
-                    if let Some(esc) = inner[i..].chars().next() {
-                        i += esc.len_utf8();
-                        match esc {
-                            'n' => lit_buf.push('\n'),
-                            'r' => lit_buf.push('\r'),
-                            't' => lit_buf.push('\t'),
-                            '0' => lit_buf.push('\0'),
-                            '"' => lit_buf.push('"'),
-                            '\\' => lit_buf.push('\\'),
-                            '{' => lit_buf.push('{'),
-                            '}' => lit_buf.push('}'),
-                            other => {
-                                lit_buf.push('\\');
-                                lit_buf.push(other);
-                            }
+                    // The lexer already reported an invalid escape (`E1005`); keep its text.
+                    match avocet_lexer::decode_escape(&inner[i + 1..]) {
+                        Ok((ch, len)) => {
+                            lit_buf.push(ch);
+                            i += 1 + len;
+                        }
+                        Err((_, len)) => {
+                            lit_buf.push_str(&inner[i..i + 1 + len]);
+                            i += 1 + len;
                         }
                     }
                 }

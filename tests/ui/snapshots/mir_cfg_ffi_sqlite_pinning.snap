@@ -119,16 +119,15 @@ fn scratch(n: u64) -> i64 {
     _t0 = c:avocet_demo_libc.h.malloc(n)
     switch_try(_t0) -> [ok: bb1, err: bb2]
   bb1 (coalesce.some):
-    _t2 = unwrap_try(_t0)
+    _t1 = unwrap_try(_t0)
     StorageLive(mem)
-    mem = _t2
+    mem = _t1
     _ret = 0
     defer_run[scope=0, #0]: ffi { c.free(mem) }
     eval c:avocet_demo_libc.h.free(mem)
     StorageDead(mem)
     return _ret
   bb2 (coalesce.none):
-    _t1 = Neg(1)
-    _ret = _t1
+    _ret = -1
     return _ret
 }

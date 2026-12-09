@@ -34,14 +34,16 @@ Avocet은 정적 타입·네이티브 컴파일·이기종(CPU, WASM, GPU) 언�
 | :--- | :--- | :--- |
 | 불변 / 가변 변수 | `let x = 10` / `let mut y = 0` | 기본 불변 |
 | 상수 | `const MAX: u32 = 100` | 타입 명시 필수 |
-| 기본 타입 | `i8..i64`, `u8..u64`, `f32`, `f64`, `bool`, `str` | UTF-8 문자열 |
+| 기본 타입 | `i8..i64`, `u8..u64`, `f32`, `f64`, `bool`, `str` | UTF-8 문자열. 정수 리터럴은 타입 범위 안이어야 한다(`E4001`). 리터럴 바로 앞의 `-`는 리터럴의 일부이므로 `-9223372036854775808`은 `i64` 최솟값이다 |
 | 컬렉션 | `[T]` (리스트), `{K: V}` (맵), `(A, B)` (튜플) | 리터럴 `[1, 2]`, `{"a": 1}`, 빈 맵 `{:}` |
 | 문자열 보간 | `"val={x}, fmt={y:.2}"` | 중괄호 보간 기본 지원 (`{{`/`}}` 이스케이프) |
+| 문자열 이스케이프 | `\n` `\r` `\t` `\0` `\"` `\'` `\\` `\{` `\}`, `\x41`, `\u{AC00}` | `\xHH`는 ASCII(`00`–`7F`)만 나타낸다. `\u{...}`는 유니코드 스칼라 값을 16진수 1~6자리로 쓴다. 그 밖의 이스케이프는 `E1005`다. `\0`은 일반 문자지만 C에서는 그 위치가 문자열 끝이다(`as_c_str`) |
 | Optional | `T?` (`Option<T>` 축약), 값은 `none` | `null`/`nil`/`None` 금지 |
 | Result | `Result<T, E>` (`Ok(v)` / `Err(e)`) | 모든 실패 경로 명시 (`.map`, `.map_err`) |
 | 람다 | `\|a, b\| a + b`, `\|\| expr`, `\|x\| { ... }` | 양방향 타입 추론 지원 |
-| 모듈·가시성 | `use std.http` / `use std.json as j` | 외부 모듈 접근 시 `pub` 필수 (`E4011`) |
-| 빌드·실행 | `avocet build [--release]` / `avocet run [--release]` | Debug: Cranelift AOT, Release: MLIR → `noalias` LLVM |
+| 모듈·가시성 | `use std.http` / `use std.json as j` | 외부 모듈 접근 시 `pub` 필수 (`E4011`). 모듈은 패키지의 진입 파일(`src/main.avo` 또는 `src/lib.avo`)이다. `use other`는 `Avocet.toml`에 `other = { path = "..." }`가 필요하며, 단일 파일 빌드에서는 `E4002`다 |
+| 빌드·실행 | `avocet build [--release]` / `avocet run [--release] [-- ARGS]` | Debug: Cranelift AOT, Release: MLIR → `noalias` LLVM |
+| 진입점 | `pub fn main()` / `pub fn main() -> i32` | 매개변수 없음: 인자는 `std.env.args()`로 읽는다. 반환한 `i32`가 종료 코드이며, `std.process.exit(code)`로 일찍 끝낼 수 있다 |
 | 패키지 관리 | `Avocet.toml`, `Avocet.lock`, `avocet pkg <init\|add\|lock\|tree>` | 로컬·Git 의존성, 멀티 패키지 워크스페이스 지원 |
 | 정규 포매터 | `avocet fmt <paths> [--check]` | 멱등 AST 기반 One-Obvious-Way 포매터 |
 
@@ -80,7 +82,7 @@ for item in items { ... }
 while cond { ... }
 ```
 
-### 기본 라이브러리 (`std.core`, `std.collections`, `std.arena`, `std.fs`, `std.path`, `std.time`)
+### 기본 라이브러리 (`std.core`, `std.collections`, `std.arena`, `std.fs`, `std.path`, `std.time`, `std.env`, `std.io`, `std.process`)
 
 내장 메서드는 `use` 없이 씁니다. 리스트 메서드는 모두 새 값을 반환하며 `push`만 리스트를 변경합니다. `map`·`filter` 등에 넘기는 클로저는 지역 변수를 캡처할 수 있지만 `return`이나 `?`는 쓸 수 없습니다(`E4015`). 없는 메서드를 호출하면 `E4008`이 나며, 다른 언어에서 흔히 쓰는 이름(`length` → `len`, `to_uppercase` → `to_upper`)에는 안전한 이름 변경 패치가 붙습니다.
 
@@ -91,13 +93,16 @@ while cond { ... }
 | `[T]` | `len`, `is_empty`, `push`, `get(i) -> T?`, `first`, `last`, `contains`, `index_of -> i64?`, `slice(start, end)`, `concat`, `reversed`, `sorted`(숫자·`bool`·`str`), `sort_by(\|a, b\| a < b)`(안정 정렬), `sum`, `min`/`max -> T?`, `join(sep)`(`[str]`), `map`, `filter`, `any`, `all`, `count`, `find -> T?`, `fold(init, \|acc, x\| ...)` |
 | `Pool<T>` | `Pool.new<T>()`, `Pool.with_capacity<T>(n)`, `insert(v) -> Id<T>`, `get(id) -> T?`, `set(id, v) -> bool`, `remove(id) -> T?`, `contains`, `len`, `is_empty`, `clear` |
 | `Id<T>` | `index`, `generation`(`u32`), `==`. `Id<T>?`는 할당 없이 표현됩니다 |
-| `std.fs` | `read_text`, `read_lines`, `write_text`, `append_text`, `exists`, `is_file`, `is_dir`, `create_dir`(상위 디렉터리 포함), `list_dir`(정렬됨), `file_size`, `modified_ms`, `copy`, `rename`, `remove_file`, `remove_dir`, `remove_dir_all`, `temp_dir`, `current_dir`. 실패할 수 있는 호출은 `Result<T, str>`를 반환하며 오류 문자열은 `NotFound: `, `PermissionDenied: `, `AlreadyExists: `, `DirectoryNotEmpty: ` 같은 고정된 종류 이름으로 시작합니다 |
+| `std.fs` | `read_text`, `read_lines`, `write_text`, `write_new`, `append_text`, `exists`, `is_file`, `is_dir`, `create_dir`(상위 디렉터리 포함), `list_dir`(정렬됨), `file_size`, `modified_ms`, `copy`, `rename`, `rename_new`, `remove_file`, `remove_dir`, `remove_dir_all`, `temp_dir`, `current_dir`. 실패할 수 있는 호출은 `Result<T, str>`를 반환하며 오류 문자열은 `NotFound: `, `PermissionDenied: `, `AlreadyExists: `, `DirectoryNotEmpty: ` 같은 고정된 종류 이름으로 시작합니다. `write_text`와 `rename`은 기존 대상을 덮어쓰고, `write_new`와 `rename_new`는 `AlreadyExists: `로 실패하며 대상을 건드리지 않습니다(한 번의 원자적 단계이며, Windows 밖에서 `rename_new`는 파일만 옮깁니다) |
 | `std.path` | 디스크를 읽지 않는 문자열 연산이며 모든 OS에서 `/`를 씁니다: `join`, `parent -> str?`, `file_name`, `stem`, `extension`, `with_extension`, `is_absolute`, `normalize`, `components`, `to_native`, `separator` |
+| `std.env` | `args() -> [str]`(프로그램 경로와 각 인자를 UTF-8로 담으며, JIT `test`에서는 `[소스 파일]`), `var(name) -> str?` |
+| `std.io` | `eprint(text)`, `eprintln(text)`: 버퍼 없이 표준 오류에 씁니다. `print`는 표준 출력에 씁니다 |
+| `std.process` | `exit(code)`: 표준 출력을 비우고 종료 코드 `code`로 프로세스를 끝내며, 남은 `defer` 본문은 실행하지 않습니다. 본문은 `return` 대신 이 호출로 끝나도 됩니다. `avocet test`에서는 실행 전체가 끝납니다 |
 | `std.time` | `now() -> Instant`, `unix_ms()`, `sleep(d)`, `sec`/`ms`/`us`/`ns(n)`, `secs_f64(x) -> Duration`. `Duration`: `+`, `-`, `==`, `<`, `as_nanos`/`as_micros`/`as_millis`/`as_secs`, `as_secs_f64`, `mul`, `div`, `abs`, `"{d}"` → `1.5s`. `Instant`: `elapsed`, `since(earlier)`, `plus(d)`, `<` |
 
 문자열 보간의 서식 지정자는 `{value:[[fill]align][+][0][width][.precision][type]}`입니다. 정렬은 `<` `>` `^`, 타입은 정수용 `x` `X` `b` `o`와 부동소수점용 `e`(지수 표기)입니다. `str`과 `bool`에는 채움 문자·정렬·너비만 쓸 수 있습니다. 잘못된 지정자는 `E4016`입니다.
 
-모듈 함수는 `std.fs.read_text(p)`로 부르거나 `use std.fs` 뒤에 `fs.read_text(p)`로 부릅니다. `std.fs`, `std.path`, `std.time`은 네이티브 타깃에서 실행되며, `wasm32-wasip2` 빌드에서 사용하면 오류로 중단됩니다(WASI 가져오기 미구현).
+모듈 함수는 `std.fs.read_text(p)`로 부르거나 `use std.fs` 뒤에 `fs.read_text(p)`로 부릅니다. `std.fs`, `std.path`, `std.time`, `std.env`, `std.io`, `std.process`는 네이티브 타깃에서 실행되며, `wasm32-wasip2` 빌드에서 사용하면 오류로 중단됩니다(WASI 가져오기 미구현).
 
 ```avocet
 let names = scores.filter(|s| s.points > 5).sort_by(|a, b| a.points > b.points).map(|s| s.name)

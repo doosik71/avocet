@@ -38,6 +38,10 @@ use crate::sys::{
     avocet_path_to_native, avocet_path_with_extension, avocet_time_now_ns, avocet_time_sleep_ns,
     avocet_time_unix_ms,
 };
+use crate::sys::{
+    avocet_env_args, avocet_env_var, avocet_fs_rename_new, avocet_fs_write_new, avocet_io_eprint,
+    avocet_io_eprintln, avocet_process_exit,
+};
 
 /// ABI class of a [`CORE_FNS`] parameter or return value.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -130,6 +134,7 @@ core_fns! {
     avocet_fs_read_text(I64) -> I64;
     avocet_fs_read_lines(I64) -> I64;
     avocet_fs_write_text(I64, I64) -> I64;
+    avocet_fs_write_new(I64, I64) -> I64;
     avocet_fs_append_text(I64, I64) -> I64;
     avocet_fs_exists(I64) -> I64;
     avocet_fs_is_file(I64) -> I64;
@@ -140,6 +145,7 @@ core_fns! {
     avocet_fs_modified_ms(I64) -> I64;
     avocet_fs_copy(I64, I64) -> I64;
     avocet_fs_rename(I64, I64) -> I64;
+    avocet_fs_rename_new(I64, I64) -> I64;
     avocet_fs_remove_file(I64) -> I64;
     avocet_fs_remove_dir(I64) -> I64;
     avocet_fs_remove_dir_all(I64) -> I64;
@@ -160,6 +166,12 @@ core_fns! {
     avocet_time_unix_ms() -> I64;
     avocet_time_sleep_ns(I64) -> I64;
     avocet_duration_fmt(I64) -> I64;
+    // `std.env` / `std.io` / `std.process` (`crate::sys`).
+    avocet_env_args() -> I64;
+    avocet_env_var(I64) -> I64;
+    avocet_io_eprint(I64) -> I64;
+    avocet_io_eprintln(I64) -> I64;
+    avocet_process_exit(I64) -> I64;
 }
 
 /// Looks up a [`CORE_FNS`] entry by symbol name.

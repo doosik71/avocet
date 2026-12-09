@@ -1035,6 +1035,8 @@ impl Formatter<'_> {
                 '\0' => self.push("\\0"),
                 '{' => self.push("{{"),
                 '}' => self.push("}}"),
+                // Other control characters have no visible form; `\u{...}` is canonical.
+                other if other.is_control() => self.push(&format!("\\u{{{:X}}}", u32::from(other))),
                 other => self.push_char(other),
             }
         }

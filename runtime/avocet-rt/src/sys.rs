@@ -1,4 +1,4 @@
-//! `std.fs`, `std.path` and `std.time` runtime (Week 50).
+//! `std.fs`, `std.path`, `std.time`, `std.env`, `std.io` and `std.process` runtime.
 //!
 //! Every entry point is listed in [`crate::core::CORE_FNS`], so the Cranelift JIT and AOT
 //! backends reach it the same way as the Week 49 string and list functions.
@@ -14,7 +14,7 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::collections::{avocet_str_bytes, avocet_tagged_new1};
@@ -385,9 +385,63 @@ str_fn!(
     avocet_fs_copy(from, to) => result(from, fs::copy(from, to), |n| n as i64) as i64
 );
 str_fn!(
-    /// `fs.rename(from, to)`.
+    /// `fs.rename(from, to)`: replaces an existing `to`, like `std::fs::rename`.
     avocet_fs_rename(from, to) => result(from, fs::rename(from, to), |()| 0) as i64
 );
+str_fn!(
+    /// `fs.write_new(p, text)`: creates `p`; `AlreadyExists` if it exists, which is then left
+    /// untouched. The existence check and the creation are one atomic step.
+    avocet_fs_write_new(p, text) => {
+        let r = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(p)
+            .and_then(|mut f| f.write_all(text.as_bytes()));
+        result(p, r, |()| 0) as i64
+    }
+);
+str_fn!(
+    /// `fs.rename_new(from, to)`: moves `from` to `to` unless `to` exists (`AlreadyExists`,
+    /// `to` untouched). The check and the move are one atomic step.
+    avocet_fs_rename_new(from, to) => result(to, rename_no_replace(from, to), |()| 0) as i64
+);
+
+/// Renames without replacing an existing destination: `MoveFileExW` without
+/// `MOVEFILE_REPLACE_EXISTING` on Windows (files and directories); on other systems a hard
+/// link, which fails if `to` exists, followed by removing `from` (files only).
+fn rename_no_replace(from: &str, to: &str) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
+        }
+        let wide = |s: &str| {
+            std::ffi::OsStr::new(s)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>()
+        };
+        let (from_w, to_w) = (wide(from), wide(to));
+        // SAFETY: both buffers are NUL-terminated UTF-16 strings that outlive the call.
+        if unsafe { MoveFileExW(from_w.as_ptr(), to_w.as_ptr(), 0) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        if fs::metadata(from)?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "rename_new moves files only on this platform",
+            ));
+        }
+        fs::hard_link(from, to)?;
+        fs::remove_file(from)
+    }
+}
 str_fn!(
     /// `fs.remove_file(p)`.
     avocet_fs_remove_file(p) => result(p, fs::remove_file(p), |()| 0) as i64
@@ -430,6 +484,74 @@ pub extern "C" fn avocet_fs_current_dir() -> i64 {
 fn clock_base() -> Instant {
     static BASE: OnceLock<Instant> = OnceLock::new();
     *BASE.get_or_init(Instant::now)
+}
+
+// ---------------------------------------------------------------------------------------------
+// std.env / std.io / std.process
+// ---------------------------------------------------------------------------------------------
+
+/// Arguments `env.args()` reports instead of the process's own (see [`set_program_args`]).
+static PROGRAM_ARGS: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+/// Makes `env.args()` report `args` (`None`: the process's arguments). The JIT test runner
+/// uses it so a test sees its source file as the program, not the `avocet` command line.
+pub fn set_program_args(args: Option<Vec<String>>) {
+    *PROGRAM_ARGS.lock().unwrap_or_else(|e| e.into_inner()) = args;
+}
+
+/// `env.args()`: the program path, then each argument, as UTF-8 (invalid sequences become
+/// U+FFFD). Windows arguments come from the UTF-16 command line.
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_env_args() -> i64 {
+    let args = PROGRAM_ARGS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .unwrap_or_else(|| {
+            std::env::args_os()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        });
+    new_str_list(&args)
+}
+
+str_fn!(
+    /// `env.var(name)`: `str?`; `none` if unset or not valid Unicode.
+    avocet_env_var(name) => {
+        let value = if name.is_empty() || name.contains(['=', '\0']) {
+            None
+        } else {
+            std::env::var(name).ok()
+        };
+        value.map_or(0, |v| some_str(&v) as i64)
+    }
+);
+str_fn!(
+    /// `io.eprint(text)`: writes `text` to stderr.
+    avocet_io_eprint(text) => {
+        let mut err = io::stderr().lock();
+        let _ = err.write_all(text.as_bytes());
+        let _ = err.flush();
+        0
+    }
+);
+str_fn!(
+    /// `io.eprintln(text)`: writes `text` and a newline to stderr.
+    avocet_io_eprintln(text) => {
+        let mut err = io::stderr().lock();
+        let _ = err.write_all(text.as_bytes());
+        let _ = err.write_all(b"\n");
+        let _ = err.flush();
+        0
+    }
+);
+
+/// `process.exit(code)`: flushes stdout and ends the process with `code` (truncated to 32
+/// bits). Pending `defer` bodies and releases do not run.
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_process_exit(code: i64) -> i64 {
+    let _ = io::stdout().flush();
+    std::process::exit(code as i32)
 }
 
 /// `time.now()`: monotonic nanoseconds since the process's first clock read.

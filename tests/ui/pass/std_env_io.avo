@@ -1,0 +1,37 @@
+use std.env
+use std.io
+
+// `std.env.args()` in an inline test names the test's source file as the program.
+fn program_name() -> str {
+    let argv = env.args()
+    return argv[0]
+}
+
+fn report(msg: str) -> i64 {
+    io.eprint("warning: ")
+    io.eprintln(msg)
+    return msg.len()
+}
+
+test "a test sees its source file as the program" {
+    let argv = env.args()
+    assert argv.len() == 1
+    assert program_name().ends_with("std_env_io.avo")
+}
+
+test "unset variables are none" {
+    assert env.var("AVOCET_SURELY_UNSET_VARIABLE_7Q") == none
+    assert env.var("") == none
+    assert (env.var("AVOCET_SURELY_UNSET_VARIABLE_7Q") ?? "default") == "default"
+}
+
+test "stderr writes return normally" {
+    assert report("disk almost full") == 16
+}
+
+pub fn main() -> i32 {
+    let argv = env.args()
+    print(argv.len())
+    io.eprintln("done")
+    return 0
+}

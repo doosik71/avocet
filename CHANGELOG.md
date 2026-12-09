@@ -10,8 +10,15 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
 - Native `for` binds destructured patterns and iterates Unicode string characters. Native division and remainder report `E3020` for a zero divisor, and struct construction and direct field assignment report `E3014` on invariant failure.
 - Native `check` reports `E4017` for unsupported executable constructs and `E4018` for `await` outside async code. Core WebAssembly builds fail on unsupported operations.
 - `fmt` preserves comments. CPU scale-add and affine maps round each operation separately, consistent with their GPU counterparts.
+- A string escape other than `\n \r \t \0 \" \' \\ \{ \}` is `E1005` (`lexical_error`) instead of being kept as literal text, and `\u{...}` is no longer read as interpolation.
+- `-9223372036854775808` builds: a `-` directly before an integer literal is part of the literal. An integer literal outside its type's range is `E4001` in `check` instead of a code generation failure; `u64` literals up to `u64::MAX` compile.
+- `use helper` in a single-file build is `E4002` at the `use`, explaining that a module is a package, instead of an undefined symbol (and `E4017`) at each use of the alias.
 
 ### Added
+
+- **String escapes `\xHH` (ASCII) and `\u{...}`** in string literals; `fmt` prints other control characters as `\u{...}`.
+- **`std.env`, `std.io`, `std.process`**: `env.args()` (UTF-8, from the UTF-16 command line on Windows), `env.var(name)`, `io.eprint`/`io.eprintln` to standard error, and `process.exit(code)`, which a body may end with instead of `return`. `avocet run FILE -- ARGS` passes the arguments on.
+- **`std.fs.write_new` and `std.fs.rename_new`**: create or move a file without replacing an existing target (`AlreadyExists: `).
 - **`std.core`, `std.collections`, `std.arena` (Week 49: `avocet-hir`, `avocet-diag`, `avocet-codegen-cranelift`, `runtime/avocet-rt`, `stdlib`)**:
   - Typed built-in method tables in HIR (`crates/avocet-hir/src/lower/core_methods.rs`):
     - `str`: `find`, `trim`/`trim_start`/`trim_end`, `to_upper`/`to_lower`, `replace`, `repeat`, `split`, `lines`, `chars`, `slice`, `compare`, `parse_int`/`parse_float`, `pad_left`/`pad_right`, and `<`/`<=`/`>`/`>=` on strings.

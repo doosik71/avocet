@@ -1,0 +1,5 @@
+use helper
+
+pub fn main() {
+    print(helper.twice(21))
+}

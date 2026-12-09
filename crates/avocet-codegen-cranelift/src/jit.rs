@@ -1166,6 +1166,7 @@ pub(crate) fn compile_and_run_tests(
     let compile_ms = total_start.elapsed().as_secs_f64() * 1000.0;
 
     // Execute every selected test natively (keeping `string_pool` alive throughout execution!)
+    let _args = ProgramArgs::set(source.name());
     let mut outcomes = Vec::with_capacity(test_func_ids.len());
     for ((name, func_id), native) in test_func_ids.into_iter().zip(native_tests) {
         let code_ptr = module.get_finalized_function(func_id);
@@ -1203,6 +1204,23 @@ pub(crate) fn compile_and_run_tests(
         compile_ms,
         total_ms,
     })
+}
+
+/// While alive, `std.env.args()` in JIT-run code reports `[program]`: a test sees its source
+/// file as the program rather than the `avocet` command line that runs it.
+struct ProgramArgs;
+
+impl ProgramArgs {
+    fn set(program: &str) -> Self {
+        avocet_rt::sys::set_program_args(Some(vec![program.to_string()]));
+        ProgramArgs
+    }
+}
+
+impl Drop for ProgramArgs {
+    fn drop(&mut self) {
+        avocet_rt::sys::set_program_args(None);
+    }
 }
 
 /// A test whose body is emitted natively releases every value it allocates: it calls only
@@ -1507,6 +1525,8 @@ pub(crate) fn compile_and_run_project_tests(
 
     let compile_ms = total_start.elapsed().as_secs_f64() * 1000.0;
     let sources: Vec<&SourceFile> = modules.iter().map(|(_, s, _)| *s).collect();
+    // Modules arrive dependencies first: the entry module is the program.
+    let _args = ProgramArgs::set(sources.last().map_or("", |s| s.name()));
 
     let mut outcomes = Vec::with_capacity(test_func_ids.len());
     for ((name, func_id), native) in test_func_ids.into_iter().zip(native_tests) {
@@ -9144,27 +9164,16 @@ fn eval_const_expr(expr: &HirExpr, env: &HashMap<String, ConstVal>) -> Result<Co
     }
 }
 
-fn parse_int_literal(raw: &str) -> Result<i64, String> {
-    let cleaned = raw.replace('_', "");
-    let parsed = if let Some(hex) = cleaned
-        .strip_prefix("0x")
-        .or_else(|| cleaned.strip_prefix("0X"))
-    {
-        i64::from_str_radix(hex, 16)
-    } else if let Some(bin) = cleaned
-        .strip_prefix("0b")
-        .or_else(|| cleaned.strip_prefix("0B"))
-    {
-        i64::from_str_radix(bin, 2)
-    } else if let Some(oct) = cleaned
-        .strip_prefix("0o")
-        .or_else(|| cleaned.strip_prefix("0O"))
-    {
-        i64::from_str_radix(oct, 8)
-    } else {
-        cleaned.parse::<i64>()
-    };
-    parsed.map_err(|e| format!("invalid integer literal '{raw}': {e}"))
+/// The 64-bit word of an integer literal: `i64::MIN..=u64::MAX`, with `u64` values above
+/// `i64::MAX` as their bit pattern (HIR has checked the literal against its type).
+pub(crate) fn parse_int_literal(raw: &str) -> Result<i64, String> {
+    match avocet_hir::int_literal_value(raw) {
+        Some(v) if i64::try_from(v).is_ok() => Ok(v as i64),
+        Some(v) if u64::try_from(v).is_ok() => Ok(v as u64 as i64),
+        _ => Err(format!(
+            "invalid integer literal '{raw}': outside i64::MIN..=u64::MAX"
+        )),
+    }
 }
 
 fn parse_float_literal(raw: &str) -> Result<f64, String> {

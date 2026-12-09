@@ -161,6 +161,8 @@ impl Visitor<'_, '_> {
                         MirExprKind::Field { base, .. } => self.expr(base),
                         // `E.Variant(payload)`: tuple-variant constructors.
                         MirExprKind::EnumVariant { .. } => {}
+                        // An expression that failed to type-check was reported already.
+                        MirExprKind::Error => {}
                         _ => self.report(
                             inner,
                             "Calls through a function value",

@@ -1,0 +1,45 @@
+// String escapes: the named escapes, `\xHH` for an ASCII character and `\u{...}` for any
+// Unicode scalar value. Each escape is one character of the string.
+fn shout(name: str) -> str {
+    return "{name}\u{21}"
+}
+
+test "named escapes" {
+    assert "a\tb".len() == 3
+    assert "\"q\"" == "\u{22}q\u{22}"
+    assert "\'" == "'"
+    assert "\\" == "\u{5C}"
+    assert "\{x\}" == "{{x}}"
+    assert "line\r\n".len() == 6
+}
+
+test "hex escapes name ASCII characters" {
+    assert "\x41\x42" == "AB"
+    assert "\x7E" == "~"
+    assert "tab\x09" == "tab\t"
+}
+
+test "NUL is an ordinary character" {
+    assert "a\x00b".len() == 3
+    assert "a\0b" == "a\x00b"
+    assert "a\0b" != "a"
+}
+
+test "unicode escapes" {
+    assert "\u{AC00}" == "가"
+    assert "\u{AC00}".len() == 3
+    assert "\u{1F600}".len() == 4
+    assert "\u{48}\u{49}" == "HI"
+    assert "\u{0041}" == "A"
+}
+
+test "escapes inside interpolated strings" {
+    let n = 5
+    assert "{n}\u{21}" == "5!"
+    assert "\x3C{n}\x3E" == "<5>"
+    assert shout("hi") == "hi!"
+}
+
+pub fn main() {
+    print("a\x00b\tc\\d\"e\u{AC00}f")
+}

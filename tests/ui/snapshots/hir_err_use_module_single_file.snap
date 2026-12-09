@@ -1,0 +1,33 @@
+---
+source: crates/avocet-hir/tests/ui_hir_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E4002",
+      "severity": "error",
+      "category": "undefined_symbol",
+      "message": "Module 'helper' cannot be resolved in a single-file build. Each module is a package: make 'helper' a library package (`avocet pkg init --lib`, code in 'src/lib.avo') and add `helper = { path = \"...\" }` to the '[dependencies]' of this file's package.",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_hir/err_use_module_single_file.avo",
+          "line": 1,
+          "col_start": 5,
+          "col_end": 11,
+          "snippet": "use helper",
+          "label": "module 'helper' is not part of a package"
+        }
+      ]
+    }
+  ]
+}

@@ -88,6 +88,9 @@ pub(crate) struct Lowerer<'a> {
     registry: Option<&'a ModuleRegistry>,
     imports: Vec<HirUse>,
     import_aliases: HashMap<String, (String, ByteSpan)>,
+    /// Aliases of `use` declarations whose module was not found. The `use` is reported once;
+    /// uses of the alias are not reported again.
+    unresolved_imports: HashSet<String>,
     fn_sigs: Vec<FnSig>,
     fn_map: HashMap<String, FnId>,
     const_map: HashMap<String, ConstSymbol>,
@@ -122,6 +125,7 @@ impl<'a> Lowerer<'a> {
             imports: Vec::new(),
             param_defaults: HashMap::new(),
             import_aliases: HashMap::new(),
+            unresolved_imports: HashSet::new(),
             fn_sigs: Vec::new(),
             fn_map: HashMap::new(),
             const_map: HashMap::new(),
@@ -166,6 +170,8 @@ impl<'a> Lowerer<'a> {
                         .insert(alias.clone(), (full_path.clone(), alias_ident.span));
                 }
 
+                // A module path starts with its package's name.
+                let package = segments[0].clone();
                 if let Some(reg) = self.registry {
                     if let Some(export) = reg.get(&full_path) {
                         for (ty_name, trait_name) in &export.trait_impls {
@@ -187,11 +193,31 @@ impl<'a> Lowerer<'a> {
                     } else if !full_path.starts_with("std.") && full_path != "std" {
                         self.emit_error(
                             ErrorCode::E4002,
-                            format!("Undefined module '{full_path}'."),
+                            format!(
+                                "Undefined module '{full_path}'. Each module is a package: add \
+                                 `{package} = {{ path = \"...\" }}` to '[dependencies]' in \
+                                 'Avocet.toml'."
+                            ),
                             u.path.span,
                             format!("module '{full_path}' was not found"),
                         );
+                        self.unresolved_imports.insert(alias.clone());
                     }
+                } else if !full_path.starts_with("std.") && full_path != "std" {
+                    // A single file has no module graph: a module is a package's entry file.
+                    self.emit_error(
+                        ErrorCode::E4002,
+                        format!(
+                            "Module '{full_path}' cannot be resolved in a single-file build. \
+                             Each module is a package: make '{package}' a library package \
+                             (`avocet pkg init --lib`, code in 'src/lib.avo') and add \
+                             `{package} = {{ path = \"...\" }}` to the '[dependencies]' of \
+                             this file's package."
+                        ),
+                        u.path.span,
+                        format!("module '{full_path}' is not part of a package"),
+                    );
+                    self.unresolved_imports.insert(alias.clone());
                 }
 
                 self.imports.push(HirUse {
@@ -1660,19 +1686,33 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         }
     }
 
+    /// An integer literal (`raw` may start with `-`) of the expected integer type, or `i64`. A
+    /// value outside that type's range is `E4001`.
+    fn int_literal(&mut self, raw: String, expect_ty: Option<&Ty>, span: ByteSpan) -> HirExpr {
+        let ty = match expect_ty {
+            Some(t) if t.is_int() => t.clone(),
+            _ => Ty::I64,
+        };
+        if let Some((lo, hi)) = ty.int_range()
+            && !crate::ty::int_literal_value(&raw).is_some_and(|v| (lo..=hi).contains(&v))
+        {
+            self.lowerer.emit_error(
+                ErrorCode::E4001,
+                format!("Integer literal '{raw}' does not fit in '{ty}' ({lo}..={hi})."),
+                span,
+                format!("out of range for '{ty}'"),
+            );
+        }
+        HirExpr {
+            kind: HirExprKind::IntLit(raw),
+            ty,
+            span,
+        }
+    }
+
     fn check_expr(&mut self, expr: &ast::Expr, expect_ty: Option<&Ty>) -> HirExpr {
         match &expr.kind {
-            ast::ExprKind::IntLit(s) => {
-                let ty = match expect_ty {
-                    Some(t) if t.is_int() => t.clone(),
-                    _ => Ty::I64,
-                };
-                HirExpr {
-                    kind: HirExprKind::IntLit(s.clone()),
-                    ty,
-                    span: expr.span,
-                }
-            }
+            ast::ExprKind::IntLit(s) => self.int_literal(s.clone(), expect_ty, expr.span),
             ast::ExprKind::FloatLit(s) => {
                 let ty = match expect_ty {
                     Some(t) if t.is_float() => t.clone(),
@@ -1857,6 +1897,14 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         ty: Ty::Bool,
                         span: expr.span,
                     }
+                }
+                // `-9223372036854775808` is one literal: its magnitude alone does not fit `i64`.
+                ast::UnaryOp::Neg if matches!(&operand.kind, ast::ExprKind::IntLit(s) if !s.starts_with('-')) =>
+                {
+                    let ast::ExprKind::IntLit(s) = &operand.kind else {
+                        unreachable!("guarded by the match arm");
+                    };
+                    self.int_literal(format!("-{s}"), expect_ty, expr.span)
                 }
                 ast::UnaryOp::Neg => {
                     let inner = self.check_expr(operand, expect_ty);
@@ -2134,12 +2182,15 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 span: id.span,
             };
         }
-        self.lowerer.emit_error(
-            ErrorCode::E4002,
-            format!("Undefined symbol '{}'.", id.name),
-            id.span,
-            format!("'{}' is not defined in this scope", id.name),
-        );
+        // The `use` of an unresolved module was reported already.
+        if !self.lowerer.unresolved_imports.contains(&id.name) {
+            self.lowerer.emit_error(
+                ErrorCode::E4002,
+                format!("Undefined symbol '{}'.", id.name),
+                id.span,
+                format!("'{}' is not defined in this scope", id.name),
+            );
+        }
         HirExpr {
             kind: HirExprKind::Error,
             ty: Ty::Error,
@@ -5067,6 +5118,11 @@ fn expr_always_returns(expr: &HirExpr) -> bool {
             !arms.is_empty() && arms.iter().all(|a| expr_always_returns(&a.body))
         }
         HirExprKind::Block(b) => block_always_returns(b),
+        // `std.process.exit` ends the process.
+        HirExprKind::Call {
+            callee: HirCallee::ImportedFunction { module, name, .. },
+            ..
+        } => module == "std.process" && name == "exit",
         _ => false,
     }
 }

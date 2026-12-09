@@ -1,0 +1,42 @@
+use std.fs
+use std.path
+
+// `write_new` and `rename_new` never replace an existing file; `write_text` and `rename` do.
+fn status(r: Result<(), str>) -> str {
+    return match r {
+        Ok(_) => "ok"
+        Err(e) => e.split(":")[0]
+    }
+}
+
+fn run(name: str) -> str {
+    let dir = path.join(fs.temp_dir(), "avocet no-replace 출력 {name}")
+    let stale = fs.remove_dir_all(dir)
+    let made = fs.create_dir(dir)
+    let out = path.join(dir, "출력.txt")
+    let tmp = path.join(dir, "임시.txt")
+    let created = status(fs.write_new(out, "first"))
+    let again = status(fs.write_new(out, "second"))
+    let staged = status(fs.write_text(tmp, "temp"))
+    let blocked = status(fs.rename_new(tmp, out))
+    let kept = fs.read_text(out) ?? "?"
+    let tmp_left = fs.exists(tmp)
+    let removed = status(fs.remove_file(out))
+    let moved = status(fs.rename_new(tmp, out))
+    let content = fs.read_text(out) ?? "?"
+    let tmp_gone = not fs.exists(tmp)
+    let missing = status(fs.rename_new(path.join(dir, "없음.txt"), path.join(dir, "new.txt")))
+    let overwrite = status(fs.write_text(tmp, "x"))
+    let replaced = status(fs.rename(tmp, out))
+    let after = fs.read_text(out) ?? "?"
+    let cleaned = fs.remove_dir_all(dir)
+    return "{created} {again} {staged} {blocked} {kept} {tmp_left} {removed} {moved} {content} {tmp_gone} {missing} {overwrite} {replaced} {after}"
+}
+
+test "write_new and rename_new keep existing files" {
+    assert run("test") == "ok AlreadyExists ok AlreadyExists first true ok ok temp true NotFound ok ok x"
+}
+
+pub fn main() {
+    print(run("main"))
+}

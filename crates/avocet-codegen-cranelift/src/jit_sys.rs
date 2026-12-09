@@ -97,6 +97,9 @@ impl FnTranslator<'_, '_, '_> {
         let prefix = match module {
             "std.fs" => "avocet_fs_",
             "std.path" => "avocet_path_",
+            "std.env" => "avocet_env_",
+            "std.io" => "avocet_io_",
+            "std.process" => "avocet_process_",
             "std.time" => "",
             _ => return Ok(None),
         };
