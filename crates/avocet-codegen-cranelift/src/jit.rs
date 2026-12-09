@@ -37,6 +37,23 @@ mod jit_core;
 pub mod jit_ffi;
 #[path = "jit_ownership.rs"]
 mod jit_ownership;
+
+/// The program Cranelift compiles: generic instances are monomorphized, and CFG bindings of
+/// every integer width are typed `i64`. Both translators compute integers of every width as
+/// signed 64-bit words, so the native path can treat them as `i64`.
+pub(crate) fn prepare_program(raw: &MirProgram) -> MirProgram {
+    let mut mir = monomorphize_program(raw);
+    let bodies = mir
+        .functions
+        .iter_mut()
+        .chain(mir.impls.iter_mut().flat_map(|i| i.methods.iter_mut()))
+        .map(|f| &mut f.cfg)
+        .chain(mir.tests.iter_mut().map(|t| &mut t.cfg));
+    for cfg in bodies {
+        jit_ownership::widen_int_types(cfg);
+    }
+    mir
+}
 use jit_ownership::{compile_record_scanners, optional_inner, stack_object};
 #[path = "jit_py.rs"]
 mod jit_py;
@@ -635,7 +652,7 @@ pub(crate) fn compile_and_run_tests(
     let total_start = Instant::now();
 
     // Week 21: Monomorphize all generic function instantiations before Cranelift codegen.
-    let mir = monomorphize_program(raw_mir);
+    let mir = prepare_program(raw_mir);
 
     let mut flag_builder = settings::builder();
     flag_builder
@@ -922,7 +939,7 @@ pub(crate) fn compile_and_run_project_tests(
     let total_start = Instant::now();
     let mono_mirs: Vec<MirProgram> = modules
         .iter()
-        .map(|(_, _, raw)| monomorphize_program(raw))
+        .map(|(_, _, raw)| prepare_program(raw))
         .collect();
 
     let mut flag_builder = settings::builder();

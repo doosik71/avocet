@@ -26,7 +26,6 @@ use crate::jit::{
     is_leaf_fbip_candidate, static_string_data, target_type_name, use_fbip_cfg_path,
 };
 use crate::runtime::TrapTable;
-use avocet_mir::monomorphize_program;
 
 /// Separates entry checks from a unique-owner FBIP leaf. The wrapper checks the original
 /// preconditions before the leaf can overwrite the first argument.
@@ -124,7 +123,7 @@ pub(crate) fn compile_to_object(
     fat: Option<&avocet_hal::FatBinary>,
 ) -> Result<AotObjectArtifact, String> {
     let start = Instant::now();
-    let mir = monomorphize_program(raw_mir);
+    let mir = crate::jit::prepare_program(raw_mir);
 
     let mut flag_builder = settings::builder();
     flag_builder
@@ -409,7 +408,7 @@ pub(crate) fn compile_module_object(
     fat: Option<&avocet_hal::FatBinary>,
 ) -> Result<AotObjectArtifact, String> {
     let start = Instant::now();
-    let mir = monomorphize_program(raw_mir);
+    let mir = crate::jit::prepare_program(raw_mir);
 
     let mut flag_builder = settings::builder();
     flag_builder
@@ -672,7 +671,7 @@ pub(crate) fn compile_single_unit_object(
     module_name: &str,
     loc: avocet_mir::FnMirLoc,
 ) -> Result<Vec<u8>, String> {
-    let mir = monomorphize_program(raw_mir);
+    let mir = crate::jit::prepare_program(raw_mir);
 
     let mut flag_builder = settings::builder();
     flag_builder

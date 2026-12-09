@@ -138,6 +138,27 @@ pub(super) fn user_method_key(
 /// A synchronous function whose parameters, return value, locals and temporaries are all
 /// `i64`, `bool` or `()`. Constants it passes on are literals, which callees only borrow.
 /// A `mut` parameter takes the caller's slot address on both paths (`spill_mut_args`).
+/// Types the CFG bindings of `cfg` as `i64` wherever they hold an integer of another width
+/// (see `prepare_program`).
+pub(super) fn widen_int_types(cfg: &mut avocet_mir::MirCfgBody) {
+    fn widen(ty: &mut Ty) {
+        match ty {
+            Ty::I8 | Ty::I16 | Ty::I32 | Ty::U8 | Ty::U16 | Ty::U32 | Ty::U64 => *ty = Ty::I64,
+            Ty::List(elem) | Ty::Optional(elem) => widen(elem),
+            Ty::Tuple(elems) => elems.iter_mut().for_each(widen),
+            Ty::Result { ok, err } => {
+                widen(ok);
+                widen(err);
+            }
+            _ => {}
+        }
+    }
+    widen(&mut cfg.return_type);
+    cfg.params.iter_mut().for_each(|p| widen(&mut p.ty));
+    cfg.locals.iter_mut().for_each(|l| widen(&mut l.ty));
+    cfg.temps.iter_mut().for_each(|t| widen(&mut t.ty));
+}
+
 fn scalar_only_fn(f: &MirFn) -> bool {
     let scalar = |ty: &Ty| matches!(ty, Ty::I64 | Ty::Bool | Ty::Unit);
     !f.sig.is_async
@@ -160,6 +181,23 @@ pub(super) fn use_owned_cfg_test(cfg: &avocet_mir::MirCfgBody, meta: &ProgramMet
         .map(|(name, (_, ty))| (name.clone(), ty.clone()))
         .collect();
     cfg_body_supported(cfg, meta, &callees)
+}
+
+/// Whether a call in `cfg` passes a string literal. The tree translator allocates such an
+/// argument and never releases it, so even an otherwise scalar body is emitted natively.
+fn passes_str_literal(cfg: &avocet_mir::MirCfgBody) -> bool {
+    cfg.blocks.iter().flat_map(|bb| &bb.insts).any(|inst| {
+        matches!(
+            inst,
+            MirInst::Assign {
+                rvalue: MirRvalue::Call { args, .. },
+                ..
+            } | MirInst::Eval {
+                rvalue: MirRvalue::Call { args, .. },
+                ..
+            } if args.iter().any(|a| matches!(a.operand, MirOperand::ConstStr(_)))
+        )
+    })
 }
 
 /// Restricts general CFG emission to operations with complete native and ownership semantics.
@@ -366,7 +404,8 @@ fn cfg_body_supported(
             .any(|t| !supported_ty(&t.ty) && !reuse_tokens.contains(&t.id.0))
         || (scalar(&cfg.return_type)
             && cfg.locals.iter().all(|l| scalar(&l.ty))
-            && cfg.temps.iter().all(|t| scalar(&t.ty)))
+            && cfg.temps.iter().all(|t| scalar(&t.ty))
+            && !passes_str_literal(cfg))
     {
         return false;
     }

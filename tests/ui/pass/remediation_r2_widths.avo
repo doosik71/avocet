@@ -1,0 +1,48 @@
+fn scale(x: i32, factor: u32 = 3) -> i32 {
+    return x * 2 + 1
+}
+
+fn label(n: u8, code: i16) -> str {
+    return "n{n}c{code}"
+}
+
+fn tally(xs: [i32]) -> i32 {
+    let mut total: i32 = 0
+    for x in xs {
+        total += x
+    }
+    return total
+}
+
+fn round(i: i64) -> i64 {
+    let small: i32 = 7
+    let mut xs: [i32] = [small, scale(small), 5]
+    xs.push(scale(2))
+    let pair: (i32, str) = (tally(xs), label(4, -2))
+    let mut n: i64 = 0
+    if pair.0 > 30 {
+        n += 1
+    }
+    return n + pair.1.len() + i % 3
+}
+
+fn churn(rounds: i64) -> i64 {
+    let mut i = 0
+    let mut total = 0
+    while i < rounds {
+        total += round(i)
+        i += 1
+    }
+    return total
+}
+
+pub fn main() {
+    print(churn(1000000))
+}
+
+test "integers of every width release the values around them" {
+    assert scale(5) == 11
+    assert tally([1, 2, 3]) == 6
+    assert label(9, 3) == "n9c3"
+    assert churn(3) == 21
+}

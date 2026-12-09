@@ -86,6 +86,11 @@ fn nested_records_are_released() {
     verify_memory_program("remediation_r2_nested", "29777786");
 }
 
+#[test]
+fn integer_widths_are_released() {
+    verify_memory_program("remediation_r2_widths", "6999999");
+}
+
 /// A violated contract or invariant in a natively lowered function must still fail: the
 /// inline test reports the diagnostic and the native executable exits with status 101.
 #[test]
