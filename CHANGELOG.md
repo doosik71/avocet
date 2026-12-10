@@ -5,6 +5,10 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
 
 ## [Unreleased]
 
+## [0.1.0-beta.4] - 2026-12-10
+
+Release 7 (Weeks 49–60) closes the remediation sprints R1–R5 and MEM-8: compiled programs reclaim their heap values, updates follow mutable value semantics on every path, `task.scope` runs natively, `--release` links LLVM objects, and maps and closures are values. Gate results are in [`docs/reports/phase4a-v0.1.0-beta.4.md`](docs/reports/phase4a-v0.1.0-beta.4.md).
+
 ### Fixed
 
 - **More bodies are emitted natively with reference counting (MEM-8-1).** Before this change, the following forms sent a function to the tree translator, which never released its heap values:
@@ -42,6 +46,20 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
 
 ### Added
 
+- **Maps, function values and closures (Week 59, LANG-9 stage 2)**:
+  - Native code for map literals `{K: V}` with `i64`, `bool` and `str` keys, `m[key]` (traps on a missing key), `m.len`, and copy-on-write entry assignment.
+  - Functions and closures can be stored, passed and returned. A closure captures a snapshot of each immutable binding when it is created. An escaping closure cannot capture a `mut` binding (`E4017`), so ownership stays acyclic.
+  - C callbacks (FFI-2): a C parameter `int64_t (*)(void *, int64_t)` with a `void *` context accepts a `fn(i64) -> i64` value. Captured strings and lists stay pinned during the synchronous call.
+  - `py.Object` and `PyError` handles are released by Perceus (FFI-4). The last release calls `Py_DecRef` with the GIL held, instead of keeping the object until the process exits.
+  - The map and function-value examples moved from `docs/examples/check-only/` to runnable recipes.
+- **Structured concurrency runs natively (Weeks 55–56, CONC-1–4)**:
+  - A bounded worker pool schedules tasks through the C ABI `avocet_task_spawn`/`avocet_task_await`/`avocet_task_join`. Scalar `async fn` bodies compile to resumable poll frames in the JIT and AOT.
+  - `task.scope`, `spawn` and `timeout` run their inline closures. Cancellation runs `defer` blocks in LIFO order. Worker results and traps cross the join boundary.
+  - `std.fs.read_text_async` and `std.fs.write_text_async` run blocking file I/O on the task pool.
+  - A compiled `.avo` spawn stress program that shares atomic-RC values runs under ThreadSanitizer in CI.
+  - `docs/examples/recipes/task-scope.avo` runs and prints `42`.
+- **`--release` links LLVM objects (Week 57, REL-1)**: supported host programs compile through LLVM IR with `clang -O3` or `llc -O3`, lowering `print`, list operations and copy-on-write to runtime calls. When the tools are missing or the program is outside the supported subset, the build warns and falls back to Cranelift. MLIR is emitted as text and verified by the built-in verifier and an external `mlir-opt`. The unused `mlir-sys` bridge was removed (REL-3, DOC-9).
+- **Strict allocation audit across the UI suite (Week 54, MEM-8)**: `AVOCET_STRICT_ALLOC_AUDIT=1` `check` reports `W4019` for heap-using bodies left on the tree emitter, and `E4017` where such a body has a `u64` binding. The CLI regression suite runs every runnable `tests/ui/pass` fixture in strict mode. Fixtures that are intentionally check-only are listed explicitly.
 - **Sibling modules in a single-file build**: `use geo.shapes as sh` names `geo/shapes.avo` under the directory of the file being built, for `check`, `test`, `build`, `run` and MCP `avocet_run_tests`. A `use` that names no file is `E4002`, naming the path it looked for.
 - **`let` patterns**: `let (a, (b, _)) = pair` destructures tuples, nested and with `mut`. A pattern that may not match (`Some(v)`, a variant, a literal) is `E4012`.
 - **Explicit type arguments on struct literals**: `Box<str> { value: "a" }`. A wrong number of type arguments is `E4003`. `grammar-ebnf.md` now defines `StructLit` and tuple patterns.
@@ -100,11 +118,22 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
 - `==`/`!=` on `Result` and list values compared addresses: `fs.write_text(p, t) == Ok(())` and `xs == [1, 2]` were always false. Equality is now structural for optionals, results and lists (recursively; list elements through `avocet_list_eq`).
 - `()` was compiled as a fresh heap allocation, so two unit values never compared equal. It is now the constant `0`, like the result of a unit-returning call.
 - `wasm32-wasip2` builds turned calls the WebAssembly emitter cannot implement into `0`. Builds that use `std.fs`, `std.path` or `std.time` now fail with an error naming the first use.
+- Generic records count references with their specialized field types and check their invariants. Contracted functions and public methods of another module take over the last reference to an owned argument or receiver instead of copying it (MEM-6). The workspace memory probe runs under ASAN with every module linked (CI-6).
+
+### Changed
+
+- A list binding that is uniquely owned on every incoming path skips the repeated copy-on-write check inside loops (REL-5).
+- MLIR bounds-check elimination follows checked indices through `while` joins, loop edges and length-preserving list copies: `sort_bench` drops 6 of 15 checks (REL-4). CPU, CoW and SIMD remeasurements are in [`docs/reports/week58-performance.md`](docs/reports/week58-performance.md).
+- The compact spec is `0.4.10` (EN/KO) with `phase4a_release: v0.1.0-beta.4`, covering closure values, maps, C callbacks and `py.Object` ownership.
 
 ### Known limitations
-- Maps (`{K: V}`) and closure values (functions taking `fn(T) -> U` arguments) still type-check but do not generate code.
+- Eight `tests/ui/pass` fixtures still type-check but report `E4017` instead of running natively: async frames holding non-word-sized values or mutable parameters, task/map/callable values with unsupported types or operations, and non-local mutable arguments. They are listed in `crates/avocet-cli/tests/remediation_r1_e2e.rs`, together with four frontend fixtures that intentionally report `E2041` or `E4001`. `structural_eq_conditions.avo` runs without the strict audit because it exercises the tree emitter.
+- Map iteration is not generated natively. Map values and closure environments hold word-sized scalars, strings, scalar and string lists, maps, callables and Python handles.
+- C accepts callbacks of the shape `int64_t (*)(void *, int64_t)` only, called synchronously on the calling thread. C must not retain the callback or its context.
+- The Python FFI passes positional arguments only and cannot call methods on a `py.Object`; use module functions or `py.eval`.
+- `--release` uses LLVM for supported single-module host programs and falls back to Cranelift otherwise. Three CPU benchmarks miss the 90%-of-C target (`sort_bench` 40.8%, `tree_update` 76.2%, `parser_scan` 28.4%); tuning is scheduled for Week 79 (REL-2).
+- WebAssembly supports scalar function exports of core modules. WASI imports, the heap runtime and Component Model exports are scheduled for Weeks 61–62; `std.fs`, `std.path` and `std.time` are rejected on `wasm32-wasip2`.
 - `str.slice` takes byte offsets; use `chars()` for character positions.
-- `std.fs` is synchronous; async file I/O waits for `async`/`await` code generation. `std.fs`, `std.path` and `std.time` are not yet available on `wasm32-wasip2` (the WebAssembly emitter has no WASI imports).
 
 ## [0.1.0-beta.3] - 2026-12-08
 

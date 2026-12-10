@@ -365,6 +365,23 @@ Windows x86_64에서 `avocet build --release`로 생성한 [할당 탐침](../te
 - C는 정해진 함수 포인터·컨텍스트 ABI를 통해 같은 스레드에서 동기 재진입한다. 호출 중 캡처한 문자열과 리스트를 고정한다. Python은 Avocet 클로저를 소유하지 않으며, 네이티브 `py.Object`의 마지막 해제는 GIL을 잡고 `Py_DecRef`를 호출한다. [소유권 규칙](spec/avocet-spec.ko.md#3-메모리-모델-및-배타적-접근-규칙-mvs--perceus)
 - [Week 59 CLI 테스트](../crates/avocet-cli/tests/week59_values_e2e.rs)는 엄격 JIT와 Debug·Release에서 맵·클로저 소유권과 C 재진입, 프로세스 종료 전 CPython 종료자를 확인한다. Linux CI는 실제 C 컴파일러와 CPython을 요구한다.
 
+#### Week 60 통합 회귀와 `v0.1.0-beta.4`
+
+릴리스 게이트별 결과와 재현 명령은 [릴리스 검증 보고서](reports/phase4a-v0.1.0-beta.4.md)에 있다. 릴리스 워크플로는 [`beta4_release_qa_e2e`](../crates/avocet-cli/tests/beta4_release_qa_e2e.rs)와 보완 스위트(R1~R4, MVS, LLVM Release, Week 59)를 Release 프로필로 실행한다.
+
+- `tests/ui/pass` 191개 중 176개가 `check`와 `test`를 모두 통과하고, 그중 175개는 엄격 검사에서 통과한다. 목록으로 관리하는 check-only 12개는 `E4017` 8개와 의도한 프런트엔드 진단(`E2041`·`E4001`) 4개다. 환경 의존 FFI 픽스처 3개는 FFI 스위트가 다룬다.
+- Windows에서 `--release`로 빌드한 R2 탐침 22개의 최대 작업 집합은 4.22~5.28 MiB였다. Linux의 10 MiB 상한, ASAN·LSAN·TSAN, LLVM Release 경로 선택은 CI에서 검사한다. 이 검증 호스트에는 LLVM 도구가 없어 Cranelift 폴백 경로만 실행했다.
+
+Known limitations(`v0.1.0-beta.4` 기준):
+
+- 다음 구문은 `check`에서 `E4017`로 보고한다: 워드 크기가 아닌 값이나 가변 매개변수를 담는 async 프레임, 지원하지 않는 타입·연산을 쓰는 태스크·맵·호출 가능 값, 비지역 가변 인자.
+- 맵 순회는 네이티브 코드로 생성하지 않는다.
+- C 콜백은 `int64_t (*)(void *, int64_t)` 형태의 동기 호출만 지원한다.
+- Python FFI는 키워드 인수와 `py.Object`의 메서드 호출을 지원하지 않는다.
+- CPU 벤치마크 세 개가 C `-O3`의 90%에 미달한다(REL-2, Week 79~82).
+- WASI와 Component Model은 Week 61~62에서 다룬다(R6).
+- 남은 보완 항목과 배치 주차는 [보완 항목 배치표](milestone.md#보완-항목-배치표)를 따른다.
+
 ### 6.3 기존 마일스톤 주차에 흡수할 항목
 
 2026-12-09에 남은 항목을 모두 [`milestone.md`](milestone.md#보완-항목-배치표)의 정규 주차로 편성했다. 아래 주차는 새 번호이며, 괄호 안은 이전 계획의 주차다.
@@ -395,13 +412,16 @@ LANG-9(2단계) ──▶ FFI-2
 
 ### 6.5 일정 영향
 
-- 진행 현황(2026-12-09):
+- 진행 현황(2026-12-10, `v0.1.0-beta.4`):
   - R1과 R2는 완료했다.
   - R2 이후 발견한 MEM-7(MVS copy-on-write)도 해결했다.
   - Week 51(R3-1)에 LANG-6/7/11/12/13/15를 해결했다.
   - Week 52(R3-2)에 LANG-5/10/16, TOOL-3/5를 해결해 R3를 마쳤다.
-  - Week 53(MEM-8-1)에 네이티브 Perceus 경로가 받는 형태를 넓혔다.
-  - R4~R6과 새 항목(MEM-8 전면화, REL-5, FFI-4, CI-6)은 남았다.
+  - Week 53~54에 MEM-8, MEM-6 잔여, CI-6, REL-5를 해결했다.
+  - Week 55~56에 R4(CONC-1~4), Week 57~58에 R5(REL-1/3/4, REL-2 측정, DOC-2/7/9)를 마쳤다.
+  - Week 59에 LANG-9 2단계, FFI-2, FFI-4를 해결했다.
+  - Week 60에 통합 회귀를 거쳐 `v0.1.0-beta.4`를 배포했다. [통합 회귀 결과](#week-60-통합-회귀와-v010-beta4)
+  - 남은 항목: R6(WASM-1/3/4/5), FFI-1/3, GPU-2~5, CI-1~5, STD-1, TOOL-2/4, REL-2 달성. 배치 주차는 [보완 항목 배치표](milestone.md#보완-항목-배치표)를 따른다.
 - 결정: 남은 보완을 Week 51부터 정규 주차로 편성해 `milestone.md`에 반영했다.
   - R3: Week 51~52
   - MEM-8: Week 53~54

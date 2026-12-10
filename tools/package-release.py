@@ -32,6 +32,7 @@ DOCS = (
     "docs/reports/phase2-v0.1.0-beta.1.md",
     "docs/reports/phase3a-v0.1.0-beta.2.md",
     "docs/reports/phase3b-v0.1.0-beta.3.md",
+    "docs/reports/phase4a-v0.1.0-beta.4.md",
 )
 
 

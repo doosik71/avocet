@@ -212,7 +212,7 @@ Week 50 이후 [보완 계획](remediation-plan.md)의 R1·R2와 MVS copy-on-wri
 | **Week 57** ✅ | 보완 R5-1: LLVM Release 경로 | • `.ll`에서 `print`, 런타임 호출, 리스트 copy-on-write를 하강하고 LLVM `-O3`로 컴파일·링크(REL-1)<br>• 도구 부재 또는 미지원 경로에서 경고 후 Cranelift 폴백<br>• MLIR 텍스트 방출과 외부 검증으로 구현 확정(REL-3, DOC-9) | `avocet-codegen-mlir`, `avocet-cli` | [Debug·LLVM Release·폴백 출력 일치 E2E](../crates/avocet-cli/tests/release_build_e2e.rs) |
 | **Week 58** ✅ | 보완 R5-2: 성능 재측정 | • 복잡한 `while`의 CFG에서 경계 검사 제거 확장(REL-4)<br>• LLVM·Perceus·CoW CPU 재측정과 SIMD 실행 경로 재검증(REL-2 측정, REL-5, DOC-2, DOC-7) | `avocet-codegen-mlir`, `tests/benchmarks`, `docs/reports` | `sort_bench` 경계 검사 6/15 제거, [통합 성능 보고서](reports/week58-performance.md), 미달 3개는 Week 79 튜닝으로 이월 |
 | **Week 59** ✅ | 맵·클로저 값과 콜백 | • 맵 리터럴 `{K: V}`, 함수·클로저 값, 불변 스냅숏 캡처(LANG-9 2단계)<br>• 동기 C 콜백 재진입 CoW(FFI-2), 네이티브 `py.Object`의 Perceus 해제와 호출 소유권 규칙(FFI-4) | `avocet-hir`, `avocet-mir`, `avocet-codegen-cranelift`, `avocet-ffi`, `docs/spec` | [엄격 JIT·AOT 출력, C 콜백 및 CPython 종료자 검증](../crates/avocet-cli/tests/week59_values_e2e.rs) |
-| **Week 60** | **`v0.1.0-beta.4` 안정화 및 배포** | • 보완 항목 전체 통합 회귀(UI 전체 check/test 일치, 엄격 검사, 메모리 탐침, MVS 스위트, sanitizer)<br>• `remediation-plan.md` 진행 현황과 Known limitations 갱신, `v0.1.0-beta.4` 배포 | 전체 워크스페이스 | 릴리스 게이트 전체 통과, `v0.1.0-beta.4` 태그 발행 |
+| **Week 60** ✅ | **`v0.1.0-beta.4` 안정화 및 배포** | • 보완 항목 전체 통합 회귀(UI 전체 check/test 일치, 엄격 검사, 메모리 탐침, MVS 스위트, sanitizer)<br>• `remediation-plan.md` 진행 현황과 Known limitations 갱신, `v0.1.0-beta.4` 배포 | 전체 워크스페이스 | 릴리스 게이트 전체 통과, `v0.1.0-beta.4` 태그 발행. [릴리스 검증 보고서](reports/phase4a-v0.1.0-beta.4.md) |
 
 ---
 

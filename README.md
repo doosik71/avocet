@@ -18,7 +18,7 @@ Avocet은 **C의 실행 속도**, **Python의 간결한 문법**, **Rust의 메�
 
 - Debug는 Cranelift AOT를 사용합니다. Release는 지원되는 호스트 프로그램의 LLVM IR을 `clang -O3` 또는 `llc -O3`로 컴파일하고 런타임과 링크합니다. LLVM 도구가 없거나 프로그램이 지원 범위를 벗어나면 경고와 함께 Cranelift를 사용합니다. `--emit-llvm-ir`로 IR을 저장할 수 있습니다.
 - WebAssembly는 코어 모듈의 스칼라 함수 호출을 지원합니다. WASI 런타임과 호출 가능한 Component Model 내보내기는 개발 계획에 포함됩니다.
-- 구조적 동시성 실행과 일반 코드 경로의 Perceus 메모리 회수는 보완 중입니다. [마일스톤](docs/milestone.md) · [보완 계획](docs/remediation-plan.md)
+- `v0.1.0-beta.4`부터 일반 코드 경로의 Perceus 메모리 회수, `task.scope` 구조적 동시성, 맵과 클로저 값이 네이티브 코드에서 실행됩니다. 아직 실행되지 않는 구문은 `check`가 `E4017`로 보고합니다. 남은 제한은 [릴리스 검증 보고서](docs/reports/phase4a-v0.1.0-beta.4.md#5-known-limitations)에 있습니다. [마일스톤](docs/milestone.md) · [보완 계획](docs/remediation-plan.md)
 
 ## 프로젝트 디렉터리 구조
 
@@ -80,11 +80,12 @@ avocet/
 
 ### 2. 언어 명세서 (Specification) 및 벤치마크 리포트
 
-- [Avocet Language Compact Specification (EN, v0.4.9)](docs/spec/avocet-spec.md) — MCP 리소스 `avocet://spec/compact` 단일 진실 공급원
-- [Avocet 언어 압축 명세서 (KR, v0.4.9)](docs/spec/avocet-spec.ko.md) — 한국어 압축 명세서
+- [Avocet Language Compact Specification (EN, v0.4.10)](docs/spec/avocet-spec.md) — MCP 리소스 `avocet://spec/compact` 단일 진실 공급원
+- [Avocet 언어 압축 명세서 (KR, v0.4.10)](docs/spec/avocet-spec.ko.md) — 한국어 압축 명세서
 - [Avocet 핵심 문법 명세서 (EBNF) 및 상세 예시](docs/spec/grammar-ebnf.md) — EBNF 문법, 기능별 코드 예시, `let` vs `const` 비교
 - [Phase 2 종료 QA 및 벤치마크 리포트 (`v0.1.0-beta.1`)](docs/reports/phase2-v0.1.0-beta.1.md) — Debug/Release 빌드, 1만 줄 증분 빌드, Perceus FBIP, CPU 벤치마크 및 동시성 QA 종합 리포트
 - [Phase 3B 릴리스 검증 (`v0.1.0-beta.3`)](docs/reports/phase3b-v0.1.0-beta.3.md) — C/Python FFI, GPU 디스패치, DLPack 및 배포 아카이브 검증
+- [Phase 4A 전반 릴리스 검증 (`v0.1.0-beta.4`)](docs/reports/phase4a-v0.1.0-beta.4.md) — 메모리 회수·MVS·구조적 동시성·LLVM Release·맵과 클로저 값 통합 회귀
 - [Perceus 성능 프로파일링 및 메모리 감사 리포트 (`v0.1.0-alpha.3`)](docs/reports/perceus-v0.1.0-alpha.3.md) — 64비트 헤더, FBIP, 지연 해제(Deferred Drop) 감사 기록
 - [`std.arena` 캐시 지역성 벤치마크 (Week 49)](tests/benchmarks/arena_locality_report.md) — `Pool<T>`/`Id<T>` 순회와 힙 포인터 추적 비교, 격자 그래프 BFS
 

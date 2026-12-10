@@ -1,6 +1,6 @@
 # Avocet 설치 가이드
 
-이 문서는 `v0.1.0-beta.3`의 소스 빌드와 배포 아카이브 설치 방법을 설명합니다. Windows에서는 빌드한 폴더에서 바로 사용하거나, 관리자 권한으로 Program Files 아래의 `Avocet` 폴더에 설치할 수 있습니다.
+이 문서는 `v0.1.0-beta.4`의 소스 빌드와 배포 아카이브 설치 방법을 설명합니다. Windows에서는 빌드한 폴더에서 바로 사용하거나, 관리자 권한으로 Program Files 아래의 `Avocet` 폴더에 설치할 수 있습니다.
 
 ## Windows에서 소스 빌드
 
@@ -71,7 +71,7 @@ avocet --version
 
 ## 배포 아카이브 사용
 
-호스트 타깃에 맞는 아카이브와 SHA-256 체크섬을 내려받습니다. Windows x64 파일명은 `avocet-v0.1.0-beta.3-x86_64-pc-windows-msvc.zip`입니다. 압축을 풀고 실행 파일이 있는 디렉터리를 PATH에 추가합니다. `avocet-runtime` 폴더를 실행 파일 옆에 두면 `build`와 `run`에서 패키지에 포함된 런타임과 의존성을 사용합니다. [릴리스 패키징 설정](../.github/workflows/release.yml)
+호스트 타깃에 맞는 아카이브와 SHA-256 체크섬을 내려받습니다. Windows x64 파일명은 `avocet-v0.1.0-beta.4-x86_64-pc-windows-msvc.zip`입니다. 압축을 풀고 실행 파일이 있는 디렉터리를 PATH에 추가합니다. `avocet-runtime` 폴더를 실행 파일 옆에 두면 `build`와 `run`에서 패키지에 포함된 런타임과 의존성을 사용합니다. [릴리스 패키징 설정](../.github/workflows/release.yml)
 
 ## VS Code 및 Cursor 확장 설치
 
@@ -79,7 +79,7 @@ avocet --version
 
 ### VSIX 파일 준비
 
-릴리스에 `avocet-language-support-v0.1.0-beta.3.vsix`가 첨부되어 있으면 내려받아 사용하세요. 직접 패키징할 때는 Node.js를 준비하고 저장소 루트에서 다음 명령을 실행합니다. 아래 예시는 `dist/avocet-language-support.vsix`를 생성합니다.
+릴리스에 `avocet-language-support-v0.1.0-beta.4.vsix`가 첨부되어 있으면 내려받아 사용하세요. 직접 패키징할 때는 Node.js를 준비하고 저장소 루트에서 다음 명령을 실행합니다. 아래 예시는 `dist/avocet-language-support.vsix`를 생성합니다.
 
 ```sh
 node tools/vscode-avocet/package-vsix.mjs dist/avocet-language-support.vsix

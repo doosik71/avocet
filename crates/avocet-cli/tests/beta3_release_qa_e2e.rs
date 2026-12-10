@@ -242,7 +242,8 @@ fn front_matter(text: &str) -> BTreeMap<String, String> {
 #[test]
 fn release6_artifacts_and_served_spec_are_synced() {
     let root = workspace_root();
-    let version = env!("CARGO_PKG_VERSION");
+    // Pinned to the release this gate shipped; later releases keep the beta.3 artifacts.
+    let version = "0.1.0-beta.3";
     let tag = format!("v{version}");
 
     let spec = fs::read_to_string(root.join("docs/spec/avocet-spec.md")).unwrap();
@@ -259,14 +260,11 @@ fn release6_artifacts_and_served_spec_are_synced() {
     let report_rel = format!("docs/reports/phase3b-{tag}.md");
     let report = fs::read_to_string(root.join(&report_rel)).expect("Phase 3B report");
     assert!(report.contains(&tag));
-    // The report pins the spec shipped with the release; later 0.4.x patch revisions of the
-    // spec (e.g. Week 49's `std.core` additions) keep the same minor version.
-    let (spec_minor, _) = en["spec_version"]
-        .rsplit_once('.')
-        .expect("spec_version is MAJOR.MINOR.PATCH");
+    // The report pins the spec shipped with the release (`v0.4.7`); later 0.4.x patch
+    // revisions of the spec keep the same minor version.
     assert!(
-        report.contains(&format!("**Language spec**: `v{spec_minor}.")),
-        "{report_rel} must name a v{spec_minor}.x language spec"
+        report.contains("**Language spec**: `v0.4."),
+        "{report_rel} must name a v0.4.x language spec"
     );
     assert!(report.contains("beta3_release_qa_e2e"));
     assert!(
