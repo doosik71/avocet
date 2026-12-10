@@ -11,7 +11,7 @@
 //! 3. **Strict LIFO `defer` Cleanup**: Every [`TaskContext`] executes all registered `defer`
 //!    cleanups in strict LIFO order upon normal exit, error return, or mid-flight cancellation.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -453,6 +453,8 @@ struct ScheduledTask {
     poll: TaskPoll,
     frame: usize,
     token: CancelToken,
+    scope_token: Option<CancelToken>,
+    audit: crate::alloc::TaskAudit,
     completion: Completion,
     suspended_at: Instant,
     delay: Duration,
@@ -469,13 +471,17 @@ impl ScheduledTask {
 
     fn poll_once(mut self, pool: &TaskPool) {
         let frame = std::ptr::with_exposed_provenance_mut(self.frame);
-        let delay = poll_with_token(self.poll, frame, &self.token);
+        let previous = CURRENT_SCOPE_TOKEN.replace(self.scope_token.clone());
+        let delay = self
+            .audit
+            .run(|| poll_with_token(self.poll, frame, &self.token));
+        CURRENT_SCOPE_TOKEN.replace(previous);
         if delay > 0 && !self.token.is_cancelled() {
             self.delay = Duration::from_millis(delay as u64);
             self.suspended_at = Instant::now();
             pool.submit(self);
         } else {
-            *self.completion.0.lock().unwrap() = Some(delay == 0 && !self.token.is_cancelled());
+            *self.completion.0.lock().unwrap() = Some(delay == 0);
             self.completion.1.notify_all();
         }
     }
@@ -491,6 +497,7 @@ static TASK_POOL: OnceLock<TaskPool> = OnceLock::new();
 thread_local! {
     static POOL_WORKER: Cell<bool> = const { Cell::new(false) };
     static CURRENT_TOKEN: RefCell<Option<CancelToken>> = const { RefCell::new(None) };
+    static CURRENT_SCOPE_TOKEN: RefCell<Option<CancelToken>> = const { RefCell::new(None) };
 }
 
 impl TaskPool {
@@ -569,19 +576,101 @@ fn wait_for_task(slot: &Completion) -> bool {
     value.unwrap()
 }
 
+/// Offloads a blocking filesystem operation. The operation runs without an Avocet heap
+/// borrow, and its Rust result is handed back to the caller after the worker completes.
+pub(crate) fn offload_io<T: Send, F: FnOnce() -> std::io::Result<T> + Send>(
+    body: F,
+) -> std::io::Result<T> {
+    if avocet_task_current_cancelled() != 0 {
+        return Err(std::io::ErrorKind::Interrupted.into());
+    }
+    struct Operation<F, T> {
+        body: Option<F>,
+        result: Option<std::io::Result<T>>,
+    }
+    unsafe extern "C" fn run<T, F: FnOnce() -> std::io::Result<T>>(frame: *mut u8) -> i64 {
+        let operation = unsafe { &mut *frame.cast::<Operation<F, T>>() };
+        operation.result = operation.body.take().map(|body| body());
+        0
+    }
+    let mut operation = Operation {
+        body: Some(body),
+        result: None,
+    };
+    let completion = Arc::new((Mutex::new(None), Condvar::new()));
+    TaskPool::shared().submit(ScheduledTask {
+        poll: run::<T, F>,
+        frame: std::ptr::from_mut(&mut operation).expose_provenance(),
+        token: CancelToken::new(),
+        scope_token: None,
+        audit: crate::alloc::TaskAudit::default(),
+        completion: completion.clone(),
+        suspended_at: Instant::now(),
+        delay: Duration::ZERO,
+    });
+    wait_for_task(&completion);
+    operation
+        .result
+        .expect("worker completed the registered filesystem operation")
+}
+
 struct NativeScope {
     token: CancelToken,
     tasks: Mutex<Vec<Completion>>,
+    compiled: Mutex<Vec<Arc<CompiledTask>>>,
+}
+
+struct CompiledTask {
+    completion: Completion,
+    words: Box<[UnsafeCell<u64>]>,
+    cleanup: unsafe extern "C" fn(*mut u8),
+}
+
+// The worker exclusively accesses the frame until its completion is published. The caller
+// reads the result and destroys captures only after waiting for that completion.
+unsafe impl Sync for CompiledTask {}
+
+impl CompiledTask {
+    fn frame(&self) -> *mut u8 {
+        self.words[0].get().cast()
+    }
+}
+
+impl Drop for CompiledTask {
+    fn drop(&mut self) {
+        unsafe { (self.cleanup)(self.frame()) };
+    }
 }
 
 /// A poll callback returns zero when its result is in the frame, a positive sleep duration
 /// in milliseconds when suspended, or a negative value when cancelled.
 pub type TaskPoll = unsafe extern "C" fn(*mut u8) -> i64;
 
+// AOT traps exit directly. The JIT supplies its thread-local trap bridge under these names.
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_task_take_trap() -> u64 {
+    0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_task_restore_trap(_word: u64) {}
+
+/// Cancels the enclosing scope when an outlined task returns an error.
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_task_cancel_siblings() {
+    if let Some(token) = CURRENT_SCOPE_TOKEN.with(|token| token.borrow().clone()) {
+        token.cancel();
+    }
+}
+
 fn poll_with_token(poll: TaskPoll, frame: *mut u8, token: &CancelToken) -> i64 {
     if token.is_cancelled() {
         return -1;
     }
+    enter_poll(poll, frame, token)
+}
+
+fn enter_poll(poll: TaskPoll, frame: *mut u8, token: &CancelToken) -> i64 {
     struct RestoreToken(Option<CancelToken>);
     impl Drop for RestoreToken {
         fn drop(&mut self) {
@@ -595,13 +684,16 @@ fn poll_with_token(poll: TaskPoll, frame: *mut u8, token: &CancelToken) -> i64 {
 fn drive_poll(poll: TaskPoll, frame: *mut u8, token: CancelToken) -> bool {
     loop {
         match poll_with_token(poll, frame, &token) {
-            0 => return !token.is_cancelled(),
+            0 => return true,
             delay if delay > 0 => {
                 // Keep the timeout within the platform Instant and Condvar ranges.
                 let mut remaining = delay as u64;
                 while remaining > 0 {
                     let chunk = remaining.min(86_400_000);
                     if !token.sleep_cancellable(Duration::from_millis(chunk)) {
+                        // A generated frame resumes into its cancellation edge and unwinds
+                        // the defers that were active at the suspension site.
+                        enter_poll(poll, frame, &token);
                         return false;
                     }
                     remaining -= chunk;
@@ -654,6 +746,8 @@ pub unsafe extern "C" fn avocet_task_spawn(
     TaskPool::shared().submit(ScheduledTask {
         completion: slot.clone(),
         token: scope.token.child(),
+        scope_token: Some(scope.token.clone()),
+        audit: crate::alloc::TaskAudit::inherit(),
         poll,
         frame: frame.expose_provenance(),
         suspended_at: Instant::now(),
@@ -681,6 +775,128 @@ pub unsafe extern "C" fn avocet_task_join(handle: *mut u8) -> i64 {
     i64::from(wait_for_task(&slot))
 }
 
+/// Starts a compiled closure. The scope owns the returned handle and its captures.
+///
+/// # Safety
+/// `scope_ptr` must name a live scope. `args` must contain `count` valid capture words,
+/// each with one owned reference for heap values. Both callbacks must accept a frame of
+/// two result words followed by those captures, and remain callable until scope exit.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_task_spawn_words(
+    scope_ptr: *mut u8,
+    poll: TaskPoll,
+    cleanup: unsafe extern "C" fn(*mut u8),
+    args: *const u64,
+    count: usize,
+) -> *const u8 {
+    let scope = unsafe { &*scope_ptr.cast::<NativeScope>() };
+    let mut words = Vec::with_capacity(count + 2);
+    words.extend([UnsafeCell::new(0), UnsafeCell::new(0)]);
+    if count != 0 {
+        words.extend(
+            unsafe { std::slice::from_raw_parts(args, count) }
+                .iter()
+                .copied()
+                .map(UnsafeCell::new),
+        );
+    }
+    let task = Arc::new(CompiledTask {
+        completion: Arc::new((Mutex::new(None), Condvar::new())),
+        words: words.into_boxed_slice(),
+        cleanup,
+    });
+    let result = Arc::as_ptr(&task).cast();
+    let job = ScheduledTask {
+        completion: task.completion.clone(),
+        token: scope.token.child(),
+        scope_token: Some(scope.token.clone()),
+        audit: crate::alloc::TaskAudit::inherit(),
+        poll,
+        frame: task.frame().expose_provenance(),
+        suspended_at: Instant::now(),
+        delay: Duration::ZERO,
+    };
+    scope.compiled.lock().unwrap().push(task);
+    TaskPool::shared().submit(job);
+    result
+}
+
+/// Waits for a compiled task and copies its result and trap words.
+///
+/// # Safety
+/// The handle must belong to an active scope. `output` must hold two writable words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_task_await_words(handle: *const u8, output: *mut u64) -> i64 {
+    let task = unsafe { &*handle.cast::<CompiledTask>() };
+    let completed = wait_for_task(&task.completion);
+    unsafe {
+        output.write(*task.words[0].get());
+        output.add(1).write(*task.words[1].get());
+    }
+    i64::from(completed)
+}
+
+/// Waits for a compiled timeout callback, cancelling and joining it on deadline.
+///
+/// # Safety
+/// The scope and its task handle must be live, and `output` must hold two writable words.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_task_timeout_words(
+    scope: *mut u8,
+    handle: *const u8,
+    ms: i64,
+    output: *mut u64,
+) -> i64 {
+    let task = unsafe { &*handle.cast::<CompiledTask>() };
+    let (result, ready) = &*task.completion;
+    let start = Instant::now();
+    let limit = Duration::from_millis(ms.max(0) as u64);
+    let mut value = result.lock().unwrap();
+    while value.is_none() {
+        let remaining = limit.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            drop(value);
+            unsafe { avocet_task_scope_cancel(scope) };
+            wait_for_task(&task.completion);
+            return 0;
+        }
+        if POOL_WORKER.get() {
+            drop(value);
+            let pool = TaskPool::shared();
+            if let Some(job) = pool.take_ready(false) {
+                job.poll_once(pool);
+            }
+            value = result.lock().unwrap();
+            if value.is_none() {
+                value = ready
+                    .wait_timeout(value, remaining.min(Duration::from_millis(1)))
+                    .unwrap()
+                    .0;
+            }
+        } else {
+            value = ready
+                .wait_timeout(value, remaining.min(Duration::from_secs(3600)))
+                .unwrap()
+                .0;
+        }
+    }
+    if *value == Some(true) {
+        unsafe {
+            output.write(*task.words[0].get());
+            output.add(1).write(*task.words[1].get());
+        }
+        1
+    } else {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_task_timeout_message() -> *mut u8 {
+    let message = b"task timed out";
+    unsafe { crate::collections::avocet_str_new(message.as_ptr(), message.len()) }
+}
+
 /// Creates a scope that owns cancellation and completion for its spawned tasks.
 #[unsafe(no_mangle)]
 pub extern "C" fn avocet_task_scope_enter() -> *mut u8 {
@@ -690,6 +906,7 @@ pub extern "C" fn avocet_task_scope_enter() -> *mut u8 {
     Box::into_raw(Box::new(NativeScope {
         token,
         tasks: Mutex::new(Vec::new()),
+        compiled: Mutex::new(Vec::new()),
     }))
     .cast()
 }
@@ -750,12 +967,29 @@ pub unsafe extern "C" fn avocet_task_sleep_ms(scope_ptr: *const u8, ms: i64) -> 
 /// freed at most once.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn avocet_task_scope_exit(scope_ptr: *mut u8) {
+    unsafe { avocet_task_scope_close(scope_ptr) };
+}
+
+/// Closes a compiled scope and reports the first worker trap, encoded as a nonzero word.
+///
+/// # Safety
+/// The scope must be null or exclusively owned by this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_task_scope_close(scope_ptr: *mut u8) -> u64 {
     if scope_ptr.is_null() {
-        return;
+        return 0;
     }
     let scope = unsafe { Box::from_raw(scope_ptr.cast::<NativeScope>()) };
     scope.token.cancel();
     for task in scope.tasks.into_inner().unwrap() {
         wait_for_task(&task);
     }
+    let mut trap = 0;
+    for task in scope.compiled.into_inner().unwrap() {
+        wait_for_task(&task.completion);
+        if trap == 0 {
+            trap = unsafe { *task.words[1].get() };
+        }
+    }
+    trap
 }

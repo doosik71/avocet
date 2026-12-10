@@ -33,6 +33,7 @@ pub fn run_codegen_support_pass(
         out: diagnostics,
         reported: HashSet::new(),
         async_frame: false,
+        in_defer: false,
     };
     let fns = program
         .functions
@@ -53,26 +54,23 @@ struct Visitor<'a, 'd> {
     /// Hot inlining can copy a body into its callers; report each source span once.
     reported: HashSet<ByteSpan>,
     async_frame: bool,
+    in_defer: bool,
 }
 
-/// The scalar calling convention used by the first resumable native frames.
+/// Frame slots use machine words. The backend checks the layouts of heap values.
 pub fn native_async_frame_supported(f: &MirFn) -> bool {
     use avocet_hir::Ty;
-    let scalar = |ty: &Ty| {
-        (ty.is_int() && *ty != Ty::U64)
-            || matches!(ty, Ty::Bool | Ty::Unit)
-            || matches!(ty, Ty::Tuple(elems) if elems.is_empty())
+    let word = |ty: &Ty| {
+        !matches!(
+            ty,
+            Ty::F32 | Ty::F64 | Ty::U64 | Ty::Map { .. } | Ty::Fn { .. } | Ty::Error
+        )
     };
     f.sig.is_async
-        && scalar(&f.cfg.return_type)
-        && f.cfg.params.iter().all(|p| !p.is_mut && scalar(&p.ty))
-        && f.cfg.locals.iter().all(|l| scalar(&l.ty))
-        && f.cfg.temps.iter().all(|t| scalar(&t.ty))
-        && f.cfg.blocks.iter().all(|bb| {
-            bb.insts
-                .iter()
-                .all(|inst| !matches!(inst, crate::MirInst::DeferCleanup { .. }))
-        })
+        && word(&f.cfg.return_type)
+        && f.cfg.params.iter().all(|p| !p.is_mut && word(&p.ty))
+        && f.cfg.locals.iter().all(|l| word(&l.ty))
+        && f.cfg.temps.iter().all(|t| word(&t.ty))
 }
 
 impl Visitor<'_, '_> {
@@ -82,7 +80,7 @@ impl Visitor<'_, '_> {
             self.out.push(
                 Diagnostic::builder(
                     ErrorCode::E4017,
-                    "Native async frames support signed integers, narrow unsigned integers, booleans and unit, with immutable parameters and without defer.",
+                    "Native async frames require supported word-sized values and immutable parameters.",
                 )
                 .with_span(self.source.diagnostic_span(f.sig.span, SpanRole::Primary, None, true))
                 .build(),
@@ -150,7 +148,11 @@ impl Visitor<'_, '_> {
                 self.expr(iterable);
                 self.block(body);
             }
-            MirStmt::Defer { body, .. } => self.expr(body),
+            MirStmt::Defer { body, .. } => {
+                let previous = std::mem::replace(&mut self.in_defer, true);
+                self.expr(body);
+                self.in_defer = previous;
+            }
             MirStmt::Expr(e) => self.expr(e),
         }
     }
@@ -182,12 +184,15 @@ impl Visitor<'_, '_> {
             MirExprKind::Call { callee, args } => {
                 let kernel_arg = match callee {
                     MirCallee::ImportedFunction { module, name } if module == "task" => {
-                        let supported = self.async_frame
-                            && match name.as_str() {
-                                "sleep_ms" => args.len() == 1,
-                                "is_cancelled" => args.is_empty(),
-                                _ => false,
-                            };
+                        let supported = name.starts_with("__scope$")
+                            || name.starts_with("__spawn$")
+                            || name.starts_with("__timeout$")
+                            || self.async_frame
+                                && match name.as_str() {
+                                    "sleep_ms" => !self.in_defer && args.len() == 1,
+                                    "is_cancelled" => args.is_empty(),
+                                    _ => false,
+                                };
                         if !supported {
                             self.report(e, "task calls", "task execution");
                         }
@@ -264,7 +269,7 @@ impl Visitor<'_, '_> {
                 }
             }
             MirExprKind::Unary { op, operand } => {
-                if *op == UnaryOp::Await && !self.async_frame {
+                if *op == UnaryOp::Await && (!self.async_frame || self.in_defer) {
                     self.report(e, "'await' expressions", "suspension point");
                 }
                 self.expr(operand);

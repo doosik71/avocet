@@ -21,6 +21,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::mem::{align_of, size_of};
 use std::ptr::{self, NonNull};
+use std::sync::{Arc, Mutex};
 
 use crate::deferred::avocet_drain_deferred_all;
 use crate::header::{DropAction, HeaderKind, ObjHeader};
@@ -105,7 +106,33 @@ thread_local! {
         live_objects: 0,
         live_bytes: 0,
     }) };
-    static AUDIT_STACK: RefCell<Vec<AuditState>> = const { RefCell::new(Vec::new()) };
+    static AUDIT_STACK: RefCell<Vec<Arc<Mutex<AuditState>>>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Inherits the active audit scopes for workers joined before the owner finishes its audit.
+#[derive(Default)]
+pub(crate) struct TaskAudit(Vec<Arc<Mutex<AuditState>>>);
+
+impl TaskAudit {
+    pub(crate) fn inherit() -> Self {
+        Self(AUDIT_STACK.with(|stack| stack.borrow().clone()))
+    }
+
+    pub(crate) fn run<T>(&self, body: impl FnOnce() -> T) -> T {
+        struct Restore(Vec<Arc<Mutex<AuditState>>>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                AUDIT_STACK.replace(std::mem::take(&mut self.0));
+            }
+        }
+        // A worker can run another job while waiting for a child. Flush the previous job's
+        // deferred drops against its own ledger before replacing the active audit stack.
+        avocet_drain_deferred_all();
+        let _restore = Restore(AUDIT_STACK.replace(self.0.clone()));
+        let result = body();
+        avocet_drain_deferred_all();
+        result
+    }
 }
 
 /// Registers an optional destructor on a live allocation in the active thread-local audit scope
@@ -115,9 +142,9 @@ pub(crate) fn register_alloc_dtor(payload_ptr: *mut u8, dtor: DropFn) {
         return;
     }
     AUDIT_STACK.with(|stack| {
-        let mut s = stack.borrow_mut();
-        if let Some(top) = s.last_mut()
-            && let Some(entry) = top.live.get_mut(&(payload_ptr as usize))
+        let s = stack.borrow();
+        if let Some(top) = s.last()
+            && let Some(entry) = top.lock().unwrap().live.get_mut(&(payload_ptr as usize))
         {
             entry.dtor = Some(dtor);
         }
@@ -131,8 +158,9 @@ fn audit_on_alloc(
     total_bytes: usize,
 ) {
     AUDIT_STACK.with(|stack| {
-        let mut s = stack.borrow_mut();
-        if let Some(top) = s.last_mut() {
+        let s = stack.borrow();
+        if let Some(top) = s.last() {
+            let mut top = top.lock().unwrap();
             top.allocs += 1;
             top.live.insert(
                 payload_ptr as usize,
@@ -155,11 +183,12 @@ fn audit_on_free(
     payload_align: usize,
 ) -> Option<(usize, usize)> {
     AUDIT_STACK.with(|stack| {
-        let mut s = stack.borrow_mut();
+        let s = stack.borrow();
         if s.is_empty() {
             return Some((payload_size, payload_align));
         }
-        for scope in s.iter_mut().rev() {
+        for scope in s.iter().rev() {
+            let mut scope = scope.lock().unwrap();
             if let Some(entry) = scope.live.remove(&(payload_ptr as usize)) {
                 scope.frees += 1;
                 if entry.payload_size != payload_size || entry.payload_align != payload_align {
@@ -169,8 +198,8 @@ fn audit_on_free(
                 return Some((payload_size, payload_align));
             }
         }
-        if let Some(top) = s.last_mut() {
-            top.double_free_attempts += 1;
+        if let Some(top) = s.last() {
+            top.lock().unwrap().double_free_attempts += 1;
         }
         None
     })
@@ -185,7 +214,11 @@ pub struct AuditScope {
 impl AuditScope {
     /// Begins a strict thread-local allocation audit scope.
     pub fn enter() -> Self {
-        AUDIT_STACK.with(|stack| stack.borrow_mut().push(AuditState::new()));
+        AUDIT_STACK.with(|stack| {
+            stack
+                .borrow_mut()
+                .push(Arc::new(Mutex::new(AuditState::new())))
+        });
         Self { finished: false }
     }
 
@@ -216,7 +249,11 @@ pub struct JitAllocScope {
 impl JitAllocScope {
     /// Begins a reclaiming JIT allocation scope on the current thread.
     pub fn enter() -> Self {
-        AUDIT_STACK.with(|stack| stack.borrow_mut().push(AuditState::new()));
+        AUDIT_STACK.with(|stack| {
+            stack
+                .borrow_mut()
+                .push(Arc::new(Mutex::new(AuditState::new())))
+        });
         Self { finished: false }
     }
 
@@ -241,9 +278,10 @@ fn finish_audit_scope(reclaim_survivors: bool) -> AuditReport {
         let _ = avocet_drain_deferred_all();
     }
     let state = AUDIT_STACK.with(|stack| stack.borrow_mut().pop());
-    let Some(mut state) = state else {
+    let Some(state) = state else {
         return AuditReport::default();
     };
+    let mut state = std::mem::replace(&mut *state.lock().unwrap(), AuditState::new());
 
     let mut reclaimed = 0usize;
     if reclaim_survivors && !state.live.is_empty() {

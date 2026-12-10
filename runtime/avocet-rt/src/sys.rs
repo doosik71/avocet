@@ -56,6 +56,7 @@ pub fn error_kind(e: &io::Error) -> &'static str {
         K::AlreadyExists => "AlreadyExists",
         K::InvalidInput => "InvalidInput",
         K::InvalidData => "InvalidData",
+        K::Interrupted => "Interrupted",
         K::NotADirectory => "NotADirectory",
         K::IsADirectory => "IsADirectory",
         K::DirectoryNotEmpty => "DirectoryNotEmpty",
@@ -326,6 +327,21 @@ str_fn!(
 str_fn!(
     /// `fs.write_text(p, text)`: creates or truncates `p`.
     avocet_fs_write_text(p, text) => result(p, fs::write(p, text), |()| 0) as i64
+);
+str_fn!(
+    /// Reads UTF-8 text on a task worker and constructs the result on the caller's thread.
+    avocet_fs_read_text_async(p) => {
+        let path = p.to_owned();
+        result(p, crate::task::offload_io(move || fs::read_to_string(path)), |s| new_str(&s)) as i64
+    }
+);
+str_fn!(
+    /// Creates or truncates a file on a task worker.
+    avocet_fs_write_text_async(p, text) => {
+        let path = p.to_owned();
+        let text = text.to_owned();
+        result(p, crate::task::offload_io(move || fs::write(path, text)), |()| 0) as i64
+    }
 );
 str_fn!(
     /// `fs.append_text(p, text)`: creates `p` if missing.

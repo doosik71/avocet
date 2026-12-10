@@ -17,6 +17,7 @@ pub mod monomorph;
 mod mvs;
 pub mod perceus;
 pub mod promote;
+mod task_outline;
 pub mod uniqueness;
 
 use avocet_diag::{AiJsonReport, Diagnostic, Severity, SourceFile};
@@ -72,13 +73,14 @@ impl MirResult {
 /// Lowers typed HIR to MIR and runs MVS exclusive mutable access (`E2041`)
 /// and immutability (`E2042`) checks.
 pub fn lower_and_check(source: &SourceFile, hir: &HirProgram) -> MirResult {
-    lower_with_imports(source, hir, &std::collections::HashMap::new())
+    lower_with_imports(source, hir, &std::collections::HashMap::new(), false)
 }
 
 fn lower_with_imports(
     source: &SourceFile,
     hir: &HirProgram,
     imported_modes: &std::collections::HashMap<String, Vec<ParamOwnership>>,
+    for_codegen: bool,
 ) -> MirResult {
     let mut builder = mvs::MirBuilder::new(source, hir);
     let mut program = builder.lower_and_verify(hir);
@@ -87,6 +89,9 @@ fn lower_with_imports(
     ffi_safety::run_ffi_safety_pass(source, &program, &mut builder.diagnostics);
     kernel_safety::run_kernel_safety_pass(source, &program, &mut builder.diagnostics);
     monomorphize_with_cfgs(source, &mut program);
+    if for_codegen && task_outline::outline_tasks(&mut program) {
+        rebuild_cfgs(source, &mut program);
+    }
     perceus::run_perceus_with_imports(&mut program, imported_modes);
     program.owned_imports = imported_modes
         .iter()
@@ -113,6 +118,10 @@ fn monomorphize_with_cfgs(source: &SourceFile, program: &mut MirProgram) {
         return;
     }
     *program = mono;
+    rebuild_cfgs(source, program);
+}
+
+fn rebuild_cfgs(source: &SourceFile, program: &mut MirProgram) {
     let fn_sigs: Vec<avocet_hir::FnSig> = program.functions.iter().map(|f| f.sig.clone()).collect();
     let ctx = cfg_builder::CfgLoweringContext::new(
         source,
@@ -152,7 +161,7 @@ pub fn lower_module_for_codegen(
     hir: &HirProgram,
     imported_modes: &std::collections::HashMap<String, Vec<ParamOwnership>>,
 ) -> MirResult {
-    let mut result = lower_with_imports(source, hir, imported_modes);
+    let mut result = lower_with_imports(source, hir, imported_modes, true);
     codegen_support::run_codegen_support_pass(source, &result.program, &mut result.diagnostics);
     result
 }

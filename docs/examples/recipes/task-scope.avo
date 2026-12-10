@@ -11,3 +11,11 @@ pub async fn combined_result() -> i64 {
         return left + right
     })
 }
+
+pub fn main() {
+    print(combined_result())
+}
+
+test "a scope joins its two tasks" {
+    assert combined_result() == 42
+}

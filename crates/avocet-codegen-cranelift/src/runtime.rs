@@ -51,6 +51,24 @@ pub(crate) extern "C" fn avocet_rt_has_trap() -> i64 {
     ACTIVE_TRAP.with(|cell| i64::from(cell.get().is_some()))
 }
 
+pub(crate) extern "C" fn take_task_trap() -> u64 {
+    ACTIVE_TRAP.with(|cell| {
+        cell.take().map_or(0, |(trap, site)| {
+            ((u64::from(trap) + 1) << 32) | u64::from(site as u32)
+        })
+    })
+}
+
+pub(crate) extern "C" fn restore_task_trap(word: u64) {
+    if word != 0 {
+        ACTIVE_TRAP.with(|cell| {
+            if cell.get().is_none() {
+                cell.set(Some((((word >> 32) - 1) as u32, word as i32)));
+            }
+        });
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum TrapEntry {
     Precondition {

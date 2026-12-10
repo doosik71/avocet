@@ -106,8 +106,8 @@ impl<'a> CfgLoweringContext<'a> {
         body: &MirBlock,
     ) -> MirCfgBody {
         let mut params = Vec::new();
-        for (idx, p) in sig.params.iter().enumerate() {
-            let local_id = locals.get(idx).map_or(LocalId(idx), |info| info.id);
+        for p in &sig.params {
+            let local_id = p.local_id;
             params.push(MirCfgParam {
                 local: local_id,
                 name: p.name.clone(),
@@ -128,6 +128,7 @@ impl<'a> CfgLoweringContext<'a> {
             locals,
             contracts,
         );
+        builder.is_async = sig.is_async;
         builder.lower_function_body(body);
         builder.finish()
     }
@@ -165,6 +166,7 @@ struct CfgFnBuilder<'a> {
     scopes: Vec<ScopeFrame>,
     next_defer_index: usize,
     in_defer_unwind: bool,
+    is_async: bool,
     /// `ffi.CStr` temps produced by `s.as_c_str()`, mapped to the borrowed `str` place that
     /// must stay pinned while a foreign call reads it (RFC-0004 rule 1).
     cstr_pin_sources: HashMap<TempId, MirPlace>,
@@ -199,6 +201,7 @@ impl<'a> CfgFnBuilder<'a> {
             scopes: Vec::new(),
             next_defer_index: 0,
             in_defer_unwind: false,
+            is_async: false,
             cstr_pin_sources: HashMap::new(),
         }
     }
@@ -309,6 +312,33 @@ impl<'a> CfgFnBuilder<'a> {
                 });
             }
         }
+    }
+
+    fn emit_cancellation_checkpoint(&mut self, span: ByteSpan) {
+        if !self.is_async || self.in_defer_unwind || self.terminated {
+            return;
+        }
+        let cancelled = self.assign_temp(
+            Ty::Bool,
+            MirRvalue::Call {
+                callee: "task.is_cancelled".into(),
+                args: Vec::new(),
+            },
+            span,
+        );
+        let cleanup = self.new_block("await.cancelled");
+        let resume = self.new_block("await.resume");
+        self.set_terminator(MirTerminator::SwitchBool {
+            cond: cancelled,
+            then_bb: cleanup,
+            else_bb: resume,
+        });
+        self.switch_to(cleanup);
+        self.emit_all_active_defers_lifo();
+        if !self.terminated {
+            self.set_terminator(MirTerminator::Return { value: None });
+        }
+        self.switch_to(resume);
     }
 
     fn emit_defer_entries_lifo(&mut self, defers: &[DeferEntry]) {
@@ -1126,6 +1156,25 @@ impl<'a> CfgFnBuilder<'a> {
             }
             MirExprKind::Unary { op, operand } => {
                 let operand_op = self.lower_expr(operand);
+                if *op == avocet_parser::UnaryOp::Await {
+                    let result = if operand.ty.named_type_name() == Some("TaskHandle") {
+                        self.assign_temp(
+                            expr.ty.clone(),
+                            MirRvalue::Call {
+                                callee: "task.__await".into(),
+                                args: vec![MirCfgArg {
+                                    operand: operand_op,
+                                    pass_by_mut: false,
+                                }],
+                            },
+                            expr.span,
+                        )
+                    } else {
+                        operand_op
+                    };
+                    self.emit_cancellation_checkpoint(expr.span);
+                    return result;
+                }
                 self.assign_temp(
                     expr.ty.clone(),
                     MirRvalue::Unary {
@@ -1250,7 +1299,12 @@ impl<'a> CfgFnBuilder<'a> {
                             Some(name) => format!("{name}::{method}"),
                             None => format!(".{method}"),
                         };
-                        (callee, v)
+                        if receiver.ty.named_type_name() == Some("TaskScope") && method == "cancel"
+                        {
+                            ("task.__cancel".to_string(), v)
+                        } else {
+                            (callee, v)
+                        }
                     }
                     MirCallee::BuiltinCast(ty) => (ty.to_string(), Vec::with_capacity(args.len())),
                     MirCallee::BuiltinPrint => {
@@ -1299,6 +1353,21 @@ impl<'a> CfgFnBuilder<'a> {
                     _ => None,
                 };
 
+                if callee_name.starts_with("task.__spawn$")
+                    || callee_name.starts_with("task.__timeout$")
+                {
+                    for (arg, param) in lowered_args.iter().zip(args).skip(1) {
+                        if crate::needs_rc(&param.expr.ty)
+                            && let MirOperand::Place(place) = &arg.operand
+                        {
+                            self.push_inst(MirInst::PromoteAtomic {
+                                place: place.clone(),
+                                ty: param.expr.ty.clone(),
+                                promote_fn: crate::promote_fn_name_for_ty(&param.expr.ty),
+                            });
+                        }
+                    }
+                }
                 let rvalue = MirRvalue::Call {
                     callee: callee_name.clone(),
                     args: lowered_args,
@@ -1322,6 +1391,9 @@ impl<'a> CfgFnBuilder<'a> {
                         ty,
                         callee: callee_name.clone(),
                     });
+                }
+                if callee_name == "task.sleep_ms" {
+                    self.emit_cancellation_checkpoint(expr.span);
                 }
                 result
             }

@@ -1,0 +1,38 @@
+struct Payload {
+    title: str
+    tags: [str]
+}
+
+fn retain_text(text: str) -> str {
+    return text
+}
+
+fn churn(payload: Payload, rounds: i64) -> i64 {
+    let mut i = 0
+    let mut total = 0
+    while i < rounds {
+        let title = retain_text(payload.title)
+        let tag = retain_text(payload.tags[0])
+        total += title.len() + tag.len()
+        i += 1
+    }
+    return total
+}
+
+async fn share(rounds: i64) -> i64 {
+    let payload = Payload { title: "tag{rounds}", tags: ["x{rounds}"] }
+    return await task.scope(|scope| async {
+        let first = scope.spawn(|| churn(payload, rounds))
+        let second = scope.spawn(|| churn(payload, rounds))
+        let local = churn(payload, rounds)
+        return local + (await first) + (await second)
+    })
+}
+
+pub fn main() {
+    print(share(10000))
+}
+
+test "workers borrow promoted capture trees while the caller reads them" {
+    assert share(10) == 240
+}

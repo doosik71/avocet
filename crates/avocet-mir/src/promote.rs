@@ -939,7 +939,7 @@ fn collect_pattern_locals(pat: &HirPattern, defined: &mut HashSet<LocalId>) {
     }
 }
 
-fn collect_block_local_uses(
+pub(crate) fn collect_block_local_uses(
     block: &MirBlock,
     defined_inside: &mut HashSet<LocalId>,
     referenced: &mut BTreeSet<usize>,
@@ -996,7 +996,7 @@ fn collect_block_local_uses(
     }
 }
 
-fn collect_expr_local_uses(
+pub(crate) fn collect_expr_local_uses(
     expr: &MirExpr,
     defined_inside: &mut HashSet<LocalId>,
     referenced: &mut BTreeSet<usize>,

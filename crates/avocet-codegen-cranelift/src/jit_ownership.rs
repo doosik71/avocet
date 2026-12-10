@@ -1096,6 +1096,11 @@ fn cfg_body_supported(
             && cfg.params.iter().all(|p| scalar(&p.ty))
             && cfg.locals.iter().all(|l| scalar(&l.ty))
             && cfg.temps.iter().all(|t| scalar(&t.ty))
+            && !cfg.blocks.iter().flat_map(|bb| &bb.insts).any(|inst| {
+                matches!(inst, MirInst::Assign { rvalue: MirRvalue::Call { callee, .. }, .. }
+                    | MirInst::Eval { rvalue: MirRvalue::Call { callee, .. }, .. }
+                    if super::jit_task::closure_call(callee).is_some())
+            })
             && !passes_str_literal(cfg))
     {
         return false;
@@ -1180,6 +1185,21 @@ fn cfg_body_supported(
         }
     };
     let call_supported = |callee: &str, args: &[avocet_mir::MirCfgArg], discarded: bool| {
+        if let Some((kind, target)) = super::jit_task::closure_call(callee) {
+            return callees.get(target).is_some_and(|ret| {
+                kind != "timeout" || super::jit_task::timeout_variant(meta, ret).is_some()
+            }) && args.iter().all(arg_supported)
+                && (kind == "scope"
+                    || args.iter().skip(1).all(|arg| {
+                        operand_ty(&arg.operand).is_some_and(|ty| {
+                            super::jit_task::promotable(meta, &ty, 0)
+                                && !matches!(ty, Ty::F32 | Ty::F64)
+                        })
+                    }));
+        }
+        if matches!(callee, "task.__await" | "task.__cancel") {
+            return matches!(args, [arg] if arg_supported(arg));
+        }
         if is_async && callee == "task.sleep_ms" {
             return discarded
                 && matches!(args, [arg] if arg_supported(arg)
@@ -1410,6 +1430,8 @@ fn cfg_body_supported(
                         .is_some_and(|&id| native_invariants(&meta.structs[id]))
             }
             MirInst::Drop { place, .. } | MirInst::Dup { place, .. } => place_supported(place),
+            MirInst::PromoteAtomic { place, ty, .. } =>
+                place_supported(place) && super::jit_task::promotable(meta, ty, 0),
             // MVS copy-on-write of a record, tuple, list or pool binding before an update writes
             // into it (`jit_cow`).
             MirInst::MakeUnique { place, .. } => match place {
@@ -1988,7 +2010,11 @@ pub(super) fn resolve_shadowed_receivers(cfg: &mut avocet_mir::MirCfgBody) {
             let names_shadowed = callee
                 .split(['.', '[', ']'])
                 .any(|part| shadowed.contains(part));
-            if callee.starts_with('.') || callee.contains("::") || !names_shadowed {
+            if callee.starts_with('.')
+                || callee.contains("::")
+                || callee.starts_with("task.")
+                || !names_shadowed
+            {
                 continue;
             }
             let binding = |name: &str| {
@@ -2038,6 +2064,9 @@ pub(super) fn native_call_parts(
     callee: &str,
     args: &[avocet_mir::MirCfgArg],
 ) -> (String, Vec<avocet_mir::MirCfgArg>) {
+    if callee.starts_with("task.") {
+        return (callee.to_string(), args.to_vec());
+    }
     if let Some(key) = user_method_key(cfg, callee, args, |k| meta.cfg_callees.contains_key(k)) {
         return (key, args.to_vec());
     }
@@ -2158,7 +2187,10 @@ pub(super) fn arena_id(ty: &Ty) -> bool {
 /// Machine words Perceus does not count: `std.time` values, arena handles and optional arena
 /// handles, whose `none` is 0 (see `jit_ffi::is_niche_optional`).
 pub(super) fn plain_word(ty: &Ty) -> bool {
-    time_value(ty) || arena_id(ty) || matches!(ty, Ty::Optional(inner) if arena_id(inner))
+    time_value(ty)
+        || arena_id(ty)
+        || matches!(ty, Ty::Optional(inner) if arena_id(inner))
+        || matches!(ty.named_type_name(), Some("TaskScope" | "TaskHandle"))
 }
 
 /// The value type of a `std.arena.Pool<T>`.

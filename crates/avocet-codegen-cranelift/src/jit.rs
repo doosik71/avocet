@@ -41,6 +41,8 @@ pub mod jit_ffi;
 mod jit_ownership;
 #[path = "jit_project.rs"]
 pub(crate) mod jit_project;
+#[path = "jit_task.rs"]
+mod jit_task;
 
 /// The program Cranelift compiles: generic instances are monomorphized, and CFG bindings of
 /// every integer width are typed `i64`. Both translators compute integers of every width as
@@ -1928,6 +1930,14 @@ fn register_runtime_symbols(jit_builder: &mut JITBuilder) {
     for f in avocet_rt::CORE_FNS {
         jit_builder.symbol(f.name, f.addr);
     }
+    jit_builder.symbol(
+        "avocet_task_take_trap",
+        crate::runtime::take_task_trap as *const u8,
+    );
+    jit_builder.symbol(
+        "avocet_task_restore_trap",
+        crate::runtime::restore_task_trap as *const u8,
+    );
 }
 
 fn declare_import<M: Module>(
@@ -2779,10 +2789,56 @@ fn compile_native_cfg_body<M: Module>(
     meta: &ProgramMeta<'_>,
     rt_funcs: &RtFuncs,
     traps: &mut TrapTable,
-    string_src: StringSource<'_>,
+    mut string_src: StringSource<'_>,
     ptr_ty: Type,
     polling: bool,
 ) -> Result<(), String> {
+    let mut spawn_adapters = HashMap::new();
+    for inst in cfg.blocks.iter().flat_map(|bb| &bb.insts) {
+        let (MirInst::Assign {
+            rvalue: MirRvalue::Call { callee, args },
+            ..
+        }
+        | MirInst::Eval {
+            rvalue: MirRvalue::Call { callee, args },
+            ..
+        }) = inst
+        else {
+            continue;
+        };
+        let Some(("spawn" | "timeout", target)) = jit_task::closure_call(callee) else {
+            continue;
+        };
+        if !spawn_adapters.contains_key(callee) {
+            let captures = args
+                .iter()
+                .skip(1)
+                .map(|arg| {
+                    match &arg.operand {
+                        MirOperand::Place(place) => jit_ownership::cfg_place_ty(cfg, meta, place),
+                        _ => None,
+                    }
+                    .ok_or("spawn capture has no typed slot")
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let (target_id, result_ty) = meta
+                .cfg_callees
+                .get(target)
+                .ok_or("missing native spawn body")?;
+            let adapters = jit_task::compile_adapters(
+                module,
+                *target_id,
+                result_ty,
+                &captures,
+                meta,
+                rt_funcs,
+                traps,
+                string_src.reborrow(),
+                ptr_ty,
+            )?;
+            spawn_adapters.insert(callee.clone(), adapters);
+        }
+    }
     let ret_clif_ty = clif_val_ty(&cfg.return_type);
     // A failed `assert` names its test, like the tree translator's assertion traps. The trap
     // operands are registered up front, keyed by instruction address, because calls borrow
@@ -3060,6 +3116,35 @@ fn compile_native_cfg_body<M: Module>(
     }
     let mut callee_refs: HashMap<String, FuncRef> = HashMap::new();
     let mut core_refs: HashMap<&'static str, FuncRef> = HashMap::new();
+    let spawn_refs: HashMap<_, _> = spawn_adapters
+        .into_iter()
+        .map(|(name, (poll, cleanup))| {
+            (
+                name,
+                (
+                    module.declare_func_in_func(poll, &mut ctx.func),
+                    module.declare_func_in_func(cleanup, &mut ctx.func),
+                ),
+            )
+        })
+        .collect();
+    for symbol in [
+        "avocet_task_scope_enter",
+        "avocet_task_scope_close",
+        "avocet_task_scope_cancel",
+        "avocet_task_spawn_words",
+        "avocet_task_await_words",
+        "avocet_task_timeout_words",
+        "avocet_task_timeout_message",
+        "avocet_task_restore_trap",
+        "avocet_promote_list",
+    ] {
+        let index = avocet_rt::core_fn_index(symbol).unwrap();
+        core_refs.insert(
+            symbol,
+            module.declare_func_in_func(rt_funcs.core[index], &mut ctx.func),
+        );
+    }
     let list_eq = {
         let idx = avocet_rt::core_fn_index("avocet_list_eq")
             .ok_or("runtime symbol 'avocet_list_eq' is not in CORE_FNS")?;
@@ -3082,6 +3167,17 @@ fn compile_native_cfg_body<M: Module>(
             continue;
         };
         let (normalized, _) = jit_ownership::native_call_parts(cfg, meta, callee, args);
+        if let Some(("scope", target)) = jit_task::closure_call(callee) {
+            let &(id, _) = meta
+                .cfg_callees
+                .get(target)
+                .ok_or("missing native scope body")?;
+            callee_refs.insert(
+                target.to_string(),
+                module.declare_func_in_func(id, &mut ctx.func),
+            );
+            continue;
+        }
         let symbols: Vec<&'static str> = if normalized == "task.is_cancelled" {
             vec!["avocet_task_current_cancelled"]
         } else if let Some(method) = normalized.strip_prefix('.') {
@@ -3638,8 +3734,154 @@ fn compile_native_cfg_body<M: Module>(
         let mut emit_call = |builder: &mut FunctionBuilder<'_>,
                              callee: &str,
                              args: &[(Value, Ty)],
+                             result_ty: &Ty,
                              span: ByteSpan|
          -> Result<Value, String> {
+            if let Some((kind @ ("spawn" | "timeout"), target)) = jit_task::closure_call(callee) {
+                let (poll, cleanup) = spawn_refs[callee];
+                let poll = builder.ins().func_addr(ptr_ty, poll);
+                let cleanup = builder.ins().func_addr(ptr_ty, cleanup);
+                let count = args.len() - 1;
+                let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    (8 * count.max(1)) as u32,
+                    3,
+                ));
+                for (i, (value, ty)) in args.iter().skip(1).enumerate() {
+                    if avocet_mir::needs_rc(ty) {
+                        builder.ins().call(rt.dup, &[*value]);
+                    }
+                    builder.ins().stack_store(*value, slot, (8 * i) as i32);
+                }
+                let addr = builder.ins().stack_addr(ptr_ty, slot, 0);
+                let count = builder.ins().iconst(types::I64, count as i64);
+                let timeout_scope = (kind == "timeout").then(|| {
+                    let opened = builder
+                        .ins()
+                        .call(core_refs["avocet_task_scope_enter"], &[]);
+                    builder.inst_results(opened)[0]
+                });
+                let scope = timeout_scope.unwrap_or(args[0].0);
+                let call = builder.ins().call(
+                    core_refs["avocet_task_spawn_words"],
+                    &[scope, poll, cleanup, addr, count],
+                );
+                let handle = builder.inst_results(call)[0];
+                if timeout_scope.is_none() {
+                    return Ok(handle);
+                }
+                let (_, target_ret) = &meta.cfg_callees[target];
+                let variant = jit_task::timeout_variant(meta, target_ret)
+                    .ok_or("timeout requires str or an error enum with Timeout(str)")?;
+                let output = builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    16,
+                    3,
+                ));
+                let zero = builder.ins().iconst(types::I64, 0);
+                builder.ins().stack_store(zero, output, 0);
+                builder.ins().stack_store(zero, output, 8);
+                let out = builder.ins().stack_addr(ptr_ty, output, 0);
+                let waited = builder.ins().call(
+                    core_refs["avocet_task_timeout_words"],
+                    &[scope, handle, args[0].0, out],
+                );
+                let ready = builder.inst_results(waited)[0];
+                let value = builder.ins().stack_load(types::I64, output, 0);
+                if avocet_mir::needs_rc(target_ret) {
+                    builder.ins().call(rt.dup, &[value]);
+                }
+                let closed = builder
+                    .ins()
+                    .call(core_refs["avocet_task_scope_close"], &[scope]);
+                let trap = builder.inst_results(closed)[0];
+                builder
+                    .ins()
+                    .call(core_refs["avocet_task_restore_trap"], &[trap]);
+
+                let completed = builder.create_block();
+                let expired = builder.create_block();
+                let done = builder.create_block();
+                builder.append_block_param(done, types::I64);
+                builder.ins().brif(ready, completed, &[], expired, &[]);
+                builder.switch_to_block(completed);
+                let value = if matches!(target_ret, Ty::Result { .. }) {
+                    value
+                } else {
+                    let call = builder.ins().call(rt.tagged_new1, &[zero, value]);
+                    builder.inst_results(call)[0]
+                };
+                builder.ins().jump(done, &[value]);
+                builder.switch_to_block(expired);
+                let message = builder
+                    .ins()
+                    .call(core_refs["avocet_task_timeout_message"], &[]);
+                let mut error = builder.inst_results(message)[0];
+                if let Some(tag) = variant {
+                    let tag = builder.ins().iconst(types::I64, tag);
+                    let call = builder.ins().call(rt.tagged_new1, &[tag, error]);
+                    error = builder.inst_results(call)[0];
+                }
+                let tag = builder.ins().iconst(types::I64, 1);
+                let call = builder.ins().call(rt.tagged_new1, &[tag, error]);
+                let error = builder.inst_results(call)[0];
+                builder.ins().jump(done, &[error]);
+                builder.switch_to_block(done);
+                return Ok(builder.block_params(done)[0]);
+            }
+            if callee == "task.__cancel" {
+                builder
+                    .ins()
+                    .call(core_refs["avocet_task_scope_cancel"], &[args[0].0]);
+                return Ok(builder.ins().iconst(types::I64, 0));
+            }
+            if callee == "task.__await" {
+                let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    16,
+                    3,
+                ));
+                let output = builder.ins().stack_addr(ptr_ty, slot, 0);
+                let call = builder
+                    .ins()
+                    .call(core_refs["avocet_task_await_words"], &[args[0].0, output]);
+                let completed = builder.inst_results(call)[0];
+                let trap = builder.ins().stack_load(types::I64, slot, 8);
+                builder
+                    .ins()
+                    .call(core_refs["avocet_task_restore_trap"], &[trap]);
+                let ready = builder.create_block();
+                let cancelled = builder.create_block();
+                let abort = builder.create_block();
+                let worker_failed = builder.ins().icmp_imm(IntCC::NotEqual, trap, 0);
+                let check = builder.create_block();
+                builder.ins().brif(worker_failed, abort, &[], check, &[]);
+                builder.switch_to_block(check);
+                builder.ins().brif(completed, ready, &[], cancelled, &[]);
+                builder.switch_to_block(cancelled);
+                let id = traps.register_assertion(
+                    assert_owner.to_string(),
+                    span,
+                    Some("awaited task was cancelled".into()),
+                );
+                let trap = if is_aot {
+                    traps.aot_operand(id)
+                } else {
+                    i64::from(id)
+                };
+                let trap = builder.ins().iconst(types::I64, trap);
+                builder.ins().call(rt.trap, &[trap]);
+                builder.ins().jump(abort, &[]);
+                builder.switch_to_block(abort);
+                let zero = zero_value(builder, ret_clif_ty);
+                builder.ins().return_(&[zero]);
+                builder.switch_to_block(ready);
+                let result = builder.ins().stack_load(types::I64, slot, 0);
+                if avocet_mir::needs_rc(result_ty) {
+                    builder.ins().call(rt.dup, &[result]);
+                }
+                return Ok(result);
+            }
             if callee == "task.is_cancelled" {
                 let call = builder
                     .ins()
@@ -3870,10 +4112,20 @@ fn compile_native_cfg_body<M: Module>(
                 }
                 return Ok(result);
             }
+            let scope_target = jit_task::closure_call(callee).map(|(_, target)| target);
             let callee_ref = *callee_refs
-                .get(callee)
+                .get(scope_target.unwrap_or(callee))
                 .ok_or_else(|| format!("unsupported native CFG callee '{callee}'"))?;
-            let values: Vec<Value> = args.iter().map(|(value, _)| *value).collect();
+            let scope = scope_target.map(|_| {
+                let call = builder
+                    .ins()
+                    .call(core_refs["avocet_task_scope_enter"], &[]);
+                builder.inst_results(call)[0]
+            });
+            let values: Vec<Value> = scope
+                .into_iter()
+                .chain(args.iter().map(|(value, _)| *value))
+                .collect();
             if !is_aot {
                 let site = traps.register_call_site(span);
                 let site = builder.ins().iconst(types::I64, i64::from(site));
@@ -3881,6 +4133,15 @@ fn compile_native_cfg_body<M: Module>(
             }
             let call = builder.ins().call(callee_ref, &values);
             let result = builder.inst_results(call)[0];
+            if let Some(scope) = scope {
+                let finished = builder
+                    .ins()
+                    .call(core_refs["avocet_task_scope_close"], &[scope]);
+                let trap = builder.inst_results(finished)[0];
+                builder
+                    .ins()
+                    .call(core_refs["avocet_task_restore_trap"], &[trap]);
+            }
             if !is_aot {
                 let trapped = builder.ins().call(rt.has_trap, &[]);
                 let trapped = builder.inst_results(trapped)[0];
@@ -4172,9 +4433,17 @@ fn compile_native_cfg_body<M: Module>(
                         }
                         builder.def_var(dst, result);
                     }
-                    MirInst::PromoteAtomic { place, .. } => {
+                    MirInst::PromoteAtomic { place, ty, .. } => {
                         let (val, _) = eval_place(&mut builder, place, &local_vars, &temp_vars)?;
-                        builder.ins().call(rt.promote_atomic, &[val]);
+                        jit_task::promote_capture(
+                            meta,
+                            &mut builder,
+                            val,
+                            ty,
+                            rt.promote_atomic,
+                            core_refs["avocet_promote_list"],
+                            ptr_ty,
+                        );
                     }
                     MirInst::Eval {
                         rvalue: MirRvalue::Call { callee, args },
@@ -4234,7 +4503,7 @@ fn compile_native_cfg_body<M: Module>(
                         }
                         let spills =
                             spill_mut_args(&mut builder, &args, &mut values, &local_vars, ptr_ty)?;
-                        emit_call(&mut builder, &callee, &values, *span)?;
+                        emit_call(&mut builder, &callee, &values, &Ty::Unit, *span)?;
                         reload_mut_args(&mut builder, &spills);
                     }
                     MirInst::Assign {
@@ -4602,7 +4871,10 @@ fn compile_native_cfg_body<M: Module>(
                                     &local_vars,
                                     ptr_ty,
                                 )?;
-                                let result = emit_call(&mut builder, &callee, &values, *span)?;
+                                let result_ty = jit_ownership::cfg_place_ty(cfg, meta, place)
+                                    .unwrap_or(Ty::Unit);
+                                let result =
+                                    emit_call(&mut builder, &callee, &values, &result_ty, *span)?;
                                 reload_mut_args(&mut builder, &spills);
                                 result
                             }

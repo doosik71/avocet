@@ -42,8 +42,9 @@ use crate::sys::{
     avocet_time_unix_ms,
 };
 use crate::sys::{
-    avocet_env_args, avocet_env_var, avocet_fs_rename_new, avocet_fs_write_new, avocet_io_eprint,
-    avocet_io_eprintln, avocet_process_exit,
+    avocet_env_args, avocet_env_var, avocet_fs_read_text_async, avocet_fs_rename_new,
+    avocet_fs_write_new, avocet_fs_write_text_async, avocet_io_eprint, avocet_io_eprintln,
+    avocet_process_exit,
 };
 
 /// ABI class of a [`CORE_FNS`] parameter or return value.
@@ -67,7 +68,13 @@ pub struct CoreFnDesc {
 // SAFETY: `addr` is the address of a `fn` item; it is never dereferenced as data.
 unsafe impl Sync for CoreFnDesc {}
 
-use crate::task::{avocet_task_current_cancelled, avocet_task_run};
+use crate::promote::avocet_promote_list;
+use crate::task::{
+    avocet_task_await_words, avocet_task_cancel_siblings, avocet_task_current_cancelled,
+    avocet_task_restore_trap, avocet_task_run, avocet_task_scope_cancel, avocet_task_scope_close,
+    avocet_task_scope_enter, avocet_task_spawn_words, avocet_task_take_trap,
+    avocet_task_timeout_message, avocet_task_timeout_words,
+};
 use CoreAbi::{F64, I64};
 
 macro_rules! core_fns {
@@ -89,6 +96,19 @@ macro_rules! core_fns {
 core_fns! {
     avocet_task_run(I64, I64) -> I64;
     avocet_task_current_cancelled() -> I64;
+    avocet_task_scope_enter() -> I64;
+    avocet_task_scope_close(I64) -> I64;
+    avocet_task_scope_cancel(I64);
+    avocet_task_spawn_words(I64, I64, I64, I64, I64) -> I64;
+    avocet_task_await_words(I64, I64) -> I64;
+    avocet_task_timeout_words(I64, I64, I64, I64) -> I64;
+    avocet_task_timeout_message() -> I64;
+    avocet_task_cancel_siblings();
+    avocet_task_take_trap() -> I64;
+    avocet_task_restore_trap(I64);
+    avocet_promote_list(I64, I64) -> I64;
+    avocet_fs_read_text_async(I64) -> I64;
+    avocet_fs_write_text_async(I64, I64) -> I64;
     avocet_str_ends_with(I64, I64) -> I64;
     avocet_str_trim(I64) -> I64;
     avocet_str_trim_start(I64) -> I64;

@@ -72,8 +72,10 @@ fn functions(module: &str) -> &'static [&'static str] {
     match module {
         "std.fs" => &[
             "read_text",
+            "read_text_async",
             "read_lines",
             "write_text",
+            "write_text_async",
             "write_new",
             "append_text",
             "exists",
@@ -119,9 +121,10 @@ fn functions(module: &str) -> &'static [&'static str] {
 pub(crate) fn signature(module: &str, name: &str) -> Option<(Vec<Ty>, Ty)> {
     let s = || Ty::Str;
     Some(match (module, name) {
-        ("std.fs", "read_text") => (vec![s()], io(s())),
+        ("std.fs", "read_text" | "read_text_async") => (vec![s()], io(s())),
         ("std.fs", "read_lines") | ("std.fs", "list_dir") => (vec![s()], io(strs())),
         ("std.fs", "write_text")
+        | ("std.fs", "write_text_async")
         | ("std.fs", "write_new")
         | ("std.fs", "append_text")
         | ("std.fs", "rename")

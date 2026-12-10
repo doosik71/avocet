@@ -40,6 +40,7 @@ avocet run docs/examples/tutorials/hello.avo
 | [09. 텍스트 보고서](recipes/09-text-report.avo) | `split`·`trim`·`parse_int`로 레코드 파싱, `sort_by`·`map`·`fold`, 서식 지정자로 열 맞춤, `Pool`의 무효 핸들 | `total=26 max=12` 등 9줄 |
 | [10. 아레나 순환 연결](recipes/10-arena-cycle.avo) | `Pool<Node>`와 `Id<Node>`로 순환 연결 표현, 제거 후 슬롯 재사용과 세대 증가 | `cycle sum=40` |
 | [11. 파일 보고서](recipes/11-file-report.avo) | `std.fs`로 임시 디렉터리에 CSV 로그 쓰기·읽기·정리, `std.path`로 경로 조합, `std.time`으로 `Duration` 비교와 실행 시간 측정 | `missing=NotFound` 등 5줄 |
+| [12. 구조적 동시성](recipes/task-scope.avo) | `task.scope` 안에서 두 태스크를 실행하고 `await`로 결과 합산 | `42` |
 
 내적 예제를 Release 경로로도 실행할 수 있습니다.
 
@@ -129,4 +130,3 @@ avocet run docs/examples/packages/checkout
 | --- | --- | --- |
 | [map-lookup.avo](check-only/map-lookup.avo) | 맵 타입과 리터럴, 키 조회 | `avocet check docs/examples/check-only/map-lookup.avo` |
 | [function-values.avo](check-only/function-values.avo) | 함수 타입, 람다, 간접 호출 | `avocet check docs/examples/check-only/function-values.avo` |
-| [task-scope.avo](check-only/task-scope.avo) | `async fn`, `task.scope`, `spawn`, `await` | `avocet check docs/examples/check-only/task-scope.avo` |

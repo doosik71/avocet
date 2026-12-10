@@ -3980,6 +3980,23 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                             span,
                         };
                     }
+                    Ty::Named { name, .. }
+                        if name == "TaskScope" && field.name == "cancel" && args.is_empty() =>
+                    {
+                        return HirExpr {
+                            kind: HirExprKind::Call {
+                                callee: HirCallee::Method {
+                                    receiver: Box::new(checked_base),
+                                    method: "cancel".into(),
+                                    is_mut_self: false,
+                                    param_muts: Vec::new(),
+                                },
+                                args: Vec::new(),
+                            },
+                            ty: Ty::Unit,
+                            span,
+                        };
+                    }
                     Ty::Result { ok, err } if field.name == "map_err" => {
                         let ok_ty = ok.as_ref().clone();
                         let err_ty = err.as_ref().clone();

@@ -43,6 +43,7 @@ pub fn needs_rc(ty: &Ty) -> bool {
         // Generational arena handle `std.arena.Id<T>` packs `(index: u32, generation: u32)`
         // into a 64-bit scalar register with zero heap allocation and zero RC overhead (RFC-0001 짠5.1).
         Ty::Named { name, .. } if name == "std.arena.Id" => false,
+        Ty::Named { name, .. } if matches!(name.as_str(), "TaskScope" | "TaskHandle") => false,
         // Week 50 `std.time.Duration` / `Instant` are signed / monotonic nanosecond counts.
         Ty::Named { name, .. } if name == "std.time.Duration" || name == "std.time.Instant" => {
             false
@@ -127,7 +128,10 @@ pub(crate) fn run_perceus_with_imports(
             .all(|c| c.kind == avocet_parser::ContractKind::Requires)
     };
     for f in &mut program.functions {
-        initialize_param_ownership(&mut f.cfg, may_promote(&f.contracts));
+        initialize_param_ownership(
+            &mut f.cfg,
+            !f.sig.name.starts_with('$') && may_promote(&f.contracts),
+        );
         callee_ownership.insert(
             f.cfg.name.clone(),
             f.cfg.params.iter().map(|p| p.ownership).collect(),
