@@ -323,87 +323,6 @@ pub fn build_hover(
     None
 }
 
-/// Computes Go-to-Definition (`Location`) for the symbol under `pos` (local bindings,
-/// same-file items, cross-module imported symbols, methods, and `use` imports).
-pub fn build_definition<F>(
-    uri: &str,
-    source: &SourceFile,
-    hir: &HirProgram,
-    mod_index: &ModuleIndex,
-    project_index: &ProjectSymbolIndex,
-    pos: LspPosition,
-    resolve_file_uri: F,
-) -> Option<Value>
-where
-    F: Fn(&str) -> String,
-{
-    let offset = lsp_pos_to_byte_offset(source, pos);
-    let (word, word_span) = extract_word_at(source.content(), offset)?;
-    let prefix_chain = extract_dot_prefix_before(source.content(), word_span.start);
-
-    // 1. Check `use <path>` import jump to module file
-    for imp in &hir.imports {
-        if offset >= imp.span.start && offset <= imp.span.end {
-            let mod_path = imp.path.join(".");
-            let q = project_index.query(&mod_path, 1);
-            if let Some(first) = q.matches.iter().find(|m| !m.is_builtin_std) {
-                return Some(location_json(
-                    &resolve_file_uri(&first.file),
-                    LspRange::default(),
-                ));
-            }
-        }
-    }
-
-    // 2. Dot-qualified target (`domain.withdraw`, `temp.to`, `Unit.Kelvin`)
-    if let Some(prefix) = &prefix_chain {
-        let resolved_mod = resolve_import_alias(mod_index, prefix);
-        let qualified_try = format!("{resolved_mod}.{word}");
-        if let Some(sym) = find_exact_symbol(project_index, &qualified_try, &mod_index.module_name)
-            && !sym.is_builtin_std
-        {
-            return Some(symbol_location_json(&sym, &resolve_file_uri));
-        }
-
-        if let Some(local) = find_enclosing_local(hir, offset, prefix)
-            && let Some(type_name) = named_type_of(&local.ty)
-        {
-            let method_q = format!("{type_name}.{word}");
-            if let Some(sym) = find_exact_symbol(project_index, &method_q, &mod_index.module_name)
-                && !sym.is_builtin_std
-            {
-                return Some(symbol_location_json(&sym, &resolve_file_uri));
-            }
-            if let Some(owner) = find_exact_symbol(project_index, type_name, &mod_index.module_name)
-                && !owner.is_builtin_std
-            {
-                return Some(symbol_location_json(&owner, &resolve_file_uri));
-            }
-        }
-
-        if let Some(owner) = find_exact_symbol(project_index, prefix, &mod_index.module_name)
-            && !owner.is_builtin_std
-        {
-            return Some(symbol_location_json(&owner, &resolve_file_uri));
-        }
-    }
-
-    // 3. Local variable or parameter -> jump to declaration span in current file
-    if let Some(local) = find_enclosing_local(hir, offset, &word) {
-        let range = byte_span_to_lsp_range(source, local.decl_span);
-        return Some(location_json(uri, range));
-    }
-
-    // 4. Bare project symbol (same module preferred)
-    if let Some(sym) = find_exact_symbol(project_index, &word, &mod_index.module_name)
-        && !sym.is_builtin_std
-    {
-        return Some(symbol_location_json(&sym, &resolve_file_uri));
-    }
-
-    None
-}
-
 /// Computes LSP completion items (dot-member completions for structs/enums/modules, plus
 /// in-scope locals, project symbols, keywords, and primitive types).
 pub fn build_completion(
@@ -605,18 +524,10 @@ pub fn build_document_symbols(
     let mut out = Vec::new();
     for sym in &mod_index.symbols {
         let range = byte_span_to_lsp_range(source, sym.span);
-        let kind = match sym.kind {
-            SymbolKind::Function => 12,
-            SymbolKind::Method => 6,
-            SymbolKind::Struct => 23,
-            SymbolKind::Enum => 10,
-            SymbolKind::Trait => 11,
-            SymbolKind::Const => 14,
-        };
         out.push(json!({
             "name": sym.name,
             "detail": sym.signature,
-            "kind": kind,
+            "kind": lsp_symbol_kind(sym.kind),
             "range": range,
             "selectionRange": range
         }));
@@ -634,6 +545,17 @@ pub fn build_document_symbols(
         }
     }
     out
+}
+
+pub(crate) fn lsp_symbol_kind(kind: SymbolKind) -> u32 {
+    match kind {
+        SymbolKind::Function => 12,
+        SymbolKind::Method => 6,
+        SymbolKind::Struct => 23,
+        SymbolKind::Enum => 10,
+        SymbolKind::Trait => 11,
+        SymbolKind::Const => 14,
+    }
 }
 
 /// Computes canonical `avocet fmt` edits for `textDocument/formatting`.
@@ -663,35 +585,11 @@ fn hover_value(markdown: String, range: LspRange) -> Value {
     })
 }
 
-fn location_json(uri: &str, range: LspRange) -> Value {
+pub(crate) fn location_json(uri: &str, range: LspRange) -> Value {
     json!({
         "uri": uri,
         "range": range
     })
-}
-
-fn symbol_location_json<F>(sym: &SymbolQueryMatch, resolve_file_uri: &F) -> Value
-where
-    F: Fn(&str) -> String,
-{
-    let start_line = sym.line.saturating_sub(1) as u32;
-    let end_line = sym
-        .end_line
-        .saturating_sub(1)
-        .max(sym.line.saturating_sub(1)) as u32;
-    location_json(
-        &resolve_file_uri(&sym.file),
-        LspRange {
-            start: LspPosition {
-                line: start_line,
-                character: 0,
-            },
-            end: LspPosition {
-                line: end_line,
-                character: 0,
-            },
-        },
-    )
 }
 
 fn format_symbol_markdown(sym: &SymbolQueryMatch) -> String {

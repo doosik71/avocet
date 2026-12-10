@@ -10,6 +10,7 @@ Official zero-dependency IDE extension connecting **VS Code** and **Cursor** dir
   - Real-time diagnostics with conflict spans (`E2041`, `E2042`, `E4001`, `E4012`, `W9001`, ...)
   - Hover displaying inferred local types, function signatures, `requires`/`ensures` contracts, and struct `invariant`s
   - Go to Definition across local bindings and imported modules
+  - Workspace-wide symbol search with `Ctrl+T` (`Cmd+T` on macOS)
   - Context-aware dot completion (struct fields/methods, enum variants, imported modules)
   - AI-JSON deterministic Quick Fix (`CodeAction`) patches
   - Executable inline `test` CodeLens (`▶ Run test "..."`) powered by Cranelift JIT

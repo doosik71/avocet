@@ -1441,6 +1441,11 @@ impl ProjectSymbolIndex {
         self.symbols.len()
     }
 
+    /// Declarations with source locations, including private workspace symbols.
+    pub fn workspace_symbols(&self) -> impl Iterator<Item = &IndexedSymbol> {
+        self.symbols.iter().filter(|sym| !sym.is_builtin_std)
+    }
+
     /// Builds a deterministic index of all workspace `pub` symbols, contracts, and invariants
     /// for the `avocet://project/api-index` MCP resource.
     pub fn public_api_index(&self) -> ProjectApiIndex {

@@ -20,6 +20,7 @@ class AvocetLspClient {
     this.nextId = 1;
     this.pending = new Map();
     this.ready = false;
+    this.capabilities = {};
   }
 
   async start() {
@@ -60,9 +61,13 @@ class AvocetLspClient {
       ? vscode.Uri.file(this.workspaceRoot).toString()
       : null;
 
-    await this.sendRequest("initialize", {
+    const result = await this.sendRequest("initialize", {
       processId: process.pid,
       rootUri,
+      workspaceFolders: (vscode.workspace.workspaceFolders || []).map((folder) => ({
+        name: folder.name,
+        uri: vscode.Uri.file(folder.uri.fsPath).toString(),
+      })),
       capabilities: {
         textDocument: {
           hover: { contentFormat: ["markdown", "plaintext"] },
@@ -71,6 +76,7 @@ class AvocetLspClient {
         },
       },
     });
+    this.capabilities = result?.capabilities || {};
     this.sendNotification("initialized", {});
     this.ready = true;
     this.output.appendLine("[avocet-lsp] initialized and ready.");
@@ -485,6 +491,27 @@ async function activate(context) {
               toVsRange(s.range),
               toVsRange(s.selectionRange || s.range)
             )
+        );
+      },
+    }),
+    vscode.languages.registerWorkspaceSymbolProvider({
+      async provideWorkspaceSymbols(query, token) {
+        if (
+          !activeClient?.ready ||
+          !activeClient.capabilities.workspaceSymbolProvider ||
+          token.isCancellationRequested
+        ) {
+          return [];
+        }
+        const res = await activeClient.sendRequest("workspace/symbol", { query });
+        if (token.isCancellationRequested) return [];
+        return (res || []).map(
+          (symbol) => new vscode.SymbolInformation(
+            symbol.name,
+            mapSymbolKind(symbol.kind),
+            symbol.containerName || "",
+            new vscode.Location(vscode.Uri.parse(symbol.location.uri), toVsRange(symbol.location.range))
+          )
         );
       },
     }),

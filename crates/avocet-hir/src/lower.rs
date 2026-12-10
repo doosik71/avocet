@@ -32,6 +32,7 @@ struct StructFieldMeta {
     name: String,
     ty: Ty,
     has_default: bool,
+    span: ByteSpan,
 }
 
 #[derive(Clone, Debug)]
@@ -76,6 +77,7 @@ impl EnumVariantMetaKind {
 struct EnumVariantMeta {
     name: String,
     kind: EnumVariantMetaKind,
+    span: ByteSpan,
 }
 
 #[derive(Clone, Debug)]
@@ -100,7 +102,7 @@ struct TraitMeta {
 #[derive(Clone, Debug)]
 struct MethodMeta {
     is_pub: bool,
-    from_imported_module: bool,
+    module: Option<String>,
     impl_generic_params: Vec<String>,
     target_type: Ty,
     sig: FnSig,
@@ -138,6 +140,9 @@ pub(crate) struct Lowerer<'a> {
     /// a call that omits trailing arguments gets these expressions checked in their place.
     param_defaults: HashMap<(String, ByteSpan), ast::Expr>,
     pub(crate) diagnostics: Vec<Diagnostic>,
+    pub(crate) definitions: Option<Vec<crate::Definition>>,
+    type_definitions: HashMap<String, ByteSpan>,
+    generic_scopes: Vec<(ByteSpan, Vec<ast::Ident>)>,
 }
 
 impl<'a> Lowerer<'a> {
@@ -166,6 +171,81 @@ impl<'a> Lowerer<'a> {
             foreign_used: HashMap::new(),
             py_stubs: None,
             diagnostics: Vec::new(),
+            definitions: None,
+            type_definitions: HashMap::new(),
+            generic_scopes: Vec::new(),
+        }
+    }
+
+    pub(crate) fn enable_definitions(&mut self, program: &ast::Program) {
+        self.definitions = Some(Vec::new());
+        for item in &program.items {
+            let (span, params) = match item {
+                ast::Item::Struct(item) => {
+                    self.type_definitions
+                        .entry(item.name.name.clone())
+                        .or_insert(item.name.span);
+                    (item.span, &item.generic_params)
+                }
+                ast::Item::Enum(item) => {
+                    self.type_definitions
+                        .entry(item.name.name.clone())
+                        .or_insert(item.name.span);
+                    (item.span, &item.generic_params)
+                }
+                ast::Item::Trait(item) => {
+                    for method in &item.methods {
+                        self.add_generic_scope(method.span, &method.generic_params);
+                    }
+                    (item.span, &item.generic_params)
+                }
+                ast::Item::Impl(item) => {
+                    for method in &item.methods {
+                        self.add_generic_scope(method.span, &method.generic_params);
+                    }
+                    (item.span, &item.generic_params)
+                }
+                ast::Item::Fn(item) => (item.span, &item.generic_params),
+                _ => continue,
+            };
+            self.add_generic_scope(span, params);
+        }
+    }
+
+    fn add_generic_scope(&mut self, span: ByteSpan, params: &[ast::Ident]) {
+        if !params.is_empty() {
+            self.generic_scopes.push((span, params.to_vec()));
+        }
+    }
+
+    fn record_named_type(&mut self, ident: &ast::Ident) {
+        let generic = self.generic_scopes.iter().find_map(|(scope, params)| {
+            if (scope.start..scope.end).contains(&ident.span.start) {
+                params
+                    .iter()
+                    .find(|param| param.name == ident.name)
+                    .map(|param| param.span)
+            } else {
+                None
+            }
+        });
+        if let Some(span) = generic.or_else(|| self.type_definitions.get(&ident.name).copied()) {
+            self.record_definition(ident.span, None, span);
+        }
+    }
+
+    fn record_definition(
+        &mut self,
+        reference: ByteSpan,
+        module: Option<&str>,
+        declaration: ByteSpan,
+    ) {
+        if let Some(definitions) = &mut self.definitions {
+            definitions.push(crate::Definition {
+                reference,
+                module: module.map(str::to_owned),
+                declaration,
+            });
         }
     }
 
@@ -217,7 +297,7 @@ impl<'a> Lowerer<'a> {
                             for m in methods {
                                 entry.push(MethodMeta {
                                     is_pub: m.is_pub,
-                                    from_imported_module: true,
+                                    module: Some(export.module_path.clone()),
                                     impl_generic_params: m.impl_generic_params.clone(),
                                     target_type: m.target_type.clone(),
                                     sig: m.sig.clone(),
@@ -309,6 +389,7 @@ impl<'a> Lowerer<'a> {
                             name: f.name.name.clone(),
                             ty: self.resolve_type(&f.ty),
                             has_default: f.default.is_some(),
+                            span: f.name.span,
                         });
                     }
                     if let Some(&prev_id) = self.struct_map.get(&s.name.name) {
@@ -353,6 +434,7 @@ impl<'a> Lowerer<'a> {
                                         name: f.name.name.clone(),
                                         ty: self.resolve_type(&f.ty),
                                         has_default: f.default.is_some(),
+                                        span: f.name.span,
                                     });
                                 }
                                 EnumVariantMetaKind::Struct(metas)
@@ -361,6 +443,7 @@ impl<'a> Lowerer<'a> {
                         variants.push(EnumVariantMeta {
                             name: v.name.name.clone(),
                             kind,
+                            span: v.name.span,
                         });
                     }
                     if let Some(&prev_id) = self.enum_map.get(&e.name.name) {
@@ -434,7 +517,7 @@ impl<'a> Lowerer<'a> {
                             .or_default()
                             .push(MethodMeta {
                                 is_pub,
-                                from_imported_module: false,
+                                module: None,
                                 impl_generic_params: impl_generics.clone(),
                                 target_type: target_type.clone(),
                                 sig,
@@ -772,7 +855,9 @@ impl<'a> Lowerer<'a> {
             [single] => {
                 if let Some(&tid) = self.trait_map.get(&single.name) {
                     let tmeta = &self.traits[tid.0];
-                    Some((Some(tid), tmeta.name.clone(), tmeta.methods.clone()))
+                    let result = (Some(tid), tmeta.name.clone(), tmeta.methods.clone());
+                    self.record_definition(single.span, None, tmeta.span);
+                    Some(result)
                 } else {
                     self.emit_error(
                         ErrorCode::E4002,
@@ -802,6 +887,7 @@ impl<'a> Lowerer<'a> {
                     );
                     return None;
                 };
+                self.record_definition(mod_seg.span, Some(&mod_path), ByteSpan::default());
                 match export.traits.get(&trait_seg.name) {
                     Some((is_pub, t)) => {
                         if !*is_pub {
@@ -814,6 +900,8 @@ impl<'a> Lowerer<'a> {
                                 trait_seg.span,
                                 "private trait cannot be accessed outside its module",
                             );
+                        } else {
+                            self.record_definition(trait_seg.span, Some(&mod_path), t.span);
                         }
                         Some((None, format!("{mod_path}.{}", t.name), t.methods.clone()))
                     }
@@ -1192,7 +1280,12 @@ impl<'a> Lowerer<'a> {
                 {
                     let sym_name = &path.segments[1].name;
                     if let Some(export) = self.registry.and_then(|r| r.get(&mod_path)) {
-                        if let Some((is_pub, _)) = export.structs.get(sym_name) {
+                        self.record_definition(
+                            path.segments[0].span,
+                            Some(&mod_path),
+                            ByteSpan::default(),
+                        );
+                        if let Some((is_pub, declaration)) = export.structs.get(sym_name) {
                             if !*is_pub {
                                 self.emit_error(
                                     ErrorCode::E4011,
@@ -1202,13 +1295,19 @@ impl<'a> Lowerer<'a> {
                                     path.segments[1].span,
                                     "private struct cannot be accessed outside its module",
                                 );
+                            } else {
+                                self.record_definition(
+                                    path.segments[1].span,
+                                    Some(&mod_path),
+                                    declaration.span,
+                                );
                             }
                             return Ty::Named {
                                 name: format!("{mod_path}.{sym_name}"),
                                 args,
                             };
                         }
-                        if let Some((is_pub, _)) = export.enums.get(sym_name) {
+                        if let Some((is_pub, declaration)) = export.enums.get(sym_name) {
                             if !*is_pub {
                                 self.emit_error(
                                     ErrorCode::E4011,
@@ -1217,6 +1316,12 @@ impl<'a> Lowerer<'a> {
                                     ),
                                     path.segments[1].span,
                                     "private enum cannot be accessed outside its module",
+                                );
+                            } else {
+                                self.record_definition(
+                                    path.segments[1].span,
+                                    Some(&mod_path),
+                                    declaration.span,
                                 );
                             }
                             return Ty::Named {
@@ -1297,6 +1402,9 @@ impl<'a> Lowerer<'a> {
                         };
                     }
                 }
+                if let [ident] = path.segments.as_slice() {
+                    self.record_named_type(ident);
+                }
                 Ty::Named {
                     name: full_name,
                     args,
@@ -1350,6 +1458,7 @@ impl<'a> Lowerer<'a> {
                     name: f.name.clone(),
                     ty: f.ty.clone(),
                     has_default: f.default.is_some(),
+                    span: f.span,
                 })
                 .collect();
             return Some((hs.generic_params.clone(), fields));
@@ -2312,14 +2421,17 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
     }
 
     fn check_ident(&mut self, id: &ast::Ident) -> HirExpr {
-        if let Some(local) = self.lookup_local(&id.name) {
+        if let Some(local) = self.lookup_local(&id.name).cloned() {
+            self.lowerer
+                .record_definition(id.span, None, local.decl_span);
             return HirExpr {
                 kind: HirExprKind::Local(local.id),
-                ty: local.ty.clone(),
+                ty: local.ty,
                 span: id.span,
             };
         }
         if let Some(c) = self.lookup_local_const(&id.name).cloned() {
+            self.lowerer.record_definition(id.span, None, c.decl_span);
             return HirExpr {
                 kind: HirExprKind::ConstRef {
                     name: id.name.clone(),
@@ -2336,13 +2448,14 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 span: id.span,
             };
         }
-        if let Some(c) = self.lowerer.const_map.get(&id.name) {
+        if let Some(c) = self.lowerer.const_map.get(&id.name).cloned() {
+            self.lowerer.record_definition(id.span, None, c.decl_span);
             return HirExpr {
                 kind: HirExprKind::ConstRef {
                     name: id.name.clone(),
                     decl_span: c.decl_span,
                 },
-                ty: c.ty.clone(),
+                ty: c.ty,
                 span: id.span,
             };
         }
@@ -2352,6 +2465,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 params: sig.params.iter().map(|p| p.ty.clone()).collect(),
                 ret: Box::new(sig.return_type.clone()),
             };
+            let decl_span = sig.span;
+            self.lowerer.record_definition(id.span, None, decl_span);
             return HirExpr {
                 kind: HirExprKind::FnRef(fn_id),
                 ty: fn_ty,
@@ -2391,6 +2506,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             && let Some((mod_path, _)) = self.lowerer.import_aliases.get(&mod_alias.name).cloned()
             && let Some(export) = self.lowerer.registry.and_then(|r| r.get(&mod_path))
         {
+            self.lowerer
+                .record_definition(mod_alias.span, Some(&mod_path), ByteSpan::default());
             if let Some((is_pub, he)) = export.enums.get(&enum_ident.name).cloned() {
                 if !is_pub {
                     self.lowerer.emit_error(
@@ -2402,6 +2519,9 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         enum_ident.span,
                         "private enum cannot be accessed outside its module",
                     );
+                } else {
+                    self.lowerer
+                        .record_definition(enum_ident.span, Some(&mod_path), he.span);
                 }
                 let Some(variant) = he.variants.iter().find(|v| v.name == field.name) else {
                     self.lowerer.emit_error(
@@ -2419,6 +2539,10 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         span,
                     };
                 };
+                if is_pub {
+                    self.lowerer
+                        .record_definition(field.span, Some(&mod_path), variant.span);
+                }
                 let enum_name = format!("{mod_path}.{}", he.name);
                 let ty = match &variant.kind {
                     HirEnumVariantKind::Unit => self.enum_instance(&enum_name, expect_ty, false).0,
@@ -2465,6 +2589,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 return e;
             }
             if let Some(export) = self.lowerer.registry.and_then(|r| r.get(&mod_path)) {
+                self.lowerer
+                    .record_definition(base_id.span, Some(&mod_path), ByteSpan::default());
                 if let Some((is_pub, ty, decl_span)) = export.consts.get(&field.name).cloned() {
                     if !is_pub {
                         self.lowerer.emit_error(
@@ -2476,6 +2602,9 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                             field.span,
                             "private constant cannot be accessed outside its module",
                         );
+                    } else {
+                        self.lowerer
+                            .record_definition(field.span, Some(&mod_path), decl_span);
                     }
                     return HirExpr {
                         kind: HirExprKind::ConstRef {
@@ -2497,6 +2626,9 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                             field.span,
                             "private function cannot be accessed outside its module",
                         );
+                    } else {
+                        self.lowerer
+                            .record_definition(field.span, Some(&mod_path), sig.span);
                     }
                     let fn_ty = Ty::Fn {
                         params: sig.params.iter().map(|p| p.ty.clone()).collect(),
@@ -2537,6 +2669,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             && let Some(&enum_id) = self.lowerer.enum_map.get(&base_id.name)
         {
             let emeta = self.lowerer.enums[enum_id.0].clone();
+            self.lowerer
+                .record_definition(base_id.span, None, emeta.span);
             let Some(variant) = emeta.variants.iter().find(|v| v.name == field.name) else {
                 self.lowerer.emit_error(
                     ErrorCode::E4008,
@@ -2550,6 +2684,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     span,
                 };
             };
+            self.lowerer
+                .record_definition(field.span, None, variant.span);
             let (enum_ty, _) = self.enum_instance(&emeta.name, expect_ty, false);
             let ty = match &variant.kind {
                 EnumVariantMetaKind::Unit => enum_ty,
@@ -2592,6 +2728,9 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             Ty::Named { name, args } => {
                 if let Some((generic_params, sfields)) = self.lowerer.lookup_struct_info(name) {
                     if let Some(fmeta) = sfields.iter().find(|f| f.name == field.name) {
+                        let module = name.rsplit_once('.').map(|(module, _)| module);
+                        self.lowerer
+                            .record_definition(field.span, module, fmeta.span);
                         let subst: HashMap<String, Ty> = generic_params
                             .into_iter()
                             .zip(args.iter().cloned())
@@ -2758,6 +2897,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             [single] => {
                 if let Some(&sid) = self.lowerer.struct_map.get(&single.name) {
                     let smeta = self.lowerer.structs[sid.0].clone();
+                    self.lowerer
+                        .record_definition(single.span, None, smeta.span);
                     (
                         Some(sid),
                         None,
@@ -2788,6 +2929,11 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     self.lowerer.import_aliases.get(&first_seg.name).cloned()
                 {
                     if let Some(export) = self.lowerer.registry.and_then(|r| r.get(&mod_path)) {
+                        self.lowerer.record_definition(
+                            first_seg.span,
+                            Some(&mod_path),
+                            ByteSpan::default(),
+                        );
                         if let Some((is_pub, hs)) = export.structs.get(&second_seg.name).cloned() {
                             if !is_pub {
                                 self.lowerer.emit_error(
@@ -2799,6 +2945,12 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                                         second_seg.span,
                                         "private struct cannot be accessed outside its module",
                                     );
+                            } else {
+                                self.lowerer.record_definition(
+                                    second_seg.span,
+                                    Some(&mod_path),
+                                    hs.span,
+                                );
                             }
                             let fmetas: Vec<StructFieldMeta> = hs
                                 .fields
@@ -2807,6 +2959,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                                     name: f.name.clone(),
                                     ty: f.ty.clone(),
                                     has_default: f.default.is_some(),
+                                    span: f.span,
                                 })
                                 .collect();
                             (
@@ -2847,6 +3000,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     }
                 } else if let Some(&eid) = self.lowerer.enum_map.get(&first_seg.name) {
                     let emeta = self.lowerer.enums[eid.0].clone();
+                    self.lowerer
+                        .record_definition(first_seg.span, None, emeta.span);
                     let Some(vmeta) = emeta.variants.iter().find(|v| v.name == second_seg.name)
                     else {
                         self.lowerer.emit_error(
@@ -2864,6 +3019,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                             span,
                         };
                     };
+                    self.lowerer
+                        .record_definition(second_seg.span, None, vmeta.span);
                     match &vmeta.kind {
                         EnumVariantMetaKind::Struct(sfields) => (
                             None,
@@ -2944,6 +3101,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         span,
                     };
                 };
+                self.lowerer
+                    .record_definition(mod_seg.span, Some(&mod_path), ByteSpan::default());
                 if !is_pub {
                     self.lowerer.emit_error(
                             ErrorCode::E4011,
@@ -2954,6 +3113,9 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                             enum_seg.span,
                             "private enum cannot be accessed outside its module",
                         );
+                } else {
+                    self.lowerer
+                        .record_definition(enum_seg.span, Some(&mod_path), he.span);
                 }
                 let Some(vmeta) = he.variants.iter().find(|v| v.name == var_seg.name) else {
                     self.lowerer.emit_error(
@@ -2971,6 +3133,10 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         span,
                     };
                 };
+                if is_pub {
+                    self.lowerer
+                        .record_definition(var_seg.span, Some(&mod_path), vmeta.span);
+                }
                 match &vmeta.kind {
                     HirEnumVariantKind::Struct(sfields) => {
                         let fmetas = sfields
@@ -2979,6 +3145,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                                 name: f.name.clone(),
                                 ty: f.ty.clone(),
                                 has_default: f.default.is_some(),
+                                span: f.span,
                             })
                             .collect();
                         (
@@ -3035,6 +3202,11 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             }
 
             if let Some(meta) = expected_fields.iter().find(|ef| ef.name == f.name.name) {
+                if f.name.span != f.value.span {
+                    let module = type_name.rsplit_once('.').map(|(module, _)| module);
+                    self.lowerer
+                        .record_definition(f.name.span, module, meta.span);
+                }
                 let expected_field_ty = if generic_params.is_empty() {
                     Some(meta.ty.clone())
                 } else {
@@ -3473,6 +3645,11 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     self.lowerer.import_aliases.get(&mod_alias.name).cloned()
             {
                 if let Some(export) = self.lowerer.registry.and_then(|r| r.get(&mod_path)) {
+                    self.lowerer.record_definition(
+                        mod_alias.span,
+                        Some(&mod_path),
+                        ByteSpan::default(),
+                    );
                     if let Some((is_pub, sig)) = export.functions.get(&field.name).cloned() {
                         if !is_pub {
                             self.lowerer.emit_error(
@@ -3484,6 +3661,9 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                                 field.span,
                                 "private function cannot be called outside its module",
                             );
+                        } else {
+                            self.lowerer
+                                .record_definition(field.span, Some(&mod_path), sig.span);
                         }
                         let (lowered_args, ret_ty, param_muts) = self.check_sig_call_args(
                             &sig,
@@ -4355,7 +4535,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     if let Some(methods) = self.lowerer.type_methods.get(name).cloned()
                         && let Some(mmeta) = methods.iter().find(|m| m.sig.name == field.name)
                     {
-                        if mmeta.from_imported_module && !mmeta.is_pub {
+                        if mmeta.module.is_some() && !mmeta.is_pub {
                             self.lowerer.emit_error(
                                 ErrorCode::E4011,
                                 format!(
@@ -4364,6 +4544,12 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                                 ),
                                 field.span,
                                 "private method cannot be called outside its defining module",
+                            );
+                        } else {
+                            self.lowerer.record_definition(
+                                field.span,
+                                mmeta.module.as_deref(),
+                                mmeta.sig.span,
                             );
                         }
 
@@ -4420,6 +4606,9 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         if let Some(tmethods) = self.lowerer.lookup_trait_methods(&trait_name)
                             && let Some(tmethod) = tmethods.iter().find(|m| m.name == field.name)
                         {
+                            let module = trait_name.rsplit_once('.').map(|(module, _)| module);
+                            self.lowerer
+                                .record_definition(field.span, module, tmethod.span);
                             let mut call_sig = tmethod.clone();
                             let is_mut_self = call_sig
                                 .params
@@ -4622,6 +4811,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 && let Some(&fn_id) = self.lowerer.fn_map.get(&id.name)
             {
                 let sig = self.lowerer.fn_sigs[fn_id.0].clone();
+                self.lowerer.record_definition(id.span, None, sig.span);
                 let (lowered_args, ret_ty, _) = self.check_sig_call_args(
                     &sig,
                     &resolved_generic_args,
@@ -5543,6 +5733,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     return None;
                 };
                 let emeta = self.lowerer.enums[eid.0].clone();
+                self.lowerer
+                    .record_definition(enum_seg.span, None, emeta.span);
                 let Some(vmeta) = emeta.variants.iter().find(|v| v.name == var_seg.name) else {
                     self.lowerer.emit_error(
                         ErrorCode::E4008,
@@ -5555,6 +5747,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     );
                     return None;
                 };
+                self.lowerer
+                    .record_definition(var_seg.span, None, vmeta.span);
                 Some((
                     Some(eid),
                     emeta.name,
@@ -5591,6 +5785,8 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     );
                     return None;
                 };
+                self.lowerer
+                    .record_definition(mod_seg.span, Some(&mod_path), ByteSpan::default());
                 if !is_pub {
                     self.lowerer.emit_error(
                         ErrorCode::E4011,
@@ -5601,6 +5797,9 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         enum_seg.span,
                         "private enum cannot be accessed outside its module",
                     );
+                } else {
+                    self.lowerer
+                        .record_definition(enum_seg.span, Some(&mod_path), he.span);
                 }
                 let Some(vmeta) = he.variants.iter().find(|v| v.name == var_seg.name) else {
                     self.lowerer.emit_error(
@@ -5614,6 +5813,10 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     );
                     return None;
                 };
+                if is_pub {
+                    self.lowerer
+                        .record_definition(var_seg.span, Some(&mod_path), vmeta.span);
+                }
                 let kind = match &vmeta.kind {
                     HirEnumVariantKind::Unit => EnumVariantMetaKind::Unit,
                     HirEnumVariantKind::Tuple(tys) => EnumVariantMetaKind::Tuple(tys.clone()),
@@ -5624,6 +5827,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                                 name: f.name.clone(),
                                 ty: f.ty.clone(),
                                 has_default: f.default.is_some(),
+                                span: f.span,
                             })
                             .collect(),
                     ),

@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use avocet_diag::{Diagnostic, SourceFile};
-use avocet_hir::{HirProgram, ModuleExport, ModuleIndex, ModuleRegistry, build_module_index};
+use avocet_hir::{
+    Definition, HirProgram, ModuleExport, ModuleIndex, ModuleRegistry, build_module_index,
+};
 use avocet_mir::MirProgram;
 use avocet_parser::Item;
 use avocet_pkg::{ResolvedModule, ResolvedPackage, ResolvedWorkspace};
@@ -203,14 +205,18 @@ pub fn parse_virtual_file(db: &dyn salsa::Database, file: VirtualFile) -> Parsed
 /// virtual buffers that `use` this module.
 #[salsa::tracked]
 pub fn export_virtual_file(db: &dyn salsa::Database, file: VirtualFile) -> Arc<ModuleExport> {
+    let mut export = standalone_export(db, file);
+    export.strip_spans();
+    Arc::new(export)
+}
+
+fn standalone_export(db: &dyn salsa::Database, file: VirtualFile) -> ModuleExport {
     let parsed = parse_virtual_file(db, file);
     let path = file.path(db).clone();
     let mod_name = file.module(db).clone();
     let source = SourceFile::new(path, file.text(db).clone());
     let hir = avocet_hir::lower_and_check(&source, &parsed.program);
-    let mut export = ModuleExport::from_hir(mod_name, &hir.program);
-    export.strip_spans();
-    Arc::new(export)
+    ModuleExport::from_hir(mod_name, &hir.program)
 }
 
 #[salsa::tracked]
@@ -235,30 +241,67 @@ pub fn analyze_virtual_file(
 ) -> AnalyzedFile {
     let parsed = parse_virtual_file(db, file);
     let source = SourceFile::new(file.path(db).clone(), file.text(db).clone());
-    let dep_list = deps.imports(db);
-    let errors = deps.errors(db);
-    let hir = if dep_list.is_empty() && errors.is_empty() {
-        avocet_hir::lower_and_check(&source, &parsed.program)
-    } else {
-        let mut registry = ModuleRegistry::new();
-        for (written, reason) in errors {
-            registry.reject_import(written.clone(), reason.clone());
-        }
-        for dep in dep_list {
-            let exp = match dep.deps {
-                Some(deps) => export_package_module(db, dep.file, deps),
-                None => export_virtual_file(db, dep.file),
-            };
-            registry.bind_import(dep.written.clone(), exp.module_path.clone());
-            registry.register((*exp).clone());
-        }
+    let hir = if let Some(registry) = import_registry(db, deps, false) {
         avocet_hir::lower_with_registry(&source, &parsed.program, &registry)
+    } else {
+        avocet_hir::lower_and_check(&source, &parsed.program)
     };
     AnalyzedFile {
         parse_diagnostics: parsed.diagnostics,
         hir_diagnostics: hir.diagnostics,
         hir_program: Arc::new(hir.program),
     }
+}
+
+/// Keeps dependency spans for navigation while normal checking compares span-free exports.
+#[salsa::tracked]
+pub fn definition_sites(
+    db: &dyn salsa::Database,
+    file: VirtualFile,
+    deps: VirtualDeps,
+) -> Arc<Vec<Definition>> {
+    let parsed = parse_virtual_file(db, file);
+    let source = SourceFile::new(file.path(db).clone(), file.text(db).clone());
+    let registry = import_registry(db, deps, true);
+    Arc::new(avocet_hir::resolve_definitions(
+        &source,
+        &parsed.program,
+        registry.as_ref(),
+    ))
+}
+
+fn import_registry(
+    db: &dyn salsa::Database,
+    deps: VirtualDeps,
+    keep_spans: bool,
+) -> Option<ModuleRegistry> {
+    let imports = deps.imports(db);
+    let errors = deps.errors(db);
+    if imports.is_empty() && errors.is_empty() {
+        return None;
+    }
+
+    let mut registry = ModuleRegistry::new();
+    for (written, reason) in errors {
+        registry.reject_import(written.clone(), reason.clone());
+    }
+    for dep in imports {
+        let mut export = match (dep.deps, keep_spans) {
+            (Some(deps), true) => ModuleExport::from_hir(
+                dep.file.module(db).clone(),
+                &analyze_virtual_file(db, dep.file, deps).hir_program,
+            ),
+            (None, true) => standalone_export(db, dep.file),
+            (Some(deps), false) => (*export_package_module(db, dep.file, deps)).clone(),
+            (None, false) => (*export_virtual_file(db, dep.file)).clone(),
+        };
+        if keep_spans {
+            export.retain_definition_spans();
+        }
+        registry.bind_import(dep.written.clone(), export.module_path.clone());
+        registry.register(export);
+    }
+    Some(registry)
 }
 
 /// Incremental `salsa` query: re-runs full `parse -> hir -> mir` only when `file` or its

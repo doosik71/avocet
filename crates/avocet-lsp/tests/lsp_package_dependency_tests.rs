@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use avocet_lsp::protocol::uri_to_normalized_path;
 use avocet_lsp::{LspServer, path_to_uri};
 use serde_json::{Value, json};
 
@@ -61,6 +62,80 @@ const SHARED: &str = "pub struct Acc {\n    pub hits: i64\n}\n\npub fn make(n: i
 const UTIL: &str = "pub fn twice(n: i64) -> i64 {\n    return n * 2\n}\n";
 const APP: &str = "use shared\nuse text_util\n\npub fn main() {\n    let a = shared.make(20)\n    print(\"{a.hits} {text_util.twice(a.hits)}\")\n}\n";
 
+#[test]
+fn workspace_symbol_search_includes_private_declarations_in_all_roots() {
+    let dir = scratch("workspace_symbols");
+    let first = dir.join("first/src/main.avo");
+    let second = dir.join("second/src/main.avo");
+    write(&first, "\nfn get_total() -> i64 { return 1 }\n");
+    write(&second, "fn get_total() -> i64 { return 2 }\n");
+
+    let mut server = LspServer::new();
+    let init = server.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "rootUri": path_to_uri(&dir.join("first")),
+            "workspaceFolders": [
+                { "uri": path_to_uri(&dir.join("first")), "name": "first" },
+                { "uri": path_to_uri(&dir.join("second")), "name": "second" },
+            ],
+        }
+    }));
+    assert_eq!(
+        init[0]["result"]["capabilities"]["workspaceSymbolProvider"],
+        true
+    );
+
+    let search = |server: &mut LspServer, query: &str| {
+        let response = server.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "workspace/symbol",
+            "params": { "query": query },
+        }));
+        response[0]["result"].as_array().unwrap().clone()
+    };
+    for query in ["get_total", "GtTl", ""] {
+        let symbols = search(&mut server, query);
+        assert_eq!(symbols.len(), 2, "{symbols:?}");
+        for (file, line) in [(&first, 1), (&second, 0)] {
+            let expected = uri_to_normalized_path(&path_to_uri(file));
+            let symbol = symbols
+                .iter()
+                .find(|symbol| {
+                    symbol["location"]["uri"]
+                        .as_str()
+                        .is_some_and(|uri| uri_to_normalized_path(uri) == expected)
+                })
+                .unwrap();
+            assert_eq!(symbol["name"], "get_total");
+            assert_eq!(symbol["kind"], 12);
+            assert_eq!(
+                symbol["location"]["range"]["start"],
+                json!({"line": line, "character": 3})
+            );
+        }
+    }
+    assert!(search(&mut server, "no_such_symbol").is_empty());
+
+    // Workspace searches see unsaved edits through the shared index.
+    let uri = path_to_uri(&first);
+    server.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": uri, "version": 2 },
+            "contentChanges": [{ "text": "fn renamed_total() -> i64 { return 1 }\n" }],
+        },
+    }));
+    assert_eq!(search(&mut server, "get_total").len(), 1);
+    let renamed = search(&mut server, "renamed_total");
+    assert_eq!(renamed[0]["location"]["uri"], uri);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// Two dependencies whose entries are both `src/lib.avo`, one outside the opened folder:
 /// each is the module its package name gives (`text-util` → `text_util`).
 #[test]
@@ -94,6 +169,84 @@ fn dependencies_of_the_manifest_resolve_by_package_name() {
     let uri = target["uri"].as_str().unwrap_or_default();
     assert!(uri.ends_with("shared/src/lib.avo"), "{target}");
     assert_eq!(target["range"]["start"]["line"], 4);
+
+    // The import itself resolves to the package even with a same-named function indexed.
+    let shadow = dir.join("app/tests/shadow.avo");
+    write(&shadow, "pub fn shared() -> i64 {\n    return 0\n}\n");
+    open(&mut server, &shadow);
+    let target = definition(&mut server, &main, 0, 5);
+    assert_eq!(target["uri"], path_to_uri(&dir.join("shared/src/lib.avo")));
+    assert_eq!(target["range"]["start"]["line"], 0);
+    let target = definition(&mut server, &main, 4, 19);
+    assert_eq!(target["uri"], path_to_uri(&dir.join("shared/src/lib.avo")));
+    assert_eq!(target["range"]["start"]["line"], 4);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn definitions_follow_the_binding_at_the_cursor() {
+    let dir = scratch("definition_scope");
+    let main = dir.join("app/src/main.avo");
+    let shared = dir.join("shared/src/lib.avo");
+    write(
+        &dir.join("app/Avocet.toml"),
+        &manifest("app", &[("shared", "../shared")]),
+    );
+    write(&dir.join("shared/Avocet.toml"), &manifest("shared", &[]));
+    let shared_source = format!(
+        "{SHARED}\nfn hidden() {{}}\n\nimpl Acc {{\n    pub fn read(self) -> i64 {{\n        return self.hits\n    }}\n}}\n"
+    );
+    write(&shared, &shared_source);
+    write(
+        &dir.join("app/tests/other.avo"),
+        "pub fn missing() {}\npub fn hits() {}\n",
+    );
+    write(
+        &main,
+        concat!(
+            "use shared as dep\n",
+            "pub fn main() {\n",
+            "    let value = 1\n",
+            "    if true {\n",
+            "        let value = value + 1\n",
+            "        print(value)\n",
+            "    }\n",
+            "    print(value)\n",
+            "    missing()\n",
+            "    dep.hidden()\n",
+            "    let item: dep.Acc = dep.make(4)\n",
+            "    let dep = dep.make(2)\n",
+            "    print(dep.hits)\n",
+            "    dep.missing()\n",
+            "    print(dep.read())\n",
+            "}\n",
+        ),
+    );
+
+    let mut server = LspServer::new();
+    server.load_workspace_dir(&dir).unwrap();
+    open(&mut server, &main);
+    for (line, character, declaration) in [(4, 21, 2), (5, 15, 4), (7, 11, 2), (12, 11, 11)] {
+        let target = definition(&mut server, &main, line, character);
+        assert_eq!(target["uri"], path_to_uri(&main), "{target}");
+        assert_eq!(target["range"]["start"]["line"], declaration);
+    }
+    for (line, character) in [(8, 5), (9, 9), (13, 9)] {
+        let target = definition(&mut server, &main, line, character);
+        assert!(target.is_null(), "{target}");
+    }
+    for (line, character, declaration) in [(10, 19, 0), (11, 19, 4), (12, 15, 1), (14, 15, 11)] {
+        let target = definition(&mut server, &main, line, character);
+        assert_eq!(target["uri"], path_to_uri(&shared), "{target}");
+        assert_eq!(target["range"]["start"]["line"], declaration);
+    }
+
+    // Moving a declaration without changing the dependency's interface updates navigation.
+    write(&shared, &format!("\n{shared_source}"));
+    open(&mut server, &shared);
+    let target = definition(&mut server, &main, 11, 19);
+    assert_eq!(target["uri"], path_to_uri(&shared));
+    assert_eq!(target["range"]["start"]["line"], 5);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -152,19 +305,29 @@ fn a_dependency_added_to_the_manifest_is_resolved_on_the_next_check() {
     );
     write(&dir.join("shared/Avocet.toml"), &manifest("shared", &[]));
     write(&dir.join("shared/src/lib.avo"), SHARED);
+    write(
+        &dir.join("app/tests/shadow.avo"),
+        "pub fn shared() -> i64 {\n    return 0\n}\n",
+    );
 
     let mut server = LspServer::new();
+    server.load_workspace_dir(&dir.join("app")).unwrap();
     let before = open(&mut server, &main);
     assert!(
         before.iter().any(|d| d["code"] == "E4002"),
         "undeclared dependency: {before:?}"
     );
+    assert!(definition(&mut server, &main, 0, 5).is_null());
 
     // Rewritten with a later modification time than the one recorded.
     std::thread::sleep(std::time::Duration::from_millis(20));
     write(&app_manifest, &manifest("app", &[("shared", "../shared")]));
     let after = open(&mut server, &main);
     assert!(after.is_empty(), "{after:?}");
+    assert_eq!(
+        definition(&mut server, &main, 0, 5)["uri"],
+        path_to_uri(&dir.join("shared/src/lib.avo"))
+    );
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -186,6 +349,9 @@ fn sibling_module_files_resolve_outside_a_package() {
     let mut server = LspServer::new();
     let diagnostics = open(&mut server, &main);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let target = definition(&mut server, &main, 0, 17);
+    let uri = target["uri"].as_str().unwrap_or_default();
+    assert!(uri.ends_with("geometry/temp.avo"), "{target}");
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -222,6 +388,8 @@ fn package_submodule_definitions_and_tests_use_manifest_exports() {
     let mut server = LspServer::new();
     let diagnostics = open(&mut server, &main);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let target = definition(&mut server, &main, 0, 17);
+    assert_eq!(target["uri"], path_to_uri(&rates));
     let target = definition(&mut server, &main, 3, 15);
     assert_eq!(target["uri"], path_to_uri(&rates));
     let response = server.handle_message(&json!({

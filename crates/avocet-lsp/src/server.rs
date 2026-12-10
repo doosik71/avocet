@@ -11,19 +11,20 @@ use avocet_diag::{Diagnostic, SourceFile};
 use avocet_hir::{ModuleIndex, ProjectSymbolIndex, module_name_from_path};
 use avocet_mcp::db::{
     VirtualDeps, VirtualFile, VirtualImport, analyze_virtual_file, check_virtual_file,
-    index_virtual_file, parse_virtual_file, prepare_package_deps, update_virtual_deps,
+    definition_sites, index_virtual_file, parse_virtual_file, prepare_package_deps,
+    update_virtual_deps,
 };
 use salsa::Setter;
 use serde_json::{Value, json};
 
 use crate::features::{
-    build_code_actions, build_code_lenses, build_completion, build_definition,
-    build_document_symbols, build_formatting_edits, build_hover, to_lsp_diagnostics,
+    build_code_actions, build_code_lenses, build_completion, build_document_symbols,
+    build_formatting_edits, build_hover, location_json, lsp_symbol_kind, to_lsp_diagnostics,
 };
 use crate::protocol::{
-    LspPosition, LspRange, json_rpc_error, json_rpc_notification, json_rpc_ok,
-    lsp_pos_to_byte_offset, path_to_key, path_to_uri, read_lsp_message, uri_to_normalized_path,
-    uri_to_path_buf, write_lsp_message,
+    LspPosition, LspRange, byte_span_to_lsp_range, json_rpc_error, json_rpc_notification,
+    json_rpc_ok, lsp_pos_to_byte_offset, path_to_key, path_to_uri, read_lsp_message,
+    uri_to_normalized_path, uri_to_path_buf, write_lsp_message,
 };
 
 /// The packages an `Avocet.toml` resolves to, as of the manifests' modification times.
@@ -282,14 +283,9 @@ impl LspServer {
 
         match method {
             "initialize" => {
-                // Pre-index workspace root if `rootUri` or `workspaceFolders` was supplied.
-                if let Some(root_uri) = params.get("rootUri").and_then(Value::as_str) {
-                    let root_path = uri_to_path_buf(root_uri);
-                    if root_path.is_dir() {
-                        let _ = self.load_workspace_dir(&root_path);
-                    }
-                } else if let Some(folders) =
-                    params.get("workspaceFolders").and_then(Value::as_array)
+                // Index all workspace folders. Older clients may only supply `rootUri`.
+                if let Some(folders) = params.get("workspaceFolders").and_then(Value::as_array)
+                    && !folders.is_empty()
                 {
                     for folder in folders {
                         if let Some(furi) = folder.get("uri").and_then(Value::as_str) {
@@ -298,6 +294,11 @@ impl LspServer {
                                 let _ = self.load_workspace_dir(&p);
                             }
                         }
+                    }
+                } else if let Some(root_uri) = params.get("rootUri").and_then(Value::as_str) {
+                    let root_path = uri_to_path_buf(root_uri);
+                    if root_path.is_dir() {
+                        let _ = self.load_workspace_dir(&root_path);
                     }
                 }
 
@@ -320,6 +321,7 @@ impl LspServer {
                             "resolveProvider": false
                         },
                         "documentSymbolProvider": true,
+                        "workspaceSymbolProvider": true,
                         "documentFormattingProvider": true,
                         "executeCommandProvider": {
                             "commands": ["avocet.runTest"]
@@ -442,6 +444,18 @@ impl LspServer {
                 let Some(req_id) = id else { return Vec::new() };
                 let syms = self.handle_document_symbol(&params);
                 vec![json_rpc_ok(req_id, Value::Array(syms))]
+            }
+            "workspace/symbol" => {
+                let Some(req_id) = id else { return Vec::new() };
+                let Some(query) = params.get("query").and_then(Value::as_str) else {
+                    return vec![json_rpc_error(
+                        req_id,
+                        -32602,
+                        "Expected a symbol query string",
+                    )];
+                };
+                let symbols = self.handle_workspace_symbol(query);
+                vec![json_rpc_ok(req_id, Value::Array(symbols))]
             }
             "textDocument/formatting" => {
                 let Some(req_id) = id else { return Vec::new() };
@@ -687,20 +701,55 @@ impl LspServer {
         let pos: LspPosition = serde_json::from_value(params.get("position")?.clone()).ok()?;
         let (key, vfile) = self.ensure_uri_loaded(uri)?;
         let vdeps = self.deps_for(&key, vfile);
-        let analyzed = analyze_virtual_file(&self.db, vfile, vdeps);
-        let mod_index = index_virtual_file(&self.db, vfile, vdeps);
-        let project_index = self.project_index();
         let source = SourceFile::new(&key, vfile.text(&self.db).clone());
+        let offset = lsp_pos_to_byte_offset(&source, pos);
+        let deps = vdeps.imports(&self.db);
 
-        build_definition(
-            uri,
-            &source,
-            &analyzed.hir_program,
-            &mod_index,
-            &project_index,
-            pos,
-            |f| self.resolve_uri_for_key(f),
-        )
+        let parsed = parse_virtual_file(&self.db, vfile);
+        if let Some(import) = parsed.program.items.iter().find_map(|item| match item {
+            avocet_parser::Item::Use(import)
+                if (import.span.start..=import.span.end).contains(&offset) =>
+            {
+                Some(import)
+            }
+            _ => None,
+        }) {
+            if import.foreign.is_some() {
+                return None;
+            }
+            let written = import
+                .path
+                .segments
+                .iter()
+                .map(|segment| segment.name.as_str())
+                .collect::<Vec<_>>()
+                .join(".");
+            let target = deps.iter().find(|dep| dep.written == written)?;
+            let uri = self.resolve_uri_for_key(target.file.path(&self.db));
+            return Some(location_json(&uri, LspRange::default()));
+        }
+
+        let definitions = definition_sites(&self.db, vfile, vdeps);
+        let definition = definitions
+            .iter()
+            .find(|site| (site.reference.start..site.reference.end).contains(&offset))
+            .or_else(|| definitions.iter().find(|site| site.reference.end == offset))?;
+        let Some(module) = &definition.module else {
+            return Some(location_json(
+                uri,
+                byte_span_to_lsp_range(&source, definition.declaration),
+            ));
+        };
+        let target = deps
+            .iter()
+            .rfind(|dep| dep.file.module(&self.db) == module)?
+            .file;
+        let target_key = target.path(&self.db);
+        let target_source = SourceFile::new(target_key, target.text(&self.db).clone());
+        Some(location_json(
+            &self.resolve_uri_for_key(target_key),
+            byte_span_to_lsp_range(&target_source, definition.declaration),
+        ))
     }
 
     fn handle_completion(&mut self, params: &Value) -> Vec<Value> {
@@ -787,6 +836,38 @@ impl LspServer {
         let mod_index = index_virtual_file(&self.db, vfile, vdeps);
         let source = SourceFile::new(&key, vfile.text(&self.db).clone());
         build_document_symbols(&source, &mod_index, &parsed.program)
+    }
+
+    fn handle_workspace_symbol(&mut self, query: &str) -> Vec<Value> {
+        let index = self.project_index();
+        let query = query.trim().to_lowercase();
+        let query: Vec<char> = query.chars().filter(|ch| !ch.is_whitespace()).collect();
+        let mut sources = HashMap::new();
+        index
+            .workspace_symbols()
+            .filter_map(|symbol| {
+                // Match the typed characters in order so abbreviated names remain searchable.
+                let name = symbol.qualified_name.to_lowercase();
+                let mut chars = name.chars();
+                if !query
+                    .iter()
+                    .all(|ch| chars.any(|candidate| candidate == *ch))
+                {
+                    return None;
+                }
+                let file = self.files.get(&symbol.file)?;
+                let source = sources
+                    .entry(symbol.file.as_str())
+                    .or_insert_with(|| SourceFile::new(&symbol.file, file.text(&self.db).clone()));
+                let uri = self.resolve_uri_for_key(&symbol.file);
+                Some(json!({
+                    "name": symbol.name,
+                    "kind": lsp_symbol_kind(symbol.kind),
+                    "containerName": symbol.module,
+                    "location": location_json(&uri, byte_span_to_lsp_range(source, symbol.span)),
+                }))
+            })
+            .collect()
     }
 
     fn handle_formatting(&mut self, params: &Value) -> Vec<Value> {

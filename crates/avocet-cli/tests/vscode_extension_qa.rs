@@ -108,6 +108,8 @@ fn vscode_cursor_extension_manifest_grammar_snippets_and_runtime_are_valid() {
         "registerCodeActionsProvider",
         "registerCodeLensProvider",
         "registerDocumentSymbolProvider",
+        "registerWorkspaceSymbolProvider",
+        "workspace/symbol",
         "registerDocumentFormattingEditProvider",
         "registerMcpServerDefinitionProvider",
         ".cursor",

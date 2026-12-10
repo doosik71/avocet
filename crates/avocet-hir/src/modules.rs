@@ -131,45 +131,65 @@ impl ModuleExport {
     /// Zeroes all source byte spans in this export surface so `salsa` early-cutoff compares
     /// pure semantic API signatures (immune to line-number shifts from function body edits).
     pub fn strip_spans(&mut self) {
+        self.normalize_spans(false);
+    }
+
+    /// Retains navigation targets while clearing parameter locations and default expressions
+    /// that belong to the defining module rather than the importer.
+    pub fn retain_definition_spans(&mut self) {
+        self.normalize_spans(true);
+    }
+
+    fn normalize_spans(&mut self, keep_definitions: bool) {
         let z = ByteSpan::new(0, 0);
         for (_, sig) in self.functions.values_mut() {
-            strip_fn_sig_spans(sig, z);
+            normalize_fn_sig_spans(sig, keep_definitions);
         }
-        for (_, _, span) in self.consts.values_mut() {
-            *span = z;
+        if !keep_definitions {
+            for (_, _, span) in self.consts.values_mut() {
+                *span = z;
+            }
+            for (_, e) in self.enums.values_mut() {
+                e.span = z;
+                for v in &mut e.variants {
+                    v.span = z;
+                }
+            }
         }
         for (_, s) in self.structs.values_mut() {
-            s.span = z;
+            if !keep_definitions {
+                s.span = z;
+            }
             for f in &mut s.fields {
-                f.span = z;
+                if !keep_definitions {
+                    f.span = z;
+                }
                 f.default = None;
             }
             s.invariants.clear();
         }
-        for (_, e) in self.enums.values_mut() {
-            e.span = z;
-            for v in &mut e.variants {
-                v.span = z;
-            }
-        }
         for (_, t) in self.traits.values_mut() {
-            t.span = z;
+            if !keep_definitions {
+                t.span = z;
+            }
             for m in &mut t.methods {
-                strip_fn_sig_spans(m, z);
+                normalize_fn_sig_spans(m, keep_definitions);
             }
         }
         for methods in self.methods_by_type.values_mut() {
             for m in methods {
-                strip_fn_sig_spans(&mut m.sig, z);
+                normalize_fn_sig_spans(&mut m.sig, keep_definitions);
             }
         }
     }
 }
 
-fn strip_fn_sig_spans(sig: &mut FnSig, z: ByteSpan) {
-    sig.span = z;
+fn normalize_fn_sig_spans(sig: &mut FnSig, keep_definition: bool) {
+    if !keep_definition {
+        sig.span = ByteSpan::default();
+    }
     for p in &mut sig.params {
-        p.span = z;
+        p.span = ByteSpan::default();
         p.insert_mut_at = 0;
     }
 }

@@ -11,7 +11,7 @@ pub mod ty;
 
 use std::collections::HashMap;
 
-use avocet_diag::{AiJsonReport, Diagnostic, Severity, SourceFile};
+use avocet_diag::{AiJsonReport, ByteSpan, Diagnostic, Severity, SourceFile};
 use avocet_parser::Program;
 
 pub use hir::*;
@@ -28,6 +28,27 @@ pub use index::{
 };
 pub use modules::{ExportedMethod, ModuleExport, ModuleRegistry, ProjectHirResult};
 pub use ty::{Ty, int_literal_value};
+
+/// A resolved source reference and the declaration it denotes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Definition {
+    pub reference: ByteSpan,
+    /// `None` denotes the current source file.
+    pub module: Option<String>,
+    pub declaration: ByteSpan,
+}
+
+/// Records the declarations selected by the type checker. Registry exports must retain spans.
+pub fn resolve_definitions(
+    source: &SourceFile,
+    ast: &Program,
+    registry: Option<&ModuleRegistry>,
+) -> Vec<Definition> {
+    let mut lowerer = lower::Lowerer::new(source, registry);
+    lowerer.enable_definitions(ast);
+    lowerer.lower_program(ast);
+    lowerer.definitions.unwrap_or_default()
+}
 
 /// Output of lowering an AST `Program` into typed HIR.
 #[derive(Clone, Debug)]
