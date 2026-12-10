@@ -17,16 +17,18 @@
 //! A stack-promoted binding needs no check: escape analysis keeps a value on the stack only when
 //! no other binding can see what an update writes (`escape.rs`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 
-use avocet_hir::{HirStruct, Ty};
+use avocet_hir::{HirStruct, LocalId, Ty};
+use avocet_parser::BinaryOp;
 
-use crate::cfg::{MirCfgBody, MirInst, MirPlace};
+use crate::cfg::{BlockId, MirCfgBody, MirInst, MirOperand, MirPlace, MirRvalue, TempId};
 use crate::mir::MirProgram;
 
 /// Inserts the [`MirInst::MakeUnique`] instructions of every function, method and test.
 pub fn run_make_unique_pass(program: &mut MirProgram) {
-    let structs = struct_fields(&program.structs);
+    let mut structs = struct_fields(&program.structs);
+    structs.extend(struct_fields(&program.imported_structs));
     for f in &mut program.functions {
         insert_make_unique(&mut f.cfg, &structs);
     }
@@ -80,6 +82,129 @@ fn insert_make_unique(body: &mut MirCfgBody, structs: &StructFields<'_>) {
         bb.insts = insts;
     }
     body.blocks = blocks;
+    elide_list_checks(body);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Binding {
+    Local(LocalId),
+    Temp(TempId),
+}
+
+fn binding(place: &MirPlace) -> Option<Binding> {
+    match place {
+        MirPlace::Local { id, .. } => Some(Binding::Local(*id)),
+        MirPlace::Temp(id) => Some(Binding::Temp(*id)),
+        _ => None,
+    }
+}
+
+/// Carries proof of uniqueness for list bindings across blocks, including loop back edges.
+/// A proof must hold on every incoming edge. Child places still need their own checks.
+fn elide_list_checks(body: &mut MirCfgBody) {
+    if !body.blocks.iter().any(|bb| {
+        bb.insts.iter().any(|inst| {
+            matches!(
+                inst,
+                MirInst::MakeUnique {
+                    ty: Ty::List(_),
+                    ..
+                }
+            )
+        })
+    }) {
+        return;
+    }
+    let mut incoming = vec![None; body.blocks.len()];
+    incoming[0] = Some(HashSet::new());
+    let mut pending = VecDeque::from([BlockId(0)]);
+    while let Some(id) = pending.pop_front() {
+        let mut unique = incoming[id.0].clone().unwrap();
+        for inst in &body.blocks[id.0].insts {
+            update_list_uniqueness(inst, &mut unique);
+        }
+        for successor in body.blocks[id.0].terminator.successors() {
+            match &mut incoming[successor.0] {
+                Some(previous) => {
+                    let len = previous.len();
+                    previous.retain(|b| unique.contains(b));
+                    if previous.len() != len {
+                        pending.push_back(successor);
+                    }
+                }
+                unseen @ None => {
+                    *unseen = Some(unique.clone());
+                    pending.push_back(successor);
+                }
+            }
+        }
+    }
+    for (block, incoming) in body.blocks.iter_mut().zip(incoming) {
+        if let Some(mut unique) = incoming {
+            block
+                .insts
+                .retain(|inst| !update_list_uniqueness(inst, &mut unique));
+        }
+    }
+}
+
+/// Returns true if the instruction is a check whose list is already known to be unique.
+fn update_list_uniqueness(inst: &MirInst, unique: &mut HashSet<Binding>) -> bool {
+    match inst {
+        MirInst::MakeUnique {
+            place,
+            ty: Ty::List(_),
+        } => {
+            return binding(place).is_some_and(|b| !unique.insert(b));
+        }
+        MirInst::Dup { place, .. } | MirInst::Drop { place, .. } => {
+            if let Some(b) = binding(place) {
+                unique.remove(&b);
+            }
+        }
+        MirInst::StorageLive { local, .. } | MirInst::StorageDead { local, .. } => {
+            unique.remove(&Binding::Local(*local));
+        }
+        MirInst::Assign { place, rvalue, .. } => {
+            let fresh = match rvalue {
+                MirRvalue::ListInit(_) => {
+                    unique.clear();
+                    true
+                }
+                MirRvalue::Use(MirOperand::Place(src)) => {
+                    binding(src).is_some_and(|b| unique.remove(&b))
+                }
+                // Calls may share, replace or pin a list. Aggregate construction can store it.
+                MirRvalue::Call { .. }
+                | MirRvalue::Binary {
+                    op: BinaryOp::Coalesce,
+                    ..
+                }
+                | MirRvalue::AllocAt { .. }
+                | MirRvalue::DropReuse { .. }
+                | MirRvalue::StructInit { .. }
+                | MirRvalue::StackStructInit { .. }
+                | MirRvalue::StackListInit(_)
+                | MirRvalue::TupleInit(_)
+                | MirRvalue::MapInit(_) => {
+                    unique.clear();
+                    false
+                }
+                _ => false,
+            };
+            if let Some(b) = binding(place) {
+                unique.remove(&b);
+                if fresh {
+                    unique.insert(b);
+                }
+            }
+        }
+        MirInst::Eval { .. } | MirInst::FfiPin { .. } | MirInst::PromoteAtomic { .. } => {
+            unique.clear();
+        }
+        _ => {}
+    }
+    false
 }
 
 /// The records, tuples and lists an update of `place` writes into, root first: the bases of its
@@ -135,7 +260,7 @@ pub(crate) fn place_ty(
     }
 }
 
-fn field_ty(base: &Ty, field: &str, structs: &StructFields<'_>) -> Option<Ty> {
+pub(crate) fn field_ty(base: &Ty, field: &str, structs: &StructFields<'_>) -> Option<Ty> {
     match base {
         Ty::Tuple(elems) => elems.get(field.parse::<usize>().ok()?).cloned(),
         Ty::Named { name, args } => {

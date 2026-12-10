@@ -21,7 +21,7 @@ use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
 use crate::jit::{
-    ConstVal, ProgramMeta, StringSource, clif_val_ty, compile_fbip_unique_leaf_fn,
+    ConstVal, NativeExport, ProgramMeta, StringSource, clif_val_ty, compile_fbip_unique_leaf_fn,
     compile_native_cfg_fn, compile_tree_fn, compile_user_fn, declare_runtime_funcs, eval_consts,
     is_leaf_fbip_candidate, static_string_data, target_type_name, use_fbip_cfg_path,
 };
@@ -114,7 +114,7 @@ pub struct AotObjectArtifact {
     pub compile_ms: f64,
     /// The module's functions that native bodies of dependent modules may call
     /// (see `ProgramMeta::native_exports`).
-    pub native_exports: HashMap<String, Ty>,
+    pub native_exports: HashMap<String, NativeExport>,
 }
 
 type ImportedFnSigs = HashMap<(String, String), (Vec<(Ty, bool)>, Ty)>;
@@ -277,6 +277,7 @@ pub(crate) fn compile_to_object(
         owned_params: Vec::new(),
         owned_method_params: HashMap::new(),
         imported_native: HashMap::new(),
+        owned_imports: &mir.owned_imports,
     };
     meta.select_owned_cfg(&mir.functions, &mir.impls);
 
@@ -418,7 +419,7 @@ pub(crate) fn compile_module_object(
     is_entry: bool,
     opts: &ObjectOptions,
     fat: Option<&avocet_hal::FatBinary>,
-    imported_native: &HashMap<String, Ty>,
+    imported_native: &HashMap<String, NativeExport>,
 ) -> Result<AotObjectArtifact, String> {
     let start = Instant::now();
     let raw_project: Vec<(&str, &MirProgram)> =
@@ -630,9 +631,10 @@ pub(crate) fn compile_module_object(
         owned_params: Vec::new(),
         owned_method_params,
         imported_native: imported_native.clone(),
+        owned_imports: &mir.owned_imports,
     };
     meta.select_owned_cfg(&mir.functions, &mir.impls);
-    let native_exports = meta.native_exports(module_name, &mir.functions);
+    let native_exports = meta.native_exports(module_name, &mir);
 
     let mut traps = TrapTable::default();
     let mut builder_ctx = FunctionBuilderContext::new();
@@ -647,7 +649,7 @@ pub(crate) fn compile_module_object(
         // An FBIP body calls only imports that follow the native calling convention.
         let imports_native = fn_imports
             .keys()
-            .all(|(m, n)| meta.imported_native.contains_key(&format!("{m}.{n}")));
+            .all(|(m, n)| meta.can_call_native_import(&format!("{m}.{n}")));
         if use_fbip_cfg_path(f) && imports_native {
             compile_native_cfg_fn(
                 &mut module,
@@ -922,6 +924,7 @@ pub(crate) fn compile_single_unit_object(
         owned_params: Vec::new(),
         owned_method_params: HashMap::new(),
         imported_native: HashMap::new(),
+        owned_imports: &mir.owned_imports,
     };
     meta.select_owned_cfg(&mir.functions, &mir.impls);
 

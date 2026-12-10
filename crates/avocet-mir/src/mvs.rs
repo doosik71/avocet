@@ -132,6 +132,7 @@ impl<'a> MirBuilder<'a> {
             inlining_stats: crate::inline::InliningStats::default(),
             imported_structs: hir.imported_structs.clone(),
             imported_enums: hir.imported_enums.clone(),
+            owned_imports: Default::default(),
         }
     }
 

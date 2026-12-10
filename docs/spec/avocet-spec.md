@@ -250,6 +250,8 @@ pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
 
 Native `check` reports `E4017` for map literals, first-class function and closure values, and unsupported async execution constructs. Collection adapters and inline `std.par` kernels support their documented lambda forms. `await` outside an async function or block is `E4018`. Core WebAssembly supports scalar function exports. Unsupported target operations fail the build. WASI imports and callable Component Model exports are pending.
 
+With `AVOCET_STRICT_ALLOC_AUDIT=1`, `avocet check` also reports `E4017` for bodies that combine a `u64` binding or return type with heap values. Those bodies use the tree emitter, which does not track Perceus references.
+
 ## 7. Zero-Cost C & Python FFI
 
 ### 7.1. C FFI (`use c`)

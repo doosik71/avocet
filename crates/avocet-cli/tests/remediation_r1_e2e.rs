@@ -19,6 +19,26 @@ fn report(output: &Output) -> serde_json::Value {
 #[test]
 fn checked_ui_fixtures_can_execute_inline_tests() {
     let pass = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/ui/pass");
+    // These fixtures also serve parser, HIR or MIR suites. Pin their CLI diagnostics so a
+    // previously runnable fixture cannot silently fall out of the strict execution gate.
+    let mut check_diagnostics = std::collections::BTreeMap::from([
+        ("async_await_and_defer_user.avo", "E4017"),
+        ("async_scope_dashboard.avo", "E4017"),
+        ("async_task_scope_fetch_pair.avo", "E4017"),
+        ("atomic_rc_promote_spawn.avo", "E4017"),
+        ("bank_alias.avo", "E2041"),
+        ("bidirectional_inference_and_unification.avo", "E4017"),
+        ("calls_fields_indices.avo", "E4001"),
+        ("collections_and_optional_coalesce.avo", "E4017"),
+        ("ebnf_full_coverage.avo", "E4017"),
+        ("generics_and_fn_types.avo", "E4017"),
+        ("let_mut_and_types.avo", "E4001"),
+        ("load_config_result_match.avo", "E4017"),
+        ("match_guards_and_lambdas.avo", "E4017"),
+        ("mvs_disjoint_field_and_index.avo", "E4017"),
+        ("newline_disambiguation.avo", "E4001"),
+        ("tuple_and_nested_collections.avo", "E4017"),
+    ]);
     for entry in fs::read_dir(pass).unwrap() {
         let path = entry.unwrap().path();
         let name = path.file_name().unwrap().to_str().unwrap();
@@ -33,25 +53,35 @@ fn checked_ui_fixtures_can_execute_inline_tests() {
             continue;
         }
 
+        // This fixture deliberately exercises structural equality in the tree emitter.
+        let strict = if name == "structural_eq_conditions.avo" {
+            "0"
+        } else {
+            "1"
+        };
         let check = avocet()
+            .env("AVOCET_STRICT_ALLOC_AUDIT", strict)
             .args(["check", "--error-format", "ai-json"])
             .arg(&path)
             .output()
             .unwrap();
         let checked = report(&check);
-        if !check.status.success() {
+        if let Some(expected) = check_diagnostics.remove(name) {
             assert_eq!(check.status.code(), Some(1), "{name}: {checked}");
             assert!(
-                checked["diagnostics"].as_array().unwrap().iter().any(|d| {
-                    d["severity"] == "error"
-                        && d["code"].as_str().is_some_and(|c| c.starts_with('E'))
-                }),
+                checked["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|d| { d["severity"] == "error" && d["code"] == expected }),
                 "{name}: {checked}"
             );
             continue;
         }
+        assert!(check.status.success(), "{name}: {checked}");
 
         let test = avocet()
+            .env("AVOCET_STRICT_ALLOC_AUDIT", strict)
             .args(["test", "--error-format", "ai-json"])
             .arg(&path)
             .output()
@@ -64,6 +94,32 @@ fn checked_ui_fixtures_can_execute_inline_tests() {
             assert!(test.status.success(), "{name}: {tested}");
         }
     }
+    assert!(check_diagnostics.is_empty(), "{check_diagnostics:?}");
+}
+
+#[test]
+fn strict_check_diagnoses_heap_values_in_u64_tree_bodies() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/ui/pass/structural_eq_conditions.avo");
+    let checked = avocet()
+        .env("AVOCET_STRICT_ALLOC_AUDIT", "1")
+        .args(["check", "--error-format", "ai-json"])
+        .arg(source)
+        .output()
+        .unwrap();
+    let report = report(&checked);
+    assert_eq!(checked.status.code(), Some(1), "{report}");
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 4, "{report}");
+    assert!(
+        diagnostics.iter().all(|diagnostic| {
+            diagnostic["code"] == "E4017"
+                && diagnostic["spans"][0]["role"] == "primary"
+                && diagnostic["message"]
+                    == "Strict allocation auditing cannot track heap values in a body with u64 bindings."
+        }),
+        "{report}"
+    );
 }
 
 #[test]

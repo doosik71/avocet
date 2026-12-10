@@ -252,6 +252,8 @@ pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
 
 네이티브 `check`는 맵 리터럴, 값으로 사용한 함수와 클로저, 미지원 비동기 실행 구문에 `E4017`을 표시한다. 컬렉션 어댑터와 인라인 `std.par` 커널은 명세에 정의된 람다 형태를 지원한다. 비동기 함수나 블록 외부의 `await`는 `E4018`이다. 코어 WebAssembly는 스칼라 함수를 내보내며 미지원 연산이 있으면 빌드에 실패한다. WASI 임포트와 호출 가능한 Component Model 내보내기는 개발 계획에 포함된다.
 
+`AVOCET_STRICT_ALLOC_AUDIT=1`에서 `avocet check`는 `u64` 바인딩 또는 반환 타입과 힙 값이 함께 있는 본문에도 `E4017`을 표시한다. 이 본문은 Perceus 참조를 추적하지 않는 트리 코드 생성기를 사용한다.
+
 ## 7. 제로 코스트 C / Python FFI
 
 ### 7.1. C FFI (`use c`)

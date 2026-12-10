@@ -1,0 +1,19 @@
+fn update(rounds: i64) -> [i64] {
+    let mut xs = [0]
+    let mut i = 0
+    while i < rounds {
+        xs[0] += 1
+        i += 1
+    }
+    return xs
+}
+
+pub fn main() {
+    let xs = update(30000000)
+    print(xs[0])
+}
+
+test "loop updates the heap list" {
+    let xs = update(3)
+    assert xs[0] == 3
+}

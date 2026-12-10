@@ -4,14 +4,16 @@ use geo
 fn churn(n: i64) -> i64 {
     let mut total = 0
     let mut i = 0
+    let mut counter = geo.counter()
     while i < n {
         let s = geo.label(i % 1000)
         let w = geo.widen(s)
         let xs = geo.squares(4)
         total += w.len() + xs[3]
+        counter = geo.increment(counter)
         i += 1
     }
-    return total
+    return total + counter.value
 }
 
 pub fn main() {
@@ -19,5 +21,13 @@ pub fn main() {
 }
 
 test "values from another package are released" {
-    assert churn(3) == 3 + 9 + 3 + 9 + 3 + 9
+    assert churn(3) == 3 + 9 + 3 + 9 + 3 + 9 + 3
+}
+
+test "shared records retain their value across a module call" {
+    let original = geo.counter()
+    let next = geo.increment(original)
+    assert original.value == 0
+    assert next.value == 1
+    assert next.label == original.label
 }

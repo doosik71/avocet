@@ -109,6 +109,7 @@ pub(crate) fn inline_imported_consts(
 
 pub(crate) fn prepare_program(raw: &MirProgram) -> MirProgram {
     let mut mir = monomorphize_program(raw);
+    jit_ownership::specialize_cfg_records(&mut mir);
     let literals = const_literals(&mir);
     let structs = mir.structs.clone();
     let params: HashMap<String, Vec<Ty>> = mir
@@ -527,6 +528,12 @@ pub(crate) enum ConstVal {
     Str(String),
 }
 
+#[derive(Clone, Debug)]
+pub struct NativeExport {
+    pub return_type: Ty,
+    pub owned_params: Vec<bool>,
+}
+
 /// Metadata table for struct/enum layouts and compiled impl methods shared across the module.
 pub(crate) struct ProgramMeta<'a> {
     pub(crate) gpu_sites: HashMap<ByteSpan, (usize, &'a [usize])>,
@@ -555,10 +562,17 @@ pub(crate) struct ProgramMeta<'a> {
     /// Functions of modules compiled earlier that follow the native calling convention (see
     /// [`ProgramMeta::native_exports`]), by their call spelling `module.fn`, with their return
     /// types. Native bodies of this module may call them.
-    pub(crate) imported_native: HashMap<String, Ty>,
+    pub(crate) imported_native: HashMap<String, NativeExport>,
+    pub(crate) owned_imports: &'a std::collections::BTreeSet<String>,
 }
 
 impl<'a> ProgramMeta<'a> {
+    pub(crate) fn can_call_native_import(&self, name: &str) -> bool {
+        self.imported_native.get(name).is_some_and(|export| {
+            !export.owned_params.contains(&true) || self.owned_imports.contains(name)
+        })
+    }
+
     /// Chooses which concrete functions and impl methods take the native ownership-lowering
     /// CFG path. Generic templates keep CFGs typed by their parameters; `lower_and_check`
     /// rebuilt each specialization's CFG with concrete types before Perceus, so instances are
@@ -633,15 +647,16 @@ impl<'a> ProgramMeta<'a> {
     }
 
     /// The functions of `module_name` that a native body in another module may call, by their
-    /// call spelling `module.fn`, with their return types. They borrow their heap arguments
-    /// and return a value the caller owns: native and FBIP bodies without `owned` heap
-    /// parameters, scalar-only functions and `std.par` kernels.
+    /// call spelling `module.fn`. They return a value the caller owns, and an FBIP body can
+    /// consume an argument when the caller transfers its reference.
     pub(crate) fn native_exports(
         &self,
         module_name: &str,
-        functions: &[MirFn],
-    ) -> HashMap<String, Ty> {
-        functions
+        mir: &MirProgram,
+    ) -> HashMap<String, NativeExport> {
+        let local_types = jit_project::local_types(mir);
+        let qualify = |ty| jit_project::qualify_ty(ty, module_name, &local_types);
+        mir.functions
             .iter()
             .zip(&self.fn_ids)
             .zip(&self.owned_params)
@@ -651,10 +666,13 @@ impl<'a> ProgramMeta<'a> {
                     .cfg_callees
                     .get(&f.sig.name)
                     .is_some_and(|(callee, _)| *callee == id);
-                (callable && !owned.contains(&true)).then(|| {
+                (callable && f.sig.is_pub).then(|| {
                     (
                         format!("{module_name}.{}", f.sig.name),
-                        f.sig.return_type.clone(),
+                        NativeExport {
+                            return_type: qualify(&f.sig.return_type),
+                            owned_params: owned.clone(),
+                        },
                     )
                 })
             })
@@ -681,7 +699,10 @@ impl<'a> ProgramMeta<'a> {
                                     &format!("{module_name}.{tname}"),
                                     method,
                                 ),
-                                ret.clone(),
+                                NativeExport {
+                                    return_type: qualify(ret),
+                                    owned_params: Vec::new(),
+                                },
                             )
                         })
                     }),
@@ -1174,6 +1195,7 @@ pub(crate) fn compile_and_run_tests(
         owned_params: Vec::new(),
         owned_method_params: HashMap::new(),
         imported_native: HashMap::new(),
+        owned_imports: &mir.owned_imports,
     };
     meta.select_owned_cfg(&mir.functions, &mir.impls);
 
@@ -1586,7 +1608,7 @@ pub(crate) fn compile_and_run_project_tests(
     let mut test_func_ids: Vec<(String, FuncId)> = Vec::new();
     let mut native_tests: Vec<Result<bool, avocet_diag::Diagnostic>> = Vec::new();
     // Modules arrive dependencies first, so each sees the native exports of what it imports.
-    let mut native_exports: HashMap<String, Ty> = HashMap::new();
+    let mut native_exports = HashMap::new();
     let project_types: Vec<_> = (0..project.len())
         .map(|i| jit_project::project_types(i, &project))
         .collect();
@@ -1615,6 +1637,7 @@ pub(crate) fn compile_and_run_project_tests(
             owned_params: Vec::new(),
             owned_method_params: HashMap::new(),
             imported_native: native_exports.clone(),
+            owned_imports: &mir.owned_imports,
         };
         jit_project::add_foreign_methods(
             &jit_project::foreign_methods(m_idx, &project),
@@ -1627,7 +1650,7 @@ pub(crate) fn compile_and_run_project_tests(
             &mut meta.owned_method_params,
         );
         meta.select_owned_cfg(&mir.functions, &mir.impls);
-        native_exports.extend(meta.native_exports(decl.mod_name, &mir.functions));
+        native_exports.extend(meta.native_exports(decl.mod_name, mir));
 
         for (idx, f) in mir.functions.iter().enumerate() {
             let Some(func_id) = meta.fn_ids[idx] else {
@@ -3479,8 +3502,8 @@ fn compile_native_cfg_body<M: Module>(
             Ok(())
         };
 
-        // Callees borrow heap arguments and return an owned result (see `owned_cfg_functions`),
-        // so the surrounding `dup`/`drop` instructions already balance every call.
+        // Callees borrow or consume heap arguments and return an owned result. Perceus has
+        // already inserted the `dup`/`drop` instructions for each argument's mode.
         // In the JIT a callee reports a contract violation through the trap state; unwind
         // like the tree translator does, leaving teardown to reclaim the live values.
         let mut emit_call = |builder: &mut FunctionBuilder<'_>,
@@ -8703,6 +8726,15 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                             return Ok(Value::from_u32(0));
                         }
                         arg_vals.push(v);
+                    }
+                }
+                if let Some(export) = self.meta.imported_native.get(&format!("{module}.{name}")) {
+                    for (value, _) in arg_vals
+                        .iter()
+                        .zip(&export.owned_params)
+                        .filter(|(_, owned)| **owned)
+                    {
+                        self.builder.ins().call(self.rt.dup, &[*value]);
                     }
                 }
                 if !self.is_aot {

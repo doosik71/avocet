@@ -72,6 +72,14 @@ impl MirResult {
 /// Lowers typed HIR to MIR and runs MVS exclusive mutable access (`E2041`)
 /// and immutability (`E2042`) checks.
 pub fn lower_and_check(source: &SourceFile, hir: &HirProgram) -> MirResult {
+    lower_with_imports(source, hir, &std::collections::HashMap::new())
+}
+
+fn lower_with_imports(
+    source: &SourceFile,
+    hir: &HirProgram,
+    imported_modes: &std::collections::HashMap<String, Vec<ParamOwnership>>,
+) -> MirResult {
     let mut builder = mvs::MirBuilder::new(source, hir);
     let mut program = builder.lower_and_verify(hir);
     inline::run_hot_inlining_pass(source, &mut program, true);
@@ -79,8 +87,13 @@ pub fn lower_and_check(source: &SourceFile, hir: &HirProgram) -> MirResult {
     ffi_safety::run_ffi_safety_pass(source, &program, &mut builder.diagnostics);
     kernel_safety::run_kernel_safety_pass(source, &program, &mut builder.diagnostics);
     monomorphize_with_cfgs(source, &mut program);
-    perceus::run_perceus_pass(&mut program);
-    fbip::run_fbip_and_elision_pass(&mut program);
+    perceus::run_perceus_with_imports(&mut program, imported_modes);
+    program.owned_imports = imported_modes
+        .iter()
+        .filter(|(_, modes)| modes.contains(&ParamOwnership::Owned))
+        .map(|(name, _)| name.clone())
+        .collect();
+    fbip::run_fbip_with_imports(&mut program, imported_modes);
     promote::run_atomic_promotion_pass(&mut program);
     escape::run_escape_analysis_pass(&mut program);
     uniqueness::run_make_unique_pass(&mut program);
@@ -130,7 +143,16 @@ fn monomorphize_with_cfgs(source: &SourceFile, program: &mut MirProgram) {
 /// LSP) use this, so a program they accept also compiles. Analyses of check-only programs keep
 /// using [`lower_and_check`].
 pub fn lower_and_check_for_codegen(source: &SourceFile, hir: &HirProgram) -> MirResult {
-    let mut result = lower_and_check(source, hir);
+    lower_module_for_codegen(source, hir, &std::collections::HashMap::new())
+}
+
+/// Lowers a module after its dependencies have inferred the argument modes of their exports.
+pub fn lower_module_for_codegen(
+    source: &SourceFile,
+    hir: &HirProgram,
+    imported_modes: &std::collections::HashMap<String, Vec<ParamOwnership>>,
+) -> MirResult {
+    let mut result = lower_with_imports(source, hir, imported_modes);
     codegen_support::run_codegen_support_pass(source, &result.program, &mut result.diagnostics);
     result
 }

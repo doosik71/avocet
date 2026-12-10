@@ -1,6 +1,5 @@
-// Week 51 (R3-1, LANG-12): a struct literal names its type arguments (`Box<str> { … }`) or
-// takes them from the expected type. Generic records are not emitted natively yet (MEM-8,
-// Week 53), so these tests run on the tree path without the strict allocation audit.
+// A struct literal names its type arguments (`Box<str> { … }`) or takes them from the expected
+// type. Native code uses each concrete instance's field types for reference counting.
 struct Box<T> {
     value: T
 }
@@ -14,6 +13,24 @@ fn unbox(b: Box<i64>) -> i64 {
     b.value
 }
 
+fn boxed_text(n: i64) -> Box<str> {
+    Box<str> { value: "value {n}" }
+}
+
+struct Summary {
+    values: [i64]
+}
+
+impl Summary {
+    fn first(self) -> i64 {
+        self.values[0]
+    }
+}
+
+fn read_summary(summary: Summary) -> i64 {
+    summary.first()
+}
+
 test "explicit type arguments" {
     let b = Box<i64> { value: 4 }
     let c: Box<i64> = Box { value: 6 }
@@ -21,6 +38,15 @@ test "explicit type arguments" {
     let p = Pair<i64, str> { first: 1, second: "x" }
     assert p.first == 1
     assert p.second == "x"
+}
+
+test "heap fields are released in generic records and borrowed by scalar functions" {
+    let original = boxed_text(7)
+    let mut copy = original
+    copy.value = "updated"
+    assert original.value == "value 7"
+    assert copy.value == "updated"
+    assert read_summary(Summary { values: [42] }) == 42
 }
 
 fn main() {
@@ -31,4 +57,6 @@ fn main() {
     if n.value < 5 {
         print("small")
     }
+    let text = boxed_text(read_summary(Summary { values: [42] }))
+    print(text.value)
 }

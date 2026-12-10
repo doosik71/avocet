@@ -762,6 +762,7 @@ fn compile_workspace_to_mir(
     diagnostics.extend(hir_project.diagnostics);
 
     let mut mir_programs = Vec::with_capacity(workspace.packages.len());
+    let mut imported_modes = std::collections::HashMap::new();
     for (pkg, src) in workspace.packages.iter().zip(sources.iter()) {
         let Some(hir_mod) = hir_project.modules.get(&pkg.module_name) else {
             eprintln!(
@@ -770,7 +771,15 @@ fn compile_workspace_to_mir(
             );
             return Err(ExitCode::from(2));
         };
-        let mir_res = avocet_mir::lower_and_check_for_codegen(src, hir_mod);
+        let mir_res = avocet_mir::lower_module_for_codegen(src, hir_mod, &imported_modes);
+        for f in &mir_res.program.functions {
+            if f.sig.is_pub && f.sig.generic_params.is_empty() {
+                imported_modes.insert(
+                    format!("{}.{}", pkg.module_name, f.sig.name),
+                    f.cfg.params.iter().map(|p| p.ownership).collect(),
+                );
+            }
+        }
         diagnostics.extend(mir_res.diagnostics);
         mir_programs.push(mir_res.program);
     }
@@ -842,13 +851,17 @@ fn run_check_dispatch(
                 Ok(c) => c,
                 Err(code) => return code,
             };
-            if dump_mir {
+            let mut diagnostics = Vec::new();
+            for module in &compiled.modules {
+                check_strict_memory(&module.source, &module.mir, &mut diagnostics);
+            }
+            if dump_mir && diagnostics.is_empty() {
                 for m in &compiled.modules {
                     println!("=== module {} ===\n{}", m.pkg.name, m.mir.dump_cfg());
                 }
                 return ExitCode::SUCCESS;
             }
-            let report = AiJsonReport::from_diagnostics(Vec::new());
+            let report = AiJsonReport::from_diagnostics(diagnostics);
             emit_report(&report, error_format)
         }
         Err(code) => code,
@@ -1302,6 +1315,9 @@ fn run_check(path: &Path, error_format: ErrorFormat, dump_mir: bool) -> ExitCode
 
         let mir = avocet_mir::lower_and_check_for_codegen(&source, &hir.program);
         diagnostics.extend(mir.diagnostics);
+        if !has_errors(&diagnostics) {
+            check_strict_memory(&source, &mir.program, &mut diagnostics);
+        }
         if dump_mir && diagnostics.is_empty() {
             mir_dump = Some(mir.program.dump_cfg());
         }
@@ -1314,6 +1330,45 @@ fn run_check(path: &Path, error_format: ErrorFormat, dump_mir: bool) -> ExitCode
 
     let report = AiJsonReport::from_diagnostics(diagnostics);
     emit_report(&report, error_format)
+}
+
+fn check_strict_memory(
+    source: &SourceFile,
+    program: &avocet_mir::MirProgram,
+    diagnostics: &mut Vec<avocet_diag::Diagnostic>,
+) {
+    use avocet_diag::{Diagnostic, ErrorCode, SpanRole};
+    use avocet_hir::Ty;
+
+    if std::env::var("AVOCET_STRICT_ALLOC_AUDIT").as_deref() != Ok("1") {
+        return;
+    }
+    let bodies = program
+        .functions
+        .iter()
+        .chain(program.impls.iter().flat_map(|imp| &imp.methods))
+        .filter(|f| f.sig.generic_params.is_empty())
+        .map(|f| (&f.cfg, f.sig.span))
+        .chain(program.tests.iter().map(|t| (&t.cfg, t.span)));
+    for (cfg, span) in bodies {
+        // u64 bindings use the tree emitter, which does not manage Perceus references.
+        let has_u64_binding = cfg.return_type == Ty::U64
+            || cfg.params.iter().any(|p| p.ty == Ty::U64)
+            || cfg.locals.iter().any(|l| l.ty == Ty::U64);
+        let has_heap_values = avocet_mir::needs_rc(&cfg.return_type)
+            || cfg.locals.iter().any(|l| avocet_mir::needs_rc(&l.ty))
+            || cfg.temps.iter().any(|t| avocet_mir::needs_rc(&t.ty));
+        if has_u64_binding && has_heap_values {
+            diagnostics.push(
+                Diagnostic::builder(
+                    ErrorCode::E4017,
+                    "Strict allocation auditing cannot track heap values in a body with u64 bindings.",
+                )
+                .with_span(source.diagnostic_span(span, SpanRole::Primary, None, true))
+                .build(),
+            );
+        }
+    }
 }
 
 fn run_test(path: &Path, filter: Option<&str>, error_format: ErrorFormat) -> ExitCode {

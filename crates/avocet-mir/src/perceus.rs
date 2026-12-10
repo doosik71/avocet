@@ -1,4 +1,4 @@
-//! Perceus Exact Liveness & Borrowing Inference MIR pass (Week 18, RFC-0001 §2.1–2.2).
+//! Perceus Exact Liveness & Borrowing Inference MIR pass (Week 18, RFC-0001 짠2.1??.2).
 //!
 //! Operates directly on the CFG MIR (`MirCfgBody`) produced in Week 15:
 //! 1. **Borrowing Inference**: All read-only RC-managed parameters default to
@@ -11,11 +11,11 @@
 //!    - Inserts `dup(...)` ONLY when a `Borrowed`/`MutRef` parameter, RC struct field, or
 //!      still-live owned local escapes into an owning sink.
 //!    - Inserts `drop(...)` **immediately after the exact last use** of every owned RC local
-//!      or temporary — and at the entry of dead branches of `if`/`match`/`?`.
+//!      or temporary ??and at the entry of dead branches of `if`/`match`/`?`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use avocet_hir::{HirStruct, LocalId, Ty};
+use avocet_hir::{LocalId, Ty};
 
 use crate::cfg::{
     BlockId, MirCfgBody, MirInst, MirOperand, MirPlace, MirRvalue, MirTerminator, ParamOwnership,
@@ -41,7 +41,7 @@ pub fn needs_rc(ty: &Ty) -> bool {
         | Ty::Unit
         | Ty::Error => false,
         // Generational arena handle `std.arena.Id<T>` packs `(index: u32, generation: u32)`
-        // into a 64-bit scalar register with zero heap allocation and zero RC overhead (RFC-0001 §5.1).
+        // into a 64-bit scalar register with zero heap allocation and zero RC overhead (RFC-0001 짠5.1).
         Ty::Named { name, .. } if name == "std.arena.Id" => false,
         // Week 50 `std.time.Duration` / `Instant` are signed / monotonic nanosecond counts.
         Ty::Named { name, .. } if name == "std.time.Duration" || name == "std.time.Instant" => {
@@ -53,7 +53,7 @@ pub fn needs_rc(ty: &Ty) -> bool {
         Ty::Named { name, .. } if name.starts_with("ffi.") => false,
         // Opaque C handles (`c:sqlite3.h.sqlite3`) are only ever reached through `ffi.Ptr`.
         Ty::Named { name, .. } if avocet_ffi::is_foreign_module(name) => false,
-        // RFC-0004 §3 Python handles: `py.Object` owns a CPython reference and `PyError` a boxed
+        // RFC-0004 짠3 Python handles: `py.Object` owns a CPython reference and `PyError` a boxed
         // exception record; both are released by the Python runtime glue, not by Perceus.
         Ty::Named { name, .. } if name == avocet_ffi::PY_OBJECT || name == avocet_ffi::PY_ERROR => {
             false
@@ -105,19 +105,20 @@ struct VarMeta {
 /// Runs Perceus Borrowing Inference and Exact Liveness RC insertion across every function,
 /// impl method, and inline test in `program`.
 pub fn run_perceus_pass(program: &mut MirProgram) {
+    run_perceus_with_imports(program, &HashMap::new());
+}
+
+pub(crate) fn run_perceus_with_imports(
+    program: &mut MirProgram,
+    imported_modes: &HashMap<String, Vec<ParamOwnership>>,
+) {
     // Build struct field type lookup so field projections (`node.next`) know whether the
     // projected field itself is RC-managed!
-    let mut struct_fields: HashMap<String, HashMap<String, Ty>> = HashMap::new();
-    for s in &program.structs {
-        let mut fmap = HashMap::new();
-        for f in &s.fields {
-            fmap.insert(f.name.clone(), f.ty.clone());
-        }
-        struct_fields.insert(s.name.clone(), fmap);
-    }
+    let mut struct_fields = crate::uniqueness::struct_fields(&program.structs);
+    struct_fields.extend(crate::uniqueness::struct_fields(&program.imported_structs));
 
     // Step 1: Collect callee parameter ownership table (all read-only params default to Borrowed).
-    let mut callee_ownership: HashMap<String, Vec<ParamOwnership>> = HashMap::new();
+    let mut callee_ownership = imported_modes.clone();
     // An `ensures` clause reads the arguments after the body returns, so a function with one
     // keeps borrowing them: reusing an argument in place would hand the check the result.
     let may_promote = |contracts: &[avocet_hir::HirContract]| {
@@ -146,30 +147,15 @@ pub fn run_perceus_pass(program: &mut MirProgram) {
 
     // Step 2: Run Exact Liveness + Minimal Dup/Drop insertion on every CFG body.
     for f in &mut program.functions {
-        transform_body(
-            &mut f.cfg,
-            &callee_ownership,
-            &struct_fields,
-            &program.structs,
-        );
+        transform_body(&mut f.cfg, &callee_ownership, &struct_fields);
     }
     for imp in &mut program.impls {
         for m in &mut imp.methods {
-            transform_body(
-                &mut m.cfg,
-                &callee_ownership,
-                &struct_fields,
-                &program.structs,
-            );
+            transform_body(&mut m.cfg, &callee_ownership, &struct_fields);
         }
     }
     for t in &mut program.tests {
-        transform_body(
-            &mut t.cfg,
-            &callee_ownership,
-            &struct_fields,
-            &program.structs,
-        );
+        transform_body(&mut t.cfg, &callee_ownership, &struct_fields);
     }
 }
 
@@ -182,7 +168,7 @@ fn initialize_param_ownership(body: &mut MirCfgBody, may_promote: bool) {
         };
     }
 
-    // Week 19 FBIP Candidate Promotion (RFC-0001 §3.2):
+    // Week 19 FBIP Candidate Promotion (RFC-0001 짠3.2):
     // Promote a read-only struct parameter `p: S` to `Owned` when the function reads
     // fields of `p` to construct a same-type `StructInit(S)` (functional update pattern
     // like `increment_head(node: Node) -> Node`) and never escapes the whole parameter `p`.
@@ -288,8 +274,7 @@ pub(crate) fn place_root_is_local(place: &MirPlace, id: LocalId) -> bool {
 fn transform_body(
     body: &mut MirCfgBody,
     callee_ownership: &HashMap<String, Vec<ParamOwnership>>,
-    struct_fields: &HashMap<String, HashMap<String, Ty>>,
-    _structs: &[HirStruct],
+    struct_fields: &crate::uniqueness::StructFields<'_>,
 ) {
     // Collect metadata for all RC-managed locals and temps in this body.
     let mut vars: BTreeMap<VarKey, VarMeta> = BTreeMap::new();
@@ -351,8 +336,8 @@ fn transform_body(
         }
     }
 
-    // Replacing a local consumes its old slot ownership. Keep that reference live until
-    // the overwrite even if the previous value is also passed into an owning constructor.
+    // Keep the old slot reference live until the overwrite, unless the immediately preceding
+    // call takes that reference and supplies the replacement (`x = update(x)`).
     let overwrites: Vec<Vec<_>> = body
         .blocks
         .iter()
@@ -360,7 +345,8 @@ fn transform_body(
             let mut storage_live = None;
             bb.insts
                 .iter()
-                .map(|inst| {
+                .enumerate()
+                .map(|(index, inst)| {
                     let previous = storage_live.take();
                     match inst {
                         MirInst::StorageLive { local, .. } => {
@@ -369,11 +355,19 @@ fn transform_body(
                         }
                         MirInst::Assign {
                             place: MirPlace::Local { id, .. },
+                            rvalue,
                             ..
                         } if previous != Some(*id) => {
                             let key = VarKey::Local(id.0);
-                            vars.get(&key)
-                                .is_some_and(|v| v.is_owned_var)
+                            let consumed = index.checked_sub(1).is_some_and(|prev| {
+                                call_consumes_replaced_local(
+                                    &bb.insts[prev],
+                                    rvalue,
+                                    key,
+                                    callee_ownership,
+                                )
+                            });
+                            (vars.get(&key).is_some_and(|v| v.is_owned_var) && !consumed)
                                 .then_some(key)
                         }
                         _ => None,
@@ -440,29 +434,7 @@ fn transform_body(
             }
         }
 
-        // Track locals initialized via `StorageLive` immediately before assignment
-        // so we don't drop uninitialized storage on initial `let`.
-        let mut just_storage_live: Option<LocalId> = None;
-
         for (i, inst) in bb.insts.iter().enumerate() {
-            if let MirInst::StorageLive { local, .. } = inst {
-                just_storage_live = Some(*local);
-                new_insts.push(inst.clone());
-                continue;
-            }
-
-            let is_initial_let = matches!(
-                (just_storage_live, inst),
-                (
-                    Some(live_id),
-                    MirInst::Assign {
-                        place: MirPlace::Local { id, .. },
-                        ..
-                    }
-                ) if live_id == *id
-            );
-            just_storage_live = None;
-
             // Collect owning-sink transfers (values whose ownership is taken by this instruction).
             let owning_sources = collect_owning_sources(
                 inst,
@@ -525,45 +497,18 @@ fn transform_body(
             let mut read_vars: BTreeSet<VarKey> = BTreeSet::new();
             collect_inst_uses(inst, &vars, &mut read_vars);
 
-            // Check if overwriting an already-initialized owned RC local (reassignment `x = new_val`)
-            // when `x` was NOT moved into the RHS: drop old value before overwriting (unless RHS reads `x`).
-            let mut pre_overwrite_drop: Option<MirInst> = None;
-            let mut post_overwrite_drop: Option<MirInst> = None;
-            if !is_initial_let
-                && let MirInst::Assign {
-                    place: MirPlace::Local { id, .. },
-                    ..
-                } = inst
-            {
-                let key = VarKey::Local(id.0);
-                if let Some(meta) = vars.get(&key)
-                    && meta.is_owned_var
-                    && !consumed_owned_vars.contains(&key)
-                {
-                    if read_vars.contains(&key) {
-                        // RHS reads `x` (e.g. `x = next(x)` where `next` borrows `x`):
-                        // `x` is still needed while evaluating RHS, so note overwrite carefully.
-                        // (In SSA/temp-lowered MIR, RHS is already in a temp `_tK` before `x = _tK`,
-                        // so `read_vars` does not contain `x` except for `x = x`!)
-                        post_overwrite_drop = None;
-                    } else {
-                        pre_overwrite_drop = Some(MirInst::Drop {
-                            place: meta.place.clone(),
-                            ty: meta.ty.clone(),
-                        });
-                    }
-                }
-            }
-
-            // Emit pre-instruction `dup`s and any overwrite drop, then the instruction itself.
             new_insts.extend(pre_dups);
-            if let Some(drop_old) = pre_overwrite_drop {
-                new_insts.push(drop_old);
+            if let Some(key) = overwrites[bb_idx][i]
+                && !consumed_owned_vars.contains(&key)
+                && !read_vars.contains(&key)
+            {
+                let meta = &vars[&key];
+                new_insts.push(MirInst::Drop {
+                    place: meta.place.clone(),
+                    ty: meta.ty.clone(),
+                });
             }
             new_insts.push(inst.clone());
-            if let Some(drop_old) = post_overwrite_drop {
-                new_insts.push(drop_old);
-            }
             // A pattern binding borrows a payload out of its box; the destination owns a copy.
             if let MirInst::Assign {
                 place,
@@ -631,6 +576,37 @@ fn transform_body(
 
         body.blocks[bb_idx].insts = new_insts;
     }
+}
+
+fn call_consumes_replaced_local(
+    previous: &MirInst,
+    replacement: &MirRvalue,
+    local: VarKey,
+    callee_ownership: &HashMap<String, Vec<ParamOwnership>>,
+) -> bool {
+    let MirInst::Assign {
+        place: MirPlace::Temp(result),
+        rvalue: MirRvalue::Call { callee, args },
+        ..
+    } = previous
+    else {
+        return false;
+    };
+    if !matches!(replacement, MirRvalue::Use(MirOperand::Place(MirPlace::Temp(t))) if t == result) {
+        return false;
+    }
+    let Some(modes) = callee_ownership.get(callee) else {
+        return false;
+    };
+    let mut uses = args.iter().enumerate().filter_map(|(index, arg)| {
+        let MirOperand::Place(place) = &arg.operand else {
+            return None;
+        };
+        (root_var_key(place) == Some(local)).then_some((index, place))
+    });
+    matches!(uses.next(), Some((index, place))
+        if exact_var_key(place) == Some(local) && modes.get(index) == Some(&ParamOwnership::Owned))
+        && uses.next().is_none()
 }
 
 fn compute_liveness(
@@ -885,24 +861,14 @@ fn collect_terminator_uses(
 fn resolve_place_ty(
     place: &MirPlace,
     vars: &BTreeMap<VarKey, VarMeta>,
-    struct_fields: &HashMap<String, HashMap<String, Ty>>,
+    struct_fields: &crate::uniqueness::StructFields<'_>,
 ) -> Option<Ty> {
     match place {
         MirPlace::Local { id, .. } => vars.get(&VarKey::Local(id.0)).map(|m| m.ty.clone()),
         MirPlace::Temp(t) => vars.get(&VarKey::Temp(t.0)).map(|m| m.ty.clone()),
         MirPlace::Field { base, field } => {
             let base_ty = resolve_place_ty(base, vars, struct_fields)?;
-            match base_ty {
-                Ty::Named { name, .. } => struct_fields
-                    .get(&name)
-                    .and_then(|fmap| fmap.get(field))
-                    .cloned(),
-                Ty::Tuple(elems) => field
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|idx| elems.get(idx).cloned()),
-                _ => None,
-            }
+            crate::uniqueness::field_ty(&base_ty, field, struct_fields)
         }
         MirPlace::Index { base, .. } => {
             let base_ty = resolve_place_ty(base, vars, struct_fields)?;
@@ -919,7 +885,7 @@ fn resolve_place_ty(
 fn push_if_rc_place(
     op: &MirOperand,
     vars: &BTreeMap<VarKey, VarMeta>,
-    struct_fields: &HashMap<String, HashMap<String, Ty>>,
+    struct_fields: &crate::uniqueness::StructFields<'_>,
     out: &mut Vec<(MirPlace, Ty)>,
 ) {
     if let MirOperand::Place(place) = op {
@@ -942,7 +908,7 @@ fn collect_owning_sources(
     return_type: &Ty,
     callee_ownership: &HashMap<String, Vec<ParamOwnership>>,
     vars: &BTreeMap<VarKey, VarMeta>,
-    struct_fields: &HashMap<String, HashMap<String, Ty>>,
+    struct_fields: &crate::uniqueness::StructFields<'_>,
 ) -> Vec<(MirPlace, Ty)> {
     let mut out = Vec::new();
     let (dest_place, rvalue) = match inst {

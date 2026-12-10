@@ -28,7 +28,14 @@ use crate::mir::MirProgram;
 /// Runs Perceus FBIP Reuse Analysis followed by RC Elision across all functions, impl methods,
 /// and inline tests in `program`.
 pub fn run_fbip_and_elision_pass(program: &mut MirProgram) {
-    let mut callee_ownership: HashMap<String, Vec<ParamOwnership>> = HashMap::new();
+    run_fbip_with_imports(program, &HashMap::new());
+}
+
+pub(crate) fn run_fbip_with_imports(
+    program: &mut MirProgram,
+    imported_modes: &HashMap<String, Vec<ParamOwnership>>,
+) {
+    let mut callee_ownership = imported_modes.clone();
     for f in &program.functions {
         callee_ownership.insert(
             f.cfg.name.clone(),

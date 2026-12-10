@@ -174,6 +174,57 @@ fn a_loop_that_only_reads_a_list_keeps_it_on_the_stack() {
 }
 
 #[test]
+fn list_uniqueness_survives_a_back_edge_only_without_a_new_alias() {
+    let program = lower(
+        "fn unique(n: i64) -> [i64] {
+    let mut xs = [0]
+    let mut i = 0
+    while i < n {
+        xs[0] += 1
+        i += 1
+    }
+    return xs
+}
+
+fn shared(input: [i64], n: i64) -> [i64] {
+    let mut xs = input
+    let mut i = 0
+    while i < n {
+        let previous = xs
+        xs[0] += 1
+        i += previous[0]
+    }
+    return xs
+}
+
+fn checked(input: [i64], n: i64) -> [i64] {
+    let mut xs = input
+    xs[0] += 1
+    let mut i = 0
+    while i < n {
+        xs[0] += 1
+        i += 1
+    }
+    return xs
+}
+",
+    );
+    let unique = cfg(&program, "unique");
+    assert!(!unique.dump().contains("stack ["), "{}", unique.dump());
+    assert!(make_unique_places(unique).is_empty(), "{}", unique.dump());
+    let shared = cfg(&program, "shared");
+    assert_eq!(make_unique_places(shared), ["xs"], "{}", shared.dump());
+    let checked = cfg(&program, "checked");
+    assert_eq!(make_unique_places(checked), ["xs"], "{}", checked.dump());
+    assert!(
+        checked.blocks[0]
+            .insts
+            .iter()
+            .any(|inst| { matches!(inst, MirInst::MakeUnique { .. }) })
+    );
+}
+
+#[test]
 fn a_record_that_takes_a_heap_value_in_place_stays_on_the_heap() {
     let program = lower(&format!(
         "{RECORDS}

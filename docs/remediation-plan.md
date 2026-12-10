@@ -319,6 +319,24 @@ Windows x86_64에서 `avocet build --release`로 생성한 [할당 탐침](../te
 
 재현 명령은 `cargo test -p avocet-cli --test remediation_r2_e2e --offline`이다. ASAN으로 계측한 런타임에 링크한 두 네이티브 탐침을 WSL Ubuntu x86_64에서 실행해 ASAN·LSAN 오류 0건을 확인했다. Linux의 10 MiB 상한과 sanitizer 실행 경로는 [CI 워크플로](../.github/workflows/ci.yml)에 있다.
 
+#### Week 54 엄격 검사와 CoW
+
+- 제네릭 레코드는 구체화된 필드 타입으로 참조를 관리한다. [픽스처](../tests/ui/pass/remediation_r3_generic_struct.avo)가 힙 문자열을 가진 `Box<str>`의 갱신, 힙 필드가 있는 레코드의 메서드 및 스칼라 반환 함수, Debug·Release 출력 일치를 검증한다.
+- [CLI 회귀 스위트](../crates/avocet-cli/tests/remediation_r1_e2e.rs)는 `tests/ui/pass` 189개 중 169개에 엄격 검사를 적용한다. 이 중 168개가 성공하고 계약 위반 픽스처 하나는 예상한 `E3012`를 반환한다. 기존 프런트엔드 픽스처 16개에는 기대 진단을 고정하고, 환경 의존 FFI 픽스처 세 개는 별도 스위트에서 다룬다. 트리 방출기의 구조적 비교를 의도적으로 검증하는 픽스처 하나에는 엄격 검사를 해제한다. 이 픽스처를 엄격 모드로 `check`하면 힙 값과 `u64` 바인딩이 함께 있는 본문에 `E4017`을 표시한다.
+- 계약이 있는 `geo.increment`에 마지막 사용의 참조를 옮긴다. 호출 뒤에도 원본을 사용하면 참조를 복제한다. 엄격 JIT 테스트가 두 경우를 확인하고, Debug·Release 실행 파일은 100만 회 갱신 후 `14890000`을 출력한다. [작업 공간 탐침](../tests/workspaces/remediation_r2_modules/app/src/main.avo)
+- Linux CI는 일반 작업 공간 링크 경로에 ASAN 런타임을 연결해 모든 모듈을 함께 실행한다. WSL Ubuntu에서 Rust nightly의 `-Zbuild-std`로 계측한 런타임을 연결하고, ASAN·LSAN 진단 없이 `14890000` 출력을 확인했다. [Linux CI](../.github/workflows/ci.yml)
+- 리스트 바인딩의 단독 소유가 모든 유입 경로에서 성립하면 MIR에서 반복 검사를 제거한다. 별칭을 만들거나 호출을 거쳐 단독 소유를 증명할 수 없는 경우와 중첩 필드·원소의 검사는 유지한다. [MIR 회귀 테스트](../crates/avocet-mir/tests/mvs_copy_on_write_tests.rs)
+
+[CoW 탐침](../tests/benchmarks/cpu/cow_loop.avo)은 단독 소유인 힙 리스트의 한 원소를 3천만 회 갱신한다. Windows x86_64의 Core Ultra 9 285K에서 `4567004` 작업 트리의 REL-5 변경 직전과 직후 컴파일러로 같은 소스를 `avocet build --release`로 빌드했다. `avocet check --dump-mir`로 검사 위치를 세고, 각 실행 파일을 번갈아 11회 실행해 프로세스 시작부터 종료까지 잰 시간의 중앙값과 범위를 비교했다. 두 실행 파일 모두 `30000000`을 출력했다.
+
+| 측정값 | REL-5 적용 전 | REL-5 적용 후 |
+| :--- | ---: | ---: |
+| 루프 본문 `make_unique` | 1 | 0 |
+| 실행 시간 중앙값 | 304.46 ms | 313.05 ms |
+| 실행 시간 범위 | 301.30–325.05 ms | 300.77–327.65 ms |
+
+이 측정에서 실행 시간 범위가 겹쳤다. MIR 검사 제거는 확인했으며 벽시계 시간 개선은 확인되지 않았다. 제네릭 불변식과 모듈 간 소유 메서드 호출의 네이티브 적용 범위는 남아 있다.
+
 ### 6.3 기존 마일스톤 주차에 흡수할 항목
 
 2026-12-09에 남은 항목을 모두 [`milestone.md`](milestone.md#보완-항목-배치표)의 정규 주차로 편성했다. 아래 주차는 새 번호이며, 괄호 안은 이전 계획의 주차다.

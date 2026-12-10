@@ -9,6 +9,7 @@ mod runtime;
 
 pub use aot::{AotObjectArtifact, ObjectOptions};
 pub use incremental::{IncrementalBuildReport, IncrementalProject};
+pub use jit::NativeExport;
 pub use jit::jit_ffi::FfiLinkOptions;
 pub use linker::{BuildOptions, BuildReport};
 

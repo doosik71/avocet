@@ -51,7 +51,9 @@ pub(super) fn owned_cfg_functions(
     let imported: Vec<(String, FuncId, Ty)> = meta
         .imported_native
         .iter()
-        .filter_map(|(spelling, ty)| {
+        .filter(|(name, _)| meta.can_call_native_import(name))
+        .filter_map(|(spelling, export)| {
+            let ty = &export.return_type;
             // A method of another module's type, by its `method_key`.
             if let Some((type_name, method)) = spelling.split_once("::") {
                 let (id, ..) = meta
@@ -72,7 +74,7 @@ pub(super) fn owned_cfg_functions(
             .map(|idx| {
                 (
                     candidates[idx].0.clone(),
-                    candidates[idx].2.sig.return_type.clone(),
+                    candidates[idx].2.cfg.return_type.clone(),
                 )
             })
             .chain(
@@ -91,7 +93,7 @@ pub(super) fn owned_cfg_functions(
         .filter(|&idx| callable(&selected, idx))
         .map(|idx| {
             let (name, id, f) = &candidates[idx];
-            (name.clone(), (*id, f.sig.return_type.clone()))
+            (name.clone(), (*id, f.cfg.return_type.clone()))
         })
         .chain(imported.into_iter().map(|(name, id, ty)| (name, (id, ty))))
         .collect();
@@ -118,7 +120,7 @@ fn imports_native(cfg: &avocet_mir::MirCfgBody, meta: &ProgramMeta<'_>) -> bool 
             meta.imported_fns
                 .contains_key(&(module.to_string(), name.to_string()))
         });
-        !imported || meta.imported_native.contains_key(callee.as_str())
+        !imported || meta.can_call_native_import(callee)
     })
 }
 
@@ -685,6 +687,121 @@ fn scalar_only_fn(f: &MirFn) -> bool {
         && f.cfg.temps.iter().all(|t| scalar(&t.ty))
 }
 
+/// Gives each concrete generic record in CFG MIR its own layout and scanner key.
+/// Tree MIR and public signatures retain the source types.
+pub(super) fn specialize_cfg_records(program: &mut avocet_mir::MirProgram) {
+    fn specialize(
+        ty: &mut Ty,
+        templates: &HashMap<String, HirStruct>,
+        instances: &mut HashMap<String, HirStruct>,
+        depth: usize,
+    ) {
+        if depth == 8 {
+            return;
+        }
+        let mut visit = |ty: &mut Ty| specialize(ty, templates, instances, depth + 1);
+        match ty {
+            Ty::List(elem) | Ty::Optional(elem) => visit(elem),
+            Ty::Tuple(elems) => elems.iter_mut().for_each(visit),
+            Ty::Result { ok, err } => {
+                visit(ok);
+                visit(err);
+            }
+            Ty::Named { name, args } => {
+                let Some(template) = templates.get(name) else {
+                    args.iter_mut().for_each(visit);
+                    return;
+                };
+                if args.len() != template.generic_params.len() {
+                    return;
+                }
+                let substitutions = template
+                    .generic_params
+                    .iter()
+                    .cloned()
+                    .zip(args.iter().cloned())
+                    .collect();
+                let instance = ty.to_string();
+                if !instances.contains_key(&instance) {
+                    let mut def = template.clone();
+                    def.generic_params.clear();
+                    def.name.clone_from(&instance);
+                    // Register recursive references before specializing the fields.
+                    instances.insert(instance.clone(), def.clone());
+                    for field in &mut def.fields {
+                        field.ty = field.ty.substitute(&substitutions);
+                        specialize(&mut field.ty, templates, instances, depth + 1);
+                    }
+                    instances.insert(instance.clone(), def);
+                }
+                *ty = Ty::Named {
+                    name: instance,
+                    args: Vec::new(),
+                };
+            }
+            _ => {}
+        }
+    }
+
+    let templates: HashMap<_, _> = program
+        .structs
+        .iter()
+        .filter(|s| !s.generic_params.is_empty() && s.invariants.is_empty())
+        .map(|s| (s.name.clone(), s.clone()))
+        .collect();
+    if templates.is_empty() {
+        return;
+    }
+    let mut instances = HashMap::new();
+    let bodies = program
+        .functions
+        .iter_mut()
+        .chain(program.impls.iter_mut().flat_map(|imp| &mut imp.methods))
+        .filter(|f| f.sig.generic_params.is_empty())
+        .map(|f| &mut f.cfg)
+        .chain(program.tests.iter_mut().map(|t| &mut t.cfg));
+    for cfg in bodies {
+        let mut visit = |ty: &mut Ty| specialize(ty, &templates, &mut instances, 0);
+        visit(&mut cfg.return_type);
+        cfg.params.iter_mut().for_each(|p| visit(&mut p.ty));
+        cfg.locals.iter_mut().for_each(|l| visit(&mut l.ty));
+        cfg.temps.iter_mut().for_each(|t| visit(&mut t.ty));
+        let mut blocks = std::mem::take(&mut cfg.blocks);
+        for inst in blocks.iter_mut().flat_map(|bb| &mut bb.insts) {
+            match inst {
+                MirInst::Dup { ty, .. }
+                | MirInst::Drop { ty, .. }
+                | MirInst::MakeUnique { ty, .. } => {
+                    visit(ty);
+                }
+                MirInst::Assign { place, rvalue, .. } => {
+                    let (record, type_name) = match rvalue {
+                        MirRvalue::StructInit { type_name, .. }
+                        | MirRvalue::StackStructInit { type_name, .. }
+                        | MirRvalue::AllocAt { type_name, .. } => (place, type_name),
+                        MirRvalue::DropReuse { place, type_name } => (place, type_name),
+                        _ => continue,
+                    };
+                    if templates.contains_key(type_name)
+                        && let Some(Ty::Named { name, args }) = cfg_binding_ty(cfg, record)
+                        && args.is_empty()
+                    {
+                        *type_name = name;
+                    }
+                }
+                _ => {}
+            }
+        }
+        cfg.blocks = blocks;
+    }
+    let mut instances: Vec<_> = instances.into_values().collect();
+    instances.sort_by(|a, b| a.name.cmp(&b.name));
+    for mut def in instances {
+        def.id = avocet_hir::StructId(program.structs.len());
+        program.structs.push(def);
+    }
+}
+
 fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<String, Ty>) -> bool {
     !f.sig.is_async && cfg_body_supported(&f.cfg, meta, callees)
 }
@@ -956,6 +1073,7 @@ fn cfg_body_supported(
             .iter()
             .any(|t| !supported_ty(&t.ty) && !reuse_tokens.contains(&t.id.0))
         || (scalar(&cfg.return_type)
+            && cfg.params.iter().all(|p| scalar(&p.ty))
             && cfg.locals.iter().all(|l| scalar(&l.ty))
             && cfg.temps.iter().all(|t| scalar(&t.ty))
             && !passes_str_literal(cfg))

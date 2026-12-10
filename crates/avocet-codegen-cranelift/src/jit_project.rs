@@ -49,7 +49,7 @@ pub(crate) fn qualify_ty(ty: &Ty, module: &str, local: &HashSet<&str>) -> Ty {
 }
 
 /// The struct and enum names `mir` defines.
-fn local_types(mir: &MirProgram) -> HashSet<&str> {
+pub(crate) fn local_types(mir: &MirProgram) -> HashSet<&str> {
     mir.structs
         .iter()
         .map(|s| s.name.as_str())

@@ -29,6 +29,13 @@ fn copy_on_write_copies_are_released() {
 }
 
 #[test]
+fn unchecked_unique_list_loop_preserves_results() {
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/benchmarks/cpu/cow_loop.avo");
+    verify_memory_fixture(&fixture, "30000000");
+}
+
+#[test]
 fn heap_values_crossing_native_calls_are_released() {
     verify_memory_program("remediation_r2_calls", "1000013888890");
 }
@@ -159,6 +166,16 @@ fn values_returned_across_packages_are_released() {
         fs::copy(fixture.join(file), dest).unwrap();
     }
     let manifest = root.join("Avocet.toml");
+    let checked = Command::new(avocet)
+        .args(["check", "--dump-mir", "--manifest-path"])
+        .arg(&manifest)
+        .output()
+        .unwrap();
+    assert!(checked.status.success(), "{checked:?}");
+    let dump = String::from_utf8(checked.stdout).unwrap();
+    assert!(dump.contains("drop_reuse(c)"), "{dump}");
+    assert!(!dump.contains("dup(counter)"), "{dump}");
+    assert!(dump.contains("dup(original)"), "{dump}");
     let inline = Command::new(avocet)
         .env("AVOCET_STRICT_ALLOC_AUDIT", "1")
         .arg("test")
@@ -196,7 +213,7 @@ fn values_returned_across_packages_are_released() {
             String::from_utf8_lossy(&run.stderr)
         );
         let stdout = String::from_utf8_lossy(&run.stdout);
-        assert_eq!(stdout.lines().last().unwrap_or_default().trim(), "13890000");
+        assert_eq!(stdout.lines().last().unwrap_or_default().trim(), "14890000");
     }
     let _ = fs::remove_dir_all(&root);
 }
@@ -344,12 +361,16 @@ fn native_test_bodies_release_values_and_report_assertions() {
 }
 
 fn verify_memory_program(name: &str, expected: &str) {
+    verify_memory_fixture(&probe(name), expected);
+}
+
+fn verify_memory_fixture(fixture: &Path, expected: &str) {
     let avocet = env!("CARGO_BIN_EXE_avocet");
-    let fixture = probe(name);
+    let name = fixture.file_stem().unwrap().to_str().unwrap();
     let inline = Command::new(avocet)
         .env("AVOCET_STRICT_ALLOC_AUDIT", "1")
         .arg("test")
-        .arg(&fixture)
+        .arg(fixture)
         .output()
         .unwrap();
     assert!(
@@ -368,7 +389,7 @@ fn verify_memory_program(name: &str, expected: &str) {
         let build = Command::new(avocet)
             .arg("build")
             .args(flags)
-            .arg(&fixture)
+            .arg(fixture)
             .arg("-o")
             .arg(&path)
             .output()

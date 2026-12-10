@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use crate::async_lower::AsyncStateMachine;
 use crate::cfg::MirCfgBody;
 use crate::inline::InliningStats;
@@ -36,6 +38,9 @@ pub struct MirProgram {
     pub imported_structs: Vec<HirStruct>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub imported_enums: Vec<HirEnum>,
+    /// Imported calls whose owned parameters have been accounted for by Perceus.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub owned_imports: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

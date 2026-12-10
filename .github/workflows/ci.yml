@@ -40,7 +40,7 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-      - name: Run tests with cargo-nextest (includes 100k proptest parser fuzzing)
+      - name: Run tests with cargo-nextest (includes strict UI allocation audit and parser fuzzing)
         env:
           INSTA_UPDATE: "no"
         run: cargo nextest run --workspace --profile ci
@@ -98,14 +98,24 @@ jobs:
             echo "Peak resident set (${name}): ${peak_kib} KiB"
             test "$peak_kib" -le 10240
           done
-          target/debug/avocet build --release --manifest-path tests/workspaces/remediation_r2_modules/Avocet.toml \
-            -p app -o "$probe_dir/native_probe"
+          workspace=tests/workspaces/remediation_r2_modules/Avocet.toml
+          target/debug/avocet build --release --manifest-path "$workspace" -p app -o "$probe_dir/native_probe"
           /usr/bin/time -f '%M' -o "$probe_dir/peak_kib" "$probe_dir/native_probe"
           peak_kib=$(cat "$probe_dir/peak_kib")
           echo "Peak resident set (modules): ${peak_kib} KiB"
           test "$peak_kib" -le 10240
           CARGO_TARGET_DIR="$probe_dir/runtime" RUSTFLAGS="-Zsanitizer=address -Zexternal-clangrt" \
             cargo build -Zbuild-std --target x86_64-unknown-linux-gnu -p avocet-rt
+          # Let the normal workspace linker supply every module object and the C entry point.
+          mkdir "$probe_dir/bin"
+          cat > "$probe_dir/bin/cc" <<'EOF'
+          #!/usr/bin/env bash
+          exec gcc -fsanitize=address -no-pie "$@" -lrt -lutil
+          EOF
+          chmod +x "$probe_dir/bin/cc"
+          PATH="$probe_dir/bin:$PATH" AVOCET_RT_DIR="$probe_dir/runtime/x86_64-unknown-linux-gnu/debug" \
+            target/debug/avocet build --manifest-path "$workspace" -p app -o "$probe_dir/workspace_probe"
+          test "$("$probe_dir/workspace_probe")" = 14890000
           cat > "$probe_dir/main.c" <<'EOF'
           #include <stdint.h>
           extern int64_t avocet_user_main(void);

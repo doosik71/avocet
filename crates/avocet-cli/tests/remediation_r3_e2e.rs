@@ -65,7 +65,7 @@ fn week51_programs_print_the_same_lines_in_debug_and_release() {
         ),
         (
             "remediation_r3_generic_struct.avo",
-            &["boxed 4 1 x", "small"],
+            &["boxed 4 1 x", "small", "value 42"],
         ),
     ];
     let dir = scratch("native");
@@ -82,17 +82,16 @@ fn week51_programs_print_the_same_lines_in_debug_and_release() {
 
 #[test]
 fn week51_inline_tests_pass_on_the_jit() {
-    // Generic records stay on the tree path until MEM-8 (Week 53), so only the first fixture
-    // runs under the strict allocation audit.
-    for (name, strict) in [
-        ("remediation_r3_lang.avo", true),
-        ("remediation_r3_generic_struct.avo", false),
+    for name in [
+        "remediation_r3_lang.avo",
+        "remediation_r3_generic_struct.avo",
     ] {
-        let mut command = avocet();
-        if strict {
-            command.env("AVOCET_STRICT_ALLOC_AUDIT", "1");
-        }
-        let output = command.arg("test").arg(fixture(name)).output().unwrap();
+        let output = avocet()
+            .env("AVOCET_STRICT_ALLOC_AUDIT", "1")
+            .arg("test")
+            .arg(fixture(name))
+            .output()
+            .unwrap();
         assert!(output.status.success(), "{name}: {}", text(&output));
         assert!(!text(&output).contains("memory audit failed"), "{name}");
     }
