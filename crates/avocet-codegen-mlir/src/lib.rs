@@ -17,9 +17,9 @@ pub mod hot_opt;
 pub mod linalg_vector_lower;
 pub mod llvm_lower;
 pub mod lower;
+mod native_release;
 pub mod noalias;
 pub mod scf_memref_lower;
-pub mod sys_bridge;
 pub mod target;
 pub mod verifier;
 pub mod wasm_emit;
@@ -53,14 +53,14 @@ pub use linalg_vector_lower::{
     lower_linalg_to_affine_vector, lower_par_to_linalg, run_one_shot_bufferization,
 };
 pub use llvm_lower::{
-    LlvmEmitReport, LlvmToolStatus, compile_llvm_ir_to_object, emit_llvm_dialect_mlir,
-    emit_llvm_ir, emit_llvm_ir_for_target, find_llvm_o3_compiler, lower_to_llvm_ir,
-    lower_to_llvm_ir_for_target, mlir_ty_to_llvm_ir, verify_llvm_ir,
+    LlvmEmitReport, LlvmToolStatus, compile_llvm_ir_to_object, compile_llvm_ir_with,
+    emit_llvm_dialect_mlir, emit_llvm_ir, emit_llvm_ir_for_target, find_llvm_o3_compiler,
+    lower_to_llvm_ir, lower_to_llvm_ir_for_target, mlir_ty_to_llvm_ir, verify_llvm_ir,
 };
 pub use lower::{MlirLowerOptions, lower_mir_to_mlir, ty_to_mlir};
+pub use native_release::{native_release_ir, native_release_support};
 pub use noalias::{NoAliasStats, apply_mvs_noalias_attributes, is_pointer_param};
 pub use scf_memref_lower::{ScfMemRefLowerStats, lower_avocet_to_scf_memref};
-pub use sys_bridge::{NativeMlirBridgeStatus, verify_in_process_c_api};
 pub use target::{CompileTarget, TargetArch};
 pub use verifier::{
     MlirOptStatus, MlirVerifyReport, find_mlir_opt, verify_mlir_module, verify_mlir_module_full,

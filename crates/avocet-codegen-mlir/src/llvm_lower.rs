@@ -28,8 +28,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::dialect::{
-    ArithFloatBinOp, ArithIntBinOp, MlirFunc, MlirModule, MlirOp, MlirParam, MlirTerminator,
-    MlirType, MlirValue, VectorReductionKind, format_mlir_sym,
+    ArithFloatBinOp, ArithIntBinOp, MlirAttr, MlirFunc, MlirModule, MlirOp, MlirParam,
+    MlirTerminator, MlirType, MlirValue, VectorReductionKind, format_mlir_sym,
 };
 use crate::hot_opt::func_has_bool_attr;
 use crate::noalias::{
@@ -747,6 +747,21 @@ fn make_unique_call(attrs: &[(String, crate::MlirAttr)]) -> (String, String) {
     }
 }
 
+pub(crate) fn string_attr<'a>(attrs: &'a [(String, MlirAttr)], key: &str) -> Option<&'a str> {
+    attrs.iter().find_map(|(name, attr)| match attr {
+        MlirAttr::Str(value) if name == key => Some(value.as_str()),
+        _ => None,
+    })
+}
+
+pub(crate) fn builtin_name(attrs: &[(String, MlirAttr)]) -> Option<&str> {
+    string_attr(attrs, "callee")
+}
+
+pub(crate) fn native_user_symbol(name: &str) -> String {
+    format_llvm_sym(&format!("avocet_native_{name}"))
+}
+
 /// Emits flat, compilable LLVM 17–20 opaque-pointer LLVM IR (`.ll`) with MVS `noalias`
 /// parameter attributes, `@llvm.assume`, and `avocet-rt` external runtime declarations.
 ///
@@ -762,7 +777,17 @@ pub fn emit_llvm_ir_for_target(
     target_triple: &str,
     data_layout: Option<&str>,
 ) -> (String, usize, usize) {
+    emit_llvm_module(module, target_triple, data_layout, false)
+}
+
+pub(crate) fn emit_llvm_module(
+    module: &MlirModule,
+    target_triple: &str,
+    data_layout: Option<&str>,
+    executable: bool,
+) -> (String, usize, usize) {
     let mut emitter = LlvmIrEmitter::new(module);
+    emitter.executable = executable;
     let body = emitter.emit_module(module);
     let mut full = String::new();
     let _ = writeln!(full, "; ModuleID = '{}'", module.name);
@@ -777,6 +802,9 @@ pub fn emit_llvm_ir_for_target(
     for decl in &emitter.decls {
         let _ = writeln!(full, "{decl}");
     }
+    for global in &emitter.globals {
+        let _ = writeln!(full, "{global}");
+    }
     if !emitter.decls.is_empty() {
         full.push('\n');
     }
@@ -784,7 +812,7 @@ pub fn emit_llvm_ir_for_target(
     (full, emitter.assume_count, emitter.bounds_trap_count)
 }
 
-fn host_llvm_triple() -> &'static str {
+pub(crate) fn host_llvm_triple() -> &'static str {
     if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         "x86_64-pc-windows-msvc"
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -802,6 +830,8 @@ fn host_llvm_triple() -> &'static str {
 
 struct LlvmIrEmitter {
     decls: BTreeSet<String>,
+    globals: Vec<String>,
+    executable: bool,
     fn_sigs: HashMap<String, (Vec<String>, String)>,
     tmp_seq: usize,
     assume_count: usize,
@@ -831,6 +861,8 @@ impl LlvmIrEmitter {
         }
         Self {
             decls: BTreeSet::new(),
+            globals: Vec::new(),
+            executable: false,
             fn_sigs,
             tmp_seq: 0,
             assume_count: 0,
@@ -856,7 +888,11 @@ impl LlvmIrEmitter {
     }
 
     fn emit_func(&mut self, out: &mut String, func: &MlirFunc) {
-        let linkage = if func.is_private { "internal " } else { "" };
+        let linkage = if self.executable || func.is_private {
+            "internal "
+        } else {
+            ""
+        };
         let ret_ty = func
             .return_ty
             .as_ref()
@@ -865,7 +901,11 @@ impl LlvmIrEmitter {
         let _ = write!(
             out,
             "define {linkage}{ret_ty} {}(",
-            format_llvm_sym(&func.name)
+            if self.executable {
+                native_user_symbol(&func.name)
+            } else {
+                format_llvm_sym(&func.name)
+            }
         );
         let mut mut_scalar_params: Vec<(usize, &MlirParam)> = Vec::new();
         for (i, p) in func.params.iter().enumerate() {
@@ -879,10 +919,10 @@ impl LlvmIrEmitter {
                 mlir_ty_to_llvm_ir(&p.ty)
             };
             let _ = write!(out, "{pty}");
-            if param_has_bool_attr(p, "llvm.noalias") {
+            if !self.executable && param_has_bool_attr(p, "llvm.noalias") {
                 out.push_str(" noalias");
             }
-            if param_has_bool_attr(p, "llvm.readonly") {
+            if !self.executable && param_has_bool_attr(p, "llvm.readonly") {
                 out.push_str(" readonly");
             }
             if is_mut && mlir_ty_to_llvm_ir(&p.ty).as_ref() != "ptr" {
@@ -902,7 +942,7 @@ impl LlvmIrEmitter {
         if func_has_bool_attr(func, "llvm.nounwind") {
             out.push_str(" nounwind");
         }
-        if func_has_bool_attr(func, "llvm.pure_leaf") {
+        if !self.executable && func_has_bool_attr(func, "llvm.pure_leaf") {
             out.push_str(" willreturn");
         }
         out.push_str(" {\n");
@@ -1080,6 +1120,16 @@ impl LlvmIrEmitter {
                     let align = llvm_align_for_ty(elem_ty);
                     if let Some(idx) = indices.first() {
                         let iv = self.resolve_val(idx, remap);
+                        if self.executable {
+                            self.decls
+                                .insert("declare i64 @avocet_list_get(ptr, i64)".into());
+                            let _ = writeln!(
+                                out,
+                                "  {} = call i64 @avocet_list_get(ptr {m}, i64 {iv})",
+                                format_llvm_val(result)
+                            );
+                            continue;
+                        }
                         let gep = self.fresh("gep");
                         let _ = writeln!(
                             out,
@@ -1111,6 +1161,15 @@ impl LlvmIrEmitter {
                     let align = llvm_align_for_ty(elem_ty);
                     if let Some(idx) = indices.first() {
                         let iv = self.resolve_val(idx, remap);
+                        if self.executable {
+                            self.decls
+                                .insert("declare void @avocet_list_set(ptr, i64, i64)".into());
+                            let _ = writeln!(
+                                out,
+                                "  call void @avocet_list_set(ptr {m}, i64 {iv}, i64 {v})"
+                            );
+                            continue;
+                        }
                         let gep = self.fresh("gep");
                         let _ = writeln!(
                             out,
@@ -1129,6 +1188,9 @@ impl LlvmIrEmitter {
                     let _ = writeln!(out, "  {tmp} = call i1 @avocet_list_drop(ptr {m})");
                 }
                 MlirOp::AvocetAssume { cond, .. } => {
+                    if self.executable {
+                        self.emit_runtime_check(out, cond, cur_label, remap);
+                    }
                     self.decls
                         .insert("declare void @llvm.assume(i1)".to_string());
                     let c = self.resolve_val(cond, remap);
@@ -1136,19 +1198,7 @@ impl LlvmIrEmitter {
                     self.assume_count += 1;
                 }
                 MlirOp::AvocetAssert { cond, .. } => {
-                    self.decls
-                        .insert("declare void @avocet_aot_trap(i64)".to_string());
-                    let c = self.resolve_val(cond, remap);
-                    let id = self.tmp_seq;
-                    self.tmp_seq += 1;
-                    let ok_lbl = format!("assert_ok_{id}");
-                    let fail_lbl = format!("assert_fail_{id}");
-                    let _ = writeln!(out, "  br i1 {c}, label %{ok_lbl}, label %{fail_lbl}");
-                    let _ = writeln!(out, "{fail_lbl}:");
-                    let _ = writeln!(out, "  call void @avocet_aot_trap(i64 1)");
-                    let _ = writeln!(out, "  br label %{ok_lbl}");
-                    let _ = writeln!(out, "{ok_lbl}:");
-                    *cur_label = ok_lbl;
+                    self.emit_runtime_check(out, cond, cur_label, remap);
                 }
                 MlirOp::AvocetDup { value, .. } => {
                     self.decls
@@ -1156,11 +1206,24 @@ impl LlvmIrEmitter {
                     let v = self.resolve_val(value, remap);
                     let _ = writeln!(out, "  call void @avocet_dup(ptr {v})");
                 }
-                MlirOp::AvocetDrop { value, .. } => {
-                    self.decls
-                        .insert("declare i1 @avocet_drop(ptr, i64, i64)".to_string());
+                MlirOp::AvocetDrop { value, ty, .. } => {
                     let v = self.resolve_val(value, remap);
                     let tmp = self.fresh("drop");
+                    if let Some(symbol) = match ty {
+                        MlirType::AvocetStr => Some("avocet_str_drop"),
+                        MlirType::MemRefDyn(elem) | MlirType::TensorDyn(elem)
+                            if **elem == MlirType::I64 =>
+                        {
+                            Some("avocet_list_drop")
+                        }
+                        _ => None,
+                    } {
+                        self.decls.insert(format!("declare i1 @{symbol}(ptr)"));
+                        let _ = writeln!(out, "  {tmp} = call i1 @{symbol}(ptr {v})");
+                        continue;
+                    }
+                    self.decls
+                        .insert("declare i1 @avocet_drop(ptr, i64, i64)".to_string());
                     let _ = writeln!(
                         out,
                         "  {tmp} = call i1 @avocet_drop(ptr {v}, i64 16, i64 8)"
@@ -1199,6 +1262,11 @@ impl LlvmIrEmitter {
                     callee,
                     args,
                 } => {
+                    let symbol = if self.executable {
+                        native_user_symbol(callee)
+                    } else {
+                        format_llvm_sym(callee)
+                    };
                     let arg_strs: Vec<String> = args
                         .iter()
                         .map(|(v, t)| {
@@ -1220,17 +1288,12 @@ impl LlvmIrEmitter {
                                 out,
                                 "  {} = call {expected_ret} {}({})",
                                 format_llvm_val(res),
-                                format_llvm_sym(callee),
+                                symbol,
                                 arg_strs.join(", ")
                             );
                         }
                         _ => {
-                            let _ = writeln!(
-                                out,
-                                "  call void {}({})",
-                                format_llvm_sym(callee),
-                                arg_strs.join(", ")
-                            );
+                            let _ = writeln!(out, "  call void {symbol}({})", arg_strs.join(", "));
                         }
                     }
                 }
@@ -1561,6 +1624,57 @@ impl LlvmIrEmitter {
                     operands,
                     attrs,
                 } => match op_name.as_str() {
+                    "avocet.call_builtin" if builtin_name(attrs) == Some("print") => {
+                        if let [(operand, ty)] = operands.as_slice() {
+                            self.emit_print(out, operand, ty, remap);
+                        }
+                        if let Some((res, ty)) = result {
+                            let ty = mlir_ty_to_llvm_ir(ty);
+                            let zero = llvm_zero_literal(&ty);
+                            let _ = writeln!(
+                                out,
+                                "  {} = select i1 true, {ty} {zero}, {ty} {zero}",
+                                format_llvm_val(res)
+                            );
+                        }
+                    }
+                    "avocet.const_str" => {
+                        if let (Some((res, _)), Some(value)) = (result, string_attr(attrs, "value"))
+                        {
+                            self.emit_string(out, res, value);
+                        }
+                    }
+                    "avocet.alloc_list" if self.executable => {
+                        let (res, _) = result.as_ref().expect("verified list allocation");
+                        let value = format_llvm_val(res);
+                        self.decls
+                            .insert("declare ptr @avocet_list_new(i64)".into());
+                        self.decls
+                            .insert("declare void @avocet_list_push(ptr, i64)".into());
+                        let _ = writeln!(
+                            out,
+                            "  {value} = call ptr @avocet_list_new(i64 {})",
+                            operands.len()
+                        );
+                        for (operand, _) in operands {
+                            let elem = self.resolve_val(operand, remap);
+                            let _ = writeln!(
+                                out,
+                                "  call void @avocet_list_push(ptr {value}, i64 {elem})"
+                            );
+                        }
+                    }
+                    "avocet.len" if matches!(operands.as_slice(), [(_, MlirType::AvocetStr)]) => {
+                        if let (Some((res, _)), [(operand, _)]) = (result, operands.as_slice()) {
+                            self.decls.insert("declare i64 @avocet_str_len(ptr)".into());
+                            let value = self.resolve_val(operand, remap);
+                            let _ = writeln!(
+                                out,
+                                "  {} = call i64 @avocet_str_len(ptr {value})",
+                                format_llvm_val(res)
+                            );
+                        }
+                    }
                     // MVS copy-on-write: the runtime returns the object itself when it is
                     // unique, otherwise a copy holding its own references to the heap children.
                     "avocet.make_unique" => {
@@ -1588,6 +1702,16 @@ impl LlvmIrEmitter {
                                     writeln!(out, "  {r} = select i1 true, {lty} {v}, {lty} {v}");
                             }
                         }
+                    }
+                    "avocet.bounds_trap" | "avocet.trap" if self.executable => {
+                        self.decls
+                            .insert("declare void @avocet_aot_trap(i64)".into());
+                        let trap = if op_name == "avocet.bounds_trap" {
+                            9001
+                        } else {
+                            9999
+                        };
+                        let _ = writeln!(out, "  call void @avocet_aot_trap(i64 {trap})");
                     }
                     "avocet.bounds_trap" => {
                         self.decls
@@ -1716,6 +1840,77 @@ impl LlvmIrEmitter {
         }
     }
 
+    fn emit_runtime_check(
+        &mut self,
+        out: &mut String,
+        cond: &MlirValue,
+        cur_label: &mut String,
+        remap: &HashMap<String, String>,
+    ) {
+        self.decls
+            .insert("declare void @avocet_aot_trap(i64)".into());
+        let c = self.resolve_val(cond, remap);
+        let id = self.tmp_seq;
+        self.tmp_seq += 1;
+        let ok = format!("assert_ok_{id}");
+        let fail = format!("assert_fail_{id}");
+        let _ = writeln!(
+            out,
+            "  br i1 {c}, label %{ok}, label %{fail}\n{fail}:\n  call void @avocet_aot_trap(i64 1)\n  unreachable\n{ok}:"
+        );
+        *cur_label = ok;
+    }
+
+    fn emit_string(&mut self, out: &mut String, result: &MlirValue, value: &str) {
+        let symbol = format!("@.avocet.str.{}", self.globals.len());
+        let mut escaped = String::new();
+        for byte in value.bytes().chain([0]) {
+            let _ = write!(escaped, "\\{byte:02X}");
+        }
+        let header = avocet_rt::ObjHeader::new_static_const().load_raw();
+        let len = value.len();
+        let array = format!("[{} x i8]", len + 1);
+        let _ = writeln!(
+            out,
+            "  {} = getelementptr i8, ptr {symbol}, i64 8",
+            format_llvm_val(result)
+        );
+        self.globals.push(format!(
+            "{symbol} = private constant {{ i64, i64, {array} }} {{ i64 {header}, i64 {len}, {array} c\"{escaped}\" }}, align 8"
+        ));
+    }
+
+    fn emit_print(
+        &mut self,
+        out: &mut String,
+        operand: &MlirValue,
+        ty: &MlirType,
+        remap: &HashMap<String, String>,
+    ) {
+        let mut value = self.resolve_val(operand, remap);
+        let (kind, abi) = match ty {
+            MlirType::AvocetStr => ("str", "ptr"),
+            MlirType::I64 => ("i64", "i64"),
+            MlirType::I1 => {
+                let wide = self.fresh("bool");
+                let _ = writeln!(out, "  {wide} = zext i1 {value} to i64");
+                value = wide;
+                ("bool", "i64")
+            }
+            MlirType::F64 => ("f64", "double"),
+            MlirType::F32 => {
+                let wide = self.fresh("double");
+                let _ = writeln!(out, "  {wide} = fpext float {value} to double");
+                value = wide;
+                ("f64", "double")
+            }
+            _ => return,
+        };
+        self.decls
+            .insert(format!("declare void @avocet_aot_print_{kind}({abi})"));
+        let _ = writeln!(out, "  call void @avocet_aot_print_{kind}({abi} {value})");
+    }
+
     fn emit_terminator(
         &self,
         out: &mut String,
@@ -1825,22 +2020,24 @@ fn is_llvm_terminator(line: &str) -> bool {
 
 /// Searches for a host LLVM `-O3` compiler (`clang`, `clang-19`, `clang-18`, or `llc`).
 pub fn find_llvm_o3_compiler() -> Option<String> {
+    let available = |bin: &str| {
+        Command::new(bin)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    };
     if let Ok(explicit) = std::env::var("AVOCET_LLVM_CLANG")
         && !explicit.trim().is_empty()
     {
-        return Some(explicit);
+        return available(&explicit).then_some(explicit);
     }
     let candidates = [
         "clang", "clang-20", "clang-19", "clang-18", "clang-17", "llc",
     ];
     for bin in candidates {
-        if Command::new(bin)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-        {
+        if available(bin) {
             return Some(bin.to_string());
         }
     }
@@ -1854,7 +2051,16 @@ pub fn compile_llvm_ir_to_object(llvm_ir: &str) -> Result<LlvmToolStatus, String
     let Some(tool) = find_llvm_o3_compiler() else {
         return Ok(LlvmToolStatus::NotInstalled);
     };
+    let object_bytes = compile_llvm_ir_with(&tool, llvm_ir)?;
+    Ok(LlvmToolStatus::Compiled {
+        tool,
+        opt_level: "-O3".to_string(),
+        object_bytes,
+    })
+}
 
+/// Compiles host LLVM IR with an already selected LLVM command.
+pub fn compile_llvm_ir_with(tool: &str, llvm_ir: &str) -> Result<Vec<u8>, String> {
     let seq = LLVM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let tmp_dir = std::env::temp_dir();
@@ -1869,24 +2075,27 @@ pub fn compile_llvm_ir_to_object(llvm_ir: &str) -> Result<LlvmToolStatus, String
         )
     })?;
 
-    let status = if Path::new(&tool)
+    let status = if Path::new(tool)
         .file_name()
         .and_then(|s| s.to_str())
         .is_some_and(|n| n.starts_with("llc"))
     {
-        Command::new(&tool)
+        Command::new(tool)
             .args(["-O3", "-filetype=obj"])
             .arg(&ll_path)
             .arg("-o")
             .arg(&obj_path)
             .output()
     } else {
-        Command::new(&tool)
-            .args(["-O3", "-c", "-x", "ir", "-Wno-override-module"])
-            .arg(&ll_path)
-            .arg("-o")
-            .arg(&obj_path)
-            .output()
+        let mut command = Command::new(tool);
+        command.args(["-O3", "-c", "-x", "ir", "-Wno-override-module"]);
+        if let Some(triple) = llvm_ir
+            .lines()
+            .find_map(|line| line.strip_prefix("target triple = \"")?.strip_suffix('"'))
+        {
+            command.arg("-target").arg(triple);
+        }
+        command.arg(&ll_path).arg("-o").arg(&obj_path).output()
     };
 
     let _ = fs::remove_file(&ll_path);
@@ -1900,14 +2109,9 @@ pub fn compile_llvm_ir_to_object(llvm_ir: &str) -> Result<LlvmToolStatus, String
     }
 
     let bytes = fs::read(&obj_path)
-        .map_err(|e| format!("failed to read LLVM object '{}': {e}", obj_path.display()))?;
+        .map_err(|e| format!("failed to read LLVM object '{}': {e}", obj_path.display()));
     let _ = fs::remove_file(&obj_path);
-
-    Ok(LlvmToolStatus::Compiled {
-        tool,
-        opt_level: "-O3".to_string(),
-        object_bytes: bytes,
-    })
+    bytes
 }
 
 fn format_llvm_sym(name: &str) -> String {

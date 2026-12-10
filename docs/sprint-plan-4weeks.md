@@ -50,7 +50,7 @@ avocet-lang/
 | **부트스트랩 언어** | Rust (Edition 2024, MSRV 1.85+) | 컴파일러 AST/IR 안전성, Cranelift·Salsa 생태계 직결 |
 | **증분 컴파일 엔진** | `salsa` | `avocet check`, `avocet mcp`, `avocet lsp`가 메모리 내 AST 캐시를 공유 (10ms 미만 응답) |
 | **Debug 코드 생성** | `cranelift-codegen`, `cranelift-jit` | LLVM 대비 빌드 속도 10배 이상 빠름, 순수 Rust 의존성 |
-| **Release / 이기종** | `melior` (MLIR Rust 바인딩) + `llvm-sys` | Phase 3부터 feature flag(`--features mlir`)로 분리해 초기 빌드 시간 보호 |
+| **Release / 이기종** | Rust MLIR 표현과 텍스트 방출, 외부 `mlir-opt`와 LLVM 도구 | CLI의 `mlir` 기능으로 제공하며 Week 57에서 구현 방식을 확정 |
 | **CLI 및 직렬화** | `clap`, `serde`, `serde_json`, `miette` | AI-JSON(`--error-format=ai-json`)과 사람용 터미널 출력 동시 지원 |
 | **스냅샷 테스트** | `insta`, `proptest` | 파서 에러 복구·AI-JSON 출력 회귀 검증 및 계약 퍼징 테스트 |
 | **CI / 빌드 가속** | GitHub Actions + `cargo-nextest` + `sccache` | PR마다 UI 스냅샷 테스트와 AI-JSON 스키마 유효성 자동 검증 |

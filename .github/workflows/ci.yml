@@ -203,6 +203,8 @@ jobs:
           MLIR_OPT="$MLIR_OPT_BIN" cargo run -p avocet-cli --features mlir -- emit-mlir tests/ui/pass/bank_contract.avo --verify
           MLIR_OPT="$MLIR_OPT_BIN" cargo run -p avocet-cli --features mlir -- emit-mlir tests/ui/pass/mlir_contract_loop_bce.avo --lower-scf --verify
           AVOCET_LLVM_CLANG="$CLANG_BIN" cargo run -p avocet-cli --features mlir -- emit-mlir tests/ui/pass/mlir_contract_loop_bce.avo --emit-llvm --verify
+          cargo build -p avocet-rt
+          AVOCET_LLVM_CLANG="$CLANG_BIN" AVOCET_TEST_REQUIRE_LLVM=1 cargo test -p avocet-cli --test release_build_e2e
 
   cross-target-matrix:
     name: 4-Target Cross-Compilation Matrix (x86_64, ARM64, RISC-V, WASM)

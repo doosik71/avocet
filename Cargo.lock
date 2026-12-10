@@ -162,6 +162,7 @@ dependencies = [
  "avocet-hir",
  "avocet-mir",
  "avocet-parser",
+ "avocet-rt",
  "insta",
  "libloading",
  "naga",

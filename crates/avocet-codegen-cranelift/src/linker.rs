@@ -95,19 +95,13 @@ pub(crate) fn build_native(
     fat: Option<&avocet_hal::FatBinary>,
 ) -> Result<BuildReport, String> {
     let total_start = Instant::now();
-
-    if let Some(parent) = opts.output_path.parent()
-        && !parent.as_os_str().is_empty()
+    if !opts.emit_object_only
+        && let Some(triple) = opts.target_triple.as_deref()
     {
-        fs::create_dir_all(parent).map_err(|e| {
-            format!(
-                "failed to create output directory '{}': {e}",
-                parent.display()
-            )
-        })?;
+        create_output_dir(&opts.output_path)?;
+        return build_cross_native(mir, triple, opts, fat, total_start);
     }
-
-    if opts.emit_object_only {
+    build_host_object(mir, opts, |emit_c_main| {
         let obj = compile_to_object(
             mir,
             &ObjectOptions {
@@ -115,15 +109,31 @@ pub(crate) fn build_native(
                     .output_path
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .unwrap_or("avocet_obj")
+                    .unwrap_or("avocet_aot")
                     .to_string(),
-                require_main: false,
-                emit_c_main: false,
+                require_main: !opts.emit_object_only,
+                emit_c_main,
                 target_triple: opts.target_triple.clone(),
             },
             fat,
         )?;
-        fs::write(&opts.output_path, &obj.bytes).map_err(|e| {
+        Ok((obj.bytes, obj.compile_ms))
+    })
+}
+
+/// Writes or links an object produced by a host backend. The callback emits a C main
+/// only when the system linker uses the runtime static library directly.
+pub fn build_host_object(
+    mir: &MirProgram,
+    opts: &BuildOptions,
+    compile: impl FnOnce(bool) -> Result<(Vec<u8>, f64), String>,
+) -> Result<BuildReport, String> {
+    let total_start = Instant::now();
+    create_output_dir(&opts.output_path)?;
+
+    if opts.emit_object_only {
+        let (object, compile_ms) = compile(false)?;
+        fs::write(&opts.output_path, &object).map_err(|e| {
             format!(
                 "failed to write object file '{}': {e}",
                 opts.output_path.display()
@@ -132,44 +142,29 @@ pub(crate) fn build_native(
         let target_label = opts.target_triple.as_deref().unwrap_or("host");
         return Ok(BuildReport {
             output_path: opts.output_path.clone(),
-            object_bytes: obj.bytes.len(),
-            compile_ms: obj.compile_ms,
+            object_bytes: object.len(),
+            compile_ms,
             link_ms: 0.0,
             total_ms: total_start.elapsed().as_secs_f64() * 1000.0,
             linker_used: format!("none (--emit-obj, target={target_label})"),
         });
     }
 
-    // Cross-target linking path (e.g., `aarch64-unknown-linux-gnu`, `riscv64gc-unknown-linux-gnu`)
-    if let Some(triple) = opts.target_triple.as_deref() {
-        return build_cross_native(mir, triple, opts, fat, total_start);
+    if opts.target_triple.is_some() {
+        return Err("host object linker requires the host target".into());
     }
 
     let native = NativeLibs::for_programs(opts, [mir]);
     let rt = find_rt_artifacts()?;
     let prefer_direct_cc = cfg!(unix) && rt.staticlib.is_some() && has_cc_linker();
 
-    let obj = compile_to_object(
-        mir,
-        &ObjectOptions {
-            module_name: opts
-                .output_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("avocet_aot")
-                .to_string(),
-            require_main: true,
-            emit_c_main: prefer_direct_cc,
-            target_triple: None,
-        },
-        fat,
-    )?;
+    let (object, compile_ms) = compile(prefer_direct_cc)?;
 
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let obj_ext = if cfg!(windows) { "obj" } else { "o" };
     let tmp_obj = std::env::temp_dir().join(format!("avocet_aot_{pid}_{seq}.{obj_ext}"));
-    fs::write(&tmp_obj, &obj.bytes).map_err(|e| {
+    fs::write(&tmp_obj, &object).map_err(|e| {
         format!(
             "failed to write temporary object '{}': {e}",
             tmp_obj.display()
@@ -203,12 +198,26 @@ pub(crate) fn build_native(
 
     Ok(BuildReport {
         output_path: opts.output_path.clone(),
-        object_bytes: obj.bytes.len(),
-        compile_ms: obj.compile_ms,
+        object_bytes: object.len(),
+        compile_ms,
         link_ms,
         total_ms: total_start.elapsed().as_secs_f64() * 1000.0,
         linker_used,
     })
+}
+
+fn create_output_dir(output: &Path) -> Result<(), String> {
+    if let Some(parent) = output.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create output directory '{}': {e}",
+                parent.display()
+            )
+        })?;
+    }
+    Ok(())
 }
 
 /// Compiles a multi-module/multi-package project into per-module relocatable `.o`/`.obj` files
@@ -499,6 +508,11 @@ fn find_rt_artifacts() -> Result<RtArtifacts, String> {
 fn scan_rt_artifacts(search_dirs: &[PathBuf]) -> RtArtifacts {
     let mut rlib: Option<(PathBuf, SystemTime)> = None;
     let mut staticlib: Option<(PathBuf, SystemTime)> = None;
+    let host_archive = if cfg!(target_env = "msvc") {
+        "avocet_rt.lib"
+    } else {
+        "libavocet_rt.a"
+    };
 
     for dir in search_dirs {
         let Ok(entries) = fs::read_dir(dir) else {
@@ -522,9 +536,7 @@ fn scan_rt_artifacts(search_dirs: &[PathBuf]) -> RtArtifacts {
                 && rlib.as_ref().is_none_or(|(_, t)| mtime >= *t)
             {
                 rlib = Some((path.clone(), mtime));
-            } else if (name == "libavocet_rt.a" || name == "avocet_rt.lib")
-                && staticlib.as_ref().is_none_or(|(_, t)| mtime >= *t)
-            {
+            } else if name == host_archive && staticlib.as_ref().is_none_or(|(_, t)| mtime >= *t) {
                 staticlib = Some((path.clone(), mtime));
             }
         }

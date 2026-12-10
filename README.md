@@ -16,7 +16,7 @@ Avocet은 **C의 실행 속도**, **Python의 간결한 문법**, **Rust의 메�
 
 ## 현재 지원 범위
 
-- Debug와 Release 모두 Cranelift AOT로 네이티브 실행 파일을 생성합니다. Release는 MLIR 분석과 실험적 LLVM IR 방출(`--emit-llvm-ir`)을 제공합니다.
+- Debug는 Cranelift AOT를 사용합니다. Release는 지원되는 호스트 프로그램의 LLVM IR을 `clang -O3` 또는 `llc -O3`로 컴파일하고 런타임과 링크합니다. LLVM 도구가 없거나 프로그램이 지원 범위를 벗어나면 경고와 함께 Cranelift를 사용합니다. `--emit-llvm-ir`로 IR을 저장할 수 있습니다.
 - WebAssembly는 코어 모듈의 스칼라 함수 호출을 지원합니다. WASI 런타임과 호출 가능한 Component Model 내보내기는 개발 계획에 포함됩니다.
 - 구조적 동시성 실행과 일반 코드 경로의 Perceus 메모리 회수는 보완 중입니다. [마일스톤](docs/milestone.md) · [보완 계획](docs/remediation-plan.md)
 

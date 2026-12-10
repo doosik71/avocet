@@ -10,8 +10,6 @@ description = "Avocet MLIR dialect (`avocet.*`) and Release/heterogeneous progre
 default = []
 # Enables MLIR dialect pipeline activation across CLI and downstream crates
 mlir = []
-# Enables native C-API `libMLIR-C` / `melior` + `llvm-sys` FFI bridge when system LLVM/MLIR is installed
-mlir-sys = ["mlir"]
 
 [dependencies]
 avocet-hal.workspace = true
@@ -19,6 +17,7 @@ avocet-diag.workspace = true
 avocet-hir.workspace = true
 avocet-mir.workspace = true
 avocet-parser.workspace = true
+avocet-rt.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

@@ -41,7 +41,7 @@ Avocet is a statically typed, natively compiled, heterogeneous language (CPU, WA
 | Result | `Result<T, E>` (`Ok(v)` / `Err(e)`) | Exhaustive error paths (`.map`, `.map_err`) |
 | Lambda | `\|a, b\| a + b`, `\|\| expr`, `\|x\| { ... }` | Bidirectional type inference |
 | Imports & Privacy | `use std.http` / `use std.json as j` | `pub` required for cross-module access (`E4011`). A module is a file: `use geo.shapes` names `geo/shapes.avo` under the directory of the file being built (in a single-file build), or a package's entry file (`src/main.avo` or `src/lib.avo`) through `geo = { path = "..." }` in `Avocet.toml`. Another module's types are named through it (`sh.Box`, `sh.Shape.Dot(p)`). A `use` that names neither is `E4002` |
-| Build & Run | `avocet build [--release]` / `avocet run [--release] [-- ARGS]` | Debug: Cranelift AOT; Release: MLIR → `noalias` LLVM |
+| Build & Run | `avocet build [--release]` / `avocet run [--release] [-- ARGS]` | Debug uses Cranelift AOT. Release uses MLIR and LLVM `-O3` for supported host programs, with a warning and Cranelift fallback when needed. |
 | Entry Point | `pub fn main()` / `pub fn main() -> i32` | No parameters: read arguments with `std.env.args()`. The returned `i32` is the exit status; `std.process.exit(code)` ends the process early |
 | Packages | `Avocet.toml`, `Avocet.lock`, `avocet pkg <init\|add\|lock\|tree>` | Local path & Git deps, multi-package workspaces |
 | Canonical Format | `avocet fmt <paths> [--check]` | Idempotent One-Obvious-Way AST formatter |

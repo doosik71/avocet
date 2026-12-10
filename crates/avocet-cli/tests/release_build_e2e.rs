@@ -17,6 +17,130 @@ fn temp_file(prefix: &str, ext: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn release_uses_llvm_for_runtime_calls_and_matches_debug_and_fallback() {
+    let source = temp_file("avocet_llvm_runtime", "avo");
+    let exe_ext = if cfg!(windows) { "exe" } else { "bin" };
+    let debug = temp_file("avocet_llvm_debug", exe_ext);
+    let release = temp_file("avocet_llvm_release", exe_ext);
+    let fallback = temp_file("avocet_llvm_fallback", exe_ext);
+    let ir = temp_file("avocet_llvm_runtime", "ll");
+    fs::write(
+        &source,
+        r#"
+fn source() -> [i64] {
+    return [1, 2, 3]
+}
+
+fn show_first(values: [i64]) {
+    print(values[0])
+}
+
+fn limit(n: i64) -> bool
+    requires n >= 0
+{
+    return n < 10
+}
+
+pub fn main() {
+    let original = source()
+    let mut copy = original
+    copy[0] = 42
+    let label = "LLVM ✓"
+    print(label)
+    show_first(original)
+    show_first(copy)
+    print(copy.len)
+    print(limit(label.len))
+}
+"#,
+    )
+    .unwrap();
+
+    let build = |dest: &std::path::Path, profile: &[&str], disable_llvm: bool| {
+        let mut command = Command::new(avocet_bin());
+        command
+            .arg("build")
+            .args(profile)
+            .arg(&source)
+            .arg("-o")
+            .arg(dest);
+        if dest == release {
+            command.arg("--emit-llvm-ir").arg(&ir);
+        }
+        if disable_llvm {
+            command.env("AVOCET_LLVM_CLANG", source.with_extension("missing-llvm"));
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        output
+    };
+    let run = |path: &std::path::Path| {
+        let output = Command::new(path).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .replace("\r\n", "\n")
+    };
+
+    build(&debug, &[], false);
+    let optimized = build(&release, &["--release"], false);
+    let stdout = String::from_utf8_lossy(&optimized.stdout);
+    let llvm_used = stdout.contains("[LLVM -O3:");
+    if llvm_used || std::env::var_os("AVOCET_TEST_REQUIRE_LLVM").is_some() {
+        assert!(llvm_used, "{optimized:?}");
+        let ir = fs::read_to_string(&ir).unwrap();
+        assert!(ir.contains("define i64 @avocet_user_main()"));
+        assert!(ir.contains("call ptr @avocet_cow_list("));
+        assert!(ir.contains("call i64 @avocet_list_get("));
+        assert!(ir.contains("call void @avocet_aot_print_str("));
+        assert!(ir.contains("call void @avocet_aot_print_bool("));
+        let run_cli = Command::new(avocet_bin())
+            .args(["run", "--release"])
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(run_cli.status.success(), "{run_cli:?}");
+        assert_eq!(
+            String::from_utf8(run_cli.stdout)
+                .unwrap()
+                .replace("\r\n", "\n"),
+            run(&debug)
+        );
+    } else {
+        let stderr = String::from_utf8_lossy(&optimized.stderr);
+        assert!(
+            stderr.contains("LLVM compiler unavailable"),
+            "{optimized:?}"
+        );
+    }
+    let missing = build(&fallback, &["--release"], true);
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("LLVM compiler unavailable"));
+    assert!(String::from_utf8_lossy(&missing.stdout).contains("[Cranelift fallback]"));
+    assert_eq!(run(&debug), "LLVM ✓\n1\n42\n3\ntrue\n");
+    assert_eq!(run(&release), run(&debug));
+    assert_eq!(run(&fallback), run(&debug));
+    if llvm_used {
+        let body = fs::read_to_string(&source).unwrap();
+        fs::write(&source, body.replace("limit(label.len)", "limit(-1)")).unwrap();
+        let failure = Command::new(avocet_bin())
+            .args(["run", "--release"])
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert_eq!(failure.status.code(), Some(101), "{failure:?}");
+        let stderr = String::from_utf8_lossy(&failure.stderr);
+        assert!(
+            stderr.contains("contract or assertion failed"),
+            "{failure:?}"
+        );
+        assert!(!stderr.contains("falling back to Cranelift"), "{failure:?}");
+    }
+    for path in [source, debug, release, fallback, ir] {
+        fs::remove_file(path).unwrap();
+    }
+}
+
+#[test]
 fn build_release_emits_verified_llvm_ir_and_runs_native_binary_with_contracts_and_fbip() {
     let src_path = temp_file("avocet_release_full", "avo");
     let exe_ext = if cfg!(windows) { "exe" } else { "bin" };

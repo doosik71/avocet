@@ -18,6 +18,8 @@ Avocet의 백엔드는 단일 중간 표현(**Avocet MIR**)에서 출발해 개�
 | **Debug** (`avocet check` / `run`) | Avocet MIR → **Cranelift** | 밀리초 단위 증분 컴파일, AI-JSON 검증 루프 가속 | 호스트 CPU (x86_64, ARM64), WASM |
 | **Release** (`avocet build --release`) | Avocet MIR → **MLIR → LLVM / SPIR-V** | C급 실행 속도, 이기종 단일 바이너리(Fat Binary) 생성 | CPU, WASM(WASI 0.2), CUDA, SPIR-V(Vulkan/Metal/WebGPU) |
 
+Week 57에서 네이티브 Release의 구현을 Rust MLIR 표현과 텍스트 방출로 확정했습니다. 내장 검증기가 SSA와 다이얼렉트를 검사하고, 외부 `mlir-opt --allow-unregistered-dialect`를 사용해 방출 텍스트를 추가로 검증할 수 있습니다. 지원되는 호스트 프로그램은 외부 LLVM 도구가 오브젝트로 컴파일하고 시스템 링커가 Avocet 런타임을 연결합니다. 실행 가능한 IR과 분석용 IR의 범위는 [백엔드 문서](../../crates/avocet-codegen-mlir/README.md)에 정리했습니다.
+
 ---
 
 ## 2. 전용 `avocet` MLIR 다이얼렉트 설계

@@ -162,7 +162,7 @@ enum Commands {
         error_format: ErrorFormat,
     },
     /// Compile a `.avo` program or multi-package workspace into a standalone native binary
-    /// (Debug: Cranelift AOT; `--release`: MLIR → `noalias` LLVM IR → `-O3` Release pipeline).
+    /// Debug uses Cranelift AOT. Release uses LLVM -O3 for supported host programs.
     Build {
         /// Path to a `.avo` entry file, project directory, or `Avocet.toml` (defaults to current workspace).
         file: Option<PathBuf>,
@@ -178,7 +178,7 @@ enum Commands {
         /// Build target triple (default: host native; supports `x86_64-*`, `aarch64-*`, `riscv64-*`, `wasm32-wasip2`).
         #[arg(long)]
         target: Option<String>,
-        /// Build in optimized Release mode (MLIR contract BCE + MVS `noalias` + LLVM `-O3` pipeline).
+        /// Build with LLVM -O3 where supported, with a warning on Cranelift fallback.
         #[arg(long)]
         release: bool,
         /// Emit only the relocatable native `.o`/`.obj` object file without linking.
@@ -190,7 +190,7 @@ enum Commands {
         /// Embed GPU kernels and report dispatch failures instead of falling back to the CPU.
         #[arg(long)]
         strict_gpu: bool,
-        /// Optional path to also dump the verified LLVM IR (`.ll`) generated in `--release` or WASM mode.
+        /// Save the native LLVM IR, or analysis IR when the native build uses Cranelift.
         #[arg(long)]
         emit_llvm_ir: Option<PathBuf>,
         /// Optional path to emit WASI Component Model `.wit` interface definitions.
@@ -1087,27 +1087,6 @@ fn run_build_dispatch(
                         ),
                     });
 
-            let mut release_note = String::new();
-            if release {
-                let entry_mod = compiled
-                    .modules
-                    .iter()
-                    .find(|m| m.pkg.name == entry_pkg.name)
-                    .expect("entry package present");
-                match run_mlir_release_checks(
-                    &entry_mod.pkg.entry_file,
-                    &entry_mod.mir,
-                    target,
-                    emit_llvm_ir,
-                ) {
-                    Ok(summary) => release_note = summary,
-                    Err(err) => {
-                        eprintln!("error: MLIR Release optimization/LLVM lowering failed: {err}");
-                        return ExitCode::from(2);
-                    }
-                }
-            }
-
             let project_mirs: Vec<(String, &avocet_mir::MirProgram)> = compiled
                 .modules
                 .iter()
@@ -1126,9 +1105,25 @@ fn run_build_dispatch(
                 target_triple: cross_triple,
                 ffi: ffi_link_options(),
             };
-            let build = gpu.build_project(&project_mirs, &entry_pkg.module_name, &opts);
+            let entry_mod = compiled
+                .modules
+                .iter()
+                .find(|m| m.pkg.name == entry_pkg.name)
+                .expect("entry package present");
+            let build = build_project_with_profile(
+                (
+                    &entry_mod.pkg.entry_file,
+                    &entry_mod.mir,
+                    &entry_pkg.module_name,
+                ),
+                &project_mirs,
+                &opts,
+                release,
+                gpu,
+                emit_llvm_ir,
+            );
             match build {
-                Ok(report) => {
+                Ok((report, release_note)) => {
                     match error_format {
                         ErrorFormat::AiJson => {
                             let ok = AiJsonReport::from_diagnostics(Vec::new());
@@ -1184,20 +1179,6 @@ fn run_aot_dispatch(
                     return ExitCode::from(2);
                 }
             };
-            if release {
-                let entry_mod = compiled
-                    .modules
-                    .iter()
-                    .find(|m| m.pkg.name == entry_pkg.name)
-                    .expect("entry package present");
-                if let Err(err) =
-                    run_mlir_release_checks(&entry_mod.pkg.entry_file, &entry_mod.mir, None, None)
-                {
-                    eprintln!("error: MLIR Release optimization/LLVM lowering failed: {err}");
-                    return ExitCode::from(2);
-                }
-            }
-
             let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
             let pid = std::process::id();
             let ext = if cfg!(windows) { ".exe" } else { "" };
@@ -1213,7 +1194,23 @@ fn run_aot_dispatch(
                 target_triple: None,
                 ffi: ffi_link_options(),
             };
-            if let Err(err) = gpu.build_project(&project_mirs, &entry_pkg.module_name, &opts) {
+            let entry_mod = compiled
+                .modules
+                .iter()
+                .find(|m| m.pkg.name == entry_pkg.name)
+                .expect("entry package present");
+            if let Err(err) = build_project_with_profile(
+                (
+                    &entry_mod.pkg.entry_file,
+                    &entry_mod.mir,
+                    &entry_pkg.module_name,
+                ),
+                &project_mirs,
+                &opts,
+                release,
+                gpu,
+                None,
+            ) {
                 eprintln!("error: workspace AOT build failed: {err}");
                 return ExitCode::from(2);
             }
@@ -1691,20 +1688,9 @@ fn run_build(
         Err(code) => return code,
     };
 
-    let mut release_note = String::new();
-    if release || emit_llvm_ir.is_some() {
-        match run_mlir_release_checks(path, &mir, opts.target_triple.as_deref(), emit_llvm_ir) {
-            Ok(summary) => release_note = summary,
-            Err(err) => {
-                eprintln!("error: MLIR Release optimization/LLVM lowering failed: {err}");
-                return ExitCode::from(2);
-            }
-        }
-    }
-
-    let build = gpu.build_source(path, &mir, opts);
+    let build = build_source_with_profile(path, &mir, opts, release, gpu, emit_llvm_ir);
     match build {
-        Ok(report) => {
+        Ok((report, release_note)) => {
             match error_format {
                 ErrorFormat::AiJson => {
                     let ok = AiJsonReport::from_diagnostics(Vec::new());
@@ -1794,13 +1780,64 @@ impl GpuBuild {
     }
 }
 
-#[cfg(feature = "mlir")]
-fn run_mlir_release_checks(
+type ProfileBuild = Result<(avocet_codegen_cranelift::BuildReport, String), String>;
+
+fn build_source_with_profile(
     path: &Path,
     mir: &avocet_mir::MirProgram,
-    target_spec: Option<&str>,
+    opts: &BuildOptions,
+    release: bool,
+    gpu: GpuBuild,
     emit_llvm_ir: Option<&Path>,
-) -> Result<String, String> {
+) -> ProfileBuild {
+    build_with_profile(
+        path,
+        mir,
+        opts,
+        release,
+        emit_llvm_ir,
+        gpu.enabled()
+            .then_some("GPU fat builds use the Cranelift host wrapper"),
+        || gpu.build_source(path, mir, opts),
+    )
+}
+
+fn build_project_with_profile(
+    (path, mir, entry): (&Path, &avocet_mir::MirProgram, &str),
+    modules: &[(String, &avocet_mir::MirProgram)],
+    opts: &BuildOptions,
+    release: bool,
+    gpu: GpuBuild,
+    emit_llvm_ir: Option<&Path>,
+) -> ProfileBuild {
+    let restriction = if modules.len() != 1 {
+        Some("multi-package linking uses the Cranelift module ABI")
+    } else if gpu.enabled() {
+        Some("GPU fat builds use the Cranelift host wrapper")
+    } else {
+        None
+    };
+    build_with_profile(path, mir, opts, release, emit_llvm_ir, restriction, || {
+        gpu.build_project(modules, entry, opts)
+    })
+}
+
+#[cfg(feature = "mlir")]
+fn build_with_profile(
+    path: &Path,
+    mir: &avocet_mir::MirProgram,
+    build: &BuildOptions,
+    release: bool,
+    emit_llvm_ir: Option<&Path>,
+    restriction: Option<&str>,
+    fallback: impl FnOnce() -> Result<avocet_codegen_cranelift::BuildReport, String>,
+) -> ProfileBuild {
+    use avocet_codegen_mlir as llvm;
+    use std::time::Instant;
+
+    if !release && emit_llvm_ir.is_none() {
+        return Ok((fallback()?, String::new()));
+    }
     let mod_name = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1810,18 +1847,22 @@ fn run_mlir_release_checks(
         module_name: mod_name,
         include_tests: false,
     };
-    let rel = match target_spec {
+    let analysis = match build.target_triple.as_deref() {
         Some(spec) => {
             let ct = avocet_codegen_mlir::CompileTarget::parse(spec)?;
-            avocet_codegen_mlir::emit_llvm_for_target(mir, &opts, ct)?
+            avocet_codegen_mlir::emit_llvm_for_target(mir, &opts, ct)
         }
-        None => avocet_codegen_mlir::emit_llvm_release(mir, &opts)?,
+        None => avocet_codegen_mlir::emit_llvm_release(mir, &opts),
     };
-    if let Some(ll_path) = emit_llvm_ir {
-        fs::write(ll_path, &rel.llvm.llvm_ir)
-            .map_err(|e| format!("failed to write LLVM IR '{}': {e}", ll_path.display()))?;
-    }
-    Ok(format!(
+    let rel = match analysis {
+        Ok(report) => report,
+        Err(err) if emit_llvm_ir.is_none() => {
+            eprintln!("warning: LLVM Release unavailable: {err}; falling back to Cranelift");
+            return Ok((fallback()?, " [Cranelift fallback]".into()));
+        }
+        Err(err) => return Err(err),
+    };
+    let summary = format!(
         " [MLIR->LLVM: noalias={}, bce={}/{}, assumes={}, inline={}, folded={}]",
         rel.llvm.noalias_stats.total_noalias_params,
         rel.contract_opt.eliminated_bounds_checks,
@@ -1829,20 +1870,84 @@ fn run_mlir_release_checks(
         rel.llvm.assume_intrinsics,
         rel.hot_opt.alwaysinline_fns + rel.hot_opt.inlinehint_fns,
         rel.hot_opt.folded_arith_ops,
-    ))
+    );
+    let write_ir = |ir: &str| -> Result<(), String> {
+        if let Some(path) = emit_llvm_ir {
+            fs::write(path, ir)
+                .map_err(|err| format!("failed to write LLVM IR '{}': {err}", path.display()))?;
+        }
+        Ok(())
+    };
+    if release {
+        let library_object = (build.emit_object_only
+            && !mir.functions.iter().any(|f| f.sig.name == "main"))
+        .then_some("library objects use the Cranelift object ABI");
+        let selection = restriction
+            .or(library_object)
+            .or(build
+                .target_triple
+                .as_ref()
+                .map(|_| "explicit native targets use Cranelift"))
+            .map_or_else(
+                || llvm::native_release_support(mir, &rel.module),
+                |reason| Err(reason.into()),
+            )
+            .and_then(|()| {
+                llvm::find_llvm_o3_compiler()
+                    .ok_or_else(|| "LLVM compiler unavailable (clang or llc)".into())
+            });
+        match selection {
+            Ok(tool) => {
+                let report =
+                    avocet_codegen_cranelift::build_host_object(mir, build, |emit_c_main| {
+                        let start = Instant::now();
+                        let ir = llvm::native_release_ir(
+                            &rel.module,
+                            !build.emit_object_only,
+                            emit_c_main,
+                        )?;
+                        write_ir(&ir)?;
+                        let object = llvm::compile_llvm_ir_with(&tool, &ir)?;
+                        Ok((object, start.elapsed().as_secs_f64() * 1000.0))
+                    })?;
+                return Ok((report, format!("{summary} [LLVM -O3: {tool}]")));
+            }
+            Err(reason) => {
+                eprintln!("warning: LLVM Release unavailable: {reason}; falling back to Cranelift")
+            }
+        }
+    }
+    write_ir(&rel.llvm.llvm_ir)?;
+    let summary = if release {
+        format!("{summary} [Cranelift fallback]")
+    } else {
+        summary
+    };
+    Ok((fallback()?, summary))
 }
 
 #[cfg(not(feature = "mlir"))]
-fn run_mlir_release_checks(
+fn build_with_profile(
     _path: &Path,
     _mir: &avocet_mir::MirProgram,
-    _target_spec: Option<&str>,
-    _emit_llvm_ir: Option<&Path>,
-) -> Result<String, String> {
-    Err(
-        "Release MLIR->LLVM pipeline requires building `avocet-cli` with `--features mlir`"
-            .to_string(),
-    )
+    _build: &BuildOptions,
+    release: bool,
+    emit_llvm_ir: Option<&Path>,
+    _restriction: Option<&str>,
+    fallback: impl FnOnce() -> Result<avocet_codegen_cranelift::BuildReport, String>,
+) -> ProfileBuild {
+    if emit_llvm_ir.is_some() {
+        return Err("emitting LLVM IR requires the CLI's mlir feature".into());
+    }
+    let summary = if release {
+        eprintln!(
+            "warning: LLVM Release unavailable: CLI built without the mlir feature; falling back to Cranelift"
+        );
+        " [Cranelift fallback]"
+    } else {
+        ""
+    };
+    Ok((fallback()?, summary.into()))
 }
 
 fn run_aot(
@@ -1857,13 +1962,6 @@ fn run_aot(
         Err(code) => return code,
     };
 
-    if release {
-        if let Err(err) = run_mlir_release_checks(path, &mir, None, None) {
-            eprintln!("error: MLIR Release optimization/LLVM lowering failed: {err}");
-            return ExitCode::from(2);
-        }
-    }
-
     let seq = RUN_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let ext = if cfg!(windows) { ".exe" } else { "" };
@@ -1876,7 +1974,7 @@ fn run_aot(
         ffi: ffi_link_options(),
     };
 
-    if let Err(err) = gpu.build_source(path, &mir, &opts) {
+    if let Err(err) = build_source_with_profile(path, &mir, &opts, release, gpu, None) {
         eprintln!("error: AOT build failed: {err}");
         return ExitCode::from(2);
     }

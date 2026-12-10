@@ -43,7 +43,7 @@ Avocet은 정적 타입·네이티브 컴파일·이기종(CPU, WASM, GPU) 언�
 | Result | `Result<T, E>` (`Ok(v)` / `Err(e)`) | 모든 실패 경로 명시 (`.map`, `.map_err`) |
 | 람다 | `\|a, b\| a + b`, `\|\| expr`, `\|x\| { ... }` | 양방향 타입 추론 지원 |
 | 모듈·가시성 | `use std.http` / `use std.json as j` | 외부 모듈 접근 시 `pub` 필수 (`E4011`). 모듈은 파일이다. 단일 파일 빌드에서 `use geo.shapes`는 빌드하는 파일의 디렉터리 아래 `geo/shapes.avo`를 가리키고, `Avocet.toml`의 `geo = { path = "..." }`로는 패키지의 진입 파일(`src/main.avo` 또는 `src/lib.avo`)을 가리킨다. 다른 모듈의 타입은 별칭으로 부른다(`sh.Box`, `sh.Shape.Dot(p)`). 둘 다 아닌 `use`는 `E4002`다 |
-| 빌드·실행 | `avocet build [--release]` / `avocet run [--release] [-- ARGS]` | Debug: Cranelift AOT, Release: MLIR → `noalias` LLVM |
+| 빌드·실행 | `avocet build [--release]` / `avocet run [--release] [-- ARGS]` | Debug는 Cranelift AOT를 사용한다. Release는 지원되는 호스트 프로그램을 MLIR과 LLVM `-O3`로 컴파일하며, 폴백 시 경고와 함께 Cranelift를 사용한다. |
 | 진입점 | `pub fn main()` / `pub fn main() -> i32` | 매개변수 없음: 인자는 `std.env.args()`로 읽는다. 반환한 `i32`가 종료 코드이며, `std.process.exit(code)`로 일찍 끝낼 수 있다 |
 | 패키지 관리 | `Avocet.toml`, `Avocet.lock`, `avocet pkg <init\|add\|lock\|tree>` | 로컬·Git 의존성, 멀티 패키지 워크스페이스 지원 |
 | 정규 포매터 | `avocet fmt <paths> [--check]` | 멱등 AST 기반 One-Obvious-Way 포매터 |

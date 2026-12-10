@@ -12,7 +12,7 @@ pub use incremental::{IncrementalBuildReport, IncrementalProject};
 pub use jit::NativeExport;
 pub use jit::jit_ffi::FfiLinkOptions;
 pub use jit::jit_project::{memory_coverage_diagnostics, native_codegen_diagnostics};
-pub use linker::{BuildOptions, BuildReport};
+pub use linker::{BuildOptions, BuildReport, build_host_object};
 
 use std::fmt::Write;
 

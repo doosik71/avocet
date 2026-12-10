@@ -64,8 +64,7 @@ pub fn lower_mir_to_mlir(program: &MirProgram, options: &MlirLowerOptions) -> Ml
     for imp in &program.impls {
         for m in &imp.methods {
             let ret = ty_to_mlir_ret(&m.sig.return_type);
-            fn_ret_tys.insert(m.cfg.name.clone(), ret.clone());
-            fn_ret_tys.insert(format!(".{}", m.sig.name), ret);
+            fn_ret_tys.insert(m.cfg.name.clone(), ret);
         }
     }
 
@@ -1053,6 +1052,14 @@ impl<'a> FnLowerer<'a> {
                 (res, MlirType::AvocetTaskHandle)
             }
             MirRvalue::Call { callee, args } => {
+                let method_target = callee.strip_prefix('.').and_then(|name| {
+                    let MirOperand::Place(receiver) = &args.first()?.operand else {
+                        return None;
+                    };
+                    let ty = self.place_avo_ty(receiver)?;
+                    Some(format!("{}.{name}", ty.named_type_name()?))
+                });
+                let callee = method_target.as_ref().unwrap_or(callee);
                 let lowered_args: Vec<(MlirValue, MlirType)> = args
                     .iter()
                     .map(|a| self.lower_operand(&a.operand, ops))

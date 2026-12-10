@@ -17,7 +17,6 @@ use std::process::{Command, Stdio};
 use crate::dialect::{
     MlirFunc, MlirModule, MlirOp, MlirPrintMode, MlirTerminator, MlirType, MlirValue,
 };
-use crate::sys_bridge::{NativeMlirBridgeStatus, verify_in_process_c_api};
 
 /// Outcome of running external `mlir-opt --allow-unregistered-dialect` verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,11 +30,10 @@ pub enum MlirOptStatus {
     NotInstalled,
 }
 
-/// Combined verification report from the built-in verifier, optional C-API bridge, and `mlir-opt`.
+/// Combined verification report from the built-in verifier and `mlir-opt`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MlirVerifyReport {
     pub builtin_verified: bool,
-    pub native_c_api: NativeMlirBridgeStatus,
     pub mlir_opt: MlirOptStatus,
     pub generic_mlir: String,
 }
@@ -55,16 +53,13 @@ pub fn verify_mlir_module(module: &MlirModule) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs built-in verification, optional `--features mlir-sys` C-API verification, and optional
-/// `mlir-opt --allow-unregistered-dialect` verification on `module`.
+/// Runs built-in and optional external `mlir-opt --allow-unregistered-dialect` verification.
 pub fn verify_mlir_module_full(module: &MlirModule) -> Result<MlirVerifyReport, String> {
     verify_mlir_module(module)?;
     let generic_mlir = module.print(MlirPrintMode::Generic);
-    let native_c_api = verify_in_process_c_api(&generic_mlir)?;
     let mlir_opt = verify_with_mlir_opt(&generic_mlir)?;
     Ok(MlirVerifyReport {
         builtin_verified: true,
-        native_c_api,
         mlir_opt,
         generic_mlir,
     })

@@ -348,6 +348,12 @@ Windows x86_64에서 `avocet build --release`로 생성한 [할당 탐침](../te
 - [CLI 회귀 테스트](../crates/avocet-cli/tests/remediation_r4_e2e.rs)는 엄격 JIT 및 Debug·Release 실행 파일에서 취소 시 `defer`가 역순으로 실행되는지 확인한다. 이 테스트는 `std.fs.write_text_async`와 `std.fs.read_text_async`를 사용한다. 별도 케이스에서 워커 결과와 트랩 전달, 튜플의 참조 계수, 중첩 타임아웃을 확인한다.
 - [Avocet 스폰 스트레스](../tests/ui/pass/remediation_r4_threads.avo)는 원자적 RC로 승격된 레코드의 문자열과 문자열 리스트를 부모와 두 자식이 함께 사용한다. WSL Ubuntu에서 ThreadSanitizer로 계측한 런타임으로 빌드해 실행한 결과는 `420000`이며 경쟁 상태 보고는 0건이었다. 같은 탐침을 CI에서 실행한다.
 
+#### Week 57 LLVM Release 경로 (REL-1, REL-3, DOC-9)
+
+- 지원되는 호스트 단일 모듈은 LLVM IR을 `clang -O3` 또는 `llc -O3`로 컴파일한 다음 기존 Avocet 런타임 링커로 실행 파일을 만든다. 미지원 구성과 LLVM 도구 부재는 경고 후 Cranelift로 폴백한다.
+- [Release E2E](../crates/avocet-cli/tests/release_build_e2e.rs)는 실제 LLVM 오브젝트의 문자열·정수·불리언 출력, 리스트 인덱스 접근과 copy-on-write를 검증한다. Debug, LLVM Release, 도구 부재 폴백의 출력을 비교하며 Linux CI는 LLVM 경로 선택을 필수로 검사한다.
+- MLIR은 텍스트를 방출하고 내장 검증기와 외부 `mlir-opt`를 사용한다. 미연동 C API 브리지와 `mlir-sys` 기능을 제거했다. [백엔드 구현 범위](../crates/avocet-codegen-mlir/README.md)
+
 ### 6.3 기존 마일스톤 주차에 흡수할 항목
 
 2026-12-09에 남은 항목을 모두 [`milestone.md`](milestone.md#보완-항목-배치표)의 정규 주차로 편성했다. 아래 주차는 새 번호이며, 괄호 안은 이전 계획의 주차다.

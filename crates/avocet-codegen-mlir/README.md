@@ -2,11 +2,11 @@
 
 Phase 3+용 Release 및 이기종(CPU SIMD, WASM/WASI 0.2, CUDA/PTX, SPIR-V) 최적화 백엔드 크레이트입니다.
 
-> **주의**: 초기 빌드 시간 보호를 위해 Phase 3 전까지 루트 `Cargo.toml`의 기본 `members`에서 제외(`exclude`)되며 `--features mlir` 플래그로 분리 활성화합니다.
+CLI의 기본 `mlir` 기능이 이 백엔드를 사용합니다.
 
 ## 주요 역할
 
-- 전용 `avocet` MLIR 다이얼렉트(`avocet.dup`, `avocet.drop_reuse`, `avocet.alloc_at`, `avocet.assume`, `avocet.assert`, `avocet.par_map`, `avocet.par_reduce`, `avocet.task.scope`, `avocet.task.spawn`) 정의 및 `melior` / `llvm-sys` 연동
+- 전용 `avocet` MLIR 다이얼렉트 정의, Rust에서의 구조 검증과 텍스트 방출, 외부 `mlir-opt`를 통한 선택 검증
 - 5단계 점진적 하강 파이프라인(MIR → `avocet` MLIR → Bufferization → Kernel Outlining → Target Lowering → Fat Binary)
 - GPU 커널 내 동적 RC 금지 정적 검증(`E5010: dynamic_rc_in_kernel`)
   - 소스 수준 검사는 `avocet-mir`의 `kernel_safety` 패스가 담당합니다.
@@ -21,6 +21,12 @@ Phase 3+용 Release 및 이기종(CPU SIMD, WASM/WASI 0.2, CUDA/PTX, SPIR-V) 최
   - 부동소수점 연산을 FMA로 합치지 않으므로(PTX `.rn`, SPIR-V `NoContraction`) 결과가 CPU와 비트 단위로 같습니다.
   - CLI: `avocet emit-mlir --gpu`, `--emit-ptx`, `--emit-nvvm`, `--emit-spirv`, `--emit-msl`
 - WASI 0.2 Component Model용 WIT 명세 자동 생성
+
+## 네이티브 Release
+
+`avocet build --release`와 `avocet run --release`는 실행 가능한 LLVM 하강이 있는 단일 모듈을 선택합니다. 현재 범위는 `i64`, `bool`, 문자열 리터럴, `[i64]` 힙 리스트와 이 타입의 지원 연산을 포함합니다. 리스트에는 런타임의 할당, 인덱스 접근, 참조 계수와 `avocet_cow_list`를 사용합니다. `AVOCET_LLVM_CLANG`으로 `clang` 또는 `llc` 실행 파일을 지정할 수 있습니다.
+
+미지원 연산, 다중 패키지, GPU 팻 바이너리, 명시적 크로스 타깃, LLVM 도구 부재에는 이유를 경고하고 Cranelift로 폴백합니다. LLVM을 선택한 빌드의 `--emit-llvm-ir`에는 실제로 컴파일된 IR이 저장됩니다. 폴백 빌드에서 같은 옵션은 MLIR 분석용 IR을 저장합니다. 분석 IR에는 실험적인 연산과 `noalias` 주석이 포함될 수 있으며, 실행 IR에서 런타임 RC 호출에 영향을 받는 포인터 속성은 보수적으로 생략합니다.
 
 ## 관련 문서
 
