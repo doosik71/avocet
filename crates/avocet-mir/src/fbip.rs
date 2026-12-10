@@ -82,13 +82,11 @@ struct ReuseCandidate {
 fn run_fbip_on_body(body: &mut MirCfgBody) {
     // Iterate until no more unmatched (StructInit, Drop) reuse pairs exist in any block.
     loop {
-        let mut found: Option<(usize, ReuseCandidate)> = None;
-        for bb_idx in 0..body.blocks.len() {
-            if let Some(cand) = find_reuse_candidate(&body.blocks[bb_idx]) {
-                found = Some((bb_idx, cand));
-                break;
-            }
-        }
+        let found = body
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(bb_idx, bb)| find_reuse_candidate(bb).map(|cand| (bb_idx, cand)));
         let Some((bb_idx, cand)) = found else {
             break;
         };
