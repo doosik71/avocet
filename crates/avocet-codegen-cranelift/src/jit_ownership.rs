@@ -210,21 +210,44 @@ pub(super) fn widen_int_types(cfg: &mut avocet_mir::MirCfgBody) {
         match ty {
             // `u64` keeps its own formatting and ordering (`__fmt`, `__sorted_u64`).
             Ty::I8 | Ty::I16 | Ty::I32 | Ty::U8 | Ty::U16 | Ty::U32 => *ty = Ty::I64,
-            Ty::List(elem) | Ty::Optional(elem) => widen(elem),
+            Ty::List(elem) | Ty::Optional(elem) => widen_part(elem),
             // An empty tuple is `()`.
             Ty::Tuple(elems) if elems.is_empty() => *ty = Ty::Unit,
-            Ty::Tuple(elems) => elems.iter_mut().for_each(widen),
+            Ty::Tuple(elems) => elems.iter_mut().for_each(widen_part),
             Ty::Result { ok, err } => {
-                widen(ok);
-                widen(err);
+                widen_part(ok);
+                widen_part(err);
             }
             _ => {}
+        }
+    }
+    /// A component nothing in the body gives a type (the error side of `let r = Ok(1)`, the
+    /// element of `none`) never holds a value: type checking refines the binding whenever one
+    /// reaches it. It is laid out as `()`.
+    fn widen_part(ty: &mut Ty) {
+        if ty.is_error() {
+            *ty = Ty::Unit;
+        } else {
+            widen(ty);
         }
     }
     widen(&mut cfg.return_type);
     cfg.params.iter_mut().for_each(|p| widen(&mut p.ty));
     cfg.locals.iter_mut().for_each(|l| widen(&mut l.ty));
     cfg.temps.iter_mut().for_each(|t| widen(&mut t.ty));
+    // Ownership instructions carry the type of their place; `drop` of a `Result<i32, E>` must
+    // release the same box layout that `Ok(...)` allocated for the widened binding.
+    for inst in cfg.blocks.iter_mut().flat_map(|bb| bb.insts.iter_mut()) {
+        if let MirInst::Dup { ty, .. }
+        | MirInst::Drop { ty, .. }
+        | MirInst::MakeUnique { ty, .. }
+        | MirInst::PromoteAtomic { ty, .. }
+        | MirInst::FfiPin { ty, .. }
+        | MirInst::FfiUnpin { ty, .. } = inst
+        {
+            widen(ty);
+        }
+    }
     // `()` written as an empty tuple literal is the unit constant.
     for inst in cfg.blocks.iter_mut().flat_map(|bb| bb.insts.iter_mut()) {
         if let MirInst::Assign { rvalue, .. } = inst

@@ -58,13 +58,19 @@ pub fn needs_rc(ty: &Ty) -> bool {
         // exception record. The native layout releases both through the Python runtime.
         Ty::Str | Ty::List(_) | Ty::Map { .. } | Ty::Named { .. } | Ty::Fn { .. } => true,
         // `Some`/`Ok`/`Err` allocate a tagged box even around a plain scalar payload.
-        Ty::Optional(inner) => needs_rc(inner) || is_plain_scalar(inner),
+        // A component nothing gives a type (the error side of `let r = Ok(1)`) never holds a
+        // value and is stored inline like `()`; the box around the other side is still owned.
+        Ty::Optional(inner) => needs_rc(inner) || inline_payload(inner),
         Ty::Result { ok, err } => {
-            needs_rc(ok) || needs_rc(err) || (is_plain_scalar(ok) && is_plain_scalar(err))
+            needs_rc(ok) || needs_rc(err) || (inline_payload(ok) && inline_payload(err))
         }
         // Code generation allocates every non-empty tuple, even one of scalars.
         Ty::Tuple(elems) => !elems.is_empty(),
     }
+}
+
+fn inline_payload(ty: &Ty) -> bool {
+    is_plain_scalar(ty) || ty.is_error()
 }
 
 /// Numbers, `bool` and `()`: payloads that a tagged box stores inline.

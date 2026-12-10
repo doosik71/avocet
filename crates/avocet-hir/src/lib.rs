@@ -167,4 +167,127 @@ fn bad(x: i64, y: f64) -> f64 {
         let codes: Vec<&str> = hir.diagnostics.iter().map(|d| d.code.as_str()).collect();
         assert!(codes.contains(&"E4001"), "expected E4001, got {codes:?}");
     }
+
+    #[test]
+    fn rejects_equality_on_types_without_value_equality() {
+        let src = SourceFile::new(
+            "eq_unsupported.avo",
+            r#"
+struct Point {
+    x: i64
+    y: i64
+}
+
+enum Color {
+    Red
+    Blue
+}
+
+fn bad(
+    a: Point,
+    b: Point,
+    c1: Color,
+    c2: Color,
+    t1: (i64, i64),
+    t2: (i64, i64),
+    op1: Point?,
+    op2: Point?,
+    r1: Result<Point, str>,
+    m1: {str: i64},
+    m2: {str: i64},
+    f1: fn(i64) -> i64,
+    f2: fn(i64) -> i64,
+    ps1: [Point],
+    ps2: [Point],
+    nested1: [[i64]],
+    nested2: [[i64]],
+) -> bool {
+    let _s_eq = a == b
+    let _s_ne = a != b
+    let _e_eq = c1 == c2
+    let _t_eq = t1 == t2
+    let _o_eq = op1 == op2
+    let _r_eq = r1 == Ok(a)
+    let _r_rhs = Err("err") == Ok(a)
+    let _m_eq = m1 == m2
+    let _f_eq = f1 == f2
+    let _ps_eq = ps1 == ps2
+    let _n_eq = nested1 == nested2
+    return _s_eq
+}
+"#,
+        );
+        let parsed = avocet_parser::parse(&src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let hir = lower_and_check(&src, &parsed.program);
+        assert_eq!(
+            hir.diagnostics.len(),
+            11,
+            "expected 11 E4001 errors, got:\n{:#?}",
+            hir.diagnostics
+        );
+        assert!(
+            hir.diagnostics.iter().all(|d| d.code.as_str() == "E4001"),
+            "expected only E4001 diagnostics, got {:?}",
+            hir.diagnostics
+        );
+    }
+
+    #[test]
+    fn allows_value_equality_and_none_comparisons() {
+        let src = SourceFile::new(
+            "eq_allowed.avo",
+            r#"
+use std.time
+
+struct Point {
+    x: i64
+    y: i64
+}
+
+enum Color {
+    Red
+    Blue
+}
+
+fn ok(
+    op: Point?,
+    oc: Color?,
+    ot: (i64, i64)?,
+    oi: i64?,
+    r: Result<i64, str>,
+    xs: [i64],
+    ys: [i64],
+    ss1: [str],
+    ss2: [str],
+    d1: time.Duration,
+    d2: time.Duration,
+    id1: std.arena.Id<Point>,
+    id2: std.arena.Id<Point>,
+) -> bool {
+    let _a = op == none
+    let _b = op != none
+    let _c = none == oc
+    let _d = none != ot
+    let _e = oi == Some(1)
+    let _f = r == Ok(1)
+    let _g = Ok(1) == Ok(1)
+    let _h = xs == ys
+    let _i = ss1 != ss2
+    let _j = d1 == d2
+    let _k = id1 == id2
+    let _l = 1 == 1 and "a" != "b" and true == false
+    return _a
+}
+"#,
+        );
+        let parsed = avocet_parser::parse(&src);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let hir = lower_and_check(&src, &parsed.program);
+        assert!(
+            hir.diagnostics.is_empty(),
+            "expected zero diagnostics, got:\n{:#?}",
+            hir.diagnostics
+        );
+    }
 }

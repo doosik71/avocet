@@ -1797,6 +1797,15 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 match a.op {
                     ast::AssignOp::Assign => {
                         self.expect_assignable(&target.ty, &value.ty, value.span, "assignment");
+                        // `let mut r = Ok(1)` then `r = Err("x")`: the binding learns its
+                        // error type here, so it is released with the layout it holds.
+                        if let HirExprKind::Local(id) = &target.kind
+                            && let Some(unified) =
+                                unify_branch_types(&self.locals[id.0].ty, &value.ty)
+                            && unified != self.locals[id.0].ty
+                        {
+                            self.locals[id.0].ty = unified;
+                        }
                     }
                     ast::AssignOp::AddAssign
                     | ast::AssignOp::SubAssign
@@ -2211,6 +2220,14 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 } else {
                     Ty::Unit
                 };
+                let mut then_hir = then_hir;
+                let mut else_hir = else_hir;
+                if else_hir.is_some() {
+                    refine_block_ty(&mut then_hir, &ty);
+                }
+                if let Some(el) = else_hir.as_deref_mut() {
+                    refine_branch_ty(el, &ty);
+                }
 
                 HirExpr {
                     kind: HirExprKind::If {
@@ -2639,6 +2656,18 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     );
                     Ty::Error
                 }
+            }
+            Ty::Optional(_) | Ty::Result { .. } => {
+                self.lowerer.emit_error(
+                    ErrorCode::E4008,
+                    format!(
+                        "Unknown field '{}' on type '{}'.",
+                        field.name, checked_base.ty
+                    ),
+                    field.span,
+                    "use 'match', '?' or '??' to read the payload",
+                );
+                Ty::Error
             }
             _ => Ty::Error,
         };
@@ -3222,6 +3251,28 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             ast::BinaryOp::Eq | ast::BinaryOp::Ne => {
                 let l = self.check_expr(left, None);
                 let r = self.check_expr(right, Some(&l.ty));
+                let against_none = matches!(l.kind, HirExprKind::NoneLit)
+                    || matches!(r.kind, HirExprKind::NoneLit);
+                if !against_none && l.ty.is_assignable_from(&r.ty) {
+                    let unsupported = if !supports_value_eq(&l.ty) {
+                        Some((&l.ty, l.span))
+                    } else if !supports_value_eq(&r.ty) {
+                        Some((&r.ty, r.span))
+                    } else {
+                        None
+                    };
+                    if let Some((ty, err_span)) = unsupported {
+                        let op_str = if op == ast::BinaryOp::Eq { "==" } else { "!=" };
+                        self.lowerer.emit_error(
+                            ErrorCode::E4001,
+                            format!(
+                                "Equality operator '{op_str}' is not supported on type '{ty}'; compare fields or use 'match' instead."
+                            ),
+                            err_span,
+                            format!("'{ty}' does not support value equality"),
+                        );
+                    }
+                }
                 self.expect_assignable(&l.ty, &r.ty, r.span, "equality comparison");
                 HirExpr {
                     kind: HirExprKind::Binary {
@@ -4211,6 +4262,82 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                             span,
                         };
                     }
+                    // `o.unwrap_or(d)` / `r.unwrap_or(d)` is `o ?? d`.
+                    Ty::Optional(payload) | Ty::Result { ok: payload, .. }
+                        if field.name == "unwrap_or" =>
+                    {
+                        let payload = payload.as_ref().clone();
+                        if args.len() != 1 {
+                            self.lowerer.emit_error(
+                                ErrorCode::E4003,
+                                format!(
+                                    "Method 'unwrap_or' expects 1 argument, found {}.",
+                                    args.len()
+                                ),
+                                span,
+                                "expected 1 default value",
+                            );
+                        }
+                        let hint = (!payload.is_error()).then_some(&payload);
+                        let mut lowered: Vec<HirExpr> =
+                            args.iter().map(|a| self.check_expr(a, hint)).collect();
+                        if lowered.len() == 1 {
+                            let default = lowered.pop().expect("one default");
+                            if !payload.is_error() {
+                                self.expect_assignable(
+                                    &payload,
+                                    &default.ty,
+                                    default.span,
+                                    "'unwrap_or' default",
+                                );
+                            }
+                            let ty = if payload.is_error() {
+                                default.ty.clone()
+                            } else {
+                                payload
+                            };
+                            return HirExpr {
+                                kind: HirExprKind::Binary {
+                                    op: ast::BinaryOp::Coalesce,
+                                    left: Box::new(checked_base),
+                                    right: Box::new(default),
+                                },
+                                ty,
+                                span,
+                            };
+                        }
+                        return HirExpr {
+                            kind: HirExprKind::Error,
+                            ty: payload,
+                            span,
+                        };
+                    }
+                    Ty::Optional(_) | Ty::Result { .. } => {
+                        let available = if matches!(checked_base.ty, Ty::Result { .. }) {
+                            "map, map_err, unwrap_or"
+                        } else {
+                            "map, unwrap_or"
+                        };
+                        self.lowerer.emit_error(
+                            ErrorCode::E4008,
+                            format!(
+                                "Unknown method '{}' on type '{}'.",
+                                field.name, checked_base.ty
+                            ),
+                            field.span,
+                            format!(
+                                "available methods: {available}; use 'match', '?' or '??' to read the payload"
+                            ),
+                        );
+                        for arg in args {
+                            self.check_expr(arg, None);
+                        }
+                        return HirExpr {
+                            kind: HirExprKind::Error,
+                            ty: Ty::Error,
+                            span,
+                        };
+                    }
                     _ => {}
                 }
                 if let Ty::Named { name, .. } = &checked_base.ty {
@@ -4891,6 +5018,9 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
         }
 
         let ty = inferred_ty.unwrap_or(Ty::Unit);
+        for arm in &mut hir_arms {
+            refine_branch_ty(&mut arm.body, &ty);
+        }
 
         // Run match exhaustiveness (`E4012` + auto-fix patch) and reachability (`W4013`) checks.
         let mut exhaust_diags = Vec::new();
@@ -5570,6 +5700,110 @@ fn collect_let_bindings(
         }
         _ => {
             refutable.get_or_insert(pat.span);
+        }
+    }
+}
+
+/// Whether `==` and `!=` compare values of `ty` rather than heap addresses.
+///
+/// Code generation supports value equality on scalars, `str`, flat lists of scalars/`str`,
+/// `Option<T>` and `Result<T, E>` (recursively). Structs, enums, non-empty tuples, maps,
+/// closures and nested containers do not have per-type equality helpers, so HIR rejects them
+/// (comparisons against `none` are handled separately in `check_binary`).
+fn supports_value_eq(ty: &Ty) -> bool {
+    match ty {
+        Ty::Error
+        | Ty::I8
+        | Ty::I16
+        | Ty::I32
+        | Ty::I64
+        | Ty::U8
+        | Ty::U16
+        | Ty::U32
+        | Ty::U64
+        | Ty::F32
+        | Ty::F64
+        | Ty::Bool
+        | Ty::Str
+        | Ty::Unit => true,
+        Ty::Tuple(elems) => elems.is_empty(),
+        Ty::Optional(inner) => supports_value_eq(inner),
+        Ty::Result { ok, err } => supports_value_eq(ok) && supports_value_eq(err),
+        Ty::List(elem) => is_flat_eq_elem(elem),
+        Ty::Named { name, .. } => {
+            std_sys::is_time_scalar(ty) || name == "std.arena.Id" || ffi::is_ffi_ptr(ty)
+        }
+        Ty::Map { .. } | Ty::Fn { .. } => false,
+    }
+}
+
+/// Element types that `avocet_list_eq` compares by value (8-byte scalars, `str`, `f64`, `f32`).
+fn is_flat_eq_elem(ty: &Ty) -> bool {
+    match ty {
+        Ty::Error
+        | Ty::I8
+        | Ty::I16
+        | Ty::I32
+        | Ty::I64
+        | Ty::U8
+        | Ty::U16
+        | Ty::U32
+        | Ty::U64
+        | Ty::F32
+        | Ty::F64
+        | Ty::Bool
+        | Ty::Str
+        | Ty::Unit => true,
+        Ty::Tuple(elems) => elems.is_empty(),
+        Ty::Named { name, .. } => {
+            std_sys::is_time_scalar(ty) || name == "std.arena.Id" || ffi::is_ffi_ptr(ty)
+        }
+        // Niche optionals (`ffi.Ptr<T>?`, `std.arena.Id<T>?`) are stored inline as one 8-byte word.
+        Ty::Optional(inner) => {
+            matches!(inner.as_ref(), Ty::Named { name, .. } if name == "std.arena.Id")
+                || ffi::is_ffi_ptr(inner)
+        }
+        Ty::List(_) | Ty::Map { .. } | Ty::Result { .. } | Ty::Fn { .. } => false,
+    }
+}
+
+/// Gives a branch of an `if`/`match` the type the branches unified to. `Ok(1)` alone is
+/// `Result<i64, ?>`; once the other branch supplies the error type, the constructor, its block
+/// and the temporaries lowered from them carry the full `Result<i64, str>`, so code generation
+/// allocates and releases one layout.
+fn refine_branch_ty(expr: &mut HirExpr, ty: &Ty) {
+    if expr.ty == *ty
+        || expr.ty.is_error()
+        || *ty == Ty::Unit
+        || unify_branch_types(&expr.ty, ty).as_ref() != Some(ty)
+    {
+        return;
+    }
+    expr.ty = ty.clone();
+    match &mut expr.kind {
+        HirExprKind::Block(block) => refine_block_ty(block, ty),
+        HirExprKind::If {
+            then_branch,
+            else_branch: Some(else_branch),
+            ..
+        } => {
+            refine_block_ty(then_branch, ty);
+            refine_branch_ty(else_branch, ty);
+        }
+        HirExprKind::Match { arms, .. } => {
+            for arm in arms {
+                refine_branch_ty(&mut arm.body, ty);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn refine_block_ty(block: &mut HirBlock, ty: &Ty) {
+    if let Some(tail) = block.tail_expr.as_deref_mut() {
+        refine_branch_ty(tail, ty);
+        if block.ty == tail.ty || unify_branch_types(&block.ty, ty).as_ref() == Some(ty) {
+            block.ty = tail.ty.clone();
         }
     }
 }
