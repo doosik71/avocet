@@ -1,0 +1,39 @@
+pub struct Entry {
+    pub name: str
+    pub points: [i64]
+}
+
+pub enum Status {
+    Pending
+    Accepted(i64)
+    Rejected { reason: str, code: i32 }
+}
+
+pub fn mirror_text(text: str) -> str {
+    return "{text}!"
+}
+
+pub fn mirror_entries(entries: [Entry]) -> [Entry] {
+    return entries
+}
+
+pub fn make_entry(name: str, count: i64) -> Entry {
+    return Entry { name: name, points: [count, 9] }
+}
+
+pub fn mirror_status(status: Status) -> Status {
+    return status
+}
+
+pub fn mirror_optional(entry: Entry?) -> Entry? {
+    return entry
+}
+
+pub fn mirror_result(value: Result<str, i64>) -> Result<str, i64> {
+    return value
+}
+
+pub fn add_point(entry: mut Entry, value: i64) -> i64 {
+    entry.points.push(value)
+    return entry.points.len()
+}

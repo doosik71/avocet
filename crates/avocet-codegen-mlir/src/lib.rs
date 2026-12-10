@@ -23,9 +23,11 @@ pub mod noalias;
 pub mod scf_memref_lower;
 pub mod target;
 pub mod verifier;
+mod wasm_canonical;
 pub mod wasm_emit;
 pub mod wasm_lower;
 mod wasm_pool;
+mod wasm_system;
 pub mod wit;
 
 pub use contract_opt::{ContractOptStats, RangeEnv, SymTerm, run_contract_range_opt_pass};
@@ -227,8 +229,7 @@ pub fn emit_wasm_component(
 ) -> Result<WasmComponentReport, String> {
     if let Some(what) = wasm_unsupported_std_use(program) {
         return Err(format!(
-            "{what} is not available on wasm32-wasip2 yet; `std.fs`, \
-             `std.path`, `std.time`, `std.env`, `std.io` and `std.process` run on native targets"
+            "{what} is not available on wasm32-wasip2 yet"
         ));
     }
     let wit = generate_wit(program, &WitOptions::for_module(&options.module_name))?;
@@ -436,36 +437,15 @@ pub fn emit_gpu_kernels(
     })
 }
 
-/// The first `std.fs` / `std.path` / `std.time` use in `program`, which the WebAssembly
-/// backend cannot implement yet. The core stdout import only supports `print`.
+/// The first use of a native-only system module.
 fn wasm_unsupported_std_use(program: &MirProgram) -> Option<String> {
-    const MODULES: [&str; 6] = [
-        "std.fs.",
-        "std.path.",
-        "std.time.",
-        "std.env.",
-        "std.io.",
-        "std.process.",
-    ];
+    const MODULES: [&str; 3] = ["std.env.", "std.io.", "std.process."];
     let fns = program
         .functions
         .iter()
         .chain(program.impls.iter().flat_map(|i| i.methods.iter()));
     for f in fns {
         let cfg = &f.cfg;
-        let tys = cfg
-            .params
-            .iter()
-            .map(|p| &p.ty)
-            .chain(cfg.locals.iter().map(|l| &l.ty))
-            .chain(cfg.temps.iter().map(|t| &t.ty))
-            .chain(std::iter::once(&cfg.return_type));
-        for ty in tys {
-            let text = ty.to_string();
-            if text.contains("std.time.") {
-                return Some(format!("'{text}' (in '{}')", f.sig.name));
-            }
-        }
         for bb in &cfg.blocks {
             for inst in &bb.insts {
                 if let avocet_mir::MirInst::Assign {

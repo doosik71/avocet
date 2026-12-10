@@ -1,0 +1,9 @@
+package avocet:system@0.1.0;
+
+interface runtime {
+    call: func(op: u32, first: string, second: string, number: s64) -> list<u8>;
+}
+
+world system-runtime {
+    export runtime;
+}

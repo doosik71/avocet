@@ -4,8 +4,7 @@
 //! 1. The file, path and clock tests pass on the Cranelift JIT (`avocet test`).
 //! 2. The file-report recipe prints the same report from Debug (Cranelift AOT) and `--release`
 //!    native binaries, and cleans up after itself.
-//! 3. `wasm32-wasip2` builds that use these modules fail with a clear error instead of
-//!    producing a module that silently returns zeros.
+//! The WASI rerun of the same test bodies lives in `wasm_cli_e2e`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -73,20 +72,3 @@ cleaned=true exists=false fast=true
     assert_eq!(stdout(&release), expected);
 }
 
-#[test]
-fn wasm_builds_reject_std_fs_and_std_time_clearly() {
-    let out_wasm =
-        std::env::temp_dir().join(format!("avocet_w50_report_{}.wasm", std::process::id()));
-    let out = avocet()
-        .args(["build", "--target", "wasm32-wasip2", RECIPE, "-o"])
-        .arg(&out_wasm)
-        .output()
-        .unwrap();
-    assert!(!out.status.success(), "the WASM build must fail");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        stderr.contains("is not available on wasm32-wasip2 yet"),
-        "{stderr}"
-    );
-    assert!(!out_wasm.exists());
-}

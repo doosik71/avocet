@@ -840,15 +840,13 @@ impl<'a> FnLowerer<'a> {
             };
             return Some((receiver.clone(), method, args));
         }
-        let id = *named_receivers.get(name)?;
-        Some((
-            MirPlace::Local {
-                id,
-                name: name.to_string(),
-            },
-            method,
-            args,
-        ))
+        let place = if let Some(&id) = named_receivers.get(name) {
+            MirPlace::Local { id, name: name.to_string() }
+        } else {
+            let id = name.strip_prefix("_t")?.parse().ok()?;
+            MirPlace::Temp(avocet_mir::TempId(id))
+        };
+        Some((place, method, args))
     }
 
     fn lower_wasm_mut_arg(
@@ -1003,6 +1001,27 @@ impl<'a> FnLowerer<'a> {
             MirRvalue::Binary { op, left, right } => {
                 let (lv, lty) = self.lower_operand(left, ops);
                 let (rv, rty) = self.lower_operand(right, ops);
+                if self.wasm && matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+                    && let Some(ty) = [left, right].into_iter().find_map(|operand| {
+                        if let MirOperand::Place(place) = operand {
+                            self.place_avo_ty(place).filter(|ty| matches!(ty, Ty::List(_) | Ty::Optional(_) | Ty::Result { .. }))
+                        } else {
+                            None
+                        }
+                    })
+                {
+                    let res = self.fresh_val();
+                    ops.push(MlirOp::AvocetGeneric {
+                        op_name: "avocet.wasm_eq".into(),
+                        result: Some((res.clone(), MlirType::I1)),
+                        operands: vec![(lv, lty), (rv, rty)],
+                        attrs: vec![
+                            ("type".into(), MlirAttr::Str(serde_json::to_string(&ty).expect("Ty is serializable"))),
+                            ("negate".into(), MlirAttr::Bool(*op == BinaryOp::Ne)),
+                        ],
+                    });
+                    return (res, MlirType::I1);
+                }
                 self.lower_binop(*op, lv, lty, rv, rty, ops)
             }
             MirRvalue::DropReuse { place, type_name } => {
@@ -1141,7 +1160,25 @@ impl<'a> FnLowerer<'a> {
                 parts,
                 has_format_spec,
             } => {
-                let operands: Vec<_> = parts.iter().map(|p| self.lower_operand(p, ops)).collect();
+                let operands: Vec<_> = parts.iter().map(|part| {
+                    let value = self.lower_operand(part, ops);
+                    if self.wasm && let MirOperand::Place(place) = part
+                        && self.place_avo_ty(place).is_some_and(|ty| {
+                            ty.named_type_name() == Some("std.time.Duration")
+                        })
+                    {
+                        let res = self.fresh_val();
+                        ops.push(MlirOp::AvocetGeneric {
+                            op_name: "avocet.call_builtin".into(),
+                            result: Some((res.clone(), MlirType::AvocetStr)),
+                            operands: vec![value],
+                            attrs: vec![("callee".into(), MlirAttr::Str("std.time.Duration.to_str".into()))],
+                        });
+                        (res, MlirType::AvocetStr)
+                    } else {
+                        value
+                    }
+                }).collect();
                 let res = self.fresh_val();
                 ops.push(MlirOp::AvocetGeneric {
                     op_name: "avocet.str_interp".to_string(),
@@ -1251,6 +1288,26 @@ impl<'a> FnLowerer<'a> {
                         Self::wasm_method(&self.wasm_named_receivers, callee, args)
                     && let Some(ty) = self.place_avo_ty(&receiver)
                 {
+                    let system = match (&ty, method) {
+                        (Ty::Str, "starts_with" | "contains") => Some(format!("std.core.string.{method}")),
+                        (Ty::Named { name, .. }, _) if name == "std.time.Duration" || name == "std.time.Instant" => {
+                            Some(format!("{name}.{method}"))
+                        }
+                        _ => None,
+                    };
+                    if let Some(system) = system {
+                        let mut operands = vec![self.lower_place_read(&receiver, ops)];
+                        operands.extend(method_args.iter().map(|arg| self.lower_operand(&arg.operand, ops)));
+                        let res = self.fresh_val();
+                        let ty = expected_ty.cloned().unwrap_or(MlirType::I64);
+                        ops.push(MlirOp::AvocetGeneric {
+                            op_name: "avocet.call_builtin".into(),
+                            result: Some((res.clone(), ty.clone())),
+                            operands,
+                            attrs: vec![("callee".into(), MlirAttr::Str(system))],
+                        });
+                        return (res, ty);
+                    }
                     if matches!(ty, Ty::List(_) | Ty::Str)
                         && method == "len"
                         && method_args.is_empty()
@@ -2239,9 +2296,14 @@ fn lower_cfg_body(
                     lowerer.write_place(place, next_v, next_ty, &mut ops);
                 }
                 MirInst::ContractCheck {
-                    kind, condition, ..
+                    kind, condition, operand, ..
                 } => {
-                    let cond_v = lowerer.lower_contract_condition(condition, &mut ops);
+                    let cond_v = if wasm && let Some(operand) = operand {
+                        let (value, ty) = lowerer.lower_operand(operand, &mut ops);
+                        lowerer.coerce_type(value, &ty, &MlirType::I1, &mut ops)
+                    } else {
+                        lowerer.lower_contract_condition(condition, &mut ops)
+                    };
                     match kind {
                         ContractCheckKind::Requires => {
                             ops.push(MlirOp::AvocetAssume {

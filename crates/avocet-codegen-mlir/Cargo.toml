@@ -20,6 +20,11 @@ avocet-parser.workspace = true
 avocet-rt.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+wit-component = "0.227.1"
+wit-parser = "0.227.1"
+wasi-preview1-component-adapter-provider = "31.0.0"
+wasmparser = "0.227.1"
+wasm-compose = "0.227.1"
 
 [dev-dependencies]
 insta.workspace = true

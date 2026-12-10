@@ -240,6 +240,8 @@ assert memory.read(store, new, new + 3) == b'abc'
             "{}",
             String::from_utf8_lossy(&native.stderr)
         );
+        let component = run_component(python, "command", &wasm.with_extension("component.wasm"));
+        assert_eq!(component.stdout, native.stdout);
         assert_eq!(run.stdout, native.stdout);
         assert_eq!(
             String::from_utf8_lossy(&run.stdout),
@@ -250,6 +252,80 @@ assert memory.read(store, new, new + 3) == b'abc'
     fs::remove_file(wasm.with_extension("wit")).unwrap();
     fs::remove_file(wasm.with_extension("component.wasm")).unwrap();
     fs::remove_file(wasm).unwrap();
+}
+
+fn run_component(python: &str, mode: &str, path: &Path) -> std::process::Output {
+    let run = Command::new(python)
+        .arg(workspace_root().join("tests/wasm/host_component.py"))
+        .arg(mode)
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    run
+}
+
+fn build_component(source: &Path, output: &Path) {
+    let build = Command::new(avocet_bin())
+        .args(["build", "--target=wasm32-wasip2", "-o"])
+        .arg(output)
+        .arg(source)
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{}\n{}", String::from_utf8_lossy(&build.stdout), String::from_utf8_lossy(&build.stderr));
+}
+
+#[test]
+fn component_canonical_abi_round_trips_aggregate_values() {
+    let dir = temp_file("component_values", "");
+    fs::create_dir(&dir).unwrap();
+    let wasm = dir.join("values.wasm");
+    build_component(&workspace_root().join("tests/wasm/component_values.avo"), &wasm);
+    if let Some(python) = python_with_wasmtime() {
+        run_component(python, "values", &wasm.with_extension("component.wasm"));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn week_50_file_path_and_time_tests_run_with_wasip2() {
+    use std::fmt::Write;
+
+    let dir = temp_file("component_fs", "");
+    fs::create_dir(&dir).unwrap();
+    let path = workspace_root().join("tests/ui/pass/std_fs_path_time.avo");
+    let mut runner = fs::read_to_string(&path).unwrap();
+    let source = avocet_diag::SourceFile::new("std_fs_path_time.avo", runner.clone());
+    let parsed = avocet_parser::parse(&source);
+    assert!(parsed.diagnostics.is_empty());
+    let cases = parsed.program.items.iter().filter_map(|item| match item {
+        avocet_parser::ast::Item::Test(test) => Some(test),
+        _ => None,
+    }).collect::<Vec<_>>();
+
+    // Compile the same assertions as guest functions and drive them through a WIT export.
+    assert_eq!(cases.len(), 5);
+    for (i, case) in cases.iter().enumerate().rev() {
+        runner.replace_range(case.span.start..case.body.span.start, &format!("fn wasi_case_{i}() "));
+    }
+    runner.push_str("\npub fn run_cases() -> bool {\n");
+    for i in 0..cases.len() {
+        writeln!(runner, "    wasi_case_{i}()").unwrap();
+    }
+    runner.push_str("    return true\n}\n");
+    runner.push_str(r#"
+pub fn can_write(destination: str) -> bool {
+    return fs.write_new(destination, "") == Ok(())
+}
+"#);
+    let guest = dir.join("week62_fs.avo");
+    let wasm = dir.join("system.wasm");
+    fs::write(&guest, runner).unwrap();
+    build_component(&guest, &wasm);
+    if let Some(python) = python_with_wasmtime() {
+        run_component(python, "system", &wasm.with_extension("component.wasm"));
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
