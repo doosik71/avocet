@@ -89,8 +89,17 @@ fn lower_with_imports(
     ffi_safety::run_ffi_safety_pass(source, &program, &mut builder.diagnostics);
     kernel_safety::run_kernel_safety_pass(source, &program, &mut builder.diagnostics);
     monomorphize_with_cfgs(source, &mut program);
-    if for_codegen && task_outline::outline_tasks(&mut program) {
-        rebuild_cfgs(source, &mut program);
+    if for_codegen {
+        let outlined = task_outline::outline_tasks(&mut program);
+        if outlined
+            || program
+                .functions
+                .iter()
+                .chain(program.impls.iter().flat_map(|imp| &imp.methods))
+                .any(|f| f.sig.is_async)
+        {
+            rebuild_cfgs(source, &mut program, true);
+        }
     }
     perceus::run_perceus_with_imports(&mut program, imported_modes);
     program.owned_imports = imported_modes
@@ -118,18 +127,19 @@ fn monomorphize_with_cfgs(source: &SourceFile, program: &mut MirProgram) {
         return;
     }
     *program = mono;
-    rebuild_cfgs(source, program);
+    rebuild_cfgs(source, program, false);
 }
 
-fn rebuild_cfgs(source: &SourceFile, program: &mut MirProgram) {
+fn rebuild_cfgs(source: &SourceFile, program: &mut MirProgram, native_tasks: bool) {
     let fn_sigs: Vec<avocet_hir::FnSig> = program.functions.iter().map(|f| f.sig.clone()).collect();
-    let ctx = cfg_builder::CfgLoweringContext::new(
+    let mut ctx = cfg_builder::CfgLoweringContext::new(
         source,
         &fn_sigs,
         &program.structs,
         &program.enums,
         (&program.imported_structs, &program.imported_enums),
     );
+    ctx.native_tasks = native_tasks;
     for f in &mut program.functions {
         let name = f.cfg.name.clone();
         f.cfg = ctx.build_fn_cfg(name, &f.sig, &f.locals, &f.contracts, &f.body);

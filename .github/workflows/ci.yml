@@ -162,14 +162,16 @@ jobs:
           cargo build -p avocet-cli
           probe_dir=$(mktemp -d)
           trap 'rm -rf "$probe_dir"' EXIT
-          CARGO_TARGET_DIR="$probe_dir/runtime" RUSTFLAGS="-Zsanitizer=thread -Zexternal-clangrt" +            cargo build -Zbuild-std --target x86_64-unknown-linux-gnu -p avocet-rt
+          CARGO_TARGET_DIR="$probe_dir/runtime" RUSTFLAGS="-Zsanitizer=thread -Zexternal-clangrt" \
+            cargo build -Zbuild-std --target x86_64-unknown-linux-gnu -p avocet-rt
           mkdir "$probe_dir/bin"
           cat > "$probe_dir/bin/cc" <<'EOF'
           #!/usr/bin/env bash
           exec gcc -fsanitize=thread -fPIE -pie "$@" -lrt -lutil
           EOF
           chmod +x "$probe_dir/bin/cc"
-          PATH="$probe_dir/bin:$PATH" AVOCET_RT_DIR="$probe_dir/runtime/x86_64-unknown-linux-gnu/debug" +            target/debug/avocet build -o "$probe_dir/probe" tests/ui/pass/remediation_r4_threads.avo
+          PATH="$probe_dir/bin:$PATH" AVOCET_RT_DIR="$probe_dir/runtime/x86_64-unknown-linux-gnu/debug" \
+            target/debug/avocet build -o "$probe_dir/probe" tests/ui/pass/remediation_r4_threads.avo
           output=$("$probe_dir/probe")
           test "$output" = 420000
 

@@ -50,6 +50,7 @@ pub(crate) struct CfgLoweringContext<'a> {
     /// Structs and enums of imported modules, by their qualified names (`module.Type`).
     pub(crate) imported_structs: &'a [HirStruct],
     pub(crate) imported_enums: &'a [HirEnum],
+    pub(crate) native_tasks: bool,
     struct_by_name: HashMap<String, StructId>,
 }
 
@@ -73,6 +74,7 @@ impl<'a> CfgLoweringContext<'a> {
             enums,
             imported_structs,
             imported_enums,
+            native_tasks: false,
             struct_by_name,
         }
     }
@@ -128,7 +130,7 @@ impl<'a> CfgLoweringContext<'a> {
             locals,
             contracts,
         );
-        builder.is_async = sig.is_async;
+        builder.is_async = self.native_tasks && sig.is_async;
         builder.lower_function_body(body);
         builder.finish()
     }
@@ -1156,7 +1158,7 @@ impl<'a> CfgFnBuilder<'a> {
             }
             MirExprKind::Unary { op, operand } => {
                 let operand_op = self.lower_expr(operand);
-                if *op == avocet_parser::UnaryOp::Await {
+                if self.ctx.native_tasks && *op == avocet_parser::UnaryOp::Await {
                     let result = if operand.ty.named_type_name() == Some("TaskHandle") {
                         self.assign_temp(
                             expr.ty.clone(),

@@ -201,11 +201,14 @@ test "withdraw updates balance" {
 
 ### 6.1. Structured Concurrency & `defer`
 
-The native backend runs `async fn` with signed integers, `u8`–`u32`, `bool` and `()` in its coroutine frames. `await f()` drives the callee's poll loop to completion on the calling thread. `task.sleep_ms(n)` suspends an async frame for a positive duration, and `task.is_cancelled()` reads the current task token. The native subset uses immutable parameters and supports bodies without `defer`. Native structured scopes, closure spawning, and cancellation cleanup are scheduled for Week 56.
+The native backend generates coroutine frames for supported word-sized values, including integers, booleans, strings, and native heap layouts. `await f()` drives the callee's poll loop on the calling thread. `task.sleep_ms(n)` suspends the frame for a positive duration, and `task.is_cancelled()` reads the current task token. Native task calls accept inline closures with immutable captures and support non-suspending `defer` bodies. `check` reports `E4017` for unsupported native types and operations.
 
 - Spawn async tasks **only** inside `task.scope(|s| ...)`. Orphan tasks escaping a scope are rejected at compile time (`E2044`).
 - Objects crossing an `s.spawn(...)` boundary are automatically promoted from non-atomic (`kind=00`) to atomic (`kind=01`) RC.
+- `s.cancel()` requests cancellation of all children. A child's `Err` also requests cancellation of its siblings. Scope exit cancels outstanding tasks and waits for their cleanup. Cancellation is cooperative at suspension points.
 - `defer <expr|block>` runs in LIFO order on scope exit (normal return, `?` error propagation, or task cancellation).
+- `task.timeout(ms, || ...)` cancels and joins its callback on expiry. Native fallible callbacks use `str` or an enum with a `Timeout(str)` variant as their error type.
+- `std.fs.read_text_async(path)` and `std.fs.write_text_async(path, text)` perform blocking filesystem operations on the worker pool and preserve the corresponding synchronous functions' `Result` types.
 
 ```avocet
 pub async fn fetch_pair(u1: str, u2: str) -> Result<(str, str), HttpError> {

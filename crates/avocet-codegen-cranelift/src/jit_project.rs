@@ -161,6 +161,17 @@ pub fn native_codegen_diagnostics(
             );
         let mut reported = HashSet::new();
         for (cfg, span) in bodies {
+            if !async_spans.contains(&span) && super::jit_task::uses_task_closures(cfg) {
+                diagnostics.push(
+                    Diagnostic::builder(
+                        ErrorCode::E4017,
+                        "This body uses a structured task call that the native backend cannot compile.",
+                    )
+                    .with_span(source.diagnostic_span(span, SpanRole::Primary, None, true))
+                    .build(),
+                );
+                continue;
+            }
             if !strict_memory || async_spans.contains(&span) {
                 continue;
             }

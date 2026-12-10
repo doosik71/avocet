@@ -14,6 +14,14 @@ pub(super) fn closure_call(callee: &str) -> Option<(&str, &str)> {
     matches!(kind, "scope" | "spawn" | "timeout").then_some((kind, target))
 }
 
+pub(super) fn uses_task_closures(cfg: &MirCfgBody) -> bool {
+    cfg.blocks.iter().flat_map(|block| &block.insts).any(|inst| {
+        matches!(inst, MirInst::Assign { rvalue: avocet_mir::MirRvalue::Call { callee, .. }, .. }
+            | MirInst::Eval { rvalue: avocet_mir::MirRvalue::Call { callee, .. }, .. }
+            if closure_call(callee).is_some())
+    })
+}
+
 /// The timeout error representation: plain text, or the tag of a `Timeout(str)` variant.
 pub(super) fn timeout_variant(meta: &ProgramMeta<'_>, result: &Ty) -> Option<Option<i64>> {
     let Ty::Result { err, .. } = result else {
@@ -177,6 +185,8 @@ pub(super) fn compile_adapters<M: Module>(
         let take = module.declare_func_in_func(rt.core[take], &mut ctx.func);
         let cancel = avocet_rt::core_fn_index("avocet_task_cancel_siblings").unwrap();
         let cancel = module.declare_func_in_func(rt.core[cancel], &mut ctx.func);
+        let completed = avocet_rt::core_fn_index("avocet_task_last_run_completed").unwrap();
+        let completed = module.declare_func_in_func(rt.core[completed], &mut ctx.func);
         let mut builder = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
         let entry = builder.create_block();
         builder.append_block_params_for_function_params(entry);
@@ -199,6 +209,8 @@ pub(super) fn compile_adapters<M: Module>(
         let call = builder.ins().call(callee, &args);
         if polling {
             let result = builder.inst_results(call)[0];
+            let completed = builder.ins().call(completed, &[]);
+            let completed = builder.inst_results(completed)[0];
             let trap = builder.ins().call(take, &[]);
             let trap = builder.inst_results(trap)[0];
             builder.ins().store(MemFlags::new(), result, frame, 0);
@@ -224,8 +236,8 @@ pub(super) fn compile_adapters<M: Module>(
             builder.ins().call(cancel, &[]);
             builder.ins().jump(done, &[]);
             builder.switch_to_block(done);
-            let done = builder.ins().iconst(types::I64, 0);
-            builder.ins().return_(&[done]);
+            let status = builder.ins().iadd_imm(completed, -1);
+            builder.ins().return_(&[status]);
         } else {
             builder.ins().return_(&[]);
         }

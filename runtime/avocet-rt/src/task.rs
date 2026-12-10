@@ -498,6 +498,7 @@ thread_local! {
     static POOL_WORKER: Cell<bool> = const { Cell::new(false) };
     static CURRENT_TOKEN: RefCell<Option<CancelToken>> = const { RefCell::new(None) };
     static CURRENT_SCOPE_TOKEN: RefCell<Option<CancelToken>> = const { RefCell::new(None) };
+    static LAST_RUN_COMPLETED: Cell<bool> = const { Cell::new(false) };
 }
 
 impl TaskPool {
@@ -682,8 +683,13 @@ fn enter_poll(poll: TaskPoll, frame: *mut u8, token: &CancelToken) -> i64 {
 }
 
 fn drive_poll(poll: TaskPoll, frame: *mut u8, token: CancelToken) -> bool {
+    if token.is_cancelled() {
+        return false;
+    }
     loop {
-        match poll_with_token(poll, frame, &token) {
+        // After the first poll the frame must visit its cleanup edge even if cancellation
+        // arrives between waking and polling again.
+        match enter_poll(poll, frame, &token) {
             0 => return true,
             delay if delay > 0 => {
                 // Keep the timeout within the platform Instant and Condvar ranges.
@@ -714,7 +720,15 @@ pub unsafe extern "C" fn avocet_task_run(poll: TaskPoll, frame: *mut u8) -> i64 
     let token = CURRENT_TOKEN
         .with(|current| current.borrow().clone())
         .unwrap_or_default();
-    i64::from(drive_poll(poll, frame, token))
+    let completed = drive_poll(poll, frame, token);
+    LAST_RUN_COMPLETED.set(completed);
+    i64::from(completed)
+}
+
+/// Reports completion of the coroutine just driven on this worker by its callback adapter.
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_task_last_run_completed() -> i64 {
+    i64::from(LAST_RUN_COMPLETED.get())
 }
 
 /// Checks the token of the task running on this thread.
@@ -847,40 +861,42 @@ pub unsafe extern "C" fn avocet_task_timeout_words(
     ms: i64,
     output: *mut u64,
 ) -> i64 {
+    let scope = unsafe { &*scope.cast::<NativeScope>() };
     let task = unsafe { &*handle.cast::<CompiledTask>() };
-    let (result, ready) = &*task.completion;
-    let start = Instant::now();
     let limit = Duration::from_millis(ms.max(0) as u64);
-    let mut value = result.lock().unwrap();
-    while value.is_none() {
-        let remaining = limit.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            drop(value);
-            unsafe { avocet_task_scope_cancel(scope) };
-            wait_for_task(&task.completion);
-            return 0;
-        }
-        if POOL_WORKER.get() {
-            drop(value);
-            let pool = TaskPool::shared();
-            if let Some(job) = pool.take_ready(false) {
-                job.poll_once(pool);
+    let start = Instant::now();
+    let wait_until_deadline = || {
+        let (result, ready) = &*task.completion;
+        let mut value = result.lock().unwrap();
+        while value.is_none() {
+            let remaining = limit.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                drop(value);
+                scope.token.cancel();
+                return false;
             }
-            value = result.lock().unwrap();
-            if value.is_none() {
-                value = ready
-                    .wait_timeout(value, remaining.min(Duration::from_millis(1)))
-                    .unwrap()
-                    .0;
-            }
-        } else {
             value = ready
                 .wait_timeout(value, remaining.min(Duration::from_secs(3600)))
                 .unwrap()
                 .0;
         }
-    }
-    if *value == Some(true) {
+        *value == Some(true)
+    };
+    let completed = if POOL_WORKER.get() {
+        // Joining on a worker may run the callback inline. Keep the timer independent
+        // so it can interrupt a sleeping callback even if every pool worker is busy.
+        thread::scope(|threads| {
+            let timer = threads.spawn(wait_until_deadline);
+            wait_for_task(&task.completion);
+            timer.join().unwrap()
+        })
+    } else {
+        let completed = wait_until_deadline();
+        wait_for_task(&task.completion);
+        completed
+    };
+    // A trap is restored by scope_close. Do not expose a trapped callback's value as a Result.
+    if completed && unsafe { *task.words[1].get() == 0 } {
         unsafe {
             output.write(*task.words[0].get());
             output.add(1).write(*task.words[1].get());

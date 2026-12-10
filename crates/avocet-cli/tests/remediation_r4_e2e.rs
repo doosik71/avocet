@@ -131,3 +131,52 @@ test "worker trap" {
     assert_eq!(report["diagnostics"][0]["spans"][0]["line"], 17, "{report}");
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn nested_timeouts_and_tuple_results_execute_with_strict_audit() {
+    let dir = std::env::temp_dir().join(format!("avocet_r4_timeout_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let source = dir.join("main.avo");
+    let fixture = include_str!("../../../tests/ui/pass/async_task_scope_fetch_pair.avo");
+    fs::write(
+        &source,
+        format!(
+            "{fixture}{}",
+            r#"
+async fn nested_timeout() -> Result<i64, str> {
+    return await task.scope(|s| async {
+        let handle = s.spawn(|| async {
+            return await task.timeout(20, || async {
+                task.sleep_ms(1000)
+                return Ok(42)
+            })
+        })
+        return await handle
+    })
+}
+
+test "scoped tuple ownership and timeout" {
+    let pair = fetch_pair(Pool {}, "first", "second") ?? ("error", "error")
+    let (left, right) = pair
+    assert left == "ok:first"
+    assert right == "ok:second"
+    assert fetch_with_timeout("fast") == Ok("ok:fast")
+    assert nested_timeout() == Err("task timed out")
+}
+"#
+        ),
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_avocet"))
+        .env("AVOCET_STRICT_ALLOC_AUDIT", "1")
+        .args(["test", "--error-format", "ai-json"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stdout)
+    );
+    fs::remove_dir_all(dir).unwrap();
+}

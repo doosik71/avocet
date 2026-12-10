@@ -239,10 +239,11 @@ impl Outliner {
             .filter(|id| !defined.contains(&avocet_hir::LocalId(*id)))
             .map(|id| &locals[id])
             .collect();
-        // A scoped capability in a worker could create tasks while its own scope is closing.
+        // Outlined functions borrow their captures. Mutable bindings need a writable
+        // capture representation, and scoped capabilities cannot outlive their scope.
         if captured
             .iter()
-            .any(|l| crate::ty_contains_task_capability(&l.ty).is_some())
+            .any(|l| l.is_mut || crate::ty_contains_task_capability(&l.ty).is_some())
         {
             return None;
         }

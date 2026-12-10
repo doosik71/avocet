@@ -1096,11 +1096,7 @@ fn cfg_body_supported(
             && cfg.params.iter().all(|p| scalar(&p.ty))
             && cfg.locals.iter().all(|l| scalar(&l.ty))
             && cfg.temps.iter().all(|t| scalar(&t.ty))
-            && !cfg.blocks.iter().flat_map(|bb| &bb.insts).any(|inst| {
-                matches!(inst, MirInst::Assign { rvalue: MirRvalue::Call { callee, .. }, .. }
-                    | MirInst::Eval { rvalue: MirRvalue::Call { callee, .. }, .. }
-                    if super::jit_task::closure_call(callee).is_some())
-            })
+            && !super::jit_task::uses_task_closures(cfg)
             && !passes_str_literal(cfg))
     {
         return false;
@@ -2881,6 +2877,8 @@ pub(super) enum Payload {
     Enum(String),
     /// A list of values (`false`) or of strings (`true`).
     List(bool),
+    /// A tuple using the native word layout.
+    Tuple(Vec<Ty>),
 }
 
 /// A payload a native enum box holds in one slot and its scanner releases: a scalar, a `str`,
@@ -2888,6 +2886,7 @@ pub(super) enum Payload {
 pub(super) fn boxed_payload(meta: &ProgramMeta<'_>, ty: &Ty) -> bool {
     leaf_payload(ty)
         || list_field(ty).is_some()
+        || native_tuple(ty)
         || matches!(ty, Ty::Named { args, .. } if args.is_empty())
             && meta
                 .struct_def(ty)
@@ -2954,6 +2953,7 @@ pub(super) fn payload_kind(meta: &ProgramMeta<'_>, ty: &Ty) -> Option<Payload> {
     match ty {
         Ty::I64 | Ty::F64 | Ty::F32 | Ty::Bool | Ty::Unit => Some(Payload::Scalar),
         Ty::Str => Some(Payload::Str),
+        Ty::Tuple(elems) if native_tuple(ty) => Some(Payload::Tuple(elems.clone())),
         Ty::List(elem) => match elem.as_ref() {
             Ty::I64 | Ty::F64 | Ty::F32 | Ty::Bool => Some(Payload::List(false)),
             Ty::Str => Some(Payload::List(true)),
@@ -3050,6 +3050,7 @@ pub(super) fn compile_tagged_scanner<M: Module>(
     }
     // Scanners for record and enum payloads are compiled first, so this one can refer to them.
     let mut child_scanners: HashMap<String, Option<FuncId>> = HashMap::new();
+    let mut tuple_scanners: HashMap<Vec<Ty>, Option<FuncId>> = HashMap::new();
     for payload in variants.iter().flat_map(|(_, p)| p) {
         match payload {
             Payload::Record(name) if !child_scanners.contains_key(name) => {
@@ -3068,6 +3069,14 @@ pub(super) fn compile_tagged_scanner<M: Module>(
                 };
                 let scanner = compile_tagged_scanner(module, rt, meta, &enum_ty, ptr_ty)?;
                 child_scanners.insert(name.clone(), scanner);
+            }
+            Payload::Tuple(elems) if !tuple_scanners.contains_key(elems) => {
+                let scanner = if tuple_needs_scanner(elems) {
+                    Some(compile_tuple_scanner(module, rt, elems, ptr_ty)?)
+                } else {
+                    None
+                };
+                tuple_scanners.insert(elems.clone(), scanner);
             }
             _ => {}
         }
@@ -3089,6 +3098,15 @@ pub(super) fn compile_tagged_scanner<M: Module>(
         let scanner = scanner.map(|id| module.declare_func_in_func(id, &mut ctx.func));
         scanner_refs.insert(name.clone(), scanner);
     }
+    let tuple_refs: HashMap<_, _> = tuple_scanners
+        .into_iter()
+        .map(|(elems, scanner)| {
+            (
+                elems,
+                scanner.map(|id| module.declare_func_in_func(id, &mut ctx.func)),
+            )
+        })
+        .collect();
     let mut builder_ctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
     let entry = builder.create_block();
@@ -3119,6 +3137,17 @@ pub(super) fn compile_tagged_scanner<M: Module>(
                     let child = builder.ins().load(ptr_ty, MemFlags::new(), payload, offset);
                     let drop = if *strings { drop_str_list } else { drop_list };
                     builder.ins().call(drop, &[child]);
+                    continue;
+                }
+                Payload::Tuple(elems) => {
+                    let child = builder.ins().load(ptr_ty, MemFlags::new(), payload, offset);
+                    let size = builder.ins().iconst(types::I64, (elems.len() * 8) as i64);
+                    let align = builder.ins().iconst(types::I64, 8);
+                    let scan = match tuple_refs[elems] {
+                        Some(scanner) => builder.ins().func_addr(ptr_ty, scanner),
+                        None => builder.ins().iconst(ptr_ty, 0),
+                    };
+                    builder.ins().call(enqueue, &[child, size, align, scan]);
                     continue;
                 }
                 Payload::Record(name) => (name, None),

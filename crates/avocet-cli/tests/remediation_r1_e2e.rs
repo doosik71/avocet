@@ -24,7 +24,6 @@ fn checked_ui_fixtures_can_execute_inline_tests() {
     let mut check_diagnostics = std::collections::BTreeMap::from([
         ("async_await_and_defer_user.avo", "E4017"),
         ("async_scope_dashboard.avo", "E4017"),
-        ("async_task_scope_fetch_pair.avo", "E4017"),
         ("bank_alias.avo", "E2041"),
         ("bidirectional_inference_and_unification.avo", "E4017"),
         ("calls_fields_indices.avo", "E4001"),

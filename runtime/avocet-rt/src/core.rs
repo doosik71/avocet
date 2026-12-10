@@ -71,9 +71,10 @@ unsafe impl Sync for CoreFnDesc {}
 use crate::promote::avocet_promote_list;
 use crate::task::{
     avocet_task_await_words, avocet_task_cancel_siblings, avocet_task_current_cancelled,
-    avocet_task_restore_trap, avocet_task_run, avocet_task_scope_cancel, avocet_task_scope_close,
-    avocet_task_scope_enter, avocet_task_spawn_words, avocet_task_take_trap,
-    avocet_task_timeout_message, avocet_task_timeout_words,
+    avocet_task_last_run_completed, avocet_task_restore_trap, avocet_task_run,
+    avocet_task_scope_cancel, avocet_task_scope_close, avocet_task_scope_enter,
+    avocet_task_spawn_words, avocet_task_take_trap, avocet_task_timeout_message,
+    avocet_task_timeout_words,
 };
 use CoreAbi::{F64, I64};
 
@@ -95,6 +96,7 @@ macro_rules! core_fns {
 
 core_fns! {
     avocet_task_run(I64, I64) -> I64;
+    avocet_task_last_run_completed() -> I64;
     avocet_task_current_cancelled() -> I64;
     avocet_task_scope_enter() -> I64;
     avocet_task_scope_close(I64) -> I64;

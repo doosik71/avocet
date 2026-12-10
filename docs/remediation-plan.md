@@ -342,7 +342,11 @@ Windows x86_64에서 `avocet build --release`로 생성한 [할당 탐침](../te
 
 - C ABI의 `avocet_task_spawn`은 작업을 스레드 풀에 등록한다. 폴링 콜백이 지연 시간을 반환하면 워커가 작업을 대기열로 돌려보낸다. `avocet_task_await`는 완료를 기다리고 `avocet_task_join`은 기다린 뒤 핸들을 소비한다. 스코프 종료는 등록한 작업의 취소와 완료를 기다린다. [런타임 회귀 테스트](../runtime/avocet-rt/tests/rt_task_scope_tests.rs)
 - 네이티브 `async fn`의 프레임은 결과, 재개 상태, 지역 변수와 임시값을 보관한다. 양수로 호출한 `task.sleep_ms`가 실행을 양보하면 다음 폴링이 같은 프레임을 복원한다. 스칼라 `await` 호출은 피호출 함수의 폴링을 호출 스레드에서 완료한다. [언어 탐침](../tests/ui/pass/remediation_r4_async_poll.avo)이 중첩 호출과 반복문, 지역 변수와 표현식 임시값을 검증한다. Windows에서 엄격 JIT와 Debug·Release를, WSL Ubuntu에서 엄격 JIT와 Release를 검증했다. 실행 파일의 출력은 `94`였다.
-- 런타임 C ABI와 별도로 Avocet 소스의 `task.scope`, 스코프 핸들, 클로저 실행과 취소 중 `defer` 정리는 Week 56의 작업 범위다. 네이티브 스칼라 프레임이 지원하지 않는 본문에는 `check`가 `E4017`을 표시한다.
+#### Week 56 구조적 동시성 완료 (CONC-1, CONC-3, CONC-4)
+
+- 네이티브 `task.scope`와 `spawn`이 인라인 클로저를 실행하고 자식 종료를 기다린다. 실행 가능한 [태스크 스코프 예제](examples/recipes/task-scope.avo)는 두 작업의 합 `42`를 출력한다.
+- [CLI 회귀 테스트](../crates/avocet-cli/tests/remediation_r4_e2e.rs)는 엄격 JIT 및 Debug·Release 실행 파일에서 취소 시 `defer`가 역순으로 실행되는지 확인한다. 이 테스트는 `std.fs.write_text_async`와 `std.fs.read_text_async`를 사용한다. 별도 케이스에서 워커 결과와 트랩 전달, 튜플의 참조 계수, 중첩 타임아웃을 확인한다.
+- [Avocet 스폰 스트레스](../tests/ui/pass/remediation_r4_threads.avo)는 원자적 RC로 승격된 레코드의 문자열과 문자열 리스트를 부모와 두 자식이 함께 사용한다. WSL Ubuntu에서 ThreadSanitizer로 계측한 런타임으로 빌드해 실행한 결과는 `420000`이며 경쟁 상태 보고는 0건이었다. 같은 탐침을 CI에서 실행한다.
 
 ### 6.3 기존 마일스톤 주차에 흡수할 항목
 

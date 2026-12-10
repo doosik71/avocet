@@ -3851,6 +3851,8 @@ fn compile_native_cfg_body<M: Module>(
                     .ins()
                     .call(core_refs["avocet_task_restore_trap"], &[trap]);
                 let ready = builder.create_block();
+                let joined = builder.create_block();
+                builder.append_block_param(joined, types::I64);
                 let cancelled = builder.create_block();
                 let abort = builder.create_block();
                 let worker_failed = builder.ins().icmp_imm(IntCC::NotEqual, trap, 0);
@@ -3859,6 +3861,16 @@ fn compile_native_cfg_body<M: Module>(
                 builder.switch_to_block(check);
                 builder.ins().brif(completed, ready, &[], cancelled, &[]);
                 builder.switch_to_block(cancelled);
+                let current = builder
+                    .ins()
+                    .call(core_refs["avocet_task_current_cancelled"], &[]);
+                let current = builder.inst_results(current)[0];
+                let zero = builder.ins().iconst(types::I64, 0);
+                let unexpected = builder.create_block();
+                builder
+                    .ins()
+                    .brif(current, joined, &[zero], unexpected, &[]);
+                builder.switch_to_block(unexpected);
                 let id = traps.register_assertion(
                     assert_owner.to_string(),
                     span,
@@ -3880,7 +3892,9 @@ fn compile_native_cfg_body<M: Module>(
                 if avocet_mir::needs_rc(result_ty) {
                     builder.ins().call(rt.dup, &[result]);
                 }
-                return Ok(result);
+                builder.ins().jump(joined, &[result]);
+                builder.switch_to_block(joined);
+                return Ok(builder.block_params(joined)[0]);
             }
             if callee == "task.is_cancelled" {
                 let call = builder
@@ -5400,7 +5414,15 @@ fn compile_native_cfg_body<M: Module>(
                 }
                 MirTerminator::Return { value: None } | MirTerminator::Unreachable => {
                     write_back(&mut builder);
-                    let z = zero_value(&mut builder, ret_clif_ty);
+                    let z = if polling {
+                        let call = builder
+                            .ins()
+                            .call(core_refs["avocet_task_current_cancelled"], &[]);
+                        let cancelled = builder.inst_results(call)[0];
+                        builder.ins().ineg(cancelled)
+                    } else {
+                        zero_value(&mut builder, ret_clif_ty)
+                    };
                     builder.ins().return_(&[z]);
                 }
                 other => return Err(format!("unsupported FBIP terminator: {other}")),
