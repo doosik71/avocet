@@ -4,7 +4,7 @@
  *
  * Packages `tools/vscode-avocet/` into a valid Open Packaging Conventions (OPC) `.vsix`
  * archive (`[Content_Types].xml`, `extension.vsixmanifest`, `extension/...`) ready for
- * `code --install-extension avocet-lang-<version>.vsix` or VS Code Marketplace upload.
+ * `code --install-extension avocet-<version>.vsix` or VS Code Marketplace upload.
  *
  * Usage:
  *   node tools/vscode-avocet/package-vsix.mjs [output.vsix]

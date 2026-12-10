@@ -36,7 +36,8 @@ fn vscode_cursor_extension_manifest_grammar_snippets_and_runtime_are_valid() {
 
     // 1. Validate `package.json` manifest
     let pkg: Value = serde_json::from_str(&fs::read_to_string(&pkg_path).unwrap()).unwrap();
-    assert_eq!(pkg["name"], "avocet-lang");
+    // `avocet-lang` was published and removed, so the Marketplace no longer accepts that name.
+    assert_eq!(pkg["name"], "avocet");
     assert_eq!(pkg["main"], "./src/extension.js");
     assert_eq!(pkg["contributes"]["languages"][0]["id"], "avocet");
     assert_eq!(pkg["contributes"]["languages"][0]["extensions"][0], ".avo");

@@ -128,7 +128,7 @@ jobs:
             dist/avocet-*.zip.sha256
 
   package-vscode-extension:
-    name: Package VS Code / Cursor Extension (.vsix Preview)
+    name: Package VS Code / Cursor Extension (.vsix)
     needs: verify
     runs-on: ubuntu-latest
     steps:
@@ -140,7 +140,7 @@ jobs:
         shell: bash
         run: |
           TAG="${GITHUB_REF_NAME:-dev}"
-          VSIX="avocet-lang-${TAG}.vsix"
+          VSIX="avocet-language-support-${TAG}.vsix"
           node tools/vscode-avocet/package-vsix.mjs "${VSIX}"
           sha256sum "${VSIX}" > "${VSIX}.sha256"
       - name: Upload .vsix artifact
@@ -148,8 +148,8 @@ jobs:
         with:
           name: avocet-vscode-extension
           path: |
-            avocet-lang-*.vsix
-            avocet-lang-*.vsix.sha256
+            avocet-language-support-*.vsix
+            avocet-language-support-*.vsix.sha256
 
   publish:
     name: Publish GitHub Release

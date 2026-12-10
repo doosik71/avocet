@@ -198,7 +198,9 @@ fn version_handshakes_and_release_artifacts_are_synced() {
         &fs::read_to_string(root.join("tools/vscode-avocet/package.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(vscode_pkg["version"], version);
+    // The Marketplace accepts only `MAJOR.MINOR.PATCH` with numeric parts, so the extension
+    // keeps its own version instead of the toolchain's (`0.1.0-beta.3`).
+    assert_marketplace_version(&vscode_pkg["version"]);
 
     let changelog = fs::read_to_string(root.join("CHANGELOG.md")).unwrap();
     assert!(changelog.contains("## [0.1.0-beta.2]"));
@@ -409,6 +411,19 @@ fn beta2_mcp_and_lsp_latency_and_memory_regression_10k() {
     );
 }
 
+/// A Marketplace version: three numeric parts, no pre-release suffix.
+fn assert_marketplace_version(version: &Value) {
+    let version = version.as_str().expect("extension version is a string");
+    let parts: Vec<&str> = version.split('.').collect();
+    assert!(
+        parts.len() == 3
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
+        "extension version {version:?} is not MAJOR.MINOR.PATCH"
+    );
+}
+
 #[test]
 fn beta2_vscode_vsix_preview_package_builds_valid_opc_archive() {
     let root = workspace_root();
@@ -437,8 +452,19 @@ fn beta2_vscode_vsix_preview_package_builds_valid_opc_archive() {
 
     let info: Value = serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim())
         .expect("valid JSON from package-vsix.mjs");
-    assert_eq!(info["package"], "avocet-lang.avocet-lang");
-    assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+    let pkg: Value = serde_json::from_str(
+        &fs::read_to_string(root.join("tools/vscode-avocet/package.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pkg["name"], "avocet");
+    let id = format!(
+        "{}.{}",
+        pkg["publisher"].as_str().unwrap(),
+        pkg["name"].as_str().unwrap()
+    );
+    assert_eq!(info["package"], id.as_str());
+    assert_eq!(info["version"], pkg["version"]);
+    assert_marketplace_version(&info["version"]);
     assert_eq!(info["entries"], 8);
 
     let bytes = fs::read(&vsix_out).expect("read .vsix bytes");
