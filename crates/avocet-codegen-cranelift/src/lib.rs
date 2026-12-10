@@ -11,7 +11,7 @@ pub use aot::{AotObjectArtifact, ObjectOptions};
 pub use incremental::{IncrementalBuildReport, IncrementalProject};
 pub use jit::NativeExport;
 pub use jit::jit_ffi::FfiLinkOptions;
-pub use jit::jit_project::memory_coverage_diagnostics;
+pub use jit::jit_project::{memory_coverage_diagnostics, native_codegen_diagnostics};
 pub use linker::{BuildOptions, BuildReport};
 
 use std::fmt::Write;

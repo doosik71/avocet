@@ -32,6 +32,7 @@ pub fn run_codegen_support_pass(
         source,
         out: diagnostics,
         reported: HashSet::new(),
+        async_frame: false,
     };
     let fns = program
         .functions
@@ -41,6 +42,7 @@ pub fn run_codegen_support_pass(
         v.visit_fn(f);
     }
     for t in &program.tests {
+        v.async_frame = false;
         v.block(&t.body);
     }
 }
@@ -50,10 +52,42 @@ struct Visitor<'a, 'd> {
     out: &'d mut Vec<Diagnostic>,
     /// Hot inlining can copy a body into its callers; report each source span once.
     reported: HashSet<ByteSpan>,
+    async_frame: bool,
+}
+
+/// The scalar calling convention used by the first resumable native frames.
+pub fn native_async_frame_supported(f: &MirFn) -> bool {
+    use avocet_hir::Ty;
+    let scalar = |ty: &Ty| {
+        (ty.is_int() && *ty != Ty::U64)
+            || matches!(ty, Ty::Bool | Ty::Unit)
+            || matches!(ty, Ty::Tuple(elems) if elems.is_empty())
+    };
+    f.sig.is_async
+        && scalar(&f.cfg.return_type)
+        && f.cfg.params.iter().all(|p| !p.is_mut && scalar(&p.ty))
+        && f.cfg.locals.iter().all(|l| scalar(&l.ty))
+        && f.cfg.temps.iter().all(|t| scalar(&t.ty))
+        && f.cfg.blocks.iter().all(|bb| {
+            bb.insts
+                .iter()
+                .all(|inst| !matches!(inst, crate::MirInst::DeferCleanup { .. }))
+        })
 }
 
 impl Visitor<'_, '_> {
     fn visit_fn(&mut self, f: &MirFn) {
+        self.async_frame = native_async_frame_supported(f);
+        if f.sig.is_async && !self.async_frame && self.reported.insert(f.sig.span) {
+            self.out.push(
+                Diagnostic::builder(
+                    ErrorCode::E4017,
+                    "Native async frames support signed integers, narrow unsigned integers, booleans and unit, with immutable parameters and without defer.",
+                )
+                .with_span(self.source.diagnostic_span(f.sig.span, SpanRole::Primary, None, true))
+                .build(),
+            );
+        }
         self.block(&f.body);
     }
 
@@ -147,8 +181,16 @@ impl Visitor<'_, '_> {
             }
             MirExprKind::Call { callee, args } => {
                 let kernel_arg = match callee {
-                    MirCallee::ImportedFunction { module, .. } if module == "task" => {
-                        self.report(e, "task calls", "task execution");
+                    MirCallee::ImportedFunction { module, name } if module == "task" => {
+                        let supported = self.async_frame
+                            && match name.as_str() {
+                                "sleep_ms" => args.len() == 1,
+                                "is_cancelled" => args.is_empty(),
+                                _ => false,
+                            };
+                        if !supported {
+                            self.report(e, "task calls", "task execution");
+                        }
                         None
                     }
                     MirCallee::ImportedFunction { module, name } => kernel_arg_index(module, name),
@@ -222,7 +264,7 @@ impl Visitor<'_, '_> {
                 }
             }
             MirExprKind::Unary { op, operand } => {
-                if *op == UnaryOp::Await {
+                if *op == UnaryOp::Await && !self.async_frame {
                     self.report(e, "'await' expressions", "suspension point");
                 }
                 self.expr(operand);

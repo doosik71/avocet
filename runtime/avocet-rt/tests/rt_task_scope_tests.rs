@@ -1,5 +1,6 @@
 #![allow(unsafe_code)]
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -9,6 +10,62 @@ use avocet_rt::{
     avocet_task_scope_exit, avocet_task_sleep_ms, block_on, task_scope, task_scope_with_token,
     task_timeout,
 };
+
+#[test]
+fn native_pool_resumes_frames_and_cancels_parked_tasks() {
+    use avocet_rt::{avocet_task_await, avocet_task_join, avocet_task_spawn};
+
+    unsafe extern "C" fn poll(frame: *mut u8) -> i64 {
+        let (polls, delay) = unsafe { &*frame.cast::<(AtomicUsize, i64)>() };
+        if polls.fetch_add(1, Ordering::Release) == 0 {
+            *delay
+        } else {
+            0
+        }
+    }
+
+    let scope = avocet_task_scope_enter();
+    let parked = std::array::from_fn::<_, 8, _>(|_| (AtomicUsize::new(0), 5_000i64));
+    let handles: Vec<_> = parked
+        .iter()
+        .map(|frame| unsafe {
+            avocet_task_spawn(scope, poll, std::ptr::from_ref(frame).cast_mut().cast())
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while parked
+        .iter()
+        .any(|(polls, _)| polls.load(Ordering::Acquire) == 0)
+    {
+        if Instant::now() >= deadline {
+            unsafe {
+                avocet_task_scope_exit(scope);
+                for handle in handles {
+                    avocet_task_join(handle);
+                }
+            }
+            panic!("worker pool did not park every task before the deadline");
+        }
+        std::thread::yield_now();
+    }
+    let fast = (AtomicUsize::new(0), 2i64);
+    unsafe {
+        let handle = avocet_task_spawn(scope, poll, std::ptr::from_ref(&fast).cast_mut().cast());
+        assert_eq!(avocet_task_await(handle), 1);
+        assert_eq!(avocet_task_await(handle), 1);
+        assert_eq!(avocet_task_join(handle), 1);
+        avocet_task_scope_exit(scope);
+        for handle in handles {
+            assert_eq!(avocet_task_join(handle), 0);
+        }
+    }
+    assert_eq!(fast.0.load(Ordering::Acquire), 2);
+    assert!(
+        parked
+            .iter()
+            .all(|(polls, _)| polls.load(Ordering::Acquire) == 1)
+    );
+}
 
 #[test]
 fn fetch_pair_runs_concurrently_and_executes_parent_defer() {

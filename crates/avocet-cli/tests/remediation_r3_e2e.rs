@@ -1,5 +1,5 @@
-//! Week 51 (remediation R3-1): language features that `check` accepted now run, with the same
-//! output from the JIT (`avocet test`) and from Debug and Release executables.
+//! Native language regressions from the remediation milestones, exercised through `avocet check`,
+//! JIT tests, and Debug and Release executables.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -46,6 +46,51 @@ fn run_native(source: &Path, dir: &Path) -> Vec<(&'static str, Output)> {
         runs.push((profile, Command::new(&executable).output().unwrap()));
     }
     runs
+}
+
+#[test]
+fn native_async_frames_resume_in_jit_debug_and_release() {
+    let source = fixture("remediation_r4_async_poll.avo");
+    let check = avocet().arg("check").arg(&source).output().unwrap();
+    assert!(check.status.success(), "{}", text(&check));
+    let jit = avocet()
+        .env("AVOCET_STRICT_ALLOC_AUDIT", "1")
+        .arg("test")
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(jit.status.success(), "{}", text(&jit));
+    let dir = scratch("async_poll");
+    for (profile, run) in run_native(&source, &dir) {
+        assert!(run.status.success(), "{profile}: {}", text(&run));
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).trim(),
+            "94",
+            "{profile}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn check_reports_operations_unavailable_in_an_async_frame() {
+    let dir = scratch("async_unsupported");
+    let source = dir.join("unsupported.avo");
+    fs::write(
+        &source,
+        "async fn divide(a: i64, b: i64) -> i64 {\n    return a / b\n}\n",
+    )
+    .unwrap();
+    let check = avocet()
+        .args(["check", "--error-format", "ai-json"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(check.status.code(), Some(1), "{report}");
+    assert_eq!(report["diagnostics"][0]["code"], "E4017", "{report}");
+    assert_eq!(report["diagnostics"][0]["spans"][0]["line"], 1, "{report}");
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

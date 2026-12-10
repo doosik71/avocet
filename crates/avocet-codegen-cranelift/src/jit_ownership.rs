@@ -820,7 +820,8 @@ pub(super) fn specialize_cfg_records(program: &mut avocet_mir::MirProgram) {
 }
 
 fn use_owned_cfg_path(f: &MirFn, meta: &ProgramMeta<'_>, callees: &HashMap<String, Ty>) -> bool {
-    !f.sig.is_async && cfg_body_supported(&f.cfg, meta, callees)
+    (!f.sig.is_async || avocet_mir::codegen_support::native_async_frame_supported(f))
+        && cfg_body_supported(&f.cfg, meta, callees, f.sig.is_async)
 }
 
 /// Whether an inline `test` body can be emitted natively: it may call every function
@@ -831,7 +832,7 @@ pub(super) fn use_owned_cfg_test(cfg: &avocet_mir::MirCfgBody, meta: &ProgramMet
         .iter()
         .map(|(name, (_, ty))| (name.clone(), ty.clone()))
         .collect();
-    cfg_body_supported(cfg, meta, &callees)
+    cfg_body_supported(cfg, meta, &callees, false)
 }
 
 /// Whether a call in `cfg` passes a string literal or an operator reads one (`s == "ok"`).
@@ -859,6 +860,7 @@ fn cfg_body_supported(
     cfg: &avocet_mir::MirCfgBody,
     meta: &ProgramMeta<'_>,
     callees: &HashMap<String, Ty>,
+    is_async: bool,
 ) -> bool {
     fn scalar(ty: &Ty) -> bool {
         matches!(ty, Ty::I64 | Ty::Bool | Ty::Unit)
@@ -1089,7 +1091,8 @@ fn cfg_body_supported(
             .temps
             .iter()
             .any(|t| !supported_ty(&t.ty) && !reuse_tokens.contains(&t.id.0))
-        || (scalar(&cfg.return_type)
+        || (!is_async
+            && scalar(&cfg.return_type)
             && cfg.params.iter().all(|p| scalar(&p.ty))
             && cfg.locals.iter().all(|l| scalar(&l.ty))
             && cfg.temps.iter().all(|t| scalar(&t.ty))
@@ -1177,6 +1180,14 @@ fn cfg_body_supported(
         }
     };
     let call_supported = |callee: &str, args: &[avocet_mir::MirCfgArg], discarded: bool| {
+        if is_async && callee == "task.sleep_ms" {
+            return discarded
+                && matches!(args, [arg] if arg_supported(arg)
+                    && operand_ty(&arg.operand) == Some(Ty::I64));
+        }
+        if is_async && callee == "task.is_cancelled" {
+            return args.is_empty();
+        }
         if callee == "print" {
             return matches!(args, [arg]
                 if op_supported(&arg.operand)
@@ -1707,7 +1718,7 @@ fn cfg_body_supported(
                                 avocet_parser::UnaryOp::Not => {
                                     operand_ty(operand) == Some(Ty::Bool)
                                 }
-                                avocet_parser::UnaryOp::Await => false,
+                                avocet_parser::UnaryOp::Await => is_async,
                             }
                     }
                     MirRvalue::Binary { op, left, right } => {

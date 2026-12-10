@@ -19,6 +19,24 @@ use crate::jit::{ProgramMeta, inline_imported_consts, prepare_program, target_ty
 pub fn memory_coverage_diagnostics(
     modules: &[(&str, &SourceFile, &MirProgram)],
 ) -> Vec<Diagnostic> {
+    native_codegen_diagnostics(modules, true)
+}
+
+/// Checks async lowering and optionally reports heap-using bodies that use the tree emitter.
+pub fn native_codegen_diagnostics(
+    modules: &[(&str, &SourceFile, &MirProgram)],
+    strict_memory: bool,
+) -> Vec<Diagnostic> {
+    if !strict_memory
+        && modules.iter().all(|(_, _, mir)| {
+            mir.functions
+                .iter()
+                .chain(mir.impls.iter().flat_map(|imp| &imp.methods))
+                .all(|f| !f.sig.is_async)
+        })
+    {
+        return Vec::new();
+    }
     let raw: Vec<_> = modules.iter().map(|(name, _, mir)| (*name, *mir)).collect();
     let prepared: Vec<_> = raw
         .iter()
@@ -104,6 +122,22 @@ pub fn memory_coverage_diagnostics(
             owned_imports: &mir.owned_imports,
         };
         meta.select_owned_cfg(&mir.functions, &mir.impls);
+        let mut async_spans = HashSet::new();
+        for (f, id) in mir
+            .functions
+            .iter()
+            .zip(&meta.fn_ids)
+            .filter_map(|(f, id)| Some((f, (*id)?)))
+            .chain(method_bodies.iter().copied())
+        {
+            if f.sig.is_async && !meta.owned_cfg_fns.contains(&id) && async_spans.insert(f.sig.span)
+            {
+                diagnostics.push(Diagnostic::builder(
+                    ErrorCode::E4017,
+                    "This async body uses an operation or call unavailable in a native poll frame.",
+                ).with_span(source.diagnostic_span(f.sig.span, SpanRole::Primary, None, true)).build());
+            }
+        }
         let native_ids: HashSet<_> = meta.cfg_callees.values().map(|(id, _)| *id).collect();
         let bodies = mir
             .functions
@@ -127,6 +161,9 @@ pub fn memory_coverage_diagnostics(
             );
         let mut reported = HashSet::new();
         for (cfg, span) in bodies {
+            if !strict_memory || async_spans.contains(&span) {
+                continue;
+            }
             use super::jit_ownership::passes_str_literal;
             use avocet_mir::needs_rc;
             let heap = needs_rc(&cfg.return_type)

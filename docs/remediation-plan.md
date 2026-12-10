@@ -338,6 +338,12 @@ Windows x86_64에서 `avocet build --release`로 생성한 [할당 탐침](../te
 
 이 측정에서 실행 시간 범위가 겹쳤다. MIR 검사 제거는 확인했으며 벽시계 시간 개선은 확인되지 않았다.
 
+#### Week 55 native async와 태스크 스케줄러
+
+- C ABI의 `avocet_task_spawn`은 작업을 스레드 풀에 등록한다. 폴링 콜백이 지연 시간을 반환하면 워커가 작업을 대기열로 돌려보낸다. `avocet_task_await`는 완료를 기다리고 `avocet_task_join`은 기다린 뒤 핸들을 소비한다. 스코프 종료는 등록한 작업의 취소와 완료를 기다린다. [런타임 회귀 테스트](../runtime/avocet-rt/tests/rt_task_scope_tests.rs)
+- 네이티브 `async fn`의 프레임은 결과, 재개 상태, 지역 변수와 임시값을 보관한다. 양수로 호출한 `task.sleep_ms`가 실행을 양보하면 다음 폴링이 같은 프레임을 복원한다. 스칼라 `await` 호출은 피호출 함수의 폴링을 호출 스레드에서 완료한다. [언어 탐침](../tests/ui/pass/remediation_r4_async_poll.avo)이 중첩 호출과 반복문, 지역 변수와 표현식 임시값을 검증한다. Windows에서 엄격 JIT와 Debug·Release를, WSL Ubuntu에서 엄격 JIT와 Release를 검증했다. 실행 파일의 출력은 `94`였다.
+- 런타임 C ABI와 별도로 Avocet 소스의 `task.scope`, 스코프 핸들, 클로저 실행과 취소 중 `defer` 정리는 Week 56의 작업 범위다. 네이티브 스칼라 프레임이 지원하지 않는 본문에는 `check`가 `E4017`을 표시한다.
+
 ### 6.3 기존 마일스톤 주차에 흡수할 항목
 
 2026-12-09에 남은 항목을 모두 [`milestone.md`](milestone.md#보완-항목-배치표)의 정규 주차로 편성했다. 아래 주차는 새 번호이며, 괄호 안은 이전 계획의 주차다.

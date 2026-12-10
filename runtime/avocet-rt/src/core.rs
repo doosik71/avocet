@@ -67,6 +67,7 @@ pub struct CoreFnDesc {
 // SAFETY: `addr` is the address of a `fn` item; it is never dereferenced as data.
 unsafe impl Sync for CoreFnDesc {}
 
+use crate::task::{avocet_task_current_cancelled, avocet_task_run};
 use CoreAbi::{F64, I64};
 
 macro_rules! core_fns {
@@ -86,6 +87,8 @@ macro_rules! core_fns {
 }
 
 core_fns! {
+    avocet_task_run(I64, I64) -> I64;
+    avocet_task_current_cancelled() -> I64;
     avocet_str_ends_with(I64, I64) -> I64;
     avocet_str_trim(I64) -> I64;
     avocet_str_trim_start(I64) -> I64;

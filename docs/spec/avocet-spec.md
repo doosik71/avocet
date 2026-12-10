@@ -201,6 +201,8 @@ test "withdraw updates balance" {
 
 ### 6.1. Structured Concurrency & `defer`
 
+The native backend runs `async fn` with signed integers, `u8`–`u32`, `bool` and `()` in its coroutine frames. `await f()` drives the callee's poll loop to completion on the calling thread. `task.sleep_ms(n)` suspends an async frame for a positive duration, and `task.is_cancelled()` reads the current task token. The native subset uses immutable parameters and supports bodies without `defer`. Native structured scopes, closure spawning, and cancellation cleanup are scheduled for Week 56.
+
 - Spawn async tasks **only** inside `task.scope(|s| ...)`. Orphan tasks escaping a scope are rejected at compile time (`E2044`).
 - Objects crossing an `s.spawn(...)` boundary are automatically promoted from non-atomic (`kind=00`) to atomic (`kind=01`) RC.
 - `defer <expr|block>` runs in LIFO order on scope exit (normal return, `?` error propagation, or task cancellation).

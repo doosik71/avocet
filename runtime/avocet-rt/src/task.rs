@@ -11,9 +11,11 @@
 //! 3. **Strict LIFO `defer` Cleanup**: Every [`TaskContext`] executes all registered `defer`
 //!    cleanups in strict LIFO order upon normal exit, error return, or mid-flight cancellation.
 
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -99,6 +101,10 @@ impl CancelToken {
         };
         for child in children {
             child.cancel();
+        }
+        if let Some(pool) = TASK_POOL.get() {
+            let _jobs = pool.jobs.lock().unwrap();
+            pool.ready.notify_all();
         }
     }
 
@@ -441,11 +447,251 @@ pub fn block_on<C: Coroutine>(mut coro: C, ctx: &mut TaskContext) -> Result<C::O
 // C-ABI Entry Points for Cranelift JIT / AOT Structured Concurrency
 // ============================================================================
 
-/// Creates a new heap-boxed [`CancelToken`] handle for a `task.scope` region.
+type Completion = Arc<(Mutex<Option<bool>>, Condvar)>;
+
+struct ScheduledTask {
+    poll: TaskPoll,
+    frame: usize,
+    token: CancelToken,
+    completion: Completion,
+    suspended_at: Instant,
+    delay: Duration,
+}
+
+impl ScheduledTask {
+    fn remaining(&self) -> Duration {
+        if self.token.is_cancelled() {
+            Duration::ZERO
+        } else {
+            self.delay.saturating_sub(self.suspended_at.elapsed())
+        }
+    }
+
+    fn poll_once(mut self, pool: &TaskPool) {
+        let frame = std::ptr::with_exposed_provenance_mut(self.frame);
+        let delay = poll_with_token(self.poll, frame, &self.token);
+        if delay > 0 && !self.token.is_cancelled() {
+            self.delay = Duration::from_millis(delay as u64);
+            self.suspended_at = Instant::now();
+            pool.submit(self);
+        } else {
+            *self.completion.0.lock().unwrap() = Some(delay == 0 && !self.token.is_cancelled());
+            self.completion.1.notify_all();
+        }
+    }
+}
+
+struct TaskPool {
+    jobs: Mutex<VecDeque<ScheduledTask>>,
+    ready: Condvar,
+}
+
+static TASK_POOL: OnceLock<TaskPool> = OnceLock::new();
+
+thread_local! {
+    static POOL_WORKER: Cell<bool> = const { Cell::new(false) };
+    static CURRENT_TOKEN: RefCell<Option<CancelToken>> = const { RefCell::new(None) };
+}
+
+impl TaskPool {
+    fn shared() -> &'static Self {
+        TASK_POOL.get_or_init(|| {
+            let pool = Self {
+                jobs: Mutex::new(VecDeque::new()),
+                ready: Condvar::new(),
+            };
+            // Workers must access the published pool. They wait on OnceLock until it is ready.
+            let workers = thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 8));
+            for _ in 0..workers {
+                thread::spawn(|| {
+                    POOL_WORKER.set(true);
+                    let pool = Self::shared();
+                    loop {
+                        pool.take_ready(true).unwrap().poll_once(pool);
+                    }
+                });
+            }
+            pool
+        })
+    }
+
+    fn submit(&self, job: ScheduledTask) {
+        self.jobs.lock().unwrap().push_back(job);
+        self.ready.notify_all();
+    }
+
+    fn take_ready(&self, wait: bool) -> Option<ScheduledTask> {
+        let mut queue = self.jobs.lock().unwrap();
+        loop {
+            let next = queue
+                .iter()
+                .enumerate()
+                .map(|(i, job)| (i, job.remaining()))
+                .min_by_key(|(_, delay)| *delay);
+            match next {
+                Some((index, delay)) if delay.is_zero() => return queue.remove(index),
+                _ if !wait => return None,
+                Some((_, delay)) => {
+                    queue = self
+                        .ready
+                        .wait_timeout(queue, delay.min(Duration::from_secs(3600)))
+                        .unwrap()
+                        .0;
+                }
+                None => queue = self.ready.wait(queue).unwrap(),
+            }
+        }
+    }
+}
+
+fn wait_for_task(slot: &Completion) -> bool {
+    let (result, ready) = &**slot;
+    let mut value = result.lock().unwrap();
+    while value.is_none() {
+        if POOL_WORKER.get() {
+            // A nested join must make progress even when the other workers are also joining.
+            drop(value);
+            let pool = TaskPool::shared();
+            if let Some(job) = pool.take_ready(false) {
+                job.poll_once(pool);
+            }
+            value = result.lock().unwrap();
+            if value.is_none() {
+                value = ready
+                    .wait_timeout(value, Duration::from_millis(1))
+                    .unwrap()
+                    .0;
+            }
+        } else {
+            value = ready.wait(value).unwrap();
+        }
+    }
+    value.unwrap()
+}
+
+struct NativeScope {
+    token: CancelToken,
+    tasks: Mutex<Vec<Completion>>,
+}
+
+/// A poll callback returns zero when its result is in the frame, a positive sleep duration
+/// in milliseconds when suspended, or a negative value when cancelled.
+pub type TaskPoll = unsafe extern "C" fn(*mut u8) -> i64;
+
+fn poll_with_token(poll: TaskPoll, frame: *mut u8, token: &CancelToken) -> i64 {
+    if token.is_cancelled() {
+        return -1;
+    }
+    struct RestoreToken(Option<CancelToken>);
+    impl Drop for RestoreToken {
+        fn drop(&mut self) {
+            CURRENT_TOKEN.replace(self.0.take());
+        }
+    }
+    let _restore = RestoreToken(CURRENT_TOKEN.replace(Some(token.clone())));
+    unsafe { poll(frame) }
+}
+
+fn drive_poll(poll: TaskPoll, frame: *mut u8, token: CancelToken) -> bool {
+    loop {
+        match poll_with_token(poll, frame, &token) {
+            0 => return !token.is_cancelled(),
+            delay if delay > 0 => {
+                // Keep the timeout within the platform Instant and Condvar ranges.
+                let mut remaining = delay as u64;
+                while remaining > 0 {
+                    let chunk = remaining.min(86_400_000);
+                    if !token.sleep_cancellable(Duration::from_millis(chunk)) {
+                        return false;
+                    }
+                    remaining -= chunk;
+                }
+            }
+            _ => return false,
+        }
+    }
+}
+
+/// Drives a poll callback on the current thread, inheriting any enclosing task's token.
+/// Returns one on completion and zero on cancellation.
+///
+/// # Safety
+/// The frame must satisfy the callback's requirements until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_task_run(poll: TaskPoll, frame: *mut u8) -> i64 {
+    let token = CURRENT_TOKEN
+        .with(|current| current.borrow().clone())
+        .unwrap_or_default();
+    i64::from(drive_poll(poll, frame, token))
+}
+
+/// Checks the token of the task running on this thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_task_current_cancelled() -> i64 {
+    i64::from(CURRENT_TOKEN.with(|current| {
+        current
+            .borrow()
+            .as_ref()
+            .is_some_and(CancelToken::is_cancelled)
+    }))
+}
+
+/// Schedules a poll callback on the worker pool. The caller retains ownership of the frame.
+///
+/// # Safety
+/// `scope_ptr` must name a live C scope. The frame must be safe to send to a worker thread and
+/// remain exclusively accessible to the callback until await, join, or scope exit completes.
+/// The returned handle must be joined exactly once.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_task_spawn(
+    scope_ptr: *mut u8,
+    poll: TaskPoll,
+    frame: *mut u8,
+) -> *mut u8 {
+    let scope = unsafe { &*scope_ptr.cast::<NativeScope>() };
+    let slot: Completion = Arc::new((Mutex::new(None), Condvar::new()));
+    scope.tasks.lock().unwrap().push(slot.clone());
+    TaskPool::shared().submit(ScheduledTask {
+        completion: slot.clone(),
+        token: scope.token.child(),
+        poll,
+        frame: frame.expose_provenance(),
+        suspended_at: Instant::now(),
+        delay: Duration::ZERO,
+    });
+    Box::into_raw(Box::new(slot)).cast()
+}
+
+/// Waits for the task. Returns one on completion and zero on cancellation.
+///
+/// # Safety
+/// The handle must be live and must not be consumed by a concurrent join.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_task_await(handle: *const u8) -> i64 {
+    i64::from(wait_for_task(unsafe { &*handle.cast::<Completion>() }))
+}
+
+/// Waits for the task and consumes its handle.
+///
+/// # Safety
+/// The handle must be live and exclusively owned by the caller.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_task_join(handle: *mut u8) -> i64 {
+    let slot = unsafe { Box::from_raw(handle.cast::<Completion>()) };
+    i64::from(wait_for_task(&slot))
+}
+
+/// Creates a scope that owns cancellation and completion for its spawned tasks.
 #[unsafe(no_mangle)]
 pub extern "C" fn avocet_task_scope_enter() -> *mut u8 {
-    let token = Box::new(CancelToken::new());
-    Box::into_raw(token) as *mut u8
+    let token = CURRENT_TOKEN
+        .with(|current| current.borrow().as_ref().map(CancelToken::child))
+        .unwrap_or_default();
+    Box::into_raw(Box::new(NativeScope {
+        token,
+        tasks: Mutex::new(Vec::new()),
+    }))
+    .cast()
 }
 
 /// Cancels an active `task.scope` handle.
@@ -457,8 +703,7 @@ pub unsafe extern "C" fn avocet_task_scope_cancel(scope_ptr: *mut u8) {
     if scope_ptr.is_null() {
         return;
     }
-    let token = unsafe { &*(scope_ptr as *const CancelToken) };
-    token.cancel();
+    unsafe { &*scope_ptr.cast::<NativeScope>() }.token.cancel();
 }
 
 /// Returns `1` if `scope_ptr` has been cancelled, `0` otherwise.
@@ -470,8 +715,11 @@ pub unsafe extern "C" fn avocet_task_is_cancelled(scope_ptr: *const u8) -> i64 {
     if scope_ptr.is_null() {
         return 0;
     }
-    let token = unsafe { &*(scope_ptr as *const CancelToken) };
-    i64::from(token.is_cancelled())
+    i64::from(
+        unsafe { &*scope_ptr.cast::<NativeScope>() }
+            .token
+            .is_cancelled(),
+    )
 }
 
 /// Cancellable sleep for `ms` milliseconds (`1` = full duration elapsed, `0` = cancelled early).
@@ -487,8 +735,12 @@ pub unsafe extern "C" fn avocet_task_sleep_ms(scope_ptr: *const u8, ms: i64) -> 
         thread::sleep(Duration::from_millis(ms as u64));
         return 1;
     }
-    let token = unsafe { &*(scope_ptr as *const CancelToken) };
-    i64::from(token.sleep_cancellable(Duration::from_millis(ms as u64)))
+    let scope = unsafe { &*scope_ptr.cast::<NativeScope>() };
+    i64::from(
+        scope
+            .token
+            .sleep_cancellable(Duration::from_millis(ms as u64)),
+    )
 }
 
 /// Cancels and frees a `task.scope` handle created by [`avocet_task_scope_enter`].
@@ -501,7 +753,9 @@ pub unsafe extern "C" fn avocet_task_scope_exit(scope_ptr: *mut u8) {
     if scope_ptr.is_null() {
         return;
     }
-    let token = unsafe { Box::from_raw(scope_ptr as *mut CancelToken) };
-    token.cancel();
-    drop(token);
+    let scope = unsafe { Box::from_raw(scope_ptr.cast::<NativeScope>()) };
+    scope.token.cancel();
+    for task in scope.tasks.into_inner().unwrap() {
+        wait_for_task(&task);
+    }
 }

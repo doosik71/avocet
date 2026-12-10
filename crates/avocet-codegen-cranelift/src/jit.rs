@@ -27,7 +27,7 @@ use cranelift_codegen::ir::{
     StackSlotKind, Type, Value, types,
 };
 use cranelift_codegen::settings::{self, Configurable};
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataId, FuncId, Linkage, Module};
 
@@ -2673,6 +2673,81 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
     string_src: StringSource<'_>,
     ptr_ty: Type,
 ) -> Result<(), String> {
+    if mir_fn.sig.is_async {
+        let cfg = &mir_fn.cfg;
+        let mut poll_sig = module.make_signature();
+        poll_sig.params.push(AbiParam::new(ptr_ty));
+        poll_sig.returns.push(AbiParam::new(types::I64));
+        let poll = module
+            .declare_anonymous_function(&poll_sig)
+            .map_err(|e| e.to_string())?;
+        compile_native_cfg_body(
+            module,
+            ctx,
+            builder_ctx,
+            poll,
+            cfg,
+            meta,
+            rt_funcs,
+            traps,
+            string_src,
+            ptr_ty,
+            true,
+        )?;
+
+        ctx.clear();
+        ctx.func.signature = module.make_signature();
+        for param in &mir_fn.sig.params {
+            ctx.func
+                .signature
+                .params
+                .push(AbiParam::new(clif_val_ty(&param.ty)));
+        }
+        ctx.func
+            .signature
+            .returns
+            .push(AbiParam::new(clif_val_ty(&mir_fn.sig.return_type)));
+        let run_idx = avocet_rt::core_fn_index("avocet_task_run").expect("task run is declared");
+        let run = module.declare_func_in_func(rt_funcs.core[run_idx], &mut ctx.func);
+        let poll = module.declare_func_in_func(poll, &mut ctx.func);
+        let mut builder = FunctionBuilder::new(&mut ctx.func, builder_ctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        let frame_size = 8 * (2 + cfg.locals.len() + cfg.temps.len());
+        let slot = builder.create_sized_stack_slot(StackSlotData::new(
+            StackSlotKind::ExplicitSlot,
+            u32::try_from(frame_size).map_err(|_| "async frame is too large")?,
+            3,
+        ));
+        let zero = builder.ins().iconst(types::I64, 0);
+        for offset in (0..frame_size).step_by(8) {
+            builder.ins().stack_store(zero, slot, offset as i32);
+        }
+        let args = builder.block_params(entry).to_vec();
+        for (param, arg) in cfg.params.iter().zip(args) {
+            let index = cfg
+                .locals
+                .iter()
+                .position(|local| local.id == param.local)
+                .ok_or("missing async parameter slot")?;
+            builder
+                .ins()
+                .stack_store(arg, slot, frame_var_offset(index as u32));
+        }
+        let addr = builder.ins().stack_addr(ptr_ty, slot, 0);
+        let poll_addr = builder.ins().func_addr(ptr_ty, poll);
+        let call = builder.ins().call(run, &[poll_addr, addr]);
+        let completed = builder.inst_results(call)[0];
+        let result = builder.ins().stack_load(types::I64, slot, 0);
+        let result = builder.ins().select(completed, result, zero);
+        builder.ins().return_(&[result]);
+        builder.seal_all_blocks();
+        builder.finalize();
+        return module
+            .define_function(func_id, ctx)
+            .map_err(|e| e.to_string());
+    }
     compile_native_cfg_body(
         module,
         ctx,
@@ -2684,7 +2759,13 @@ pub(crate) fn compile_native_cfg_fn<M: Module>(
         traps,
         string_src,
         ptr_ty,
+        false,
     )
+}
+
+// The frame starts with the result and the resume state, followed by locals and temporaries.
+fn frame_var_offset(index: u32) -> i32 {
+    16 + (index as i32) * 8
 }
 
 /// Emits one CFG body (a function or an inline `test`) with native ownership lowering.
@@ -2700,6 +2781,7 @@ fn compile_native_cfg_body<M: Module>(
     traps: &mut TrapTable,
     string_src: StringSource<'_>,
     ptr_ty: Type,
+    polling: bool,
 ) -> Result<(), String> {
     let ret_clif_ty = clif_val_ty(&cfg.return_type);
     // A failed `assert` names its test, like the tree translator's assertion traps. The trap
@@ -2822,9 +2904,13 @@ fn compile_native_cfg_body<M: Module>(
 
     ctx.clear();
     ctx.func.signature = module.make_signature();
-    for p in &cfg.params {
-        let param_ty = if p.is_mut { ptr_ty } else { clif_val_ty(&p.ty) };
-        ctx.func.signature.params.push(AbiParam::new(param_ty));
+    if polling {
+        ctx.func.signature.params.push(AbiParam::new(ptr_ty));
+    } else {
+        for p in &cfg.params {
+            let param_ty = if p.is_mut { ptr_ty } else { clif_val_ty(&p.ty) };
+            ctx.func.signature.params.push(AbiParam::new(param_ty));
+        }
     }
     ctx.func.signature.returns.push(AbiParam::new(ret_clif_ty));
 
@@ -2996,7 +3082,9 @@ fn compile_native_cfg_body<M: Module>(
             continue;
         };
         let (normalized, _) = jit_ownership::native_call_parts(cfg, meta, callee, args);
-        let symbols: Vec<&'static str> = if let Some(method) = normalized.strip_prefix('.') {
+        let symbols: Vec<&'static str> = if normalized == "task.is_cancelled" {
+            vec!["avocet_task_current_cancelled"]
+        } else if let Some(method) = normalized.strip_prefix('.') {
             jit_ownership::CORE_RECEIVERS
                 .iter()
                 .filter_map(|recv| jit_ownership::native_method(recv, method))
@@ -3099,7 +3187,12 @@ fn compile_native_cfg_body<M: Module>(
         let blocks: Vec<Block> = (0..cfg.blocks.len())
             .map(|_| builder.create_block())
             .collect();
-        builder.append_block_params_for_function_params(blocks[0]);
+        let entry = if polling {
+            builder.create_block()
+        } else {
+            blocks[0]
+        };
+        builder.append_block_params_for_function_params(entry);
 
         // Declare Cranelift variables for locals, temps, and `_ret`.
         let mut next_var = 0u32;
@@ -3124,10 +3217,45 @@ fn compile_native_cfg_body<M: Module>(
 
         // Bind incoming parameters in bb0. A `mut` parameter arrives as the address of the
         // caller's slot: the body works on a copy that every `return` writes back.
-        builder.switch_to_block(blocks[0]);
-        let entry_params: Vec<Value> = builder.block_params(blocks[0]).to_vec();
+        builder.switch_to_block(entry);
+        let entry_params: Vec<Value> = builder.block_params(entry).to_vec();
+        let frame = polling.then(|| entry_params[0]);
+        let mut resume_sites = HashMap::new();
+        let reload_frame = |builder: &mut FunctionBuilder<'_>, frame| {
+            for index in 0..next_var {
+                let value =
+                    builder
+                        .ins()
+                        .load(types::I64, MemFlags::new(), frame, frame_var_offset(index));
+                builder.def_var(Variable::from_u32(index), value);
+            }
+        };
         let mut mut_params: Vec<(Variable, Value)> = Vec::new();
-        for (idx, p) in cfg.params.iter().enumerate() {
+        if let Some(frame) = frame {
+            let state = builder.ins().load(types::I64, MemFlags::new(), frame, 8);
+            let mut dispatch = Switch::new();
+            for (index, inst) in cfg
+                .blocks
+                .iter()
+                .flat_map(|bb| &bb.insts)
+                .filter(|inst| {
+                    matches!(inst, MirInst::Eval { rvalue: MirRvalue::Call { callee, .. }, .. }
+                    if callee == "task.sleep_ms")
+                })
+                .enumerate()
+            {
+                let resume = builder.create_block();
+                let state = index + 1;
+                dispatch.set_entry(state as u128, resume);
+                resume_sites.insert(inst as *const MirInst, (state as i64, resume));
+            }
+            dispatch.emit(&mut builder, state, blocks[0]);
+            builder.switch_to_block(blocks[0]);
+            reload_frame(&mut builder, frame);
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.def_var(ret_var, zero);
+        }
+        for (idx, p) in cfg.params.iter().enumerate().filter(|_| !polling) {
             if let Some(&(v, ct, _)) = local_vars.get(&p.local.0) {
                 if p.is_mut {
                     let value = builder
@@ -3512,6 +3640,12 @@ fn compile_native_cfg_body<M: Module>(
                              args: &[(Value, Ty)],
                              span: ByteSpan|
          -> Result<Value, String> {
+            if callee == "task.is_cancelled" {
+                let call = builder
+                    .ins()
+                    .call(core_refs["avocet_task_current_cancelled"], &[]);
+                return Ok(builder.inst_results(call)[0]);
+            }
             if callee == "print" {
                 let [(value, ty)] = args else {
                     return Err("print expects one argument in native CFG".to_string());
@@ -4046,6 +4180,37 @@ fn compile_native_cfg_body<M: Module>(
                         rvalue: MirRvalue::Call { callee, args },
                         span,
                     } => {
+                        if let Some(&(state, resume)) = resume_sites.get(&(inst as *const MirInst))
+                        {
+                            let frame = frame.expect("a resume site has a frame");
+                            let (delay, _) = eval_op(
+                                &mut builder,
+                                &args[0].operand,
+                                &mut local_strings,
+                                &local_vars,
+                                &temp_vars,
+                            )?;
+                            for index in 0..next_var {
+                                let value = builder.use_var(Variable::from_u32(index));
+                                builder.ins().store(
+                                    MemFlags::new(),
+                                    value,
+                                    frame,
+                                    frame_var_offset(index),
+                                );
+                            }
+                            let state = builder.ins().iconst(types::I64, state);
+                            builder.ins().store(MemFlags::new(), state, frame, 8);
+                            let suspend = builder.create_block();
+                            let positive =
+                                builder.ins().icmp_imm(IntCC::SignedGreaterThan, delay, 0);
+                            builder.ins().brif(positive, suspend, &[], resume, &[]);
+                            builder.switch_to_block(suspend);
+                            builder.ins().return_(&[delay]);
+                            builder.switch_to_block(resume);
+                            reload_frame(&mut builder, frame);
+                            continue;
+                        }
                         let (callee, args) =
                             jit_ownership::native_call_parts(cfg, meta, callee, args);
                         if let Some(receiver) = jit_cow::updated_receiver(
@@ -4246,6 +4411,7 @@ fn compile_native_cfg_body<M: Module>(
                                     }
                                     UnaryOp::Neg => builder.ins().ineg(value),
                                     UnaryOp::Not => builder.ins().bxor_imm(value, 1),
+                                    UnaryOp::Await if polling => value,
                                     UnaryOp::Await => {
                                         return Err("'await' in native CFG".to_string());
                                     }
@@ -4952,7 +5118,13 @@ fn compile_native_cfg_body<M: Module>(
                     let (rv, _) =
                         eval_op(&mut builder, v, &mut local_strings, &local_vars, &temp_vars)?;
                     write_back(&mut builder);
-                    builder.ins().return_(&[rv]);
+                    if let Some(frame) = frame {
+                        builder.ins().store(MemFlags::new(), rv, frame, 0);
+                        let done = builder.ins().iconst(types::I64, 0);
+                        builder.ins().return_(&[done]);
+                    } else {
+                        builder.ins().return_(&[rv]);
+                    }
                 }
                 MirTerminator::Return { value: None } | MirTerminator::Unreachable => {
                     write_back(&mut builder);
@@ -5190,6 +5362,12 @@ pub(crate) fn compile_user_fn<M: Module>(
 ) -> Result<(), String> {
     // An FBIP method that native bodies may call releases its values like an FBIP function;
     // the tree body counts no references and would leak the receiver it reuses.
+    if mir_fn.sig.is_async && !meta.owned_cfg_fns.contains(&func_id) {
+        return Err(format!(
+            "async function '{}' needs a native poll frame",
+            mir_fn.sig.name
+        ));
+    }
     if use_fbip_cfg_path(mir_fn) && meta.cfg_callees.values().any(|(id, _)| *id == func_id) {
         return compile_native_cfg_fn(
             module,
@@ -5606,6 +5784,7 @@ fn compile_test_body(
             traps,
             StringSource::Jit(string_pool),
             ptr_ty,
+            false,
         );
     }
     ctx.clear();

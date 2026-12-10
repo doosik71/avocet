@@ -87,8 +87,8 @@ pub use simd::{
     avocet_par_scale_add_f64, avocet_par_zip_binop_f64, avocet_rt_arch_name, avocet_rt_target_arch,
 };
 pub use task::{
-    CancelToken, Coroutine, Poll, ScopedHandle, TaskContext, TaskError, TaskScope,
-    avocet_task_is_cancelled, avocet_task_scope_cancel, avocet_task_scope_enter,
-    avocet_task_scope_exit, avocet_task_sleep_ms, block_on, task_scope, task_scope_with_token,
-    task_timeout,
+    CancelToken, Coroutine, Poll, ScopedHandle, TaskContext, TaskError, TaskPoll, TaskScope,
+    avocet_task_await, avocet_task_is_cancelled, avocet_task_join, avocet_task_scope_cancel,
+    avocet_task_scope_enter, avocet_task_scope_exit, avocet_task_sleep_ms, avocet_task_spawn,
+    block_on, task_scope, task_scope_with_token, task_timeout,
 };

@@ -867,16 +867,15 @@ fn run_check_dispatch(
                 Ok(c) => c,
                 Err(code) => return code,
             };
-            let diagnostics = if strict_memory_check_requested() {
-                let modules: Vec<_> = compiled
-                    .modules
-                    .iter()
-                    .map(|module| (module.pkg.module_name.as_str(), &module.source, &module.mir))
-                    .collect();
-                avocet_codegen_cranelift::memory_coverage_diagnostics(&modules)
-            } else {
-                Vec::new()
-            };
+            let modules: Vec<_> = compiled
+                .modules
+                .iter()
+                .map(|module| (module.pkg.module_name.as_str(), &module.source, &module.mir))
+                .collect();
+            let diagnostics = avocet_codegen_cranelift::native_codegen_diagnostics(
+                &modules,
+                strict_memory_check_requested(),
+            );
             if dump_mir && diagnostics.is_empty() {
                 for m in &compiled.modules {
                     println!("=== module {} ===\n{}", m.pkg.name, m.mir.dump_cfg());
@@ -1337,12 +1336,11 @@ fn run_check(path: &Path, error_format: ErrorFormat, dump_mir: bool) -> ExitCode
 
         let mir = avocet_mir::lower_and_check_for_codegen(&source, &hir.program);
         diagnostics.extend(mir.diagnostics);
-        if !has_errors(&diagnostics) && strict_memory_check_requested() {
-            diagnostics.extend(avocet_codegen_cranelift::memory_coverage_diagnostics(&[(
-                "",
-                &source,
-                &mir.program,
-            )]));
+        if !has_errors(&diagnostics) {
+            diagnostics.extend(avocet_codegen_cranelift::native_codegen_diagnostics(
+                &[("", &source, &mir.program)],
+                strict_memory_check_requested(),
+            ));
         }
         if dump_mir && diagnostics.is_empty() {
             mir_dump = Some(mir.program.dump_cfg());

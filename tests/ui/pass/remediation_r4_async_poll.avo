@@ -1,0 +1,31 @@
+async fn delayed(value: i64) -> i64 {
+    let saved = value + 1
+    await task.sleep_ms(2)
+    return saved * 2
+}
+
+async fn combined(value: i64) -> i64 {
+    let before = value + 5
+    let after = await delayed(value)
+    let mut i = 0
+    while i < 2 {
+        task.sleep_ms(1)
+        i += 1
+    }
+    if task.is_cancelled() {
+        return 0
+    }
+    return before * 2 + {
+        task.sleep_ms(0)
+        task.sleep_ms(1)
+        after + i
+    }
+}
+
+pub async fn main() {
+    print(await combined(20))
+}
+
+test "poll frames preserve locals and expression temporaries" {
+    assert combined(20) == 94
+}
