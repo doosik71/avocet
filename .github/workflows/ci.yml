@@ -236,11 +236,17 @@ jobs:
         with:
           targets: aarch64-unknown-linux-gnu,riscv64gc-unknown-linux-gnu
 
-      - name: Install QEMU user-mode emulators, ARM64/RISC-V cross-GCC, Node.js, and Python wasmtime
+      - name: Set up Python for Wasmtime
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install QEMU user-mode emulators, ARM64/RISC-V cross-GCC, and Python Wasmtime
         run: |
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu gcc-riscv64-linux-gnu qemu-user
-          python3 -m pip install --user wasmtime || true
+          python -m pip install wasmtime
+          python -c 'import wasmtime'
 
       - name: Cross-build and test `avocet-rt` on ARM64 (qemu-aarch64) & RISC-V (qemu-riscv64)
         env:
@@ -257,6 +263,7 @@ jobs:
       - name: Run 4-target cross-compilation E2E tests (x86_64, ARM64, RISC-V, WASM32-WASIP2)
         env:
           INSTA_UPDATE: "no"
+          AVOCET_REQUIRE_WASMTIME: "1"
         run: |
           cargo test -p avocet-codegen-mlir --test cross_target_matrix_tests --test wasm_wit_tests
           cargo test -p avocet-cli --test cross_compile_4targets_e2e --test wasm_cli_e2e -- --nocapture

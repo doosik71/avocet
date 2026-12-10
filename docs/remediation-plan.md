@@ -386,6 +386,12 @@ Known limitations(`v0.1.0-beta.4` 기준):
 - CI의 ASAN 잡은 Cranelift `aot_build_tests`·`ui_jit_tests`를 제외한다(CI-7, Week 70). CPython 자체(`libpython`)가 남기는 누수는 LSAN에서 억제한다.
 - 남은 보완 항목과 배치 주차는 [보완 항목 배치표](milestone.md#보완-항목-배치표)를 따른다.
 
+#### Week 61 코어 WASI 실행과 힙 값 (WASM-1, WASM-5)
+
+- `wasm32-wasip2`의 코어 모듈은 `print`를 WASI Preview 1 `fd_write`로 연결한다. Wasmtime 검증은 리스트 확장과 copy-on-write, 열거형 페이로드, UTF-8 문자열, 풀 복사와 오래된 핸들 무효화의 출력을 네이티브 Debug 빌드와 비교한다. 범위 밖 리스트 접근과 메모리 증가 후 기존 바이트 보존도 검사한다. [CLI 테스트](../crates/avocet-cli/tests/wasm_cli_e2e.rs)
+- 교차 컴파일 CI에서는 Wasmtime 설치와 import가 성공해야 하며, Wasmtime을 사용할 수 없으면 CLI 테스트가 실패한다. [CI 워크플로](../.github/workflows/ci.yml)
+- Preview 2 stdout과 파일시스템·시간은 Week 62의 컴포넌트 작업과 연결한다. 코어 모듈은 참조 계수를 copy-on-write에 사용하며, 할당한 선형 메모리는 인스턴스가 종료될 때 회수된다. 실행 중 메모리 재사용과 `std.par` 커널은 남은 과제다.
+
 ### 6.3 기존 마일스톤 주차에 흡수할 항목
 
 2026-12-09에 남은 항목을 모두 [`milestone.md`](milestone.md#보완-항목-배치표)의 정규 주차로 편성했다. 아래 주차는 새 번호이며, 괄호 안은 이전 계획의 주차다.

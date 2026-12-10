@@ -3,7 +3,8 @@
 //!
 //! Compiles a lowered single-threaded WASM [`MlirModule`] directly into:
 //! 1. **Executable Core WebAssembly 1.0 binary (`.wasm`)** — runnable directly in Node.js V8
-//!    (`WebAssembly.instantiate`) and Python (`wasmtime.Module`) with zero external wrappers.
+//!    (`WebAssembly.instantiate`) and Python (`wasmtime.Module`). Programs that print import
+//!    WASI Preview 1 stdout and run through a WASI-enabled host.
 //!    Includes linear memory (`"memory"`), Canonical ABI `"cabi_realloc"`, pure non-atomic
 //!    single-threaded Perceus RC helpers (`0` atomic instructions), embedded `"avocet.wit"`
 //!    custom section, and exports for every `pub fn`.
@@ -16,6 +17,9 @@ use crate::dialect::{
     ArithFloatBinOp, ArithIntBinOp, CmpFPred, CmpIPred, MlirAttr, MlirFunc, MlirModule, MlirOp,
     MlirTerminator, MlirType, MlirValue,
 };
+use crate::wasm_pool::{
+    self, FN_POOL_CLEAR, FN_POOL_FIND, FN_POOL_INSERT, FN_POOL_NEW, FN_POOL_REMOVE, FN_POOL_UNIQUE,
+};
 use crate::wit::{WitGenerationReport, to_wit_ident};
 
 // ============================================================================
@@ -27,18 +31,35 @@ const WASM_COMPONENT_HEADER: [u8; 8] = [0x00, 0x61, 0x73, 0x6D, 0x0D, 0x00, 0x01
 
 const SEC_CUSTOM: u8 = 0;
 const SEC_TYPE: u8 = 1;
+const SEC_IMPORT: u8 = 2;
 const SEC_FUNCTION: u8 = 3;
 const SEC_MEMORY: u8 = 5;
 const SEC_GLOBAL: u8 = 6;
 const SEC_EXPORT: u8 = 7;
 const SEC_CODE: u8 = 10;
+const SEC_DATA: u8 = 11;
+
+pub(super) const FN_ALLOC: u32 = 1;
+pub(super) const FN_RC_INC: u32 = 2;
+pub(super) const FN_RC_DEC: u32 = 3;
+pub(super) const FN_LIST_NEW: u32 = 4;
+pub(super) const FN_LIST_PUSH: u32 = 5;
+pub(super) const FN_LIST_UNIQUE: u32 = 6;
+const FN_FORMAT_INT: u32 = 7;
+const FN_STR_EQ: u32 = FN_POOL_CLEAR + 1;
+const FN_WRITE_STDOUT: u32 = FN_STR_EQ + 1; // only present when the module imports fd_write
+pub(super) const LIST_BUFFER: u32 = 12;
+const DATA_START: i32 = 32;
+const IOVEC: i32 = 8;
+const NWRITTEN: i32 = 16;
+const NEWLINE: i32 = DATA_START;
 
 const EXPORT_FUNC: u8 = 0x00;
 const EXPORT_MEMORY: u8 = 0x02;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 #[repr(u8)]
-enum WasmValType {
+pub(super) enum WasmValType {
     I32 = 0x7F,
     I64 = 0x7E,
     F32 = 0x7D,
@@ -88,6 +109,14 @@ pub fn emit_wasm_binaries(
     module: &MlirModule,
     wit: &WitGenerationReport,
 ) -> Result<WasmBinaryOutput, String> {
+    emit_wasm_module(module, wit, &HashMap::new())
+}
+
+pub(crate) fn emit_wasm_module(
+    module: &MlirModule,
+    wit: &WitGenerationReport,
+    enum_tags: &HashMap<String, i32>,
+) -> Result<WasmBinaryOutput, String> {
     let field_offsets = collect_struct_field_offsets(module);
     let mut sig_pool: Vec<WasmFuncSig> = Vec::new();
     let mut sig_map: HashMap<WasmFuncSig, u32> = HashMap::new();
@@ -102,12 +131,19 @@ pub fn emit_wasm_binaries(
         }
     };
 
-    // Built-in runtime helpers occupy function indices 0..5:
-    // 0: cabi_realloc(i32, i32, i32, i32) -> i32
-    // 1: __avocet_alloc(i32) -> i32
-    // 2: __avocet_rc_inc(i32) -> ()
-    // 3: __avocet_rc_dec(i32) -> ()
-    // 4: __avocet_list_new(i64) -> i32
+    let has_stdout = module
+        .functions
+        .iter()
+        .any(|func| func.blocks.iter().any(|block| uses_stdout(&block.ops)));
+    let imports = u32::from(has_stdout);
+    let fd_write_sig = has_stdout.then(|| {
+        intern_sig(WasmFuncSig {
+            params: vec![WasmValType::I32; 4],
+            results: vec![WasmValType::I32],
+        })
+    });
+    let mut data = vec![b'\n'];
+
     let mut func_type_indices: Vec<u32> = Vec::new();
     let mut code_bodies: Vec<Vec<u8>> = Vec::new();
 
@@ -137,7 +173,7 @@ pub fn emit_wasm_binaries(
     code_bodies.push(encode_cabi_realloc_body());
 
     func_type_indices.push(alloc_sig);
-    code_bodies.push(encode_avocet_alloc_body());
+    code_bodies.push(encode_avocet_alloc_body(imports));
 
     func_type_indices.push(rc_sig);
     code_bodies.push(encode_avocet_rc_inc_body());
@@ -146,9 +182,50 @@ pub fn emit_wasm_binaries(
     code_bodies.push(encode_avocet_rc_dec_body());
 
     func_type_indices.push(list_new_sig);
-    code_bodies.push(encode_avocet_list_new_body());
+    code_bodies.push(encode_avocet_list_new_body(imports));
 
-    const BUILTIN_FN_COUNT: u32 = 5;
+    func_type_indices.push(intern_sig(WasmFuncSig {
+        params: vec![WasmValType::I32, WasmValType::I64],
+        results: vec![],
+    }));
+    code_bodies.push(encode_list_push_body(imports));
+    func_type_indices.push(intern_sig(WasmFuncSig {
+        params: vec![WasmValType::I32, WasmValType::I32],
+        results: vec![WasmValType::I32],
+    }));
+    code_bodies.push(encode_list_unique_body(imports));
+
+    func_type_indices.push(list_new_sig);
+    code_bodies.push(encode_format_int_body(imports));
+    use WasmValType::{I32, I64};
+    for (params, result, body) in [
+        (vec![I64], Some(I32), wasm_pool::new(imports)),
+        (vec![I32], Some(I32), wasm_pool::unique(imports)),
+        (vec![I32, I32], Some(I64), wasm_pool::insert(imports)),
+        (vec![I32, I64], Some(I32), wasm_pool::find(imports)),
+        (vec![I32, I64], Some(I32), wasm_pool::remove(imports)),
+        (vec![I32], None, wasm_pool::clear(imports)),
+    ] {
+        func_type_indices.push(intern_sig(WasmFuncSig {
+            params,
+            results: result.into_iter().collect(),
+        }));
+        code_bodies.push(body);
+    }
+
+    func_type_indices.push(intern_sig(WasmFuncSig {
+        params: vec![I32; 2],
+        results: vec![I32],
+    }));
+    code_bodies.push(encode_string_eq_body());
+    if has_stdout {
+        func_type_indices.push(intern_sig(WasmFuncSig {
+            params: vec![WasmValType::I32; 2],
+            results: vec![],
+        }));
+        code_bodies.push(encode_write_stdout_body());
+    }
+    let user_function_start = FN_WRITE_STDOUT + 2 * imports;
 
     // Index all user functions by name -> (wasm_func_idx, signature).
     let mut fn_index_map: HashMap<String, (u32, WasmFuncSig)> = HashMap::new();
@@ -158,12 +235,19 @@ pub fn emit_wasm_binaries(
         let sig = WasmFuncSig { params, results };
         let type_idx = intern_sig(sig.clone());
         func_type_indices.push(type_idx);
-        fn_index_map.insert(f.name.clone(), (BUILTIN_FN_COUNT + i as u32, sig));
+        fn_index_map.insert(f.name.clone(), (user_function_start + i as u32, sig));
     }
 
     // Compile each user `MlirFunc` to valid Core WASM bytecode.
     for f in &module.functions {
-        let body = compile_mlir_func_to_wasm(f, &fn_index_map, &field_offsets)?;
+        let body = compile_mlir_func_to_wasm(
+            f,
+            &fn_index_map,
+            &field_offsets,
+            enum_tags,
+            imports,
+            &mut data,
+        )?;
         code_bodies.push(body);
     }
 
@@ -187,6 +271,15 @@ pub fn emit_wasm_binaries(
     }
     write_section(&mut wasm, SEC_TYPE, &type_sec);
 
+    if let Some(signature) = fd_write_sig {
+        let mut payload = vec![1]; // one import
+        write_name(&mut payload, "wasi_snapshot_preview1");
+        write_name(&mut payload, "fd_write");
+        payload.push(0); // function import
+        write_u32_leb(&mut payload, signature);
+        write_section(&mut wasm, SEC_IMPORT, &payload);
+    }
+
     // Section 3: Function Section
     let mut fn_sec = Vec::new();
     write_u32_leb(&mut fn_sec, func_type_indices.len() as u32);
@@ -195,27 +288,31 @@ pub fn emit_wasm_binaries(
     }
     write_section(&mut wasm, SEC_FUNCTION, &fn_sec);
 
-    // Section 5: Memory Section (1 linear memory, initial 16 pages = 1 MiB)
-    let mut mem_sec = Vec::new();
-    write_u32_leb(&mut mem_sec, 1);
-    mem_sec.push(0x00); // limits: min only
-    write_u32_leb(&mut mem_sec, 16);
+    // Static strings are kept in the data segment and never reference counted.
+    let data_end = u32::try_from(data.len())
+        .ok()
+        .and_then(|len| len.checked_add(DATA_START as u32))
+        .ok_or("WASM static data exceeds the address space")?;
+    let heap_start = data_end
+        .checked_next_multiple_of(8)
+        .ok_or("WASM static data leaves no space for the heap")?
+        .max(65536);
+    let mut mem_sec = vec![1, 0]; // one linear memory, minimum only
+    write_u32_leb(&mut mem_sec, heap_start.div_ceil(65536).max(16));
     write_section(&mut wasm, SEC_MEMORY, &mem_sec);
 
-    // Section 6: Global Section (`global 0`: mutable i32 heap pointer initialized to 65536)
-    let mut glob_sec = Vec::new();
-    write_u32_leb(&mut glob_sec, 1);
-    glob_sec.push(WasmValType::I32 as u8);
-    glob_sec.push(0x01); // mut
-    glob_sec.push(0x41); // i32.const
-    write_i32_leb(&mut glob_sec, 65536);
-    glob_sec.push(0x0B); // end
+    let mut glob_sec = vec![2]; // mutable heap pointer and immutable heap base
+    for mutable in [1, 0] {
+        glob_sec.extend([WasmValType::I32 as u8, mutable]);
+        wasm_i32(&mut glob_sec, heap_start as i32);
+        glob_sec.push(0x0B);
+    }
     write_section(&mut wasm, SEC_GLOBAL, &glob_sec);
 
     // Section 7: Export Section (`memory`, `cabi_realloc`, and every non-private `pub fn`)
     let mut exports: Vec<(String, u8, u32)> = vec![
         ("memory".to_string(), EXPORT_MEMORY, 0),
-        ("cabi_realloc".to_string(), EXPORT_FUNC, 0),
+        ("cabi_realloc".to_string(), EXPORT_FUNC, imports),
     ];
     let mut seen_export_names: BTreeSet<String> =
         BTreeSet::from(["memory".to_string(), "cabi_realloc".to_string()]);
@@ -225,7 +322,15 @@ pub fn emit_wasm_binaries(
         if f.is_private {
             continue;
         }
-        let fn_idx = BUILTIN_FN_COUNT + i as u32;
+        let fn_idx = user_function_start + i as u32;
+        if has_stdout
+            && f.name == "main"
+            && f.params.is_empty()
+            && f.return_ty.is_none()
+            && seen_export_names.insert("_start".to_string())
+        {
+            exports.push(("_start".to_string(), EXPORT_FUNC, fn_idx));
+        }
         if seen_export_names.insert(f.name.clone()) {
             exports.push((f.name.clone(), EXPORT_FUNC, fn_idx));
             exported_functions.push(f.name.clone());
@@ -254,6 +359,13 @@ pub fn emit_wasm_binaries(
         code_sec.extend_from_slice(body);
     }
     write_section(&mut wasm, SEC_CODE, &code_sec);
+
+    let mut data_sec = vec![1, 0]; // one active data segment, memory 0
+    wasm_i32(&mut data_sec, DATA_START);
+    data_sec.push(0x0B);
+    write_u32_leb(&mut data_sec, data.len() as u32);
+    data_sec.extend(data);
+    write_section(&mut wasm, SEC_DATA, &data_sec);
 
     // Section 0: Custom Section `"avocet.wit"` embedding the generated WIT specification
     let mut wit_sec = Vec::new();
@@ -295,51 +407,65 @@ pub fn wrap_as_wasm_component(core_wasm: &[u8], wit_text: &str) -> Vec<u8> {
 
 /// `cabi_realloc(old_ptr: i32, old_size: i32, align: i32, new_size: i32) -> i32`
 fn encode_cabi_realloc_body() -> Vec<u8> {
-    let mut b = Vec::new();
-    // 1 local: (local 4: i32) = aligned_ptr
-    write_u32_leb(&mut b, 1);
-    write_u32_leb(&mut b, 1);
-    b.push(WasmValType::I32 as u8);
+    let mut code = Vec::new();
+    // Locals 4–6 are the aligned pointer, allocation end, and additional page count.
+    wasm_indexed(&mut code, 0x20, 3);
+    code.extend([0x45, 0x04, 0x40]); // new_size == 0
+    wasm_i32(&mut code, 0);
+    code.extend([0x0F, 0x0B]); // return 0
 
-    // aligned = (global.get 0 + (align - 1)) & ~(align - 1)
-    // Simpler safe alignment for align >= 1: mask = align - 1
-    b.push(0x23); // global.get 0
-    write_u32_leb(&mut b, 0);
-    b.push(0x20); // local.get 2 (align)
-    write_u32_leb(&mut b, 2);
-    b.push(0x41);
-    write_i32_leb(&mut b, 1);
-    b.push(0x6B); // i32.sub
-    b.push(0x6A); // i32.add
-    b.push(0x20); // local.get 2 (align)
-    write_u32_leb(&mut b, 2);
-    b.push(0x41);
-    write_i32_leb(&mut b, 1);
-    b.push(0x6B); // i32.sub
-    b.push(0x41);
-    write_i32_leb(&mut b, -1);
-    b.push(0x73); // i32.xor
-    b.push(0x71); // i32.and
-    b.push(0x22); // local.tee 4
-    write_u32_leb(&mut b, 4);
+    wasm_indexed(&mut code, 0x23, 0); // heap pointer
+    wasm_indexed(&mut code, 0x20, 2);
+    wasm_i32(&mut code, 1);
+    code.extend([0x6B, 0x6A]); // heap + (align - 1)
+    wasm_i32(&mut code, 0);
+    wasm_indexed(&mut code, 0x20, 2);
+    code.extend([0x6B, 0x71]); // & -align
+    wasm_indexed(&mut code, 0x22, 4);
+    wasm_indexed(&mut code, 0x23, 0);
+    code.extend([0x49, 0x04, 0x40, 0x00, 0x0B]); // trap on wrapped alignment
 
-    // global.set 0 (aligned + new_size)
-    b.push(0x20); // local.get 3 (new_size)
-    write_u32_leb(&mut b, 3);
-    b.push(0x6A); // i32.add
-    b.push(0x24); // global.set 0
-    write_u32_leb(&mut b, 0);
+    wasm_indexed(&mut code, 0x20, 4);
+    wasm_indexed(&mut code, 0x20, 3);
+    code.push(0x6A);
+    wasm_indexed(&mut code, 0x22, 5);
+    wasm_indexed(&mut code, 0x20, 4);
+    code.extend([0x49, 0x04, 0x40, 0x00, 0x0B]); // trap on wrapped end
 
-    // return aligned
-    b.push(0x20); // local.get 4
-    write_u32_leb(&mut b, 4);
-    b.push(0x0B); // end
-    b
+    wasm_indexed(&mut code, 0x20, 5);
+    wasm_i32(&mut code, 1);
+    code.push(0x6B);
+    wasm_i32(&mut code, 16);
+    code.push(0x76); // (end - 1) >> 16
+    wasm_i32(&mut code, 1);
+    code.extend([0x6A, 0x3F, 0, 0x6B]); // pages_needed - memory.size
+    wasm_indexed(&mut code, 0x22, 6);
+    wasm_i32(&mut code, 0);
+    code.extend([0x4A, 0x04, 0x40]); // grow only when additional pages > 0
+    wasm_indexed(&mut code, 0x20, 6);
+    code.extend([0x40, 0]); // memory.grow
+    wasm_i32(&mut code, -1);
+    code.extend([0x46, 0x04, 0x40, 0x00, 0x0B, 0x0B]); // trap on failure
+
+    wasm_indexed(&mut code, 0x20, 5);
+    wasm_indexed(&mut code, 0x24, 0);
+    wasm_indexed(&mut code, 0x20, 0);
+    code.extend([0x04, 0x40]); // copy when reallocating an existing block
+    wasm_indexed(&mut code, 0x20, 4);
+    wasm_indexed(&mut code, 0x20, 0);
+    wasm_indexed(&mut code, 0x20, 1);
+    wasm_indexed(&mut code, 0x20, 3);
+    wasm_indexed(&mut code, 0x20, 1);
+    wasm_indexed(&mut code, 0x20, 3);
+    code.extend([0x49, 0x1B]); // min(old_size, new_size)
+    code.extend([0xFC, 10, 0, 0, 0x0B]); // memory.copy
+    wasm_indexed(&mut code, 0x20, 4);
+    finalize_wasm_body(&[WasmValType::I32; 3], &code)
 }
 
 /// `__avocet_alloc(payload_size: i32) -> i32`:
 /// Allocates `8 + payload_size` bytes with 8-byte non-atomic Perceus header initialized to `0`.
-fn encode_avocet_alloc_body() -> Vec<u8> {
+fn encode_avocet_alloc_body(imports: u32) -> Vec<u8> {
     let mut b = Vec::new();
     // 1 local: (local 1: i32) = header_ptr
     write_u32_leb(&mut b, 1);
@@ -359,7 +485,7 @@ fn encode_avocet_alloc_body() -> Vec<u8> {
     write_i32_leb(&mut b, 8);
     b.push(0x6A); // i32.add
     b.push(0x10); // call 0 (cabi_realloc)
-    write_u32_leb(&mut b, 0);
+    write_u32_leb(&mut b, imports);
     b.push(0x22); // local.tee 1
     write_u32_leb(&mut b, 1);
 
@@ -384,12 +510,11 @@ fn encode_avocet_alloc_body() -> Vec<u8> {
 fn encode_avocet_rc_inc_body() -> Vec<u8> {
     let mut b = Vec::new();
     write_u32_leb(&mut b, 0); // 0 extra locals
-    // if payload_ptr != 0 { *(i64*)(payload_ptr - 8) += 1 }
+    // Only heap objects have writable reference counts.
     b.push(0x20);
     write_u32_leb(&mut b, 0);
-    b.push(0x41);
-    write_i32_leb(&mut b, 8);
-    b.push(0x4F); // i32.ge_u (valid heap ptr >= 8)
+    wasm_indexed(&mut b, 0x23, 1);
+    b.push(0x4F); // at or above the heap base
     b.push(0x04); // if void
     b.push(0x40);
     // addr = payload_ptr - 8
@@ -428,9 +553,8 @@ fn encode_avocet_rc_dec_body() -> Vec<u8> {
 
     b.push(0x20);
     write_u32_leb(&mut b, 0);
-    b.push(0x41);
-    write_i32_leb(&mut b, 8);
-    b.push(0x4F); // i32.ge_u
+    wasm_indexed(&mut b, 0x23, 1);
+    b.push(0x4F); // at or above the heap base
     b.push(0x04); // if void
     b.push(0x40);
 
@@ -468,38 +592,260 @@ fn encode_avocet_rc_dec_body() -> Vec<u8> {
     b
 }
 
-/// `__avocet_list_new(cap: i64) -> i32`: allocates `8 * cap` bytes + 8-byte length prefix.
-fn encode_avocet_list_new_body() -> Vec<u8> {
-    let mut b = Vec::new();
-    // local 1: i32 = ptr
-    write_u32_leb(&mut b, 1);
-    write_u32_leb(&mut b, 1);
-    b.push(WasmValType::I32 as u8);
+/// A list descriptor stores the i64 length, i32 capacity and i32 buffer pointer.
+fn encode_avocet_list_new_body(imports: u32) -> Vec<u8> {
+    let mut code = Vec::new();
+    wasm_indexed(&mut code, 0x20, 0);
+    code.push(0x42);
+    write_i64_leb(&mut code, i64::from(i32::MAX / 8));
+    code.extend([0x56, 0x04, 0x40, 0x00, 0x0B]); // trap if len > max (unsigned)
+    wasm_i32(&mut code, 16);
+    wasm_indexed(&mut code, 0x10, imports + FN_ALLOC);
+    wasm_indexed(&mut code, 0x21, 1);
+    wasm_indexed(&mut code, 0x20, 1);
+    wasm_indexed(&mut code, 0x20, 0);
+    code.extend([0x37, 3, 0]); // length
 
-    // bytes = (i32.wrap_i64(cap) << 3) + 8
-    b.push(0x20);
-    write_u32_leb(&mut b, 0);
-    b.push(0xA7); // i32.wrap_i64
-    b.push(0x41);
-    write_i32_leb(&mut b, 3);
-    b.push(0x74); // i32.shl
-    b.push(0x41);
-    write_i32_leb(&mut b, 8);
-    b.push(0x6A);
-    b.push(0x10); // call 1 (__avocet_alloc)
-    write_u32_leb(&mut b, 1);
-    b.push(0x22); // local.tee 1
-    write_u32_leb(&mut b, 1);
-    // store len = cap at [ptr + 0]
-    b.push(0x20);
-    write_u32_leb(&mut b, 0);
-    b.push(0x37); // i64.store align=3 offset=0
-    write_u32_leb(&mut b, 3);
-    write_u32_leb(&mut b, 0);
-    b.push(0x20);
-    write_u32_leb(&mut b, 1);
-    b.push(0x0B);
-    b
+    wasm_indexed(&mut code, 0x20, 1);
+    wasm_indexed(&mut code, 0x20, 0);
+    code.push(0xA7);
+    code.extend([0x36, 2, 8]); // capacity
+
+    wasm_indexed(&mut code, 0x20, 1);
+    wasm_indexed(&mut code, 0x20, 0);
+    code.push(0xA7);
+    wasm_i32(&mut code, 3);
+    code.push(0x74);
+    wasm_indexed(&mut code, 0x10, imports + FN_ALLOC);
+    code.extend([0x36, 2, LIST_BUFFER as u8]);
+    wasm_indexed(&mut code, 0x20, 1);
+    finalize_wasm_body(&[WasmValType::I32], &code)
+}
+
+fn encode_list_push_body(imports: u32) -> Vec<u8> {
+    let mut code = Vec::new();
+    // Locals 2–4 are the length, capacity, and buffer pointer.
+    wasm_indexed(&mut code, 0x20, 0);
+    code.extend([0x28, 2, 0]); // low i32 half of i64 length
+    wasm_indexed(&mut code, 0x22, 2);
+    wasm_indexed(&mut code, 0x20, 0);
+    code.extend([0x28, 2, 8]);
+    wasm_indexed(&mut code, 0x22, 3);
+    code.extend([0x46, 0x04, 0x40]); // grow if length == capacity
+    wasm_indexed(&mut code, 0x20, 3);
+    wasm_i32(&mut code, i32::MAX / 16);
+    code.extend([0x4B, 0x04, 0x40, 0x00, 0x0B]);
+    wasm_indexed(&mut code, 0x20, 3);
+    wasm_i32(&mut code, 2);
+    code.push(0x6C);
+    wasm_i32(&mut code, 1);
+    code.push(0x72); // capacity * 2 + 1
+    wasm_indexed(&mut code, 0x21, 3);
+    wasm_indexed(&mut code, 0x20, 0);
+    wasm_indexed(&mut code, 0x20, 3);
+    code.extend([0x36, 2, 8]);
+    wasm_indexed(&mut code, 0x20, 3);
+    wasm_i32(&mut code, 3);
+    code.push(0x74);
+    wasm_indexed(&mut code, 0x10, imports + FN_ALLOC);
+    wasm_indexed(&mut code, 0x22, 4);
+    wasm_indexed(&mut code, 0x20, 0);
+    code.extend([0x28, 2, LIST_BUFFER as u8]);
+    wasm_indexed(&mut code, 0x20, 2);
+    wasm_i32(&mut code, 3);
+    code.push(0x74);
+    code.extend([0xFC, 10, 0, 0]); // memory.copy
+    wasm_indexed(&mut code, 0x20, 0);
+    wasm_indexed(&mut code, 0x20, 4);
+    code.extend([0x36, 2, LIST_BUFFER as u8, 0x0B]);
+
+    wasm_indexed(&mut code, 0x20, 0);
+    code.extend([0x28, 2, LIST_BUFFER as u8]);
+    wasm_indexed(&mut code, 0x20, 2);
+    wasm_i32(&mut code, 3);
+    code.extend([0x74, 0x6A]);
+    wasm_indexed(&mut code, 0x20, 1);
+    code.extend([0x37, 3, 0]); // store the new element
+    wasm_indexed(&mut code, 0x20, 0);
+    wasm_indexed(&mut code, 0x20, 2);
+    wasm_i32(&mut code, 1);
+    code.extend([0x6A, 0xAD, 0x37, 3, 0]);
+    finalize_wasm_body(&[WasmValType::I32; 3], &code)
+}
+
+fn encode_list_unique_body(imports: u32) -> Vec<u8> {
+    let mut code = Vec::new();
+    // Arguments are the list and whether its elements carry heap references.
+    wasm_indexed(&mut code, 0x20, 0);
+    wasm_i32(&mut code, 8);
+    code.extend([0x6B, 0x29, 3, 0, 0x50, 0x04, 0x40]); // unique header == 0
+    wasm_indexed(&mut code, 0x20, 0);
+    code.extend([0x0F, 0x0B]);
+
+    wasm_indexed(&mut code, 0x20, 0);
+    code.extend([0x29, 3, 0]);
+    wasm_indexed(&mut code, 0x10, imports + FN_LIST_NEW);
+    wasm_indexed(&mut code, 0x22, 2);
+    code.extend([0x28, 2, LIST_BUFFER as u8]);
+    wasm_indexed(&mut code, 0x22, 3);
+    wasm_indexed(&mut code, 0x20, 0);
+    code.extend([0x28, 2, LIST_BUFFER as u8]);
+    wasm_indexed(&mut code, 0x20, 0);
+    code.extend([0x28, 2, 0]);
+    wasm_i32(&mut code, 3);
+    code.push(0x74);
+    wasm_indexed(&mut code, 0x22, 4);
+    code.extend([0xFC, 10, 0, 0]); // memory.copy
+
+    wasm_indexed(&mut code, 0x20, 1);
+    code.extend([0x04, 0x40, 0x02, 0x40, 0x03, 0x40]);
+    wasm_indexed(&mut code, 0x20, 4);
+    code.extend([0x45, 0x0D, 1]); // exit the loop when no elements remain
+    wasm_indexed(&mut code, 0x20, 4);
+    wasm_i32(&mut code, 8);
+    code.push(0x6B);
+    wasm_indexed(&mut code, 0x22, 4);
+    wasm_indexed(&mut code, 0x20, 3);
+    code.extend([0x6A, 0x28, 2, 0]);
+    wasm_indexed(&mut code, 0x10, imports + FN_RC_INC);
+    code.extend([0x0C, 0, 0x0B, 0x0B, 0x0B]);
+
+    wasm_indexed(&mut code, 0x20, 0);
+    wasm_indexed(&mut code, 0x10, imports + FN_RC_DEC);
+    wasm_indexed(&mut code, 0x20, 2);
+    finalize_wasm_body(&[WasmValType::I32; 3], &code)
+}
+
+/// Format an i64 as a byte-length-prefixed string.
+fn encode_format_int_body(imports: u32) -> Vec<u8> {
+    let mut code = Vec::new();
+    // Locals 1–3 are the string pointer, end pointer, and digit cursor.
+    // Local 4 is the unsigned magnitude, so i64::MIN works as well.
+    wasm_i32(&mut code, 32);
+    wasm_indexed(&mut code, 0x10, imports + FN_ALLOC);
+    wasm_indexed(&mut code, 0x22, 1);
+    wasm_i32(&mut code, 32);
+    code.push(0x6A);
+    wasm_indexed(&mut code, 0x22, 2);
+    wasm_indexed(&mut code, 0x21, 3);
+    code.extend([0x42, 0]);
+    wasm_indexed(&mut code, 0x20, 0);
+    code.push(0x7D);
+    wasm_indexed(&mut code, 0x20, 0);
+    wasm_indexed(&mut code, 0x20, 0);
+    code.extend([0x42, 0, 0x53, 0x1B]); // select 0 - n when n < 0
+    wasm_indexed(&mut code, 0x21, 4);
+
+    code.extend([0x03, 0x40]); // emit at least one digit, backwards
+    wasm_indexed(&mut code, 0x20, 3);
+    wasm_i32(&mut code, 1);
+    code.push(0x6B);
+    wasm_indexed(&mut code, 0x22, 3);
+    wasm_indexed(&mut code, 0x20, 4);
+    code.extend([0x42, 10, 0x82, 0xA7]); // i64.rem_u then i32.wrap_i64
+    wasm_i32(&mut code, i32::from(b'0'));
+    code.extend([0x6A, 0x3A, 0, 0]); // i32.store8
+    wasm_indexed(&mut code, 0x20, 4);
+    code.extend([0x42, 10, 0x80]); // i64.div_u
+    wasm_indexed(&mut code, 0x22, 4);
+    code.extend([0x50, 0x45, 0x0D, 0, 0x0B]);
+
+    wasm_indexed(&mut code, 0x20, 0);
+    code.extend([0x42, 0, 0x53, 0x04, 0x40]); // if n < 0
+    wasm_indexed(&mut code, 0x20, 3);
+    wasm_i32(&mut code, 1);
+    code.push(0x6B);
+    wasm_indexed(&mut code, 0x22, 3);
+    wasm_i32(&mut code, i32::from(b'-'));
+    code.extend([0x3A, 0, 0, 0x0B]);
+
+    wasm_indexed(&mut code, 0x20, 1);
+    wasm_indexed(&mut code, 0x20, 2);
+    wasm_indexed(&mut code, 0x20, 3);
+    code.extend([0x6B, 0xAD, 0x37, 3, 0]); // store length
+    wasm_indexed(&mut code, 0x20, 1);
+    wasm_i32(&mut code, 8);
+    code.push(0x6A);
+    wasm_indexed(&mut code, 0x20, 3);
+    wasm_indexed(&mut code, 0x20, 2);
+    wasm_indexed(&mut code, 0x20, 3);
+    code.extend([0x6B, 0xFC, 10, 0, 0]); // move bytes after the length
+    wasm_indexed(&mut code, 0x20, 1);
+    finalize_wasm_body(
+        &[
+            WasmValType::I32,
+            WasmValType::I32,
+            WasmValType::I32,
+            WasmValType::I64,
+        ],
+        &code,
+    )
+}
+
+fn encode_string_eq_body() -> Vec<u8> {
+    let mut code = Vec::new();
+    wasm_indexed(&mut code, 0x20, 0);
+    code.extend([0x28, 2, 0]);
+    wasm_indexed(&mut code, 0x22, 2);
+    wasm_indexed(&mut code, 0x20, 1);
+    code.extend([0x28, 2, 0, 0x47, 0x04, 0x40]); // different lengths
+    wasm_i32(&mut code, 0);
+    code.extend([0x0F, 0x0B]);
+    code.extend([0x02, 0x40, 0x03, 0x40]);
+    wasm_indexed(&mut code, 0x20, 2);
+    code.extend([0x45, 0x0D, 1]); // no bytes remain
+    wasm_indexed(&mut code, 0x20, 2);
+    wasm_i32(&mut code, 1);
+    code.push(0x6B);
+    wasm_indexed(&mut code, 0x21, 2);
+    for ptr in [0, 1] {
+        wasm_indexed(&mut code, 0x20, ptr);
+        wasm_indexed(&mut code, 0x20, 2);
+        code.extend([0x6A, 0x2D, 0, 8]); // byte at offset 8 + index
+    }
+    code.extend([0x47, 0x04, 0x40]); // bytes differ
+    wasm_i32(&mut code, 0);
+    code.extend([0x0F, 0x0B, 0x0C, 0, 0x0B, 0x0B]);
+    wasm_i32(&mut code, 1);
+    finalize_wasm_body(&[WasmValType::I32], &code)
+}
+
+/// Write all bytes to WASI stdout, including hosts that report short writes.
+fn encode_write_stdout_body() -> Vec<u8> {
+    let mut code = vec![0x02, 0x40, 0x03, 0x40]; // block, loop
+    wasm_indexed(&mut code, 0x20, 1);
+    code.extend([0x45, 0x0D, 1]); // done when length is zero
+
+    wasm_i32(&mut code, IOVEC);
+    wasm_indexed(&mut code, 0x20, 0);
+    code.extend([0x36, 2, 0]); // iovec.buf
+    wasm_i32(&mut code, IOVEC);
+    wasm_indexed(&mut code, 0x20, 1);
+    code.extend([0x36, 2, 4]); // iovec.len
+    wasm_i32(&mut code, 1); // stdout
+    wasm_i32(&mut code, IOVEC);
+    wasm_i32(&mut code, 1); // one iovec
+    wasm_i32(&mut code, NWRITTEN);
+    wasm_indexed(&mut code, 0x10, 0); // fd_write
+    code.extend([0x04, 0x40, 0x00, 0x0B]); // trap on errno
+    wasm_i32(&mut code, NWRITTEN);
+    code.extend([0x28, 2, 0]);
+    wasm_indexed(&mut code, 0x22, 2);
+    code.extend([0x45, 0x04, 0x40, 0x00, 0x0B]); // a zero-byte write cannot make progress
+    wasm_indexed(&mut code, 0x20, 2);
+    wasm_indexed(&mut code, 0x20, 1);
+    code.extend([0x4B, 0x04, 0x40, 0x00, 0x0B]); // reject invalid host byte counts
+
+    wasm_indexed(&mut code, 0x20, 0);
+    wasm_indexed(&mut code, 0x20, 2);
+    code.push(0x6A);
+    wasm_indexed(&mut code, 0x21, 0);
+    wasm_indexed(&mut code, 0x20, 1);
+    wasm_indexed(&mut code, 0x20, 2);
+    code.push(0x6B);
+    wasm_indexed(&mut code, 0x21, 1);
+    code.extend([0x0C, 0, 0x0B, 0x0B]);
+    finalize_wasm_body(&[WasmValType::I32], &code)
 }
 
 // ============================================================================
@@ -509,6 +855,9 @@ fn encode_avocet_list_new_body() -> Vec<u8> {
 struct WasmFnCompiler<'a> {
     fn_index_map: &'a HashMap<String, (u32, WasmFuncSig)>,
     field_offsets: &'a HashMap<String, u32>,
+    enum_tags: &'a HashMap<String, i32>,
+    imports: u32,
+    data: &'a mut Vec<u8>,
     locals: HashMap<String, (u32, WasmValType)>,
     extra_local_types: Vec<WasmValType>,
     param_count: u32,
@@ -522,6 +871,9 @@ impl<'a> WasmFnCompiler<'a> {
         func: &MlirFunc,
         fn_index_map: &'a HashMap<String, (u32, WasmFuncSig)>,
         field_offsets: &'a HashMap<String, u32>,
+        enum_tags: &'a HashMap<String, i32>,
+        imports: u32,
+        data: &'a mut Vec<u8>,
     ) -> Self {
         let mut locals = HashMap::new();
         for (i, p) in func.params.iter().enumerate() {
@@ -530,6 +882,9 @@ impl<'a> WasmFnCompiler<'a> {
         Self {
             fn_index_map,
             field_offsets,
+            enum_tags,
+            imports,
+            data,
             locals,
             extra_local_types: Vec::new(),
             param_count: func.params.len() as u32,
@@ -859,14 +1214,12 @@ impl<'a> WasmFnCompiler<'a> {
                 // Allocate an 8-byte linear-memory slot via `__avocet_alloc(8)`
                 self.code.push(0x41);
                 write_i32_leb(&mut self.code, 8);
-                self.code.push(0x10); // call 1 (__avocet_alloc)
-                write_u32_leb(&mut self.code, 1);
+                self.call_runtime(FN_ALLOC);
                 self.emit_set(result, WasmValType::I32);
             }
             MlirOp::MemRefAlloc { result, size, .. } => {
                 self.emit_get(size, WasmValType::I64);
-                self.code.push(0x10); // call 4 (__avocet_list_new)
-                write_u32_leb(&mut self.code, 4);
+                self.call_runtime(FN_LIST_NEW);
                 self.emit_set(result, WasmValType::I32);
             }
             MlirOp::MemRefDim { result, memref, .. } => {
@@ -1010,8 +1363,7 @@ impl<'a> WasmFnCompiler<'a> {
                     let bytes = (fields.len().max(1) * 8) as i32;
                     self.code.push(0x41);
                     write_i32_leb(&mut self.code, bytes);
-                    self.code.push(0x10); // call 1 (__avocet_alloc)
-                    write_u32_leb(&mut self.code, 1);
+                    self.call_runtime(FN_ALLOC);
                 }
                 self.emit_set(result, WasmValType::I32);
                 for (fi, (fname, fv, fty)) in fields.iter().enumerate() {
@@ -1047,32 +1399,51 @@ impl<'a> WasmFnCompiler<'a> {
                 "avocet.wasm_rc_inc" => {
                     if let Some((v, _)) = operands.first() {
                         self.emit_get(v, WasmValType::I32);
-                        self.code.push(0x10); // call 2 (__avocet_rc_inc)
-                        write_u32_leb(&mut self.code, 2);
+                        self.call_runtime(FN_RC_INC);
                     }
                 }
                 "avocet.wasm_rc_dec" => {
                     if let Some((v, _)) = operands.first() {
                         self.emit_get(v, WasmValType::I32);
-                        self.code.push(0x10); // call 3 (__avocet_rc_dec)
-                        write_u32_leb(&mut self.code, 3);
+                        self.call_runtime(FN_RC_DEC);
                     }
                 }
                 "avocet.wasm_rc_drop_reuse" => {
                     if let (Some((res, _)), Some((v, _))) = (result, operands.first()) {
                         self.emit_get(v, WasmValType::I32);
+                        wasm_indexed(&mut self.code, 0x23, 1);
+                        self.code.extend([0x4F, 0x04, 0x7F]); // heap reference
+                        self.emit_get(v, WasmValType::I32);
+                        wasm_i32(&mut self.code, 8);
+                        self.code.push(0x6B);
+                        self.emit_wasm_load(WasmValType::I64, 0);
+                        self.code.extend([0x50, 0x04, 0x7F]); // exclusive reference
+                        self.emit_get(v, WasmValType::I32);
+                        self.code.push(0x05);
+                        self.emit_get(v, WasmValType::I32);
+                        self.call_runtime(FN_RC_DEC);
+                        wasm_i32(&mut self.code, 0);
+                        self.code.extend([0x0B, 0x05]);
+                        wasm_i32(&mut self.code, 0);
+                        self.code.push(0x0B);
                         self.emit_set(res, WasmValType::I32);
                     }
                 }
-                "avocet.bounds_trap" => {
+                "avocet.token_is_valid" => {
+                    if let (Some((res, _)), Some((value, _))) = (result, operands.first()) {
+                        self.emit_get(value, WasmValType::I32);
+                        self.code.extend([0x45, 0x45]);
+                        self.emit_set(res, WasmValType::I32);
+                    }
+                }
+                "avocet.bounds_trap" | "avocet.trap" => {
                     self.code.push(0x00); // unreachable
                 }
                 "avocet.alloca" => {
                     if let Some((res, _)) = result {
                         self.code.push(0x41);
                         write_i32_leb(&mut self.code, 8);
-                        self.code.push(0x10); // call 1 (__avocet_alloc)
-                        write_u32_leb(&mut self.code, 1);
+                        self.call_runtime(FN_ALLOC);
                         self.emit_set(res, WasmValType::I32);
                     }
                 }
@@ -1092,13 +1463,65 @@ impl<'a> WasmFnCompiler<'a> {
                         self.emit_wasm_store(wt, 0);
                     }
                 }
+                "avocet.alloc_list" | "avocet.stack_list" => {
+                    if let Some((res, _)) = result {
+                        self.code.push(0x42);
+                        write_i64_leb(&mut self.code, operands.len() as i64);
+                        self.call_runtime(FN_LIST_NEW);
+                        self.emit_set(res, WasmValType::I32);
+                        for (index, (value, ty)) in operands.iter().enumerate() {
+                            let ty = mlir_ty_to_wasm(ty);
+                            self.emit_get(res, WasmValType::I32);
+                            self.emit_wasm_load(WasmValType::I32, LIST_BUFFER);
+                            self.emit_get(value, ty);
+                            self.emit_wasm_store(ty, (index * 8) as u32);
+                        }
+                    }
+                }
+                "avocet.len" => {
+                    if let (Some((res, _)), Some((value, _))) = (result, operands.first()) {
+                        self.emit_get(value, WasmValType::I32);
+                        self.emit_wasm_load(WasmValType::I64, 0);
+                        self.emit_set(res, WasmValType::I64);
+                    }
+                }
+                "avocet.list_push" => {
+                    if let [(list, _), (value, ty)] = operands.as_slice() {
+                        self.emit_get(list, WasmValType::I32);
+                        self.emit_word(value, ty);
+                        self.call_runtime(FN_LIST_PUSH);
+                    }
+                }
+                "avocet.index_get" => {
+                    if let (Some((res, ty)), [(list, _), (index, _)]) =
+                        (result, operands.as_slice())
+                    {
+                        let ty = mlir_ty_to_wasm(ty);
+                        self.emit_memref_addr(list, std::slice::from_ref(index));
+                        self.emit_wasm_load(ty, 0);
+                        self.emit_set(res, ty);
+                    }
+                }
+                "avocet.index_set" => {
+                    if let [(list, _), (index, _), (value, ty)] = operands.as_slice() {
+                        let ty = mlir_ty_to_wasm(ty);
+                        self.emit_memref_addr(list, std::slice::from_ref(index));
+                        self.emit_get(value, ty);
+                        self.emit_wasm_store(ty, 0);
+                    }
+                }
                 "avocet.alloc_struct" | "avocet.stack_struct" => {
                     if let Some((res, _)) = result {
+                        if let Some(&tag) =
+                            attr_str(attrs, "ty").and_then(|variant| self.enum_tags.get(variant))
+                        {
+                            self.emit_enum(res, tag, operands);
+                            return;
+                        }
                         let nfields = operands.len().max(1) as i32;
                         self.code.push(0x41);
                         write_i32_leb(&mut self.code, nfields * 8);
-                        self.code.push(0x10); // call 1 (__avocet_alloc)
-                        write_u32_leb(&mut self.code, 1);
+                        self.call_runtime(FN_ALLOC);
                         self.emit_set(res, WasmValType::I32);
                         for (fi, (fv, fty)) in operands.iter().enumerate() {
                             let wt = mlir_ty_to_wasm(fty);
@@ -1106,6 +1529,22 @@ impl<'a> WasmFnCompiler<'a> {
                             self.emit_get(fv, wt);
                             self.emit_wasm_store(wt, (fi * 8) as u32);
                         }
+                    }
+                }
+                "avocet.borrow_field" => {
+                    if let (Some((res, _)), Some((base, _))) = (result, operands.first()) {
+                        let offset = extract_field_offset_bytes(attrs, self.field_offsets);
+                        self.emit_get(base, WasmValType::I32);
+                        wasm_i32(&mut self.code, offset as i32);
+                        self.code.push(0x6A);
+                        self.emit_set(res, WasmValType::I32);
+                    }
+                }
+                "avocet.borrow_index" => {
+                    if let (Some((res, _)), [(list, _), (index, _)]) = (result, operands.as_slice())
+                    {
+                        self.emit_memref_addr(list, std::slice::from_ref(index));
+                        self.emit_set(res, WasmValType::I32);
                     }
                 }
                 "avocet.field_get" => {
@@ -1132,6 +1571,23 @@ impl<'a> WasmFnCompiler<'a> {
                         _ => None,
                     });
                     match (result, operands.first(), kind) {
+                        (Some((res, _)), Some((pool, _)), Some("pool"))
+                            if attr_str(attrs, "ty")
+                                .is_some_and(|ty| ty.starts_with("std.arena.Pool<")) =>
+                        {
+                            self.emit_get(pool, WasmValType::I32);
+                            self.call_runtime(FN_POOL_UNIQUE);
+                            self.emit_set(res, WasmValType::I32);
+                        }
+                        (Some((res, _)), Some((list, _)), Some("list")) => {
+                            let elem_rc = attrs.iter().any(|(key, val)| {
+                                key == "elem_rc" && matches!(val, MlirAttr::Bool(true))
+                            });
+                            self.emit_get(list, WasmValType::I32);
+                            wasm_i32(&mut self.code, i32::from(elem_rc));
+                            self.call_runtime(FN_LIST_UNIQUE);
+                            self.emit_set(res, WasmValType::I32);
+                        }
                         (Some((res, _)), Some((v, _)), Some("record" | "tuple")) => {
                             let words = attr_int("words").unwrap_or(1).max(1) as u32;
                             let mask = attr_int("heap_mask").unwrap_or(0) as u64;
@@ -1156,8 +1612,7 @@ impl<'a> WasmFnCompiler<'a> {
                             self.code.push(0x40);
                             self.code.push(0x41);
                             write_i32_leb(&mut self.code, (words * 8) as i32);
-                            self.code.push(0x10); // call 1 (__avocet_alloc)
-                            write_u32_leb(&mut self.code, 1);
+                            self.call_runtime(FN_ALLOC);
                             self.emit_set(res, WasmValType::I32);
                             for i in 0..words {
                                 self.emit_get(res, WasmValType::I32);
@@ -1167,19 +1622,18 @@ impl<'a> WasmFnCompiler<'a> {
                                 if i < 64 && mask & (1 << i) != 0 {
                                     self.emit_get(res, WasmValType::I32);
                                     self.emit_wasm_load(WasmValType::I32, i * 8);
-                                    self.code.push(0x10); // call 2 (__avocet_rc_inc)
-                                    write_u32_leb(&mut self.code, 2);
+                                    self.call_runtime(FN_RC_INC);
                                 }
                             }
                             self.emit_get(v, WasmValType::I32);
-                            self.code.push(0x10); // call 3 (__avocet_rc_dec)
-                            write_u32_leb(&mut self.code, 3);
+                            self.call_runtime(FN_RC_DEC);
                             self.code.push(0x0B); // end if
                             self.code.push(0x0B); // end if
                         }
-                        _ => self
-                            .unsupported
-                            .push("copy-on-write of a list or pool".to_string()),
+                        _ => self.unsupported.push(format!(
+                            "copy-on-write of {}",
+                            attr_str(attrs, "ty").unwrap_or("unknown type")
+                        )),
                     }
                 }
                 "avocet.field_set" => {
@@ -1198,15 +1652,179 @@ impl<'a> WasmFnCompiler<'a> {
                         self.emit_set(res, wt);
                     }
                 }
+                "avocet.cmp_eq" if operands.iter().all(|(_, ty)| *ty == MlirType::AvocetStr) => {
+                    if let (Some((res, _)), [(left, _), (right, _)]) = (result, operands.as_slice())
+                    {
+                        self.emit_get(left, WasmValType::I32);
+                        self.emit_get(right, WasmValType::I32);
+                        self.call_runtime(FN_STR_EQ);
+                        if attr_str(attrs, "op") == Some("Ne") {
+                            self.code.push(0x45);
+                        }
+                        self.emit_set(res, WasmValType::I32);
+                    }
+                }
+                "avocet.const_str" => {
+                    if let (Some((res, _)), Some(text)) = (result, attr_str(attrs, "value")) {
+                        self.emit_static_str(text);
+                        self.emit_set(res, WasmValType::I32);
+                    }
+                }
+                "avocet.str_interp" => {
+                    if attrs.iter().any(|(key, value)| {
+                        key == "has_format_spec" && matches!(value, MlirAttr::Bool(true))
+                    }) {
+                        self.unsupported
+                            .push("explicit string interpolation formats".into());
+                    } else if let Some((res, _)) = result {
+                        self.emit_string_interp(res, operands);
+                    }
+                }
+                "avocet.arena_id_field" => {
+                    if let (Some((res, _)), Some((id, _))) = (result, operands.first()) {
+                        self.emit_get(id, WasmValType::I64);
+                        if attr_str(attrs, "field") == Some("generation") {
+                            self.code.extend([0x42, 32, 0x88]);
+                        }
+                        self.code.push(0xA7);
+                        self.emit_set(res, WasmValType::I32);
+                    }
+                }
+                "avocet.const_none" | "avocet.zero" => {
+                    if let Some((res, ty)) = result
+                        && mlir_ty_to_wasm(ty) == WasmValType::I32
+                    {
+                        wasm_i32(&mut self.code, 0);
+                        self.emit_set(res, WasmValType::I32);
+                    } else {
+                        self.unsupported.push(op_name.clone());
+                    }
+                }
+                "avocet.try_is_ok" => {
+                    if let (Some((res, _)), Some((value, _))) = (result, operands.first()) {
+                        self.emit_get(value, WasmValType::I32);
+                        if attrs.iter().any(|(key, val)| {
+                            key == "optional" && matches!(val, MlirAttr::Bool(true))
+                        }) {
+                            self.code.extend([0x45, 0x45]);
+                        } else {
+                            self.emit_wasm_load(WasmValType::I64, 0);
+                            self.code.push(0x50); // Ok has tag zero
+                        }
+                        self.emit_set(res, WasmValType::I32);
+                    }
+                }
+                "avocet.unwrap_try" => {
+                    if let (Some((res, ty)), Some((value, _))) = (result, operands.first()) {
+                        let ty = mlir_ty_to_wasm(ty);
+                        self.emit_get(value, WasmValType::I32);
+                        self.emit_wasm_load(ty, 8);
+                        self.emit_set(res, ty);
+                    }
+                }
+                "avocet.coalesce" => {
+                    if let (Some((res, ty)), [(optional, _), (fallback, _)]) =
+                        (result, operands.as_slice())
+                    {
+                        let ty = mlir_ty_to_wasm(ty);
+                        self.emit_get(optional, WasmValType::I32);
+                        self.code.extend([0x04, ty as u8]); // if some
+                        self.emit_get(optional, WasmValType::I32);
+                        self.emit_wasm_load(ty, 8);
+                        self.code.push(0x05);
+                        self.emit_get(fallback, ty);
+                        self.code.push(0x0B);
+                        self.emit_set(res, ty);
+                    }
+                }
+                op if op.starts_with("avocet.pool.") => {
+                    if let Some((res, ty)) = result {
+                        self.emit_pool_method(
+                            &op["avocet.pool.".len()..],
+                            res,
+                            ty,
+                            operands,
+                            attrs.iter().any(|(key, value)| {
+                                key == "elem_rc" && matches!(value, MlirAttr::Bool(true))
+                            }),
+                        );
+                    }
+                }
+                "avocet.enum_variant" => {
+                    if let Some((res, _)) = result
+                        && let Some(tag) = attr_str(attrs, "variant")
+                            .and_then(|variant| self.enum_tags.get(variant))
+                            .copied()
+                    {
+                        self.emit_enum(res, tag, operands);
+                    } else {
+                        self.unsupported.push("unknown enum variant".into());
+                    }
+                }
+                "avocet.variant_tag" | "avocet.variant_field" => {
+                    if let (Some((res, ty)), Some((value, _))) = (result, operands.first()) {
+                        let offset = if op_name == "avocet.variant_tag" {
+                            0
+                        } else if let Some(index) = attr_int(attrs, "index") {
+                            (index as u32 + 1) * 8
+                        } else {
+                            self.unsupported
+                                .push("enum variant field without an index".into());
+                            return;
+                        };
+                        let ty = mlir_ty_to_wasm(ty);
+                        self.emit_get(value, WasmValType::I32);
+                        self.emit_wasm_load(ty, offset);
+                        self.emit_set(res, ty);
+                    }
+                }
                 "avocet.call_builtin" => {
-                    let callee = attrs
-                        .iter()
-                        .find_map(|(key, attr)| match (key.as_str(), attr) {
-                            ("callee", MlirAttr::Str(name)) => Some(name.as_str()),
+                    let callee = attr_str(attrs, "callee").unwrap_or("unknown");
+                    if callee == "print"
+                        && let [(value, ty)] = operands.as_slice()
+                    {
+                        let text = self.alloc_anon_local(WasmValType::I32);
+                        self.emit_as_string(value, ty);
+                        wasm_indexed(&mut self.code, 0x21, text);
+                        wasm_indexed(&mut self.code, 0x20, text);
+                        wasm_i32(&mut self.code, 8);
+                        self.code.push(0x6A);
+                        wasm_indexed(&mut self.code, 0x20, text);
+                        self.emit_wasm_load(WasmValType::I32, 0);
+                        self.call_runtime(FN_WRITE_STDOUT);
+                        wasm_i32(&mut self.code, NEWLINE);
+                        wasm_i32(&mut self.code, 1);
+                        self.call_runtime(FN_WRITE_STDOUT);
+                        if let Some((res, ty)) = result {
+                            wasm_i32(&mut self.code, 0);
+                            let ty = mlir_ty_to_wasm(ty);
+                            self.emit_coerce(WasmValType::I32, ty);
+                            self.emit_set(res, ty);
+                        }
+                    } else if let Some((res, _)) = result
+                        && matches!(
+                            callee,
+                            "std.arena.Pool.new" | "std.arena.Pool.with_capacity"
+                        )
+                    {
+                        if let Some((capacity, _)) = operands.first() {
+                            self.emit_get(capacity, WasmValType::I64);
+                        } else {
+                            self.code.extend([0x42, 0]);
+                        }
+                        self.call_runtime(FN_POOL_NEW);
+                        self.emit_set(res, WasmValType::I32);
+                    } else if let Some((res, _)) = result
+                        && let Some(tag) = self.enum_tags.get(callee).copied().or(match callee {
+                            "Some" | "Err" => Some(1),
+                            "Ok" => Some(0),
                             _ => None,
-                        });
-                    self.unsupported
-                        .push(format!("builtin call to {}", callee.unwrap_or("unknown")));
+                        })
+                    {
+                        self.emit_enum(res, tag, operands);
+                    } else {
+                        self.unsupported.push(format!("builtin call to {callee}"));
+                    }
                 }
                 _ => self.unsupported.push(op_name.clone()),
             },
@@ -1215,19 +1833,242 @@ impl<'a> WasmFnCompiler<'a> {
         }
     }
 
+    fn call_runtime(&mut self, index: u32) {
+        wasm_indexed(&mut self.code, 0x10, self.imports + index);
+    }
+
+    fn emit_pool_method(
+        &mut self,
+        method: &str,
+        result: &MlirValue,
+        ty: &MlirType,
+        args: &[(MlirValue, MlirType)],
+        elem_rc: bool,
+    ) {
+        let result_ty = mlir_ty_to_wasm(ty);
+        let actual_ty = match (method, args) {
+            ("len" | "is_empty", [(pool, _)]) => {
+                self.emit_get(pool, WasmValType::I32);
+                self.emit_wasm_load(WasmValType::I64, 0);
+                if method == "is_empty" {
+                    self.code.push(0x50);
+                    WasmValType::I32
+                } else {
+                    WasmValType::I64
+                }
+            }
+            ("insert", [(pool, _), (value, ty)]) => {
+                self.emit_get(pool, WasmValType::I32);
+                self.emit_pool_value(value, ty, elem_rc);
+                self.call_runtime(FN_POOL_INSERT);
+                WasmValType::I64
+            }
+            ("get" | "remove" | "contains" | "set", [(pool, _), (handle, _), ..]) => {
+                self.emit_get(pool, WasmValType::I32);
+                self.emit_get(handle, WasmValType::I64);
+                if method == "remove" {
+                    self.call_runtime(FN_POOL_REMOVE);
+                } else {
+                    self.call_runtime(FN_POOL_FIND);
+                }
+                let found = self.alloc_anon_local(WasmValType::I32);
+                wasm_indexed(&mut self.code, 0x21, found);
+                match method {
+                    "contains" => {
+                        wasm_indexed(&mut self.code, 0x20, found);
+                        self.code.extend([0x45, 0x45]);
+                    }
+                    "set" => {
+                        let [_, _, (value, ty)] = args else {
+                            self.unsupported
+                                .push("Pool.set with incorrect arity".into());
+                            return;
+                        };
+                        wasm_indexed(&mut self.code, 0x20, found);
+                        self.code.extend([0x04, 0x40]); // if found
+                        wasm_indexed(&mut self.code, 0x20, found);
+                        self.emit_pool_value(value, ty, elem_rc);
+                        self.emit_wasm_store(WasmValType::I32, 8);
+                        self.code.push(0x0B);
+                        wasm_indexed(&mut self.code, 0x20, found);
+                        self.code.extend([0x45, 0x45]);
+                    }
+                    _ => {
+                        if method == "get" {
+                            wasm_indexed(&mut self.code, 0x20, found);
+                            self.code.extend([0x04, 0x7F]);
+                            wasm_indexed(&mut self.code, 0x20, found);
+                            self.emit_wasm_load(WasmValType::I32, 8);
+                            self.code.push(0x05);
+                            wasm_i32(&mut self.code, 0);
+                            self.code.push(0x0B);
+                            wasm_indexed(&mut self.code, 0x21, found);
+                        }
+                        // Option boxes from the pool may still be held by another pool version.
+                        wasm_indexed(&mut self.code, 0x20, found);
+                        self.call_runtime(FN_RC_INC);
+                        if elem_rc {
+                            wasm_indexed(&mut self.code, 0x20, found);
+                            self.code.extend([0x04, 0x40]);
+                            wasm_indexed(&mut self.code, 0x20, found);
+                            self.emit_wasm_load(WasmValType::I32, 8);
+                            self.call_runtime(FN_RC_INC);
+                            self.code.push(0x0B);
+                        }
+                        wasm_indexed(&mut self.code, 0x20, found);
+                    }
+                }
+                WasmValType::I32
+            }
+            ("clear", [(pool, _)]) => {
+                self.emit_get(pool, WasmValType::I32);
+                self.call_runtime(FN_POOL_CLEAR);
+                wasm_i32(&mut self.code, 0); // unit
+                WasmValType::I32
+            }
+            _ => {
+                self.unsupported.push(format!("Pool.{method}"));
+                return;
+            }
+        };
+        self.emit_coerce(actual_ty, result_ty);
+        self.emit_set(result, result_ty);
+    }
+
+    /// A pool slot holds an option box, so every word value (including zero) can be present.
+    fn emit_pool_value(&mut self, value: &MlirValue, ty: &MlirType, carries_ref: bool) {
+        if carries_ref {
+            self.emit_get(value, WasmValType::I32);
+            self.call_runtime(FN_RC_INC);
+        }
+        let slot = self.alloc_anon_local(WasmValType::I32);
+        wasm_i32(&mut self.code, 16);
+        self.call_runtime(FN_ALLOC);
+        wasm_indexed(&mut self.code, 0x22, slot);
+        self.code.extend([0x42, 1]);
+        self.emit_wasm_store(WasmValType::I64, 0);
+        wasm_indexed(&mut self.code, 0x20, slot);
+        self.emit_word(value, ty);
+        self.emit_wasm_store(WasmValType::I64, 8);
+        wasm_indexed(&mut self.code, 0x20, slot);
+    }
+
+    fn emit_static_str(&mut self, text: &str) {
+        let offset = (DATA_START as usize + self.data.len()).next_multiple_of(8);
+        self.data.resize(offset - DATA_START as usize, 0);
+        self.data.extend((text.len() as u64).to_le_bytes());
+        self.data.extend(text.as_bytes());
+        wasm_i32(&mut self.code, offset as i32);
+    }
+
+    fn emit_as_string(&mut self, value: &MlirValue, ty: &MlirType) {
+        match ty {
+            MlirType::AvocetStr => self.emit_get(value, WasmValType::I32),
+            MlirType::I1 => {
+                self.emit_static_str("true");
+                self.emit_static_str("false");
+                self.emit_get(value, WasmValType::I32);
+                self.code.push(0x1B); // select
+            }
+            MlirType::I8 | MlirType::I16 | MlirType::I32 | MlirType::I64 => {
+                self.emit_get(value, WasmValType::I64);
+                self.call_runtime(FN_FORMAT_INT);
+            }
+            _ => self
+                .unsupported
+                .push(format!("formatting {ty} as a string")),
+        }
+    }
+
+    fn emit_string_interp(&mut self, result: &MlirValue, parts: &[(MlirValue, MlirType)]) {
+        // Accumulate lengths in i64 so a sum cannot wrap in the 32-bit address space.
+        let length = self.alloc_anon_local(WasmValType::I64);
+        self.code.extend([0x42, 0]);
+        wasm_indexed(&mut self.code, 0x21, length);
+        let mut strings = Vec::with_capacity(parts.len());
+        for (value, ty) in parts {
+            let text = self.alloc_anon_local(WasmValType::I32);
+            self.emit_as_string(value, ty);
+            wasm_indexed(&mut self.code, 0x22, text);
+            self.emit_wasm_load(WasmValType::I64, 0);
+            wasm_indexed(&mut self.code, 0x20, length);
+            self.code.push(0x7C);
+            wasm_indexed(&mut self.code, 0x21, length);
+            strings.push(text);
+        }
+        wasm_indexed(&mut self.code, 0x20, length);
+        self.code.push(0x42);
+        write_i64_leb(&mut self.code, i64::from(i32::MAX - 16));
+        self.code.extend([0x56, 0x04, 0x40, 0x00, 0x0B]);
+        wasm_indexed(&mut self.code, 0x20, length);
+        self.code.push(0xA7);
+        wasm_i32(&mut self.code, 8);
+        self.code.push(0x6A);
+        self.call_runtime(FN_ALLOC);
+        self.emit_set(result, WasmValType::I32);
+        self.emit_get(result, WasmValType::I32);
+        wasm_indexed(&mut self.code, 0x20, length);
+        self.emit_wasm_store(WasmValType::I64, 0);
+        let dest = self.alloc_anon_local(WasmValType::I32);
+        self.emit_get(result, WasmValType::I32);
+        wasm_i32(&mut self.code, 8);
+        self.code.push(0x6A);
+        wasm_indexed(&mut self.code, 0x21, dest);
+        let size = self.alloc_anon_local(WasmValType::I32);
+        for text in strings {
+            wasm_indexed(&mut self.code, 0x20, dest);
+            wasm_indexed(&mut self.code, 0x20, text);
+            wasm_i32(&mut self.code, 8);
+            self.code.push(0x6A);
+            wasm_indexed(&mut self.code, 0x20, text);
+            self.emit_wasm_load(WasmValType::I32, 0);
+            wasm_indexed(&mut self.code, 0x22, size);
+            self.code.extend([0xFC, 10, 0, 0]); // memory.copy
+            wasm_indexed(&mut self.code, 0x20, dest);
+            wasm_indexed(&mut self.code, 0x20, size);
+            self.code.push(0x6A);
+            wasm_indexed(&mut self.code, 0x21, dest);
+        }
+    }
+
+    fn emit_word(&mut self, value: &MlirValue, ty: &MlirType) {
+        let ty = mlir_ty_to_wasm(ty);
+        self.emit_get(value, ty);
+        match ty {
+            WasmValType::F32 => self.code.extend([0xBC, 0xAD]), // i32.reinterpret_f32 then extend
+            WasmValType::F64 => self.code.push(0xBD),           // i64.reinterpret_f64
+            WasmValType::I32 => self.code.push(0xAD),
+            WasmValType::I64 => {}
+        }
+    }
+
+    fn emit_enum(&mut self, res: &MlirValue, tag: i32, fields: &[(MlirValue, MlirType)]) {
+        // A boxed variant holds an i64 tag followed by eight bytes per field.
+        wasm_i32(&mut self.code, ((fields.len() + 1) * 8) as i32);
+        self.call_runtime(FN_ALLOC);
+        self.emit_set(res, WasmValType::I32);
+        self.emit_get(res, WasmValType::I32);
+        self.code.push(0x42);
+        write_i64_leb(&mut self.code, i64::from(tag));
+        self.emit_wasm_store(WasmValType::I64, 0);
+        for (index, (field, ty)) in fields.iter().enumerate() {
+            let ty = mlir_ty_to_wasm(ty);
+            self.emit_get(res, WasmValType::I32);
+            self.emit_get(field, ty);
+            self.emit_wasm_store(ty, ((index + 1) * 8) as u32);
+        }
+    }
+
     fn emit_memref_addr(&mut self, memref: &MlirValue, indices: &[MlirValue]) {
         self.emit_get(memref, WasmValType::I32);
         if let Some(idx) = indices.first() {
-            // 1D memref layout: `[len: i64 (8B) | elem_0 (8B) | elem_1 (8B) ...]`
+            self.emit_wasm_load(WasmValType::I32, LIST_BUFFER);
             self.emit_get(idx, WasmValType::I64);
             self.code.push(0xA7); // i32.wrap_i64
             self.code.push(0x41);
             write_i32_leb(&mut self.code, 3);
             self.code.push(0x74); // i32.shl (idx * 8)
-            self.code.push(0x41);
-            write_i32_leb(&mut self.code, 8);
-            self.code.push(0x6A); // + 8
-            self.code.push(0x6A); // base + byte_offset
+            self.code.push(0x6A); // buffer + byte_offset
         }
     }
 
@@ -1298,6 +2139,20 @@ fn collect_struct_field_offsets(module: &MlirModule) -> HashMap<String, u32> {
     offsets
 }
 
+fn attr_str<'a>(attrs: &'a [(String, MlirAttr)], name: &str) -> Option<&'a str> {
+    attrs.iter().find_map(|(key, value)| match value {
+        MlirAttr::Str(s) if key == name => Some(s.as_str()),
+        _ => None,
+    })
+}
+
+fn attr_int(attrs: &[(String, MlirAttr)], name: &str) -> Option<i64> {
+    attrs.iter().find_map(|(key, value)| match value {
+        MlirAttr::Int(n) if key == name => Some(*n),
+        _ => None,
+    })
+}
+
 fn extract_field_offset_bytes(
     attrs: &[(String, MlirAttr)],
     field_offsets: &HashMap<String, u32>,
@@ -1332,8 +2187,11 @@ fn compile_mlir_func_to_wasm(
     func: &MlirFunc,
     fn_index_map: &HashMap<String, (u32, WasmFuncSig)>,
     field_offsets: &HashMap<String, u32>,
+    enum_tags: &HashMap<String, i32>,
+    imports: u32,
+    data: &mut Vec<u8>,
 ) -> Result<Vec<u8>, String> {
-    let mut comp = WasmFnCompiler::new(func, fn_index_map, field_offsets);
+    let mut comp = WasmFnCompiler::new(func, fn_index_map, field_offsets, enum_tags, imports, data);
     let ret_wt = func.return_ty.as_ref().map(mlir_ty_to_wasm);
 
     if func.blocks.is_empty() {
@@ -1452,7 +2310,7 @@ fn compile_mlir_func_to_wasm(
     comp.finish(&func.name)
 }
 
-fn finalize_wasm_body(extra_locals: &[WasmValType], instrs: &[u8]) -> Vec<u8> {
+pub(super) fn finalize_wasm_body(extra_locals: &[WasmValType], instrs: &[u8]) -> Vec<u8> {
     // Run-length encode local declarations for compact Core WASM encoding.
     let mut runs: Vec<(u32, WasmValType)> = Vec::new();
     for &ty in extra_locals {
@@ -1478,6 +2336,31 @@ fn finalize_wasm_body(extra_locals: &[WasmValType], instrs: &[u8]) -> Vec<u8> {
 // ============================================================================
 // Low-Level LEB128 & Section Encoding Helpers
 // ============================================================================
+
+fn uses_stdout(ops: &[MlirOp]) -> bool {
+    ops.iter().any(|op| match op {
+        MlirOp::AvocetGeneric { op_name, attrs, .. } => {
+            op_name == "avocet.call_builtin" && attr_str(attrs, "callee") == Some("print")
+        }
+        MlirOp::ScfIf {
+            then_ops, else_ops, ..
+        } => uses_stdout(then_ops) || uses_stdout(else_ops),
+        MlirOp::ScfFor { body_ops, .. } | MlirOp::AffineFor { body_ops, .. } => {
+            uses_stdout(body_ops)
+        }
+        _ => false,
+    })
+}
+
+pub(super) fn wasm_i32(code: &mut Vec<u8>, value: i32) {
+    code.push(0x41);
+    write_i32_leb(code, value);
+}
+
+pub(super) fn wasm_indexed(code: &mut Vec<u8>, opcode: u8, index: u32) {
+    code.push(opcode);
+    write_u32_leb(code, index);
+}
 
 fn write_section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
     out.push(id);

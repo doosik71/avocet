@@ -1,0 +1,93 @@
+enum Reply {
+    Empty
+    Value(i64)
+    Named { number: i64 }
+}
+
+fn list_demo(n: i64) -> i64 {
+    let mut current = [n, 2]
+    let original = current
+    append(current, 5)
+    current[0] = 40
+    return current[0] + original[0] + current.len() + original.len()
+}
+
+fn append(values: mut [i64], value: i64) {
+    values.push(value)
+}
+
+fn enum_demo(reply: Reply) -> i64 {
+    return match reply {
+        Reply.Value(value) => value
+        Reply.Empty => 0
+        Reply.Named { number } => number
+    }
+}
+
+fn list_growth() -> i64 {
+    let mut values: [i64] = []
+    let mut i = 0
+    while i < 150000 {
+        values.push(i)
+        i += 1
+    }
+    return values[149999]
+}
+
+fn pool_demo() -> i64 {
+    let mut pool = Pool.with_capacity<i64>(2)
+    let a = pool.insert(7)
+    let original = pool
+    pool.set(a, 30)
+    let first = original.get(a) ?? -1
+    let second = pool.remove(a) ?? -1
+    let b = pool.insert(0)
+    let replaced = pool.get(b) ?? -1
+    let stale = pool.get(a) ?? -1
+    let reused = a.index == b.index and a.generation != b.generation
+    pool.clear()
+    if reused and pool.len == 0 and pool.contains(b) == false and original.len == 1 and original.contains(a) {
+        return first + second + replaced + stale
+    }
+    return -100
+}
+
+fn shared_strings() -> str {
+    let mut values = ["가"]
+    let original = values
+    values.push("나")
+    values[0] = "다"
+    let mut pool = Pool.new<str>()
+    let id = pool.insert(original[0])
+    let snapshot = pool
+    pool.set(id, values[0])
+    let before = snapshot.get(id) ?? "?"
+    let after = match pool.get(id) {
+        Some(text) => text
+        none => "?"
+    }
+    return "{before} {after} {values[1]}"
+}
+
+pub fn indexed(index: i64) -> i64 {
+    let values = [4, 8]
+    return values[index]
+}
+
+pub fn main() {
+    let total = list_demo(6)
+    let value = enum_demo(Reply.Value(9))
+    let empty = enum_demo(Reply.Empty)
+    let last = list_growth()
+    let text = "한글 {total} {value} {empty} {last}"
+    print(text)
+    print(text.len())
+    print(-9223372036854775808)
+    print(true)
+    print(pool_demo())
+    let first = "한"
+    let word = "{first}글"
+    print(word == "한글" and word != "한글!")
+    print(enum_demo(Reply.Named { number: 12 }))
+    print(shared_strings())
+}

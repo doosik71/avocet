@@ -133,7 +133,7 @@ Built-in methods need no `use`. Every list method returns a new value; only `pus
 
 Format specs in interpolation: `{value:[[fill]align][+][0][width][.precision][type]}` with align `<` `>` `^` and type `x` `X` `b` `o` (integers) or `e` (floats, scientific). `str`/`bool` accept only fill, align and width. Invalid specs are `E4016`.
 
-Modules are called as `std.fs.read_text(p)` or, after `use std.fs`, as `fs.read_text(p)`. `std.fs`, `std.path`, `std.time`, `std.env`, `std.io` and `std.process` run on native targets; a `wasm32-wasip2` build that uses them fails with an error (no WASI imports yet).
+Modules are called as `std.fs.read_text(p)` or, after `use std.fs`, as `fs.read_text(p)`. `std.fs`, `std.path`, `std.time`, `std.env`, `std.io` and `std.process` run on native targets. A `wasm32-wasip2` build reports an error for these modules. Core WebAssembly supports `print` of strings, signed integers and booleans via WASI Preview 1 stdout (`fd_write`). The executable core module uses growable linear memory for lists, strings, enum payloads and pools. Full heap reclamation, float and explicit interpolation formats, and `std.par` kernels remain outside this support. The Preview 2 component connection is planned for Week 62.
 
 ```avocet
 let names = scores.filter(|s| s.points > 5).sort_by(|a, b| a.points > b.points).map(|s| s.name)

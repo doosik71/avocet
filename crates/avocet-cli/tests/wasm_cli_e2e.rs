@@ -33,6 +33,20 @@ fn temp_file(name: &str, ext: &str) -> PathBuf {
     std::env::temp_dir().join(format!("avocet_w38_{name}_{pid}_{seq}{ext}"))
 }
 
+fn python_with_wasmtime() -> Option<&'static str> {
+    let python = ["python3", "python"].into_iter().find(|python| {
+        Command::new(python)
+            .args(["-c", "import wasmtime"])
+            .output()
+            .is_ok_and(|output| output.status.success())
+    });
+    assert!(
+        python.is_some() || std::env::var_os("AVOCET_REQUIRE_WASMTIME").is_none(),
+        "Python wasmtime is required for end-to-end WASM verification"
+    );
+    python
+}
+
 #[test]
 fn cli_build_wasm32_wasip2_emits_wit_component_and_executes_in_node_and_python() {
     let root = workspace_root();
@@ -126,31 +140,116 @@ fn cli_build_wasm32_wasip2_emits_wit_component_and_executes_in_node_and_python()
     assert!(py_src.contains("import wasmtime"));
     assert!(py_src.contains("safe_withdraw"));
 
-    for py_bin in ["python3", "python"] {
-        let has_wasmtime = Command::new(py_bin)
-            .args(["-c", "import wasmtime"])
+    if let Some(python) = python_with_wasmtime() {
+        let py_run = Command::new(python)
+            .arg(&py_host)
+            .arg(&out_wasm)
             .output()
-            .is_ok_and(|o| o.status.success());
-        if has_wasmtime {
-            let py_run = Command::new(py_bin)
-                .arg(&py_host)
-                .arg(&out_wasm)
-                .output()
-                .expect("run Python wasmtime host");
-            assert!(
-                py_run.status.success(),
-                "Python wasmtime WASM host failed:\nstdout: {}\nstderr: {}",
-                String::from_utf8_lossy(&py_run.stdout),
-                String::from_utf8_lossy(&py_run.stderr)
-            );
-            break;
-        }
+            .expect("run Python wasmtime host");
+        assert!(
+            py_run.status.success(),
+            "Python wasmtime WASM host failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&py_run.stdout),
+            String::from_utf8_lossy(&py_run.stderr)
+        );
     }
 
     let _ = fs::remove_file(&out_wasm);
     let _ = fs::remove_file(&out_wit);
     let _ = fs::remove_file(&out_comp);
     let _ = fs::remove_file(&out_ll);
+}
+
+#[test]
+fn wasi_stdout_and_heap_values_match_native() {
+    let source = workspace_root().join("tests/wasm/heap_runtime.avo");
+    let wasm = temp_file("heap_runtime", ".wasm");
+    let build = Command::new(avocet_bin())
+        .args(["build", "--target=wasm32-wasip2", "-o"])
+        .arg(&wasm)
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    if let Some(python) = python_with_wasmtime() {
+        let run = Command::new(python)
+            .args([
+                "-c",
+                r#"
+import sys
+import wasmtime
+
+store = wasmtime.Store()
+wasi = wasmtime.WasiConfig()
+wasi.inherit_stdout()
+store.set_wasi(wasi)
+linker = wasmtime.Linker(store.engine)
+linker.define_wasi()
+module = wasmtime.Module.from_file(store.engine, sys.argv[1])
+instance = linker.instantiate(store, module)
+exports = instance.exports(store)
+exports['_start'](store)
+assert exports['indexed'](store, 1) == 8
+for index in (-1, 2):
+    try:
+        exports['indexed'](store, index)
+    except wasmtime.Trap:
+        continue
+    raise AssertionError(f'out-of-bounds index {index} did not trap')
+
+realloc = exports['cabi_realloc']
+memory = exports['memory']
+old = realloc(store, 0, 0, 8, 3)
+memory.write(store, b'abc', old)
+new = realloc(store, old, 3, 16, 2 * 1024 * 1024)
+assert new % 16 == 0
+assert memory.read(store, new, new + 3) == b'abc'
+"#,
+            ])
+            .arg(&wasm)
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+
+        let debug = temp_file("heap_runtime", std::env::consts::EXE_SUFFIX);
+        let build = Command::new(avocet_bin())
+            .arg("build")
+            .arg("-o")
+            .arg(&debug)
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let native = Command::new(&debug).output().unwrap();
+        fs::remove_file(debug).unwrap();
+        assert!(
+            native.status.success(),
+            "{}",
+            String::from_utf8_lossy(&native.stderr)
+        );
+        assert_eq!(run.stdout, native.stdout);
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout),
+            "한글 51 9 0 149999\n20\n-9223372036854775808\ntrue\n36\ntrue\n12\n가 다 나\n"
+        );
+    }
+
+    fs::remove_file(wasm.with_extension("wit")).unwrap();
+    fs::remove_file(wasm.with_extension("component.wasm")).unwrap();
+    fs::remove_file(wasm).unwrap();
 }
 
 #[test]

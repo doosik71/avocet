@@ -25,6 +25,7 @@ pub mod target;
 pub mod verifier;
 pub mod wasm_emit;
 pub mod wasm_lower;
+mod wasm_pool;
 pub mod wit;
 
 pub use contract_opt::{ContractOptStats, RangeEnv, SymTerm, run_contract_range_opt_pass};
@@ -226,12 +227,12 @@ pub fn emit_wasm_component(
 ) -> Result<WasmComponentReport, String> {
     if let Some(what) = wasm_unsupported_std_use(program) {
         return Err(format!(
-            "{what} is not available on wasm32-wasip2 yet (no WASI imports); `std.fs`, \
+            "{what} is not available on wasm32-wasip2 yet; `std.fs`, \
              `std.path`, `std.time`, `std.env`, `std.io` and `std.process` run on native targets"
         ));
     }
     let wit = generate_wit(program, &WitOptions::for_module(&options.module_name))?;
-    let mut module = lower_mir_to_mlir(program, options);
+    let mut module = lower::lower_mir_for_wasm(program, options);
     verify_mlir_module(&module)?;
     let contract_opt = run_contract_range_opt_pass(&mut module);
     verify_mlir_module(&module)?;
@@ -241,7 +242,18 @@ pub fn emit_wasm_component(
     verify_mlir_module(&module)?;
     let _ = apply_mvs_noalias_attributes(&mut module);
     let llvm_ir = emit_wasm32_llvm_ir(&module, &wit)?;
-    let binary = emit_wasm_binaries(&module, &wit)?;
+    let enum_tags = program
+        .enums
+        .iter()
+        .chain(&program.imported_enums)
+        .flat_map(|en| {
+            en.variants
+                .iter()
+                .enumerate()
+                .map(move |(tag, variant)| (format!("{}.{}", en.name, variant.name), tag as i32))
+        })
+        .collect();
+    let binary = wasm_emit::emit_wasm_module(&module, &wit, &enum_tags)?;
     Ok(WasmComponentReport {
         module,
         contract_opt,
@@ -425,7 +437,7 @@ pub fn emit_gpu_kernels(
 }
 
 /// The first `std.fs` / `std.path` / `std.time` use in `program`, which the WebAssembly
-/// backend cannot implement yet (it has no WASI imports and would otherwise emit `0`).
+/// backend cannot implement yet. The core stdout import only supports `print`.
 fn wasm_unsupported_std_use(program: &MirProgram) -> Option<String> {
     const MODULES: [&str; 6] = [
         "std.fs.",

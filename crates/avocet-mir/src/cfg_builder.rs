@@ -154,6 +154,8 @@ impl<'a> CfgLoweringContext<'a> {
     }
 }
 
+type PatternPayload<'a> = Vec<(usize, &'a HirPattern, Ty)>;
+
 struct CfgFnBuilder<'a> {
     ctx: &'a CfgLoweringContext<'a>,
     name: String,
@@ -1555,7 +1557,7 @@ impl<'a> CfgFnBuilder<'a> {
                     MirOperand::Place(MirPlace::Temp(t))
                 })
             }
-            // Patterns over literals, optionals, `Result`s and tuple enum variants lower to an
+            // Patterns over literals, optionals, `Result`s and enum variants lower to an
             // explicit test chain whose bindings are real assignments, so ownership passes and
             // native emitters see every read of the scrutinee.
             MirExprKind::Match { scrutinee, arms }
@@ -1711,21 +1713,30 @@ impl<'a> CfgFnBuilder<'a> {
         }
     }
 
-    /// Tag index and payload types of `enum_name.variant` for a non-generic enum.
-    /// The tag and payload types of `variant` in a value of type `ty`. A generic enum needs
-    /// the instance (`Maybe<i64>`) whose type arguments replace its parameters.
-    fn enum_variant_layout(
+    /// Match the fields selected by a pattern to their positions in the enum payload.
+    fn pattern_variant_layout<'p>(
         &self,
-        enum_name: &str,
-        variant: &str,
+        pattern: &'p HirPatternKind,
         ty: &Ty,
-    ) -> Option<(i64, Vec<Ty>)> {
+    ) -> Option<(i64, PatternPayload<'p>)> {
+        let (enum_name, variant) = match pattern {
+            HirPatternKind::EnumVariant {
+                enum_name, variant, ..
+            }
+            | HirPatternKind::StructVariant {
+                enum_name, variant, ..
+            } => (enum_name, variant),
+            _ => return None,
+        };
+        if ty.named_type_name()? != enum_name {
+            return None;
+        }
         let def = self
             .ctx
             .enums
             .iter()
             .chain(self.ctx.imported_enums)
-            .find(|e| e.name == enum_name)?;
+            .find(|e| e.name == enum_name.as_str())?;
         let subst: HashMap<String, Ty> = if def.generic_params.is_empty() {
             HashMap::new()
         } else {
@@ -1746,15 +1757,40 @@ impl<'a> CfgFnBuilder<'a> {
             .variants
             .iter()
             .enumerate()
-            .find(|(_, v)| v.name == variant)?;
-        match &v.kind {
-            avocet_hir::HirEnumVariantKind::Unit => Some((tag as i64, Vec::new())),
-            avocet_hir::HirEnumVariantKind::Tuple(tys) => Some((
-                tag as i64,
-                tys.iter().map(|t| t.substitute(&subst)).collect(),
-            )),
-            avocet_hir::HirEnumVariantKind::Struct(_) => None,
-        }
+            .find(|(_, v)| v.name == variant.as_str())?;
+        let fields = match (&v.kind, pattern) {
+            (avocet_hir::HirEnumVariantKind::Unit, HirPatternKind::EnumVariant { args, .. })
+                if args.is_empty() =>
+            {
+                Vec::new()
+            }
+            (
+                avocet_hir::HirEnumVariantKind::Tuple(tys),
+                HirPatternKind::EnumVariant { args, .. },
+            ) if tys.len() == args.len() => args
+                .iter()
+                .zip(tys)
+                .enumerate()
+                .map(|(index, (pat, ty))| (index, pat, ty.substitute(&subst)))
+                .collect(),
+            (
+                avocet_hir::HirEnumVariantKind::Struct(fields),
+                HirPatternKind::StructVariant {
+                    fields: patterns, ..
+                },
+            ) => patterns
+                .iter()
+                .map(|(name, pat)| {
+                    let (index, field) = fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, field)| &field.name == name)?;
+                    Some((index, pat, field.ty.substitute(&subst)))
+                })
+                .collect::<Option<Vec<_>>>()?,
+            _ => return None,
+        };
+        Some((tag as i64, fields))
     }
 
     /// Whether `pat`, matched against a value of type `ty`, can be lowered to an explicit test.
@@ -1773,21 +1809,14 @@ impl<'a> CfgFnBuilder<'a> {
                 self.pattern_lowerable(inner, err)
             }
             (
-                HirPatternKind::EnumVariant {
-                    enum_name,
-                    variant,
-                    args,
-                    ..
-                },
-                Ty::Named { name, .. },
-            ) if name == enum_name => self
-                .enum_variant_layout(enum_name, variant, ty)
-                .is_some_and(|(_, tys)| {
-                    tys.len() == args.len()
-                        && args
-                            .iter()
-                            .zip(&tys)
-                            .all(|(arg, ty)| self.pattern_lowerable(arg, ty))
+                pat @ (HirPatternKind::EnumVariant { .. } | HirPatternKind::StructVariant { .. }),
+                _,
+            ) => self
+                .pattern_variant_layout(pat, ty)
+                .is_some_and(|(_, fields)| {
+                    fields
+                        .iter()
+                        .all(|(_, pat, ty)| self.pattern_lowerable(pat, ty))
                 }),
             _ => false,
         }
@@ -1845,15 +1874,10 @@ impl<'a> CfgFnBuilder<'a> {
                 (false, Some((inner.as_ref(), err.as_ref().clone())))
             }
             (
-                HirPatternKind::EnumVariant {
-                    enum_name,
-                    variant,
-                    args,
-                    ..
-                },
+                pat @ (HirPatternKind::EnumVariant { .. } | HirPatternKind::StructVariant { .. }),
                 _,
             ) => {
-                let Some((tag, tys)) = self.enum_variant_layout(enum_name, variant, ty) else {
+                let Some((tag, fields)) = self.pattern_variant_layout(pat, ty) else {
                     return;
                 };
                 let tag_v = self.assign_temp(Ty::I64, MirRvalue::VariantTag(value.clone()), span);
@@ -1867,8 +1891,8 @@ impl<'a> CfgFnBuilder<'a> {
                     span,
                 );
                 self.branch_on(cond, fail);
-                for (index, (arg, arg_ty)) in args.iter().zip(tys).enumerate() {
-                    self.lower_payload_test(arg, value, index, &arg_ty, fail, span);
+                for (index, pat, ty) in fields {
+                    self.lower_payload_test(pat, value, index, &ty, fail, span);
                 }
                 return;
             }
@@ -1951,19 +1975,14 @@ impl<'a> CfgFnBuilder<'a> {
                 self.lower_payload_bindings(inner, value, 0, &payload_ty, span);
             }
             (
-                HirPatternKind::EnumVariant {
-                    enum_name,
-                    variant,
-                    args,
-                    ..
-                },
+                pat @ (HirPatternKind::EnumVariant { .. } | HirPatternKind::StructVariant { .. }),
                 _,
             ) => {
-                let Some((_, tys)) = self.enum_variant_layout(enum_name, variant, ty) else {
+                let Some((_, fields)) = self.pattern_variant_layout(pat, ty) else {
                     return;
                 };
-                for (index, (arg, arg_ty)) in args.iter().zip(tys).enumerate() {
-                    self.lower_payload_bindings(arg, value, index, &arg_ty, span);
+                for (index, pat, ty) in fields {
+                    self.lower_payload_bindings(pat, value, index, &ty, span);
                 }
             }
             _ => {}
@@ -1988,6 +2007,7 @@ impl<'a> CfgFnBuilder<'a> {
             | HirPatternKind::Ok(_)
             | HirPatternKind::Err(_)
             | HirPatternKind::EnumVariant { .. }
+            | HirPatternKind::StructVariant { .. }
                 if pattern_binds(pat) =>
             {
                 let payload = self.assign_temp(ty.clone(), field, span);

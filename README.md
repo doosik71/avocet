@@ -17,7 +17,7 @@ Avocet은 **C의 실행 속도**, **Python의 간결한 문법**, **Rust의 메�
 ## 현재 지원 범위
 
 - Debug는 Cranelift AOT를 사용합니다. Release는 지원되는 호스트 프로그램의 LLVM IR을 `clang -O3` 또는 `llc -O3`로 컴파일하고 런타임과 링크합니다. LLVM 도구가 없거나 프로그램이 지원 범위를 벗어나면 경고와 함께 Cranelift를 사용합니다. `--emit-llvm-ir`로 IR을 저장할 수 있습니다.
-- WebAssembly는 코어 모듈의 스칼라 함수 호출을 지원합니다. WASI 런타임과 호출 가능한 Component Model 내보내기는 개발 계획에 포함됩니다.
+- WebAssembly 코어 모듈은 스칼라 함수 호출, 리스트·문자열·열거형, 풀의 값 복사와 변경을 지원합니다. `print`는 Wasmtime의 WASI Preview 1 `fd_write`로 출력합니다. Preview 2의 출력·파일시스템·시간과 호출 가능한 Component Model 내보내기는 Week 62 작업입니다. [마일스톤](docs/milestone.md)
 - `v0.1.0-beta.4`부터 일반 코드 경로의 Perceus 메모리 회수, `task.scope` 구조적 동시성, 맵과 클로저 값이 네이티브 코드에서 실행됩니다. 아직 실행되지 않는 구문은 `check`가 `E4017`로 보고합니다. 남은 제한은 [릴리스 검증 보고서](docs/reports/phase4a-v0.1.0-beta.4.md#5-known-limitations)에 있습니다. [마일스톤](docs/milestone.md) · [보완 계획](docs/remediation-plan.md)
 
 ## 프로젝트 디렉터리 구조
