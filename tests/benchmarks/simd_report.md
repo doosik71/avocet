@@ -1,5 +1,7 @@
 # SIMD Runtime Kernel Benchmark and MLIR Vector IR Checks (Week 37)
 
+This document records the historical Week 37 results. The [Week 58 performance report](../../docs/reports/week58-performance.md#simd) tracks current runtime SIMD measurements and specifies the reference C arithmetic.
+
 The timings below measure the handwritten Rust SIMD kernels in `runtime/avocet-rt/src/simd.rs`, called by Cranelift-generated executables. The MLIR checks exercise vector IR emission separately.
 
 1. **MLIR Progressive SIMD Lowering (`crates/avocet-codegen-mlir/src/linalg_vector_lower.rs`)**:

@@ -354,6 +354,11 @@ Windows x86_64에서 `avocet build --release`로 생성한 [할당 탐침](../te
 - [Release E2E](../crates/avocet-cli/tests/release_build_e2e.rs)는 실제 LLVM 오브젝트의 문자열·정수·불리언 출력, 리스트 인덱스 접근과 copy-on-write를 검증한다. Debug, LLVM Release, 도구 부재 폴백의 출력을 비교하며 Linux CI는 LLVM 경로 선택을 필수로 검사한다.
 - MLIR은 텍스트를 방출하고 내장 검증기와 외부 `mlir-opt`를 사용한다. 미연동 C API 브리지와 `mlir-sys` 기능을 제거했다. [백엔드 구현 범위](../crates/avocet-codegen-mlir/README.md)
 
+#### Week 58 CPU·SIMD 성능 재측정 (REL-2 측정, REL-4/5, DOC-2/7)
+
+- `sort_bench`의 MLIR 분석에서 경계 검사 15개 중 6개를 제거했다. 분기에서 인덱스를 덮어쓰면 해당 검사 근거를 재사용하지 않으며 LLVM 실행 파일에서 범위 밖 접근이 트랩을 일으키는 것을 확인했다.
+- CPU·CoW·SIMD 수치와 재현 명령은 [Week 58 통합 성능 보고서](reports/week58-performance.md)에 기록했다. CPU 세 항목이 C `-O3`의 90%에 미달했다. SIMD는 Cranelift가 호출하는 런타임 커널을 측정했고, MLIR 벡터 IR은 별도로 검사했다.
+
 ### 6.3 기존 마일스톤 주차에 흡수할 항목
 
 2026-12-09에 남은 항목을 모두 [`milestone.md`](milestone.md#보완-항목-배치표)의 정규 주차로 편성했다. 아래 주차는 새 번호이며, 괄호 안은 이전 계획의 주차다.

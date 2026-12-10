@@ -1,5 +1,7 @@
 # Phase 2 Core CPU Benchmark & Tuning Report (Week 31)
 
+This document records the historical Phase 2 work. The [Week 58 performance report](../../docs/reports/week58-performance.md) contains the current CPU, CoW, and SIMD measurements, backends, and reproduction commands.
+
 Measures native executables produced by `avocet build --release` across the 4 core CPU benchmark workloads specified in `docs/milestone.md` against reference **C (`gcc -O3` / `clang -O3`)** and **Rust (`rustc -C opt-level=3`)** implementations executing the exact same algorithms with bit-for-bit output parity.
 
 ## Reproducing
