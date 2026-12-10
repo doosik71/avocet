@@ -1,6 +1,6 @@
 //! Avocet Language Server Protocol (LSP 3.17) server sharing `avocet-mcp::db`'s `salsa` cache.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -10,8 +10,8 @@ use std::time::SystemTime;
 use avocet_diag::{Diagnostic, SourceFile};
 use avocet_hir::{ModuleIndex, ProjectSymbolIndex, module_name_from_path};
 use avocet_mcp::db::{
-    VirtualDeps, VirtualFile, analyze_virtual_file, check_virtual_file, index_virtual_file,
-    parse_virtual_file,
+    VirtualDeps, VirtualFile, VirtualImport, analyze_virtual_file, check_virtual_file,
+    index_virtual_file, parse_virtual_file, prepare_package_deps, update_virtual_deps,
 };
 use salsa::Setter;
 use serde_json::{Value, json};
@@ -32,6 +32,7 @@ struct ManifestModules {
     stamps: Vec<(PathBuf, Option<SystemTime>)>,
     /// Keys of the package entry files, each filed under its package's module name.
     entries: Vec<String>,
+    workspace: Option<avocet_pkg::ResolvedWorkspace>,
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
@@ -149,35 +150,32 @@ impl LspServer {
 
         let mut stamps = vec![(manifest.to_path_buf(), modified(manifest))];
         let mut entries = Vec::new();
-        match avocet_pkg::resolve_workspace_offline(manifest) {
+        let workspace = match avocet_pkg::resolve_workspace_offline(manifest) {
             Ok(workspace) => {
                 for pkg in &workspace.packages {
-                    let pkg_dir = match &pkg.source {
-                        avocet_pkg::PackageSource::Path(rel) => workspace.root_dir.join(rel),
-                        _ => workspace
-                            .root_dir
-                            .join(".avocet")
-                            .join("deps")
-                            .join(&pkg.name),
-                    };
-                    let pkg_manifest = pkg_dir.join(avocet_pkg::MANIFEST_FILE);
-                    if path_to_key(&pkg_manifest) != manifest_key {
-                        let stamp = modified(&pkg_manifest);
-                        stamps.push((pkg_manifest, stamp));
+                    let pkg_manifest = &pkg.manifest_path;
+                    if path_to_key(pkg_manifest) != manifest_key {
+                        let stamp = modified(pkg_manifest);
+                        stamps.push((pkg_manifest.clone(), stamp));
                     }
                     let key = path_to_key(&pkg.entry_file);
                     self.pin_module(&key, &pkg.entry_file, &pkg.module_name);
                     entries.push(key);
                 }
+                Some(workspace)
             }
-            Err(err) => eprintln!("avocet-lsp: {}: {err}", manifest.display()),
-        }
+            Err(err) => {
+                eprintln!("avocet-lsp: {}: {err}", manifest.display());
+                None
+            }
+        };
 
         self.manifests.insert(
             manifest_key,
             ManifestModules {
                 stamps,
                 entries: entries.clone(),
+                workspace,
             },
         );
         for key in previous {
@@ -506,34 +504,99 @@ impl LspServer {
     }
 
     fn deps_for(&mut self, file_key: &str, vfile: VirtualFile) -> VirtualDeps {
+        self.sync_manifest_for(file_key);
+        if let Some(Some(manifest_key)) = self.file_manifest.get(file_key)
+            && let Some(workspace) = self
+                .manifests
+                .get(manifest_key)
+                .and_then(|m| m.workspace.as_ref())
+            && let Some(owner) = workspace
+                .packages
+                .iter()
+                .find(|pkg| path_to_key(&pkg.manifest_path) == *manifest_key)
+        {
+            if let Some(name) = owner.module_name_for_file(Path::new(file_key))
+                && vfile.module(&self.db) != &name
+            {
+                vfile.set_module(&mut self.db).to(name);
+                self.index_dirty = true;
+            }
+            return prepare_package_deps(
+                &mut self.db,
+                &mut self.file_deps,
+                workspace,
+                owner,
+                vfile,
+                |db, module| {
+                    let key = path_to_key(&module.path);
+                    if let Some(&file) = self.files.get(&key) {
+                        if file.module(db) != &module.name {
+                            file.set_module(db).to(module.name);
+                            self.index_dirty = true;
+                        }
+                        return Ok(file);
+                    }
+                    let text = fs::read_to_string(&module.path).map_err(|err| {
+                        format!("Failed to read '{}': {err}", module.path.display())
+                    })?;
+                    let file = VirtualFile::new(db, key.clone(), text, module.name);
+                    self.key_to_uri
+                        .insert(key.clone(), path_to_uri(&module.path));
+                    self.files.insert(key, file);
+                    self.index_dirty = true;
+                    Ok(file)
+                },
+            );
+        }
         let parsed = parse_virtual_file(&self.db, vfile);
         let outside_package = matches!(self.file_manifest.get(file_key), Some(None));
-        let mut resolved: Vec<VirtualFile> = Vec::new();
+        let mut resolved = Vec::new();
         for imp in &parsed.imports {
             let dep_key = match self.module_to_key.get(imp) {
-                Some(k) => Some(k.clone()),
+                Some(k) if outside_package => Some(k.clone()),
                 None if outside_package => self.load_sibling_module(file_key, imp),
-                None => None,
+                _ => None,
             };
             if let Some(dep_key) = dep_key
                 && dep_key != file_key
                 && let Some(&dep_vf) = self.files.get(&dep_key)
-                && !resolved.contains(&dep_vf)
             {
-                resolved.push(dep_vf);
+                resolved.push(VirtualImport {
+                    written: imp.clone(),
+                    file: dep_vf,
+                    deps: None,
+                });
             }
         }
 
-        if let Some(&existing) = self.file_deps.get(file_key) {
-            if existing.deps(&self.db) != &resolved {
-                existing.set_deps(&mut self.db).to(resolved);
-            }
-            existing
-        } else {
-            let vdeps = VirtualDeps::new(&self.db, resolved);
-            self.file_deps.insert(file_key.to_string(), vdeps);
-            vdeps
+        update_virtual_deps(
+            &mut self.db,
+            &mut self.file_deps,
+            vfile,
+            resolved,
+            Vec::new(),
+        )
+    }
+
+    /// Collects the test project's virtual files in dependency-first order for the JIT.
+    fn collect_test_modules(
+        &mut self,
+        file: VirtualFile,
+        deps: Option<VirtualDeps>,
+        seen: &mut HashSet<VirtualFile>,
+        modules: &mut Vec<(VirtualFile, VirtualDeps)>,
+    ) {
+        if !seen.insert(file) {
+            return;
         }
+        let deps = deps.unwrap_or_else(|| {
+            let key = file.path(&self.db).clone();
+            self.deps_for(&key, file)
+        });
+        for dep in deps.imports(&self.db).clone() {
+            self.collect_test_modules(dep.file, dep.deps, seen, modules);
+        }
+        modules.push((file, deps));
     }
 
     fn project_index(&mut self) -> Arc<ProjectSymbolIndex> {
@@ -583,7 +646,6 @@ impl LspServer {
                 json!({ "uri": uri, "diagnostics": [] }),
             );
         };
-        self.sync_manifest_for(&key);
         let vdeps = self.deps_for(&key, vfile);
         let checked = check_virtual_file(&self.db, vfile, vdeps);
         let source = SourceFile::new(&key, vfile.text(&self.db).clone());
@@ -764,42 +826,59 @@ impl LspServer {
         };
         let filter = args.get(1).and_then(Value::as_str);
 
-        let Some((key, vfile)) = self.ensure_uri_loaded(uri) else {
+        let Some((_, vfile)) = self.ensure_uri_loaded(uri) else {
             return vec![json_rpc_error(
                 req_id,
                 -32602,
                 format!("Document not loaded: '{uri}'"),
             )];
         };
-        let vdeps = self.deps_for(&key, vfile);
-        let checked = check_virtual_file(&self.db, vfile, vdeps);
-        if !checked.diagnostics.is_empty() {
-            let msg = format!(
-                "Avocet test aborted: {} compile diagnostic(s) in '{key}'.",
-                checked.diagnostics.len()
-            );
-            return vec![
-                json_rpc_notification("window/showMessage", json!({ "type": 1, "message": msg })),
-                json_rpc_ok(
+        let mut modules = Vec::new();
+        self.collect_test_modules(vfile, None, &mut HashSet::new(), &mut modules);
+        let mut compiled = Vec::with_capacity(modules.len());
+        for (file, deps) in modules {
+            let key = file.path(&self.db);
+            let checked = check_virtual_file(&self.db, file, deps);
+            if !checked.diagnostics.is_empty() {
+                let msg = format!(
+                    "Avocet test aborted: {} compile diagnostic(s) in '{key}'.",
+                    checked.diagnostics.len()
+                );
+                return vec![
+                    json_rpc_notification(
+                        "window/showMessage",
+                        json!({ "type": 1, "message": msg }),
+                    ),
+                    json_rpc_ok(
+                        req_id,
+                        json!({
+                            "status": "error",
+                            "passed": 0,
+                            "failed": checked.diagnostics.len()
+                        }),
+                    ),
+                ];
+            }
+
+            let Some(mut mir) = checked.mir_program else {
+                return vec![json_rpc_error(
                     req_id,
-                    json!({
-                        "status": "error",
-                        "passed": 0,
-                        "failed": checked.diagnostics.len()
-                    }),
-                ),
-            ];
+                    -32603,
+                    "MIR unavailable for JIT test",
+                )];
+            };
+            if file != vfile {
+                mir.tests.clear();
+            }
+            let source = SourceFile::new(key, file.text(&self.db).clone());
+            compiled.push((file.module(&self.db).clone(), source, mir));
         }
 
-        let Some(mir) = checked.mir_program else {
-            return vec![json_rpc_error(
-                req_id,
-                -32603,
-                "MIR unavailable for JIT test",
-            )];
-        };
-        let source = SourceFile::new(&key, vfile.text(&self.db).clone());
-        match avocet_codegen_cranelift::run_tests(&source, &mir, filter) {
+        let jit_inputs: Vec<_> = compiled
+            .iter()
+            .map(|(name, source, mir)| (name.clone(), source, mir))
+            .collect();
+        match avocet_codegen_cranelift::run_project_tests(&jit_inputs, filter) {
             Ok(run) => {
                 let passed = run.passed_count();
                 let failed = run.failed_count();

@@ -88,6 +88,8 @@ pub fn sibling_workspace(entry: &Path) -> Result<Option<ResolvedWorkspace>, Stri
                 module_name: m.name,
                 version: "0.0.0".to_string(),
                 entry_file: m.file,
+                manifest_path: PathBuf::new(),
+                exports: Vec::new(),
                 has_main_entry: m.has_main,
                 source: PackageSource::Path(rel),
                 checksum: String::new(),

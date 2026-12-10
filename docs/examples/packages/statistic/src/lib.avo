@@ -1,0 +1,29 @@
+use arithmetic as ar
+
+pub fn sum(array: [i64]) -> i64 {
+    let mut result = 0
+    for item in array {
+        result += item
+    }
+    return result
+}
+
+pub fn average(array: [i64]) -> f64 {
+    if array.len == 0 {
+        return 0.0
+    }
+    return f64(sum(array)) / f64(array.len)
+}
+
+test "합계 검사" {
+    assert sum([1, 2, 3]) == 6
+}
+
+test "평균 검사" {
+    assert average([1, 2, 3]) == 2.0
+}
+
+test "정밀도 검사" {
+    assert average([1, 2, 3]) == 2.0000000000000002
+    assert average([1, 2, 3]) != 2.0000000000000003
+}

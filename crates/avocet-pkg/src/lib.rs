@@ -29,6 +29,7 @@ pub struct PackageMeta {
     pub version: String,
     pub edition: String,
     pub entry: Option<String>,
+    pub exports: Vec<String>,
 }
 
 impl Default for PackageMeta {
@@ -38,6 +39,7 @@ impl Default for PackageMeta {
             version: "0.1.0".to_string(),
             edition: "2026".to_string(),
             entry: None,
+            exports: Vec::new(),
         }
     }
 }
@@ -143,6 +145,8 @@ pub struct ResolvedPackage {
     pub module_name: String,
     pub version: String,
     pub entry_file: PathBuf,
+    pub manifest_path: PathBuf,
+    pub exports: Vec<String>,
     pub has_main_entry: bool,
     pub source: PackageSource,
     pub checksum: String,
@@ -164,6 +168,43 @@ pub struct ResolvedWorkspace {
 impl ResolvedWorkspace {
     pub fn package_by_name(&self, name: &str) -> Option<&ResolvedPackage> {
         self.packages.iter().find(|p| p.name == name)
+    }
+
+    /// Resolves an ordinary import within the importing package's scope.
+    pub fn resolve_import(
+        &self,
+        owner: &ResolvedPackage,
+        import: &str,
+    ) -> Result<Option<ResolvedModule>, String> {
+        let (head, tail) = import.split_once('.').unwrap_or((import, ""));
+        if head == "std" {
+            return Ok(None);
+        }
+        if let Some(dependency) = owner
+            .dependencies
+            .iter()
+            .find(|name| name.replace('-', "_") == head)
+        {
+            let package = self.package_by_name(dependency).ok_or_else(|| {
+                format!("Dependency '{dependency}' is unavailable for import '{import}'.")
+            })?;
+            if tail.is_empty() {
+                return Ok(Some(package.entry_module()));
+            }
+            let module = package.submodule(tail).ok_or_else(|| {
+                format!("Module '{import}' does not exist in package '{dependency}'.")
+            })?;
+            if !package.exports.iter().any(|export| export == tail) {
+                return Err(format!(
+                    "Module '{import}' is private. Add '{tail}' to '[package].exports' in package '{dependency}' to expose it."
+                ));
+            }
+            return Ok(Some(module));
+        }
+        owner
+            .submodule(import)
+            .map(Some)
+            .ok_or_else(|| format!("Undefined module '{import}' in package '{}'.", owner.name))
     }
 
     /// Selects the executable entry package (`--package`, `default-member`, or sole `fn main()`).
@@ -273,6 +314,58 @@ impl ResolvedWorkspace {
         }
         out
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedModule {
+    pub package: String,
+    pub name: String,
+    pub path: PathBuf,
+}
+
+impl ResolvedPackage {
+    pub fn entry_module(&self) -> ResolvedModule {
+        ResolvedModule {
+            package: self.name.clone(),
+            name: self.module_name.clone(),
+            path: self.entry_file.clone(),
+        }
+    }
+
+    pub fn submodule(&self, module: &str) -> Option<ResolvedModule> {
+        if !valid_module_path(module) {
+            return None;
+        }
+        let root = self.entry_file.parent()?;
+        let relative: PathBuf = module.split('.').collect();
+        let path = root.join(relative).with_extension("avo");
+        if path == self.entry_file {
+            return Some(self.entry_module());
+        }
+        path.is_file().then(|| ResolvedModule {
+            package: self.name.clone(),
+            name: format!("{}.{module}", self.module_name),
+            path,
+        })
+    }
+
+    pub fn module_name_for_file(&self, file: &Path) -> Option<String> {
+        if file == self.entry_file {
+            return Some(self.module_name.clone());
+        }
+        let relative = file.strip_prefix(self.entry_file.parent()?).ok()?;
+        let without_ext = relative.with_extension("");
+        let path = without_ext.to_str()?.replace(['/', '\\'], ".");
+        valid_module_path(&path).then(|| format!("{}.{path}", self.module_name))
+    }
+}
+
+fn valid_module_path(path: &str) -> bool {
+    path.split('.').all(|segment| {
+        let mut chars = segment.chars();
+        chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
+            && chars.all(|c| c == '_' || c.is_alphanumeric())
+    })
 }
 
 fn format_tree_children<'a>(
@@ -481,6 +574,7 @@ impl Manifest {
                         "version" => pkg.version = parse_toml_string(val_raw)?,
                         "edition" => pkg.edition = parse_toml_string(val_raw)?,
                         "entry" => pkg.entry = Some(parse_toml_string(val_raw)?),
+                        "exports" => pkg.exports = parse_toml_string_array(val_raw)?,
                         other => {
                             return Err(format!(
                                 "line {}: unknown [package] key '{other}'",
@@ -522,6 +616,15 @@ impl Manifest {
         {
             return Err("[package] section is missing required field `name`".to_string());
         }
+        if let Some(pkg) = &manifest.package {
+            for module in &pkg.exports {
+                if !valid_module_path(module) {
+                    return Err(format!(
+                        "invalid module path '{module}' in '[package].exports'"
+                    ));
+                }
+            }
+        }
         if manifest.package.is_none() && manifest.workspace.is_none() {
             return Err("manifest must define `[package]` and/or `[workspace]`".to_string());
         }
@@ -537,6 +640,14 @@ impl Manifest {
             let _ = writeln!(out, "edition = \"{}\"", escape_toml_str(&pkg.edition));
             if let Some(entry) = &pkg.entry {
                 let _ = writeln!(out, "entry = \"{}\"", escape_toml_str(entry));
+            }
+            if !pkg.exports.is_empty() {
+                let exports: Vec<_> = pkg
+                    .exports
+                    .iter()
+                    .map(|module| format!("\"{}\"", escape_toml_str(module)))
+                    .collect();
+                let _ = writeln!(out, "exports = [{}]", exports.join(", "));
             }
         }
         if let Some(ws) = &self.workspace {
@@ -624,6 +735,7 @@ pub fn init_package(dir: &Path, name: Option<&str>, is_lib: bool) -> Result<Path
             version: "0.1.0".to_string(),
             edition: "2026".to_string(),
             entry: None,
+            exports: Vec::new(),
         }),
         workspace: None,
         dependencies: BTreeMap::new(),
@@ -720,6 +832,8 @@ fn resolve_workspace_with(
         name: String,
         version: String,
         entry_file: PathBuf,
+        manifest_path: PathBuf,
+        exports: Vec<String>,
         has_main_entry: bool,
         source: PackageSource,
         checksum: String,
@@ -799,6 +913,8 @@ fn resolve_workspace_with(
                     name: pkg_name.clone(),
                     version: meta.version.clone(),
                     entry_file,
+                    manifest_path,
+                    exports: meta.exports,
                     has_main_entry,
                     source,
                     checksum,
@@ -817,6 +933,7 @@ fn resolve_workspace_with(
                     self.mode,
                 )?
                 else {
+                    dep_names.push(dep_name.clone());
                     continue;
                 };
                 let resolved_name =
@@ -920,13 +1037,22 @@ fn resolve_workspace_with(
     }
 
     let mut packages = Vec::with_capacity(topo_order.len());
+    let mut module_names = BTreeSet::new();
     for name in topo_order {
         if let Some(pkg) = state.loaded.remove(&name) {
+            let module_name = pkg.name.replace('-', "_");
+            if !module_names.insert(module_name.clone()) {
+                return Err(format!(
+                    "multiple packages resolve to module name '{module_name}'"
+                ));
+            }
             packages.push(ResolvedPackage {
-                module_name: pkg.name.replace('-', "_"),
+                module_name,
                 name: pkg.name,
                 version: pkg.version,
                 entry_file: pkg.entry_file,
+                manifest_path: pkg.manifest_path,
+                exports: pkg.exports,
                 has_main_entry: pkg.has_main_entry,
                 source: pkg.source,
                 checksum: pkg.checksum,

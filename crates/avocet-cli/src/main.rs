@@ -1,5 +1,6 @@
 mod siblings;
 mod test_isolation;
+mod workspace_modules;
 
 use std::fs;
 use std::io;
@@ -680,6 +681,7 @@ fn resolve_target_input(
 
 struct CompiledModule {
     pkg: pkg::ResolvedPackage,
+    module: pkg::ResolvedModule,
     source: SourceFile,
     mir: avocet_mir::MirProgram,
 }
@@ -731,18 +733,11 @@ fn compile_workspace_to_mir(
         WorkspaceInput::Siblings(_, workspace) => workspace.clone(),
     };
 
-    let mut sources = Vec::with_capacity(workspace.packages.len());
-    let mut parsed_programs = Vec::with_capacity(workspace.packages.len());
-    let mut diagnostics = Vec::new();
-
-    for pkg in &workspace.packages {
-        let src = load_source(&pkg.entry_file)?;
-        let parsed = avocet_parser::parse(&src);
-        diagnostics.extend(parsed.diagnostics);
-        sources.push(src);
-        parsed_programs.push(parsed.program);
-    }
-
+    let mut inputs = workspace_modules::load(&workspace)?;
+    let mut diagnostics: Vec<_> = inputs
+        .iter_mut()
+        .flat_map(|input| std::mem::take(&mut input.diagnostics))
+        .collect();
     if !diagnostics.is_empty() {
         return Err(emit_report(
             &AiJsonReport::from_diagnostics(diagnostics),
@@ -750,32 +745,35 @@ fn compile_workspace_to_mir(
         ));
     }
 
-    let project_inputs: Vec<(String, &SourceFile, &avocet_parser::Program)> = workspace
-        .packages
-        .iter()
-        .zip(sources.iter())
-        .zip(parsed_programs.iter())
-        .map(|((pkg, src), prog)| (pkg.module_name.clone(), src, prog))
-        .collect();
-
-    let hir_project = avocet_hir::lower_project(&project_inputs);
-    diagnostics.extend(hir_project.diagnostics);
-
-    let mut mir_programs = Vec::with_capacity(workspace.packages.len());
+    let mut exports = std::collections::HashMap::<String, avocet_hir::ModuleExport>::new();
+    let mut mir_programs = Vec::with_capacity(inputs.len());
     let mut imported_modes = std::collections::HashMap::new();
-    for (pkg, src) in workspace.packages.iter().zip(sources.iter()) {
-        let Some(hir_mod) = hir_project.modules.get(&pkg.module_name) else {
-            eprintln!(
-                "error: internal compiler error: missing HIR for module '{}'",
-                pkg.module_name
-            );
-            return Err(ExitCode::from(2));
-        };
-        let mir_res = avocet_mir::lower_module_for_codegen(src, hir_mod, &imported_modes);
+    for input in &inputs {
+        let src = &input.source;
+        let module_name = &input.module.name;
+        let mut registry = avocet_hir::ModuleRegistry::new();
+        for (written, resolved) in &input.imports {
+            match resolved {
+                Ok(name) => {
+                    registry.bind_import(written.clone(), name.clone());
+                    if let Some(export) = exports.get(name) {
+                        registry.register(export.clone());
+                    }
+                }
+                Err(reason) => registry.reject_import(written.clone(), reason.clone()),
+            }
+        }
+        let hir = avocet_hir::lower_with_registry(src, &input.program, &registry);
+        diagnostics.extend(hir.diagnostics);
+        exports.insert(
+            module_name.clone(),
+            avocet_hir::ModuleExport::from_hir(module_name.clone(), &hir.program),
+        );
+        let mir_res = avocet_mir::lower_module_for_codegen(src, &hir.program, &imported_modes);
         for f in &mir_res.program.functions {
             if f.sig.is_pub && f.sig.generic_params.is_empty() {
                 imported_modes.insert(
-                    format!("{}.{}", pkg.module_name, f.sig.name),
+                    format!("{module_name}.{}", f.sig.name),
                     f.cfg.params.iter().map(|p| p.ownership).collect(),
                 );
             }
@@ -790,7 +788,7 @@ fn compile_workspace_to_mir(
             for method in &imp.methods {
                 if method.sig.is_pub && method.sig.generic_params.is_empty() {
                     imported_modes.insert(
-                        format!("{}.{name}::{}", pkg.module_name, method.sig.name),
+                        format!("{module_name}.{name}::{}", method.sig.name),
                         method.cfg.params.iter().map(|p| p.ownership).collect(),
                     );
                 }
@@ -805,16 +803,14 @@ fn compile_workspace_to_mir(
     if let Some(selection) = tests
         && has_errors(&diagnostics)
     {
-        let mut candidates: Vec<test_isolation::TestModule<'_>> = workspace
-            .packages
+        let mut candidates: Vec<test_isolation::TestModule<'_>> = inputs
             .iter()
-            .zip(sources.iter())
             .zip(mir_programs.iter_mut())
-            .filter(|((pkg, _), _)| selection.runs(pkg))
-            .map(|((pkg, source), mir)| test_isolation::TestModule {
-                source,
+            .filter(|(input, _)| selection.runs(input.package))
+            .map(|(input, mir)| test_isolation::TestModule {
+                source: &input.source,
                 mir,
-                prefix: format!("{}::", pkg.module_name),
+                prefix: format!("{}::", input.module.name),
             })
             .collect();
         isolated = test_isolation::isolate_failing_tests(
@@ -838,13 +834,15 @@ fn compile_workspace_to_mir(
         );
     }
 
-    let modules = workspace
-        .packages
-        .iter()
-        .cloned()
-        .zip(sources)
+    let modules = inputs
+        .into_iter()
         .zip(mir_programs)
-        .map(|((pkg, source), mir)| CompiledModule { pkg, source, mir })
+        .map(|(input, mir)| CompiledModule {
+            pkg: input.package.clone(),
+            module: input.module,
+            source: input.source,
+            mir,
+        })
         .collect();
 
     Ok(CompiledWorkspace {
@@ -870,7 +868,7 @@ fn run_check_dispatch(
             let modules: Vec<_> = compiled
                 .modules
                 .iter()
-                .map(|module| (module.pkg.module_name.as_str(), &module.source, &module.mir))
+                .map(|module| (module.module.name.as_str(), &module.source, &module.mir))
                 .collect();
             let diagnostics = avocet_codegen_cranelift::native_codegen_diagnostics(
                 &modules,
@@ -878,7 +876,7 @@ fn run_check_dispatch(
             );
             if dump_mir && diagnostics.is_empty() {
                 for m in &compiled.modules {
-                    println!("=== module {} ===\n{}", m.pkg.name, m.mir.dump_cfg());
+                    println!("=== module {} ===\n{}", m.module.name, m.mir.dump_cfg());
                 }
                 return ExitCode::SUCCESS;
             }
@@ -927,7 +925,7 @@ fn run_test_dispatch(
             let jit_inputs: Vec<(String, &SourceFile, &avocet_mir::MirProgram)> = compiled
                 .modules
                 .iter()
-                .map(|m| (m.pkg.module_name.clone(), &m.source, &m.mir))
+                .map(|m| (m.module.name.clone(), &m.source, &m.mir))
                 .collect();
             let isolated = compiled.isolated.take();
             match avocet_codegen_cranelift::run_project_tests(&jit_inputs, filter) {
@@ -1055,7 +1053,7 @@ fn run_build_dispatch(
                 let entry_mod = compiled
                     .modules
                     .iter()
-                    .find(|m| m.pkg.name == entry_pkg.name)
+                    .find(|m| m.module.name == entry_pkg.module_name)
                     .expect("entry package present");
                 let out_path = output.map(Path::to_path_buf).unwrap_or_else(|| {
                     compiled
@@ -1066,7 +1064,7 @@ fn run_build_dispatch(
                         .join(format!("{}.wasm", entry_pkg.name))
                 });
                 return emit_wasm_artifacts(
-                    &entry_mod.pkg.entry_file,
+                    &entry_mod.module.path,
                     &entry_mod.mir,
                     &out_path,
                     emit_llvm_ir,
@@ -1090,7 +1088,7 @@ fn run_build_dispatch(
             let project_mirs: Vec<(String, &avocet_mir::MirProgram)> = compiled
                 .modules
                 .iter()
-                .map(|m| (m.pkg.module_name.clone(), &m.mir))
+                .map(|m| (m.module.name.clone(), &m.mir))
                 .collect();
             let cross_triple = match parse_native_target_triple(target) {
                 Ok(t) => t,
@@ -1108,11 +1106,11 @@ fn run_build_dispatch(
             let entry_mod = compiled
                 .modules
                 .iter()
-                .find(|m| m.pkg.name == entry_pkg.name)
+                .find(|m| m.module.name == entry_pkg.module_name)
                 .expect("entry package present");
             let build = build_project_with_profile(
                 (
-                    &entry_mod.pkg.entry_file,
+                    &entry_mod.module.path,
                     &entry_mod.mir,
                     &entry_pkg.module_name,
                 ),
@@ -1134,7 +1132,7 @@ fn run_build_dispatch(
                             println!(
                                 "Built [{profile}] {} ({} package(s), {} bytes obj, compile {:.2} ms, link {:.2} ms, total {:.2} ms via {}){}",
                                 report.output_path.display(),
-                                compiled.modules.len(),
+                                compiled.workspace.packages.len(),
                                 report.object_bytes,
                                 report.compile_ms,
                                 report.link_ms,
@@ -1186,7 +1184,7 @@ fn run_aot_dispatch(
             let project_mirs: Vec<(String, &avocet_mir::MirProgram)> = compiled
                 .modules
                 .iter()
-                .map(|m| (m.pkg.module_name.clone(), &m.mir))
+                .map(|m| (m.module.name.clone(), &m.mir))
                 .collect();
             let opts = BuildOptions {
                 output_path: tmp_exe.clone(),
@@ -1197,11 +1195,11 @@ fn run_aot_dispatch(
             let entry_mod = compiled
                 .modules
                 .iter()
-                .find(|m| m.pkg.name == entry_pkg.name)
+                .find(|m| m.module.name == entry_pkg.module_name)
                 .expect("entry package present");
             if let Err(err) = build_project_with_profile(
                 (
-                    &entry_mod.pkg.entry_file,
+                    &entry_mod.module.path,
                     &entry_mod.mir,
                     &entry_pkg.module_name,
                 ),
@@ -1811,7 +1809,7 @@ fn build_project_with_profile(
     emit_llvm_ir: Option<&Path>,
 ) -> ProfileBuild {
     let restriction = if modules.len() != 1 {
-        Some("multi-package linking uses the Cranelift module ABI")
+        Some("multi-module linking uses the Cranelift module ABI")
     } else if gpu.enabled() {
         Some("GPU fat builds use the Cranelift host wrapper")
     } else {

@@ -1,11 +1,14 @@
 //! Incremental `salsa`-backed virtual buffer validation and symbol indexing pipeline.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use avocet_diag::{Diagnostic, SourceFile};
 use avocet_hir::{HirProgram, ModuleExport, ModuleIndex, ModuleRegistry, build_module_index};
 use avocet_mir::MirProgram;
 use avocet_parser::Item;
+use avocet_pkg::{ResolvedModule, ResolvedPackage, ResolvedWorkspace};
+use salsa::Setter;
 
 /// In-memory virtual `.avo` file tracked by `salsa`.
 #[salsa::input]
@@ -23,7 +26,121 @@ pub struct VirtualFile {
 #[salsa::input]
 pub struct VirtualDeps {
     #[return_ref]
-    pub deps: Vec<VirtualFile>,
+    pub imports: Vec<VirtualImport>,
+    #[return_ref]
+    pub errors: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VirtualImport {
+    pub written: String,
+    pub file: VirtualFile,
+    pub deps: Option<VirtualDeps>,
+}
+
+pub fn update_virtual_deps(
+    db: &mut salsa::DatabaseImpl,
+    cache: &mut HashMap<String, VirtualDeps>,
+    file: VirtualFile,
+    imports: Vec<VirtualImport>,
+    errors: Vec<(String, String)>,
+) -> VirtualDeps {
+    let key = file.path(db);
+    if let Some(&existing) = cache.get(key) {
+        if existing.imports(db) != &imports {
+            existing.set_imports(db).to(imports);
+        }
+        if existing.errors(db) != &errors {
+            existing.set_errors(db).to(errors);
+        }
+        existing
+    } else {
+        let key = key.clone();
+        let deps = VirtualDeps::new(db, imports, errors);
+        cache.insert(key, deps);
+        deps
+    }
+}
+
+/// Prepares scoped imports from editor buffers using the same resolver as the CLI.
+pub fn prepare_package_deps(
+    db: &mut salsa::DatabaseImpl,
+    cache: &mut HashMap<String, VirtualDeps>,
+    workspace: &ResolvedWorkspace,
+    owner: &ResolvedPackage,
+    file: VirtualFile,
+    mut load: impl FnMut(&mut salsa::DatabaseImpl, ResolvedModule) -> Result<VirtualFile, String>,
+) -> VirtualDeps {
+    struct Project<'a, F> {
+        workspace: &'a ResolvedWorkspace,
+        cache: &'a mut HashMap<String, VirtualDeps>,
+        active: HashSet<VirtualFile>,
+        prepared: HashMap<VirtualFile, VirtualDeps>,
+        load: F,
+    }
+
+    impl<F> Project<'_, F>
+    where
+        F: FnMut(&mut salsa::DatabaseImpl, ResolvedModule) -> Result<VirtualFile, String>,
+    {
+        fn prepare(
+            &mut self,
+            db: &mut salsa::DatabaseImpl,
+            owner: &ResolvedPackage,
+            file: VirtualFile,
+        ) -> VirtualDeps {
+            if let Some(&deps) = self.prepared.get(&file) {
+                return deps;
+            }
+            self.active.insert(file);
+            let mut imports = Vec::new();
+            let mut errors = Vec::new();
+            for written in parse_virtual_file(db, file).imports {
+                match self.resolve(db, owner, &written) {
+                    Ok(Some((dep, deps))) => imports.push(VirtualImport {
+                        written,
+                        file: dep,
+                        deps: Some(deps),
+                    }),
+                    Ok(None) => {}
+                    Err(reason) => errors.push((written, reason)),
+                }
+            }
+            self.active.remove(&file);
+            let deps = update_virtual_deps(db, self.cache, file, imports, errors);
+            self.prepared.insert(file, deps);
+            deps
+        }
+
+        fn resolve(
+            &mut self,
+            db: &mut salsa::DatabaseImpl,
+            owner: &ResolvedPackage,
+            written: &str,
+        ) -> Result<Option<(VirtualFile, VirtualDeps)>, String> {
+            let Some(module) = self.workspace.resolve_import(owner, written)? else {
+                return Ok(None);
+            };
+            let package = self
+                .workspace
+                .package_by_name(&module.package)
+                .expect("resolved module belongs to the workspace");
+            let file = (self.load)(db, module)?;
+            if self.active.contains(&file) {
+                return Err(format!("Cyclic import of module '{written}'."));
+            }
+            Ok(Some((file, self.prepare(db, package, file))))
+        }
+    }
+
+    Project {
+        workspace,
+        cache,
+        active: HashSet::new(),
+        prepared: HashMap::new(),
+        load: &mut load,
+    }
+    .prepare(db, owner, file)
 }
 
 /// Memoized parse result + raw imported module paths for a [`VirtualFile`].
@@ -62,7 +179,9 @@ pub fn parse_virtual_file(db: &dyn salsa::Database, file: VirtualFile) -> Parsed
     let parsed = avocet_parser::parse(&source);
     let mut imports = Vec::new();
     for item in &parsed.program.items {
-        if let Item::Use(u) = item {
+        if let Item::Use(u) = item
+            && u.foreign.is_none()
+        {
             let mod_path = u
                 .path
                 .segments
@@ -94,6 +213,18 @@ pub fn export_virtual_file(db: &dyn salsa::Database, file: VirtualFile) -> Arc<M
     Arc::new(export)
 }
 
+#[salsa::tracked]
+fn export_package_module(
+    db: &dyn salsa::Database,
+    file: VirtualFile,
+    deps: VirtualDeps,
+) -> Arc<ModuleExport> {
+    let analyzed = analyze_virtual_file(db, file, deps);
+    let mut export = ModuleExport::from_hir(file.module(db).clone(), &analyzed.hir_program);
+    export.strip_spans();
+    Arc::new(export)
+}
+
 /// Shared incremental `salsa` query: parses and lowers a [`VirtualFile`] to HIR against its
 /// direct [`VirtualDeps`].
 #[salsa::tracked]
@@ -104,13 +235,21 @@ pub fn analyze_virtual_file(
 ) -> AnalyzedFile {
     let parsed = parse_virtual_file(db, file);
     let source = SourceFile::new(file.path(db).clone(), file.text(db).clone());
-    let dep_list = deps.deps(db);
-    let hir = if dep_list.is_empty() {
+    let dep_list = deps.imports(db);
+    let errors = deps.errors(db);
+    let hir = if dep_list.is_empty() && errors.is_empty() {
         avocet_hir::lower_and_check(&source, &parsed.program)
     } else {
         let mut registry = ModuleRegistry::new();
+        for (written, reason) in errors {
+            registry.reject_import(written.clone(), reason.clone());
+        }
         for dep in dep_list {
-            let exp = export_virtual_file(db, *dep);
+            let exp = match dep.deps {
+                Some(deps) => export_package_module(db, dep.file, deps),
+                None => export_virtual_file(db, dep.file),
+            };
+            registry.bind_import(dep.written.clone(), exp.module_path.clone());
             registry.register((*exp).clone());
         }
         avocet_hir::lower_with_registry(&source, &parsed.program, &registry)

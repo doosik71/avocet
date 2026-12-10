@@ -573,3 +573,142 @@ alpha = { path = "../alpha" }
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn package_submodule_exports_resolve_and_link_in_each_native_profile() {
+    let root = temp_workspace_dir("submodule_exports");
+    let app = root.join("app");
+    let main = app.join("src/main.avo");
+    let lib_manifest = root.join("pricing/Avocet.toml");
+    let lib_config = "[package]\nname = \"pricing\"\nentry = \"code/entry.avo\"\n";
+    write_file(
+        &lib_manifest,
+        &format!("{lib_config}exports = [\n    \"compute.rates\",\n    \"compute_rates\",\n]\n"),
+    );
+    write_file(
+        &root.join("pricing/code/entry.avo"),
+        "pub fn base() -> i64 {\n    return 1\n}\n",
+    );
+    write_file(
+        &root.join("pricing/code/compute/rates.avo"),
+        "use detail.helper\n\npub fn quote() -> i64 {\n    return helper.value()\n}\n\nfn private() -> i64 {\n    return 0\n}\n",
+    );
+    write_file(
+        &root.join("pricing/code/detail/helper.avo"),
+        "use seed\n\npub fn value() -> i64 {\n    return seed.value()\n}\n",
+    );
+    write_file(
+        &root.join("pricing/code/seed.avo"),
+        "pub fn value() -> i64 {\n    return 40\n}\n",
+    );
+    write_file(
+        &root.join("pricing/code/compute_rates.avo"),
+        "pub fn quote() -> i64 {\n    return 1\n}\n",
+    );
+    write_file(
+        &app.join("Avocet.toml"),
+        "[package]\nname = \"app\"\n\n[dependencies]\npricing = { path = \"../pricing\" }\n",
+    );
+    write_file(
+        &app.join("src/pricing/compute/rates.avo"),
+        "pub fn quote() -> i64 {\n    return 0\n}\n",
+    );
+    write_file(
+        &app.join("src/own.avo"),
+        "pub fn extra() -> i64 {\n    return 1\n}\n",
+    );
+    write_file(
+        &main,
+        "use pricing.compute.rates\nuse pricing.compute_rates\nuse own\n\nfn total() -> i64 {\n    return rates.quote() + compute_rates.quote() + own.extra()\n}\n\npub fn main() {\n    print(total())\n}\n\ntest \"total\" {\n    assert total() == 42\n}\n",
+    );
+    let invoke = |args: &[&str]| {
+        Command::new(avocet_bin())
+            .args(args)
+            .current_dir(&app)
+            .output()
+            .unwrap()
+    };
+    for args in [&["check"][..], &["test"], &["run"]] {
+        let result = invoke(args);
+        assert!(result.status.success(), "{args:?}: {result:?}");
+        if args == ["run"] {
+            assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "42");
+        }
+    }
+    for (profile, args) in [
+        ("debug", &["build"][..]),
+        ("release", &["build", "--release"]),
+    ] {
+        let build = invoke(args);
+        assert!(build.status.success(), "{build:?}");
+        let binary = format!("app{}", std::env::consts::EXE_SUFFIX);
+        let result = Command::new(app.join("target").join(profile).join(binary))
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "42");
+    }
+    let mut mcp = avocet_mcp::McpServer::new();
+    mcp.load_workspace_dir(&app).unwrap();
+    let result = mcp
+        .tool_run_tests(serde_json::json!({
+            "target_files": ["src/main.avo"]
+        }))
+        .unwrap();
+    assert_eq!(result["summary"]["passed"], 1, "{result}");
+
+    for (import, body, expected) in [
+        ("pricing.compute.rates", "print(rates.private())", "E4011"),
+        (
+            "pricing.detail.helper",
+            "print(helper.value())",
+            "is private",
+        ),
+        ("pricing.compute.missing", "", "does not exist"),
+    ] {
+        write_file(
+            &main,
+            &format!("use {import}\n\npub fn main() {{\n    {body}\n}}\n"),
+        );
+        let result = invoke(&["check"]);
+        let diagnostics = format!(
+            "{}{}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(
+            !result.status.success() && diagnostics.contains(expected),
+            "{diagnostics}"
+        );
+    }
+
+    write_file(&lib_manifest, lib_config);
+    write_file(
+        &main,
+        "use pricing.compute.rates\n\npub fn main() {\n    print(rates.quote())\n}\n",
+    );
+    let result = invoke(&["check"]);
+    let diagnostics = format!(
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(
+        !result.status.success() && diagnostics.contains("is private"),
+        "{diagnostics}"
+    );
+    let result = mcp
+        .tool_check(serde_json::json!({
+            "files": [{ "path": "src/main.avo", "content": fs::read_to_string(&main).unwrap() }]
+        }))
+        .unwrap();
+    assert!(
+        result["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|diag| diag["message"].as_str().unwrap().contains("is private")),
+        "{result}"
+    );
+    fs::remove_dir_all(root).unwrap();
+}

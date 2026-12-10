@@ -267,6 +267,7 @@ dependencies = [
  "avocet-hir",
  "avocet-mir",
  "avocet-parser",
+ "avocet-pkg",
  "insta",
  "salsa",
  "serde",

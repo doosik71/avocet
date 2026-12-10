@@ -1,0 +1,37 @@
+pub fn power(a: i64, b: i64) -> i64 {
+    let mut result = 1
+    let mut i = 0
+    while i < b {
+        result = result * a
+        i = i + 1
+    }
+    return result
+}
+
+pub fn modulo(a: i64, b: i64) -> i64 {
+    return a % b
+}
+
+pub fn abs(a: i64) -> i64 {
+    return if a > 0 {
+        a
+    } else {
+        -a
+    }
+}
+
+test "제곱 #1" {
+    assert 10 * 10 == 100
+}
+
+test "제곱 #2" {
+    assert power(10, 2) == 100
+}
+
+test "나머지" {
+    assert 10 % 3 == 1
+}
+
+test "절대값" {
+    assert abs(-10) == 10
+}

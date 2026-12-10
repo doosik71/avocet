@@ -1,0 +1,20 @@
+use arithmetic as ar
+use arithmetic.extended as arx
+use statistic as st
+
+fn get_total(array: [i64]) -> i64 {
+    return st.sum(array)
+}
+
+pub fn main() {
+    let total = get_total([1, 2, 3])
+    print("total={total}")
+}
+
+test "합계" {
+    assert st.sum([1, 2, 3]) == 6
+}
+
+test "절대값" {
+    assert arx.abs(-3) == 3
+}

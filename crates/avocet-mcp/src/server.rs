@@ -1,9 +1,9 @@
 //! Built-in MCP (Model Context Protocol) JSON-RPC 2.0 server (stdio & Streamable HTTP).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 
 use crate::COMPACT_SPEC;
 use crate::db::{
-    VirtualDeps, VirtualFile, check_virtual_file, index_virtual_file, parse_virtual_file,
+    VirtualDeps, VirtualFile, VirtualImport, check_virtual_file, index_virtual_file,
+    parse_virtual_file, prepare_package_deps, update_virtual_deps,
 };
 use crate::guardrails::{FileContractBaseline, RepeatErrorTracker, detect_contract_weakening};
 use crate::http::{self, HttpServerHandle};
@@ -109,6 +110,7 @@ pub struct McpServer {
     files: HashMap<String, VirtualFile>,
     file_deps: HashMap<String, VirtualDeps>,
     module_to_file: HashMap<String, String>,
+    workspace_root: Option<PathBuf>,
     last_reports: HashMap<String, AiJsonReport>,
     contract_baselines: HashMap<String, FileContractBaseline>,
     repeat_tracker: RepeatErrorTracker,
@@ -130,6 +132,7 @@ impl McpServer {
             files: HashMap::new(),
             file_deps: HashMap::new(),
             module_to_file: HashMap::new(),
+            workspace_root: None,
             last_reports: HashMap::new(),
             contract_baselines: HashMap::new(),
             repeat_tracker: RepeatErrorTracker::default(),
@@ -153,8 +156,10 @@ impl McpServer {
     /// (skipping build/VCS directories such as `target`, `.git`, and `node_modules`) and
     /// captures their initial contract baselines for the `W9001` guardrail.
     pub fn load_workspace_dir(&mut self, root: &Path) -> io::Result<usize> {
+        let root = fs::canonicalize(root)?;
+        self.workspace_root = Some(root.clone());
         let mut loaded = 0usize;
-        let mut stack = vec![root.to_path_buf()];
+        let mut stack = vec![root.clone()];
         while let Some(dir) = stack.pop() {
             for entry in fs::read_dir(&dir)? {
                 let entry = entry?;
@@ -171,7 +176,7 @@ impl McpServer {
                 } else if path.extension().and_then(|s| s.to_str()) == Some("avo")
                     && let Ok(content) = fs::read_to_string(&path)
                 {
-                    let rel = path.strip_prefix(root).unwrap_or(&path);
+                    let rel = path.strip_prefix(&root).unwrap_or(&path);
                     let key = normalize_path(&rel.to_string_lossy());
                     let vfile = self.upsert_file(&key, content);
                     self.record_initial_baseline(&key, vfile);
@@ -301,8 +306,80 @@ impl McpServer {
 
     /// Resolves and updates the direct [`VirtualDeps`] input for `file_key` from its `use` items.
     fn deps_for(&mut self, file_key: &str, vfile: VirtualFile) -> VirtualDeps {
+        let root = self
+            .workspace_root
+            .clone()
+            .or_else(|| std::env::current_dir().ok());
+        let path = root
+            .as_ref()
+            .map_or_else(|| PathBuf::from(file_key), |root| root.join(file_key));
+        if let Ok(manifest) = avocet_pkg::discover_manifest(&path) {
+            let workspace = match avocet_pkg::resolve_workspace_offline(&manifest) {
+                Ok(workspace) => workspace,
+                Err(reason) => {
+                    let errors = parse_virtual_file(&self.db, vfile)
+                        .imports
+                        .into_iter()
+                        .filter(|path| path != "std" && !path.starts_with("std."))
+                        .map(|path| (path, reason.clone()))
+                        .collect();
+                    return update_virtual_deps(
+                        &mut self.db,
+                        &mut self.file_deps,
+                        vfile,
+                        Vec::new(),
+                        errors,
+                    );
+                }
+            };
+            if let Some(owner) = workspace
+                .packages
+                .iter()
+                .find(|pkg| pkg.manifest_path == workspace.manifest_path)
+            {
+                if let Some(name) = owner.module_name_for_file(&path)
+                    && vfile.module(&self.db) != &name
+                {
+                    vfile.set_module(&mut self.db).to(name);
+                    self.index_dirty = true;
+                }
+                return prepare_package_deps(
+                    &mut self.db,
+                    &mut self.file_deps,
+                    &workspace,
+                    owner,
+                    vfile,
+                    |db, module| {
+                        let absolute = normalize_path(&module.path.to_string_lossy());
+                        let relative = root
+                            .as_ref()
+                            .and_then(|root| module.path.strip_prefix(root).ok());
+                        let key = relative.map_or_else(
+                            || absolute.clone(),
+                            |path| normalize_path(&path.to_string_lossy()),
+                        );
+                        if let Some(&file) =
+                            self.files.get(&absolute).or_else(|| self.files.get(&key))
+                        {
+                            if file.module(db) != &module.name {
+                                file.set_module(db).to(module.name);
+                                self.index_dirty = true;
+                            }
+                            return Ok(file);
+                        }
+                        let text = fs::read_to_string(&module.path).map_err(|err| {
+                            format!("Failed to read '{}': {err}", module.path.display())
+                        })?;
+                        let file = VirtualFile::new(db, key.clone(), text, module.name);
+                        self.files.insert(key, file);
+                        self.index_dirty = true;
+                        Ok(file)
+                    },
+                );
+            }
+        }
         let parsed = parse_virtual_file(&self.db, vfile);
-        let mut resolved: Vec<VirtualFile> = Vec::new();
+        let mut resolved = Vec::new();
         for imp in &parsed.imports {
             if !self.module_to_file.contains_key(imp) {
                 self.load_sibling_module(file_key, imp);
@@ -310,22 +387,22 @@ impl McpServer {
             if let Some(dep_key) = self.module_to_file.get(imp)
                 && dep_key != file_key
                 && let Some(&dep_vf) = self.files.get(dep_key)
-                && !resolved.contains(&dep_vf)
             {
-                resolved.push(dep_vf);
+                resolved.push(VirtualImport {
+                    written: imp.clone(),
+                    file: dep_vf,
+                    deps: None,
+                });
             }
         }
 
-        if let Some(&existing) = self.file_deps.get(file_key) {
-            if existing.deps(&self.db) != &resolved {
-                existing.set_deps(&mut self.db).to(resolved);
-            }
-            existing
-        } else {
-            let vdeps = VirtualDeps::new(&self.db, resolved);
-            self.file_deps.insert(file_key.to_string(), vdeps);
-            vdeps
-        }
+        update_virtual_deps(
+            &mut self.db,
+            &mut self.file_deps,
+            vfile,
+            resolved,
+            Vec::new(),
+        )
     }
 
     /// Loads the file a `use module` of `file_key` names, as a single-file build does (LANG-5):
@@ -350,27 +427,32 @@ impl McpServer {
     }
 
     /// `file` and the files it reaches through `use`, dependencies first.
-    fn module_closure(&mut self, key: &str, file: VirtualFile) -> Vec<(String, VirtualFile)> {
+    fn module_closure(
+        &mut self,
+        file: VirtualFile,
+        deps: VirtualDeps,
+    ) -> Vec<(VirtualFile, VirtualDeps)> {
         fn visit(
             server: &mut McpServer,
-            key: &str,
             file: VirtualFile,
-            out: &mut Vec<(String, VirtualFile)>,
+            deps: Option<VirtualDeps>,
+            seen: &mut HashSet<VirtualFile>,
+            out: &mut Vec<(VirtualFile, VirtualDeps)>,
         ) {
-            if out.iter().any(|(_, f)| *f == file) {
+            if !seen.insert(file) {
                 return;
             }
-            let deps = server.deps_for(key, file);
-            for dep in deps.deps(&server.db).clone() {
-                let dep_key = dep.path(&server.db).clone();
-                visit(server, &dep_key, dep, out);
+            let deps = deps.unwrap_or_else(|| {
+                let key = file.path(&server.db).clone();
+                server.deps_for(&key, file)
+            });
+            for dep in deps.imports(&server.db).clone() {
+                visit(server, dep.file, dep.deps, seen, out);
             }
-            if !out.iter().any(|(_, f)| *f == file) {
-                out.push((key.to_string(), file));
-            }
+            out.push((file, deps));
         }
         let mut out = Vec::new();
-        visit(self, key, file, &mut out);
+        visit(self, file, Some(deps), &mut HashSet::new(), &mut out);
         out
     }
 
@@ -800,12 +882,12 @@ impl McpServer {
                 .mir_program
                 .ok_or_else(|| format!("MIR unavailable for '{key}'"))?;
             let source = SourceFile::new(&key, vfile.text(&self.db).clone());
-            let closure = self.module_closure(&key, vfile);
+            let closure = self.module_closure(vfile, vdeps);
             let run = if closure.len() > 1 {
-                // A file with sibling modules runs as a project: only its own tests run.
+                // Only the target file's tests run, even when it imports other modules.
                 let mut programs = Vec::with_capacity(closure.len());
-                for (dep_key, dep) in &closure {
-                    if *dep == vfile {
+                for (dep, dep_deps) in closure {
+                    if dep == vfile {
                         programs.push((
                             vfile.module(&self.db).clone(),
                             source.clone(),
@@ -813,8 +895,8 @@ impl McpServer {
                         ));
                         continue;
                     }
-                    let dep_deps = self.deps_for(dep_key, *dep);
-                    let checked_dep = check_virtual_file(&self.db, *dep, dep_deps);
+                    let dep_key = dep.path(&self.db);
+                    let checked_dep = check_virtual_file(&self.db, dep, dep_deps);
                     let mut dep_mir = checked_dep.mir_program.ok_or_else(|| {
                         format!("module '{dep_key}' imported by '{key}' does not compile")
                     })?;

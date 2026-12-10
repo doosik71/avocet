@@ -179,7 +179,10 @@ impl<'a> Lowerer<'a> {
                 }
                 let segments: Vec<String> =
                     u.path.segments.iter().map(|s| s.name.clone()).collect();
-                let full_path = segments.join(".");
+                let written_path = segments.join(".");
+                let full_path = self
+                    .registry
+                    .map_or(written_path.as_str(), |reg| reg.import_name(&written_path));
                 let alias_ident = u
                     .alias
                     .as_ref()
@@ -190,13 +193,21 @@ impl<'a> Lowerer<'a> {
                     self.emit_duplicate(&alias, alias_ident.span, *prev_span);
                 } else {
                     self.import_aliases
-                        .insert(alias.clone(), (full_path.clone(), alias_ident.span));
+                        .insert(alias.clone(), (full_path.to_string(), alias_ident.span));
                 }
 
                 // A module path starts with its package's name.
                 let package = segments[0].clone();
                 if let Some(reg) = self.registry {
-                    if let Some(export) = reg.get(&full_path) {
+                    if let Some(reason) = reg.import_error(&written_path) {
+                        self.emit_error(
+                            ErrorCode::E4002,
+                            reason.to_string(),
+                            u.path.span,
+                            format!("cannot import '{written_path}'"),
+                        );
+                        self.unresolved_imports.insert(alias.clone());
+                    } else if let Some(export) = reg.get(full_path) {
                         for (ty_name, trait_name) in &export.trait_impls {
                             self.trait_impls
                                 .insert((ty_name.clone(), trait_name.clone()));
@@ -248,7 +259,7 @@ impl<'a> Lowerer<'a> {
                 }
 
                 self.imports.push(HirUse {
-                    path: segments,
+                    path: full_path.split('.').map(str::to_string).collect(),
                     alias,
                     span: u.span,
                     foreign: None,

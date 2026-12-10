@@ -97,6 +97,48 @@ fn dependencies_of_the_manifest_resolve_by_package_name() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn inline_test_links_transitive_package_dependencies() {
+    let dir = scratch("inline_test");
+    let main = dir.join("app/src/main.avo");
+    write(
+        &dir.join("app/Avocet.toml"),
+        &manifest("app", &[("shared", "../shared")]),
+    );
+    write(
+        &main,
+        "use shared as s\n\ntest \"cross-module call\" {\n    assert s.answer() == 42\n}\n",
+    );
+    write(
+        &dir.join("shared/Avocet.toml"),
+        &manifest("shared", &[("util", "../util")]),
+    );
+    write(
+        &dir.join("shared/src/lib.avo"),
+        "use util\n\npub fn answer() -> i64 {\n    return util.twice(21)\n}\n\ntest \"cross-module call\" {\n    assert false\n}\n",
+    );
+    write(&dir.join("util/Avocet.toml"), &manifest("util", &[]));
+    write(&dir.join("util/src/lib.avo"), UTIL);
+
+    let mut server = LspServer::new();
+    let diagnostics = open(&mut server, &main);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let response = server.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "workspace/executeCommand",
+        "params": {
+            "command": "avocet.runTest",
+            "arguments": [path_to_uri(&main), "cross-module call"]
+        }
+    }));
+    let result = &response.last().unwrap()["result"];
+    assert_eq!(result["status"], "ok", "{response:?}");
+    assert_eq!(result["passed"], 1);
+    assert_eq!(result["failed"], 0);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 /// A dependency added to `Avocet.toml` while the editor runs is picked up at the next edit.
 #[test]
 fn a_dependency_added_to_the_manifest_is_resolved_on_the_next_check() {
@@ -144,5 +186,64 @@ fn sibling_module_files_resolve_outside_a_package() {
     let mut server = LspServer::new();
     let diagnostics = open(&mut server, &main);
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn package_submodule_definitions_and_tests_use_manifest_exports() {
+    let dir = scratch("exports");
+    let main = dir.join("app/src/main.avo");
+    let shared_manifest = dir.join("shared/Avocet.toml");
+    let shared_config = manifest("shared", &[]);
+    let rates = dir.join("shared/src/units/rates.avo");
+    write(
+        &dir.join("app/Avocet.toml"),
+        &manifest("app", &[("shared", "../shared")]),
+    );
+    write(
+        &shared_manifest,
+        &format!("{shared_config}exports = [\"units.rates\"]\n"),
+    );
+    write(
+        &main,
+        "use shared.units.rates as r\n\ntest \"rates\" {\n    assert r.answer() == 42\n}\n",
+    );
+    write(&dir.join("shared/src/lib.avo"), "");
+    write(
+        &rates,
+        "use helper\n\npub fn answer() -> i64 {\n    return helper.twice(21)\n}\n",
+    );
+    write(&dir.join("shared/src/helper.avo"), UTIL);
+    write(
+        &dir.join("app/src/shared/units/rates.avo"),
+        "pub fn answer() -> i64 {\n    return 0\n}\n",
+    );
+
+    let mut server = LspServer::new();
+    let diagnostics = open(&mut server, &main);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let target = definition(&mut server, &main, 3, 15);
+    assert_eq!(target["uri"], path_to_uri(&rates));
+    let response = server.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "workspace/executeCommand",
+        "params": { "command": "avocet.runTest", "arguments": [path_to_uri(&main), "rates"] }
+    }));
+    assert_eq!(
+        response.last().unwrap()["result"]["passed"],
+        1,
+        "{response:?}"
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    write(&shared_manifest, &shared_config);
+    let diagnostics = open(&mut server, &main);
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diag| diag["message"].as_str().unwrap().contains("is private")),
+        "{diagnostics:?}"
+    );
     fs::remove_dir_all(dir).unwrap();
 }

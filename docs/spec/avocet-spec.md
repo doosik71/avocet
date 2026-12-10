@@ -49,8 +49,6 @@ Avocet is a statically typed, natively compiled, heterogeneous language (CPU, WA
 
 ### Package Modules and Exports
 
-**Approved design, pending implementation.** See the [Week 69 milestone](../milestone.md#week-69-패키지-모듈).
-
 In a manifest build, a package can import its own `.avo` files using `use`. For local imports, resolve dotted paths relative to the package entry file's directory, including from nested modules. A custom `[package].entry` sets that directory in the same way.
 
 The optional `[package].exports` array lists the exact dotted module paths available to other packages. An omitted or empty list keeps every submodule internal. The entry module remains available as `use pricing`. Within an exported module, only `pub` items are available to other modules. Every listed module is a compilation root alongside the entry module, even when the entry module does not import it.
@@ -65,6 +63,8 @@ exports = ["amounts"]
 With `src/lib.avo` as the entry file, a consumer can import `src/amounts.avo` as `use pricing.amounts`. A file such as `src/internal.avo` is accessible only within `pricing` unless its module path is listed.
 
 If the first segment of a `use` path matches a dependency package name available to the importing package, resolve the entire path in that package. `use pricing.amounts` looks for `amounts` in the `pricing` package's exports. A missing or private submodule is an error. The resolver does not search the importing package's local `pricing/amounts.avo`, even when that file exists. Local path lookup applies when there is no matching package name. Standard library and FFI imports follow their existing rules.
+
+Native builds support calls across package modules. WebAssembly builds currently report a lowering error for those calls.
 
 ### Data Definitions & Control Flow
 

@@ -13,6 +13,7 @@ avocet-hal.workspace = true
 avocet-hir.workspace = true
 avocet-mir.workspace = true
 avocet-parser.workspace = true
+avocet-pkg.workspace = true
 salsa.workspace = true
 serde.workspace = true
 serde_json.workspace = true

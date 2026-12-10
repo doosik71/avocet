@@ -403,6 +403,15 @@ fn safe_symbol_segment(name: &str) -> String {
     name.replace(['.', '-'], "_")
 }
 
+fn module_symbol_segment(name: &str) -> String {
+    use std::fmt::Write as _;
+    let mut encoded = String::with_capacity(name.len() * 2);
+    for byte in name.bytes() {
+        let _ = write!(encoded, "{byte:02x}");
+    }
+    encoded
+}
+
 /// Compiles one module of a multi-package/multi-module project into a native `.o`/`.obj` file.
 ///
 /// Exports every concrete function under `avocet_mod_<mod>_fn_<name>`, imports cross-module
@@ -455,7 +464,7 @@ pub(crate) fn compile_module_object(
 
     let isa = build_target_isa(opts.target_triple.as_deref(), flag_builder)?;
 
-    let safe_mod = safe_symbol_segment(module_name);
+    let safe_mod = module_symbol_segment(module_name);
     let obj_builder = ObjectBuilder::new(
         isa,
         format!("{}_{safe_mod}", opts.module_name),
@@ -577,7 +586,7 @@ pub(crate) fn compile_module_object(
             sig.params.push(AbiParam::new(ct));
         }
         sig.returns.push(AbiParam::new(clif_val_ty(&ret_ty)));
-        let sym = format!("avocet_mod_{}_fn_{dep_fn}", safe_symbol_segment(&dep_mod));
+        let sym = format!("avocet_mod_{}_fn_{dep_fn}", module_symbol_segment(&dep_mod));
         let fid = module
             .declare_function(&sym, Linkage::Import, &sig)
             .map_err(|e| format!("failed to import cross-module fn '{dep_mod}.{dep_fn}': {e}"))?;
@@ -597,7 +606,7 @@ pub(crate) fn compile_module_object(
             .push(AbiParam::new(clif_val_ty(&f.method.sig.return_type)));
         let symbol = format!(
             "avocet_mod_{}_impl_{}_{}_{}_{}",
-            safe_symbol_segment(raw_project[f.module].0),
+            module_symbol_segment(raw_project[f.module].0),
             f.imp_idx,
             f.meth_idx,
             safe_symbol_segment(&f.own_type_name),
@@ -806,7 +815,7 @@ pub(crate) fn compile_single_unit_object(
         enum_by_name.insert(e.name.clone(), i);
     }
 
-    let safe_mod = module_name.replace('.', "_");
+    let safe_mod = module_symbol_segment(module_name);
     let mut fn_ids: Vec<Option<FuncId>> = Vec::with_capacity(mir.functions.len());
     let mut target_func_id: Option<FuncId> = None;
     for (idx, f) in mir.functions.iter().enumerate() {
@@ -901,7 +910,7 @@ pub(crate) fn compile_single_unit_object(
             sig.params.push(AbiParam::new(ct));
         }
         sig.returns.push(AbiParam::new(clif_val_ty(&ret_ty)));
-        let sym = format!("avocet_mod_{}_fn_{dep_fn}", dep_mod.replace('.', "_"));
+        let sym = format!("avocet_mod_{}_fn_{dep_fn}", module_symbol_segment(&dep_mod));
         let fid = module
             .declare_function(&sym, Linkage::Import, &sig)
             .map_err(|e| format!("failed to import cross-module fn '{dep_mod}.{dep_fn}': {e}"))?;

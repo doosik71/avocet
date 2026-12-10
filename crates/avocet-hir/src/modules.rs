@@ -230,6 +230,8 @@ fn qualify_ty(ty: &Ty, local_types: &HashSet<String>, mod_path: &str) -> Ty {
 #[derive(Clone, Debug, Default)]
 pub struct ModuleRegistry {
     pub modules: HashMap<String, ModuleExport>,
+    import_names: HashMap<String, String>,
+    import_errors: HashMap<String, String>,
 }
 
 impl ModuleRegistry {
@@ -243,6 +245,24 @@ impl ModuleRegistry {
 
     pub fn get(&self, module_path: &str) -> Option<&ModuleExport> {
         self.modules.get(module_path)
+    }
+
+    pub fn bind_import(&mut self, written: String, module: String) {
+        self.import_names.insert(written, module);
+    }
+
+    pub fn reject_import(&mut self, written: String, reason: String) {
+        self.import_errors.insert(written, reason);
+    }
+
+    pub(crate) fn import_name<'a>(&'a self, written: &'a str) -> &'a str {
+        self.import_names
+            .get(written)
+            .map_or(written, String::as_str)
+    }
+
+    pub(crate) fn import_error(&self, written: &str) -> Option<&str> {
+        self.import_errors.get(written).map(String::as_str)
     }
 }
 
