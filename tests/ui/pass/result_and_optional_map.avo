@@ -1,0 +1,47 @@
+// `Result.map`, `Result.map_err` and `T?.map` (spec §4) with closure literals, function
+// names and callable values.
+
+enum E { Bad }
+
+fn checked(p: i64) -> Result<i64, E> {
+    if p < 0 {
+        return Err(E.Bad)
+    }
+    return Ok(p)
+}
+
+fn label(n: i64) -> str { return "n={n}" }
+
+fn twice(n: i64) -> i64 { return n * 2 }
+
+test "map transforms the ok payload" {
+    assert (checked(5).map(|p| p * 2) ?? 0) == 10
+    assert (checked(4).map(|p| label(p)) ?? "") == "n=4"
+    assert (checked(4).map(twice) ?? 0) == 8
+}
+
+test "map passes an error through" {
+    assert (checked(-1).map(|p| p * 2) ?? 7) == 7
+}
+
+test "map_err transforms the error payload" {
+    let r: Result<i64, str> = Err("bad")
+    let n = match r.map_err(|e| e.len()) {
+        Ok(_) => 0,
+        Err(k) => k
+    }
+    assert n == 3
+    let ok: Result<i64, str> = Ok(9)
+    assert (ok.map_err(|e| e.len()) ?? 0) == 9
+}
+
+test "optional map" {
+    let xs = [3, 4, 5]
+    assert (xs.find(|x| x > 3).map(|x| x * 10) ?? 0) == 40
+    assert (xs.find(|x| x > 9).map(|x| x * 10) ?? -1) == -1
+}
+
+test "map with a callable value" {
+    let inc = |p: i64| p + 1
+    assert (checked(1).map(inc) ?? 0) == 2
+}

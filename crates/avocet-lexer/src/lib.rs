@@ -808,11 +808,86 @@ impl<'a> Lexer<'a> {
         let start = self.pos;
         // Consume opening `"`
         self.bump();
+        let body_start = self.pos;
+        let diagnostics = self.diagnostics.len();
+        let (mut value, mut closed) = self.lex_string_body(true);
+        if !closed {
+            // `"unclosed {x"`: without a closing quote the `"` inside braces ends the literal.
+            self.pos = body_start;
+            self.diagnostics.truncate(diagnostics);
+            (value, closed) = self.lex_string_body(false);
+        }
+        let span = ByteSpan::new(start, self.pos);
+        if !closed {
+            self.diagnostics.push(
+                Diagnostic::builder(
+                    ErrorCode::E1002,
+                    "Unterminated string literal; expected closing '\"'.",
+                )
+                .with_span(self.source.diagnostic_span(
+                    span,
+                    SpanRole::Primary,
+                    Some("string literal is not terminated".to_string()),
+                    true,
+                ))
+                .with_patch(Patch {
+                    patch_id: "p1".to_string(),
+                    title: "Insert missing closing quote '\"'".to_string(),
+                    strategy: "insert_token".to_string(),
+                    confidence: 0.90,
+                    safe_auto_apply: false,
+                    hint: None,
+                    edits: vec![self.source.text_edit(ByteSpan::point(self.pos), "\"")],
+                })
+                .build(),
+            );
+        }
+
+        self.push_token(TokenKind::StringLit(value), span);
+    }
+
+    /// Lexes a string literal after its opening quote, returning its value and whether a
+    /// closing quote ended it. With `nested`, a `"` inside a `{...}` interpolation starts a
+    /// nested string literal (`"{xs.join(",")}"`) that the parser lexes again as part of the
+    /// expression.
+    fn lex_string_body(&mut self, nested: bool) -> (String, bool) {
         let mut value = String::new();
         let mut closed = false;
+        let mut interp_depth = 0usize;
 
         while let Some(ch) = self.peek() {
             match ch {
+                '{' if nested && interp_depth == 0 && self.text[self.pos..].starts_with("{{") => {
+                    self.pos += 2;
+                    value.push_str("{{");
+                }
+                '{' if nested => {
+                    self.bump();
+                    interp_depth += 1;
+                    value.push('{');
+                }
+                '}' if nested && interp_depth > 0 => {
+                    self.bump();
+                    interp_depth -= 1;
+                    value.push('}');
+                }
+                '"' if interp_depth > 0 => {
+                    let nested_start = self.pos;
+                    self.bump();
+                    while let Some(c) = self.peek() {
+                        if matches!(c, '\n' | '\r') {
+                            break;
+                        }
+                        self.bump();
+                        if c == '"' {
+                            break;
+                        }
+                        if c == '\\' && self.peek().is_some_and(|n| !matches!(n, '\n' | '\r')) {
+                            self.bump();
+                        }
+                    }
+                    value.push_str(&self.text[nested_start..self.pos]);
+                }
                 '"' => {
                     self.bump();
                     closed = true;
@@ -858,33 +933,7 @@ impl<'a> Lexer<'a> {
             }
         }
 
-        let span = ByteSpan::new(start, self.pos);
-        if !closed {
-            self.diagnostics.push(
-                Diagnostic::builder(
-                    ErrorCode::E1002,
-                    "Unterminated string literal; expected closing '\"'.",
-                )
-                .with_span(self.source.diagnostic_span(
-                    span,
-                    SpanRole::Primary,
-                    Some("string literal is not terminated".to_string()),
-                    true,
-                ))
-                .with_patch(Patch {
-                    patch_id: "p1".to_string(),
-                    title: "Insert missing closing quote '\"'".to_string(),
-                    strategy: "insert_token".to_string(),
-                    confidence: 0.90,
-                    safe_auto_apply: false,
-                    hint: None,
-                    edits: vec![self.source.text_edit(ByteSpan::point(self.pos), "\"")],
-                })
-                .build(),
-            );
-        }
-
-        self.push_token(TokenKind::StringLit(value), span);
+        (value, closed)
     }
 }
 
@@ -932,6 +981,25 @@ mod tests {
             );
         }
         assert!(matches!(decode_escape(""), Err((_, 0))));
+    }
+
+    #[test]
+    fn string_literals_nest_inside_interpolations() {
+        let src = SourceFile::new(
+            "nest.avo",
+            r#"let s = "l={xs.join(",")} {{x}}" + "unclosed {x" + "b""#.to_string(),
+        );
+        let lexed = lex(&src);
+        let strings: Vec<_> = lexed
+            .tokens
+            .iter()
+            .filter_map(|t| match &t.kind {
+                TokenKind::StringLit(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(strings, [r#"l={xs.join(",")} {{x}}"#, "unclosed {x", "b"]);
+        assert!(lexed.diagnostics.is_empty(), "{:?}", lexed.diagnostics);
     }
 
     #[test]

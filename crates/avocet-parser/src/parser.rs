@@ -2838,6 +2838,20 @@ impl<'a> Parser<'a> {
                         j += c.len_utf8();
                     }
 
+                    // `"{xs.join(\",\")}"`: an escaped quote is not a nested string literal.
+                    if let Some(rel) = inner[i + 1..j.min(inner.len())].find("\\\"")
+                        && !inner[i + 1..i + 1 + rel].contains('"')
+                    {
+                        let at = inner_start + i + 1 + rel;
+                        self.emit_error(
+                            ErrorCode::E1030,
+                            "Escaped quote inside a string interpolation; write the nested string literal with plain quotes, as in \"{xs.join(\",\")}\".",
+                            ByteSpan::new(at, at + 2),
+                            "use '\"' here instead of '\\\"'",
+                        );
+                        break;
+                    }
+
                     if brace_depth > 0 {
                         let err_span = ByteSpan::new(open_abs, inner_end);
                         self.emit_error(

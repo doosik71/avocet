@@ -1,0 +1,33 @@
+---
+source: crates/avocet-parser/tests/ui_tests.rs
+expression: report
+---
+{
+  "schema_version": "1.0",
+  "status": "error",
+  "summary": {
+    "errors": 1,
+    "warnings": 0,
+    "auto_fixable": 0
+  },
+  "diagnostics": [
+    {
+      "id": "diag_01",
+      "code": "E1030",
+      "severity": "error",
+      "category": "syntax_error",
+      "message": "Escaped quote inside a string interpolation; write the nested string literal with plain quotes, as in \"{xs.join(\",\")}\".",
+      "spans": [
+        {
+          "role": "primary",
+          "file": "tests/ui/fail_syntax/err_string_interp_escaped_quote.avo",
+          "line": 2,
+          "col_start": 24,
+          "col_end": 26,
+          "snippet": "return \"l={xs.join(\\\",\\\")}\"",
+          "label": "use '\"' here instead of '\\\"'"
+        }
+      ]
+    }
+  ]
+}

@@ -2592,7 +2592,20 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                         }
                     }
                 } else if name == "std.arena.Pool" && field.name == "len" {
-                    Ty::I64
+                    // `p.len` reads like `xs.len`; code generation implements it as `p.len()`.
+                    return HirExpr {
+                        kind: HirExprKind::Call {
+                            callee: HirCallee::Method {
+                                receiver: Box::new(checked_base),
+                                method: "len".into(),
+                                is_mut_self: false,
+                                param_muts: Vec::new(),
+                            },
+                            args: Vec::new(),
+                        },
+                        ty: Ty::I64,
+                        span,
+                    };
                 } else {
                     Ty::Error
                 }
@@ -4036,6 +4049,20 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                             }
                             lowered_args.push(checked);
                         }
+                        if lowered_args.len() == 1 && !new_err.is_error() {
+                            let f = lowered_args.pop().expect("one mapper");
+                            let out = Ty::Result {
+                                ok: Box::new(ok_ty),
+                                err: Box::new(new_err),
+                            };
+                            return self.expand_payload_map(
+                                span,
+                                checked_base,
+                                &field.name,
+                                f,
+                                out,
+                            );
+                        }
                         return HirExpr {
                             kind: HirExprKind::Call {
                                 callee: HirCallee::Method {
@@ -4091,6 +4118,20 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                             }
                             lowered_args.push(checked);
                         }
+                        if lowered_args.len() == 1 && !new_ok.is_error() {
+                            let f = lowered_args.pop().expect("one mapper");
+                            let out = Ty::Result {
+                                ok: Box::new(new_ok),
+                                err: Box::new(err_ty),
+                            };
+                            return self.expand_payload_map(
+                                span,
+                                checked_base,
+                                &field.name,
+                                f,
+                                out,
+                            );
+                        }
                         return HirExpr {
                             kind: HirExprKind::Call {
                                 callee: HirCallee::Method {
@@ -4144,6 +4185,17 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                                 }
                             }
                             lowered_args.push(checked);
+                        }
+                        if lowered_args.len() == 1 && !new_inner.is_error() {
+                            let f = lowered_args.pop().expect("one mapper");
+                            let out = Ty::Optional(Box::new(new_inner));
+                            return self.expand_payload_map(
+                                span,
+                                checked_base,
+                                &field.name,
+                                f,
+                                out,
+                            );
                         }
                         return HirExpr {
                             kind: HirExprKind::Call {

@@ -31,7 +31,6 @@ fn checked_ui_fixtures_can_execute_inline_tests() {
         ("ebnf_full_coverage.avo", "E4017"),
         ("for_and_defer_control_flow.avo", "E4017"),
         ("let_mut_and_types.avo", "E4001"),
-        ("load_config_result_match.avo", "E4017"),
         ("mvs_disjoint_field_and_index.avo", "E4017"),
         ("newline_disambiguation.avo", "E4001"),
     ]);
@@ -177,6 +176,27 @@ fn methods_on_locals_named_like_builtin_callees_run_natively() {
             "{flags:?}"
         );
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn check_accepts_std_par_kernels_that_run_reduces() {
+    let dir = std::env::temp_dir().join(format!("avocet_r1_par_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("main.avo");
+    fs::write(
+        &path,
+        "pub fn main() {\n    let xs: [f32] = [1.0, 2.0]\n    let ys: [f32] = [3.0, 4.0]\n    let p = std.par.zip_map(xs, ys, |x, y| x * y)\n    let z: f32 = 0.0\n    print(\"{p.fold(z, |a, b| a + b)}\")\n    let q = std.par.map(xs, |x| x * 2.0)\n    print(q.len)\n}\n",
+    )
+    .unwrap();
+    let check = avocet().arg("check").arg(&path).output().unwrap();
+    assert!(check.status.success(), "{check:?}");
+    let run = avocet().arg("run").arg(&path).output().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
+        "11\n2\n"
+    );
     fs::remove_dir_all(dir).unwrap();
 }
 

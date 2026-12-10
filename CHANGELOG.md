@@ -11,6 +11,11 @@ Release 7 (Weeks 49–60) closes the remediation sprints R1–R5 and MEM-8: comp
 
 ### Fixed
 
+- **`Result.map`, `Result.map_err` and `T?.map` run.** They type-checked but failed in code generation (`unresolved method 'Result<i32, E>.map'`). They now expand to a `match` that applies a closure literal, a function name or a callable value to the payload.
+- **String literals inside an interpolation.** `"{xs.join(",")}"` and `"{f("hi")}"` lex as one string, and `\"` inside `{...}` gets an `E1030` that points at the escaped quote instead of reporting an unclosed `{`.
+- `p.len` on a `std.arena.Pool` runs like `xs.len`; `check` accepted it, but code generation reported an unknown field.
+- `check` no longer reports `E4017` for a body that passes a `std.par.map`/`zip_map`/`reduce` kernel lambda and then uses the result (`p.fold(...)`), which `run` and `build` already compiled.
+- Methods on a local named `value`, `task` or `py` (`"{value:>8}"`, `value.find(...)`) no longer fail with `unsupported native CFG callee 'value.__fmt'`.
 - **More bodies are emitted natively with reference counting (MEM-8-1).** Before this change, the following forms sent a function to the tree translator, which never released its heap values:
   - field updates through a path (`o.inner.x = 5`, `xs[0].x = 7`, `o.inner.items[0] = 9`, `u.1[0] = 99`), which now copy each shared object on the path first;
   - string literals stored into a field or element (`a.name = "z"`, `rows[0][0] = "z"`);
@@ -127,7 +132,7 @@ Release 7 (Weeks 49–60) closes the remediation sprints R1–R5 and MEM-8: comp
 - The compact spec is `0.4.10` (EN/KO) with `phase4a_release: v0.1.0-beta.4`, covering closure values, maps, C callbacks and `py.Object` ownership.
 
 ### Known limitations
-- Eight `tests/ui/pass` fixtures still type-check but report `E4017` instead of running natively: async frames holding non-word-sized values or mutable parameters, task/map/callable values with unsupported types or operations, and non-local mutable arguments. They are listed in `crates/avocet-cli/tests/remediation_r1_e2e.rs`, together with four frontend fixtures that intentionally report `E2041` or `E4001`. `structural_eq_conditions.avo` runs without the strict audit because it exercises the tree emitter.
+- Seven `tests/ui/pass` fixtures still type-check but report `E4017` instead of running natively: async frames holding non-word-sized values or mutable parameters, task/map/callable values with unsupported types or operations, and non-local mutable arguments. They are listed in `crates/avocet-cli/tests/remediation_r1_e2e.rs`, together with four frontend fixtures that intentionally report `E2041` or `E4001`. `structural_eq_conditions.avo` runs without the strict audit because it exercises the tree emitter.
 - Map iteration is not generated natively. Map values and closure environments hold word-sized scalars, strings, scalar and string lists, maps, callables and Python handles.
 - C accepts callbacks of the shape `int64_t (*)(void *, int64_t)` only, called synchronously on the calling thread. C must not retain the callback or its context.
 - The Python FFI passes positional arguments only and cannot call methods on a `py.Object`; use module functions or `py.eval`.

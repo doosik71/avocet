@@ -1,0 +1,3 @@
+fn joined(xs: [str]) -> str {
+    return "l={xs.join(\",\")}"
+}

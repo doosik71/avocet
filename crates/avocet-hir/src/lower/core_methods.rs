@@ -21,8 +21,8 @@ use avocet_parser as ast;
 
 use super::BodyChecker;
 use crate::hir::{
-    BindingOrigin, HirBlock, HirCallee, HirExpr, HirExprKind, HirPattern, HirPatternKind, HirStmt,
-    LocalId,
+    BindingOrigin, HirBlock, HirCallee, HirExpr, HirExprKind, HirMatchArm, HirPattern,
+    HirPatternKind, HirStmt, LocalId,
 };
 use crate::ty::Ty;
 
@@ -822,6 +822,121 @@ impl BodyChecker<'_, '_> {
             ),
             _ => b.e(HirExprKind::Error, ret.clone()),
         }
+    }
+
+    /// `r.map(f)`, `r.map_err(f)` on a `Result` and `o.map(f)` on an optional, expanded to a
+    /// `match` that applies `f` to the payload. A closure literal is inlined; a function name
+    /// or a callable value is called. `out` is the type of the whole expression.
+    pub(super) fn expand_payload_map(
+        &mut self,
+        span: ByteSpan,
+        recv: HirExpr,
+        method: &str,
+        f: HirExpr,
+        out: Ty,
+    ) -> HirExpr {
+        let b = B { span };
+        if let HirExprKind::Lambda { body, .. } = &f.kind
+            && escapes_closure(body)
+        {
+            self.lowerer.emit_error(
+                ErrorCode::E4015,
+                format!(
+                    "'return' and '?' cannot be used inside a closure passed to '{method}'; the closure body is inlined into the enclosing function."
+                ),
+                f.span,
+                "compute the value without leaving the closure, or use 'match'",
+            );
+        }
+        let call = |x: HirExpr, ret: &Ty| match &f.kind {
+            HirExprKind::Lambda { .. } | HirExprKind::FnRef(_) => Self::apply(b, &f, vec![x], ret),
+            _ => b.e(
+                HirExprKind::Call {
+                    callee: HirCallee::Dynamic(Box::new(f.clone())),
+                    args: vec![x],
+                },
+                ret.clone(),
+            ),
+        };
+        let wrap = |callee: HirCallee, v: HirExpr, ty: &Ty| {
+            b.e(
+                HirExprKind::Call {
+                    callee,
+                    args: vec![v],
+                },
+                ty.clone(),
+            )
+        };
+        let pat = |kind: HirPatternKind, ty: &Ty| HirPattern {
+            kind,
+            ty: ty.clone(),
+            span,
+        };
+        let arm = |pattern: HirPattern, body: HirExpr| HirMatchArm {
+            pattern,
+            guard: None,
+            body,
+            span,
+        };
+        let recv_ty = recv.ty.clone();
+        let arms = match (&recv_ty, &out) {
+            (
+                Ty::Result { ok, err },
+                Ty::Result {
+                    ok: new_ok,
+                    err: new_err,
+                },
+            ) => {
+                let v = self.tmp("v", ok, false, span);
+                let e = self.tmp("e", err, false, span);
+                let (ok_body, err_body) = if method == "map_err" {
+                    (b.local(v, ok), call(b.local(e, err), new_err))
+                } else {
+                    (call(b.local(v, ok), new_ok), b.local(e, err))
+                };
+                vec![
+                    arm(
+                        pat(
+                            HirPatternKind::Ok(Box::new(pat(HirPatternKind::Binding(v), ok))),
+                            &recv_ty,
+                        ),
+                        wrap(HirCallee::BuiltinOk, ok_body, &out),
+                    ),
+                    arm(
+                        pat(
+                            HirPatternKind::Err(Box::new(pat(HirPatternKind::Binding(e), err))),
+                            &recv_ty,
+                        ),
+                        wrap(HirCallee::BuiltinErr, err_body, &out),
+                    ),
+                ]
+            }
+            (Ty::Optional(inner), Ty::Optional(new_inner)) => {
+                let v = self.tmp("v", inner, false, span);
+                vec![
+                    arm(
+                        pat(
+                            HirPatternKind::Some(Box::new(pat(HirPatternKind::Binding(v), inner))),
+                            &recv_ty,
+                        ),
+                        wrap(
+                            HirCallee::BuiltinSome,
+                            call(b.local(v, inner), new_inner),
+                            &out,
+                        ),
+                    ),
+                    arm(pat(HirPatternKind::NoneLit, &recv_ty), b.none(out.clone())),
+                ]
+            }
+            _ => return b.e(HirExprKind::Error, out),
+        };
+        b.e(
+            HirExprKind::Match {
+                scrutinee: Box::new(recv),
+                arms,
+            },
+            out,
+        )
     }
 
     #[allow(clippy::too_many_lines)]

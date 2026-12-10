@@ -1,0 +1,20 @@
+// String literals inside `{...}` interpolations, and `Pool.len` read like `xs.len`.
+
+use std.arena
+
+fn quote(s: str) -> str { return "[{s}]" }
+
+test "string literal arguments inside an interpolation" {
+    let xs = [1, 2, 3]
+    assert "l={xs.map(|n| n.to_str()).join(",")}" == "l=1,2,3"
+    assert "{quote("hi")} {quote("{xs.len}")}" == "[hi] [3]"
+    assert "{{kept}} {xs.len:>3}" == "{{kept}}   3"
+}
+
+test "pool len is a property like list len" {
+    let mut p = Pool.new<i64>()
+    p.insert(1)
+    p.insert(2)
+    assert p.len == 2
+    assert p.len() == 2
+}

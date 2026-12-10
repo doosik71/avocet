@@ -43,10 +43,33 @@ pub(super) fn drop_symbol(ty: &Ty) -> Option<&'static str> {
 }
 
 pub(super) fn requires_native(cfg: &avocet_mir::MirCfgBody) -> bool {
+    use avocet_mir::{MirInst, MirOperand, MirPlace, MirRvalue, TempId};
+    // `std.par.map(xs, |x| ...)` keeps its kernel lambda in a temp; every emitter inlines it,
+    // so it is not a callable value.
+    let mut kernel_lambdas = std::collections::HashSet::new();
+    for inst in cfg.blocks.iter().flat_map(|bb| &bb.insts) {
+        let (MirInst::Assign { rvalue, .. } | MirInst::Eval { rvalue, .. }) = inst else {
+            continue;
+        };
+        let MirRvalue::Call { callee, args } = rvalue else {
+            continue;
+        };
+        if let Some((module, name)) = callee.rsplit_once('.')
+            && let Some(index) = avocet_mir::kernel_safety::kernel_arg_index(module, name)
+            && let Some(MirOperand::Place(MirPlace::Temp(TempId(id)))) =
+                args.get(index).map(|arg| &arg.operand)
+        {
+            kernel_lambdas.insert(*id);
+        }
+    }
     let managed = |ty: &Ty| matches!(ty, Ty::Map { .. } | Ty::Fn { .. });
     managed(&cfg.return_type)
         || cfg.locals.iter().any(|local| managed(&local.ty))
-        || cfg.temps.iter().any(|temp| managed(&temp.ty))
+        || cfg
+            .temps
+            .iter()
+            .enumerate()
+            .any(|(id, temp)| managed(&temp.ty) && !kernel_lambdas.contains(&id))
 }
 
 pub(super) fn closure_target(callee: &str) -> Option<&str> {

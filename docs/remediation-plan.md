@@ -372,7 +372,7 @@ Windows x86_64에서 `avocet build --release`로 생성한 [할당 탐침](../te
 
 릴리스 게이트별 결과와 재현 명령은 [릴리스 검증 보고서](reports/phase4a-v0.1.0-beta.4.md)에 있다. 릴리스 워크플로는 [`beta4_release_qa_e2e`](../crates/avocet-cli/tests/beta4_release_qa_e2e.rs)와 보완 스위트(R1~R4, MVS, LLVM Release, Week 59)를 Release 프로필로 실행한다.
 
-- `tests/ui/pass` 191개 중 176개가 `check`와 `test`를 모두 통과하고, 그중 175개는 엄격 검사에서 통과한다. 목록으로 관리하는 check-only 12개는 `E4017` 8개와 의도한 프런트엔드 진단(`E2041`·`E4001`) 4개다. 환경 의존 FFI 픽스처 3개는 FFI 스위트가 다룬다.
+- `tests/ui/pass` 194개 중 180개가 `check`와 `test`를 모두 통과하고, 그중 179개는 엄격 검사에서 통과한다. 목록으로 관리하는 check-only 11개는 `E4017` 7개와 의도한 프런트엔드 진단(`E2041`·`E4001`) 4개다. 환경 의존 FFI 픽스처 3개는 FFI 스위트가 다룬다.
 - Windows에서 `--release`로 빌드한 R2 탐침 22개의 최대 작업 집합은 4.22~5.28 MiB였다. Linux의 10 MiB 상한, ASAN·LSAN·TSAN, LLVM Release 경로 선택은 CI에서 검사한다. 이 검증 호스트에는 LLVM 도구가 없어 Cranelift 폴백 경로만 실행했다.
 
 Known limitations(`v0.1.0-beta.4` 기준):

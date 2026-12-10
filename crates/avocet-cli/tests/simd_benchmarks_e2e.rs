@@ -71,16 +71,18 @@ fn measure_median_ms(bin: &Path, runs: usize) -> (String, f64) {
 }
 
 #[test]
-fn stdlib_par_function_values_are_diagnosed_and_simd_ir_is_available() {
+fn stdlib_par_kernels_pass_check_and_simd_ir_is_available() {
     let par_avo = workspace_root().join("stdlib/std/par.avo");
     let chk = Command::new(avocet_bin())
         .arg("check")
         .arg(&par_avo)
         .output()
         .expect("run avocet check stdlib/std/par.avo");
+    // Inline kernel lambdas (`std.par.zip_map(a, b, |x, y| ...)`) are not callable values,
+    // so `check` accepts the module that `run` and `build` compile.
     assert!(
-        chk.status.code() == Some(1) && String::from_utf8_lossy(&chk.stdout).contains("E4017"),
-        "expected E4017 from avocet check stdlib/std/par.avo:\nstdout: {}\nstderr: {}",
+        chk.status.success(),
+        "expected avocet check stdlib/std/par.avo to pass:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&chk.stdout),
         String::from_utf8_lossy(&chk.stderr)
     );

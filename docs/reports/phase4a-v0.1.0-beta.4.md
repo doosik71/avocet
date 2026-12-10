@@ -13,8 +13,8 @@ Release 7 closes the remediation sprints R1–R5 and MEM-8 from [`docs/remediati
 
 | Release gate (`docs/milestone.md`) | What is checked | Result | Status |
 | :--- | :--- | :--- | :---: |
-| "check passes = runs": `tests/ui/pass` gets the same verdict from `check` and `test`; check-only files are listed | `remediation_r1_e2e`: each of the 191 fixtures is checked; fixtures that pass `check` must pass `test` | 176 fixtures pass both `check` and `test` (`bank_contract.avo` returns the expected `E3012`). 12 listed fixtures fail `check` with a pinned code: 8 with `E4017` (section 5) and 4 frontend fixtures with `E2041` or `E4001`. The 3 FFI fixtures that need system headers or Python run in the FFI suites | PASS (with list) |
-| Memory: `tests/ui/pass` under `AVOCET_STRICT_ALLOC_AUDIT=1` with 0 reclaimed allocations (MEM-8) | The same suite in strict mode | 175 of the 176 runnable fixtures pass in strict mode. `structural_eq_conditions.avo` runs without it, because it tests the tree emitter on purpose | PASS (1 listed exception) |
+| "check passes = runs": `tests/ui/pass` gets the same verdict from `check` and `test`; check-only files are listed | `remediation_r1_e2e`: each of the 194 fixtures is checked; fixtures that pass `check` must pass `test` | 180 fixtures pass both `check` and `test` (`bank_contract.avo` returns the expected `E3012`). 11 listed fixtures fail `check` with a pinned code: 7 with `E4017` (section 5) and 4 frontend fixtures with `E2041` or `E4001`. The 3 FFI fixtures that need system headers or Python run in the FFI suites | PASS (with list) |
+| Memory: `tests/ui/pass` under `AVOCET_STRICT_ALLOC_AUDIT=1` with 0 reclaimed allocations (MEM-8) | The same suite in strict mode | 179 of the 180 runnable fixtures pass in strict mode. `structural_eq_conditions.avo` runs without it, because it tests the tree emitter on purpose | PASS (1 listed exception) |
 | Memory: R2 probe peak ≤ 10 MiB | `remediation_r2_e2e` (29 tests, strict JIT, Debug and `--release` output); CI measures peak RSS on Linux | All 29 pass. On this host the 22 R2 probes built with `--release` peaked at 4.22–5.28 MiB (peak working set). The Linux 10 MiB check runs in CI | PASS |
 | Memory: ASAN, LSAN and TSAN report 0 errors on compiled `.avo` binaries | CI `asan-audit` and `tsan-audit` jobs (Linux nightly) | Not runnable on Windows. Weeks 54 and 56 recorded 0 reports in WSL Ubuntu for the workspace probe and the spawn stress probe | CI |
 | MVS regression suite matches on JIT, Debug AOT and `--release` | `mvs_value_semantics_e2e` | 3/3 pass, including the WebAssembly copy-on-write check | PASS |
@@ -64,9 +64,9 @@ Week 59 adds `week59_values_e2e` (4/4 with `AVOCET_TEST_REQUIRE_CALLBACK=1` and 
 
 ## 5. Known limitations
 
-- Eight UI fixtures type-check but report `E4017` instead of running natively:
+- Seven UI fixtures type-check but report `E4017` instead of running natively:
   - async frames holding values that are not word-sized, or mutable parameters: `async_await_and_defer_user.avo`, `async_scope_dashboard.avo`, `ebnf_full_coverage.avo` (which also uses `await` in an unsupported position);
-  - task, map or callable values with unsupported types or operations: `bidirectional_inference_and_unification.avo`, `collections_and_optional_coalesce.avo`, `for_and_defer_control_flow.avo`, `load_config_result_match.avo`;
+  - task, map or callable values with unsupported types or operations: `bidirectional_inference_and_unification.avo`, `collections_and_optional_coalesce.avo`, `for_and_defer_control_flow.avo`;
   - non-local mutable arguments: `mvs_disjoint_field_and_index.avo`.
 - `structural_eq_conditions.avo` keeps a `u64` body on the tree emitter, so it runs without the strict audit.
 - Map iteration is not generated natively. Map values and closure environments hold word-sized scalars, strings, scalar and string lists, maps, callables and Python handles.
