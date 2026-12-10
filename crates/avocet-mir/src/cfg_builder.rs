@@ -1280,7 +1280,14 @@ impl<'a> CfgFnBuilder<'a> {
                         (name, Vec::with_capacity(args.len()))
                     }
                     MirCallee::ImportedFunction { module, name } => {
-                        (format!("{module}.{name}"), Vec::with_capacity(args.len()))
+                        let callee = if self.ctx.native_tasks
+                            && let Some(module) = module.strip_prefix(avocet_ffi::PY_MODULE_PREFIX)
+                        {
+                            format!("py.__call${module}${name}")
+                        } else {
+                            format!("{module}.{name}")
+                        };
+                        (callee, Vec::with_capacity(args.len()))
                     }
                     MirCallee::Method {
                         receiver,
@@ -1317,7 +1324,23 @@ impl<'a> CfgFnBuilder<'a> {
                     MirCallee::BuiltinSome => ("Some".to_string(), Vec::with_capacity(args.len())),
                     MirCallee::Dynamic(inner) => {
                         let op = self.lower_expr(inner);
-                        (op.to_string(), Vec::with_capacity(args.len()))
+                        if self.ctx.native_tasks
+                            && matches!(inner.ty, Ty::Fn { .. })
+                            && !matches!(
+                                inner.kind,
+                                MirExprKind::EnumVariant { .. } | MirExprKind::Field { .. }
+                            )
+                        {
+                            (
+                                "value.__invoke".into(),
+                                vec![MirCfgArg {
+                                    operand: op,
+                                    pass_by_mut: false,
+                                }],
+                            )
+                        } else {
+                            (op.to_string(), Vec::with_capacity(args.len()))
+                        }
                     }
                 };
                 for arg in args {
@@ -1407,6 +1430,24 @@ impl<'a> CfgFnBuilder<'a> {
                 })
             }
             MirExprKind::Index { base, index } => {
+                if self.ctx.native_tasks && matches!(base.ty, Ty::Map { .. }) {
+                    let base = self.lower_expr(base);
+                    let index = self.lower_expr(index);
+                    return self.assign_temp(
+                        expr.ty.clone(),
+                        MirRvalue::Call {
+                            callee: "value.__map_get".into(),
+                            args: [base, index]
+                                .into_iter()
+                                .map(|operand| MirCfgArg {
+                                    operand,
+                                    pass_by_mut: false,
+                                })
+                                .collect(),
+                        },
+                        expr.span,
+                    );
+                }
                 let base_place = self.lower_place(base);
                 let idx_op = self.lower_expr(index);
                 MirOperand::Place(MirPlace::Index {
@@ -2019,6 +2060,7 @@ impl<'a> CfgFnBuilder<'a> {
             if let Some(target) = target
                 && let Some(ty) = self.place_ty(&target)
                 && crate::perceus::needs_rc(&ty)
+                && !matches!(ty, Ty::Fn { .. })
                 && !out.iter().any(|(p, _)| *p == target)
             {
                 out.push((target, ty));

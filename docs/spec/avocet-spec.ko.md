@@ -148,8 +148,10 @@ Avocet은 **가변 값 의미론(Mutable Value Semantics)** 과 컴파일러 자
 
    갱신 경로에 있는 레코드·튜플·리스트·풀 가운데 다른 바인딩도 가진 것은 먼저 복사된다. 복사는 한 단계만 이루어지며, 자식에는 참조가 하나 더해진다. 갱신은 그 사본에 적용된다. 다른 바인딩이 갖지 않은 값은 복사 없이 제자리에서 갱신된다(Perceus/FBIP). 문자열은 불변이다. JIT, 네이티브 실행 파일, WebAssembly 모든 대상에서 동작이 같다.
 5. **포인터 순환 없음:** 값은 값만 담으며 바인딩에 대한 참조를 담지 않는다. `a.next = Some(a)`는 대입 직전의 `a` 값을 저장한다. `Some(a)`가 그 값을 갖고 있으므로 갱신 전에 `a`가 먼저 복사되기 때문이다. 결과는 순환이 아니라 두 노드의 사슬이다. 모든 객체 그래프에는 순환이 없고, 참조 카운팅이 이를 빠짐없이 회수한다. 순환 그래프는 표준 라이브러리 아레나 `std.arena.Pool<T>`와 값 핸들 `Id<T>`로 표현한다.
-6. **클로저:** 컬렉션 어댑터에 넘긴 클로저는 호출 도중에 실행되며, 감싼 함수의 지역 변수를 직접 읽고 갱신한다. `std.par`에 넘기는 클로저는 순수해야 한다. 클로저는 값이 아니므로 저장·반환·전달할 수 없다(`E4017`). 따라서 캡처가 프레임보다 오래 살거나 순환을 만들지 않는다.
-7. **외부 경계:** Perceus는 Python 객체와 C 메모리를 관리하지 않는다. Python은 자체 참조 카운트를 쓰며, `py.Object` 핸들은 프로그램 종료까지 유지된다. C 핸들은 `defer ffi { ... }`로 해제한다. 경계를 넘는 값은 사본(`str`, Python 리스트로 변환되는 리스트, `.to_owned()`)이거나 호출 또는 뷰가 유지되는 동안 고정(pin)된 빌림(C 버퍼 인자, `py.as_buffer`)이다. 고정된 값을 갱신하면 먼저 복사되므로(copy-on-write) 외부 코드는 넘겨받은 값을 그대로 본다.
+6. **클로저:** 컬렉션 어댑터의 인라인 클로저는 호출 중 실행되며 감싼 함수의 지역 변수에 접근한다. `std.par`의 인라인 클로저는 순수해야 한다. 클로저 값은 저장·전달·반환할 수 있으며, 생성 시 불변 바인딩의 스냅숏을 캡처한다. 힙 값은 Perceus 참조를 공유한다. `mut` 바인딩과 태스크 스코프 핸들은 캡처할 수 없다. copy-on-write로 이전 스냅숏을 보존하고 갱신으로 소유권 순환이 생기는 것을 방지한다.
+7. **외부 경계:** 네이티브 `py.Object` 래퍼는 Python 참조 하나를 소유한다. 마지막 Perceus 참조를 해제할 때 GIL을 잡고 `Py_DecRef`를 호출한다. C 핸들은 `defer ffi { ... }`로 해제한다. 외부 경계를 넘는 값은 사본 또는 호출·뷰가 끝날 때까지 고정된 빌림이다. 고정된 값은 갱신 전에 복사한다.
+
+네이티브 맵의 키는 `i64`, `bool`, `str`이다. 리터럴에서 키가 중복되면 마지막 값을 보관한다. `m[key]`는 키가 없을 때 트랩을 발생시킨다. 가변 맵의 원소에 대입하면 copy-on-write로 삽입하거나 교체한다. `m.len`은 항목 수다.
 
 ---
 
@@ -255,7 +257,7 @@ pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
 
 ### 현재 백엔드 제한 사항
 
-네이티브 `check`는 맵 리터럴, 값으로 사용한 함수와 클로저, 미지원 비동기 실행 구문에 `E4017`을 표시한다. 컬렉션 어댑터와 인라인 `std.par` 커널은 명세에 정의된 람다 형태를 지원한다. 비동기 함수나 블록 외부의 `await`는 `E4018`이다. 코어 WebAssembly는 스칼라 함수를 내보내며 미지원 연산이 있으면 빌드에 실패한다. WASI 임포트와 호출 가능한 Component Model 내보내기는 개발 계획에 포함된다.
+네이티브 `check`는 미지원 맵·클로저 레이아웃, 가변 캡처, 미지원 비동기 실행 구문에 `E4017`을 표시한다. 맵 값과 클로저 환경은 한 워드에 담기는 스칼라, 문자열, 스칼라·문자열 리스트, 맵과 호출 가능한 값, Python 핸들을 지원한다. 맵 순회는 네이티브 코드 생성 범위 밖이다. 컬렉션 어댑터와 인라인 `std.par` 커널은 명세에 정의된 람다 형태를 지원한다. 비동기 함수나 블록 외부의 `await`는 `E4018`이다. 코어 WebAssembly는 스칼라 함수를 내보내며 미지원 연산이 있으면 빌드에 실패한다.
 
 `AVOCET_STRICT_ALLOC_AUDIT=1`에서 `avocet check`는 힙 값을 다루는 트리 코드 생성 본문을 진단한다. 본문에 `u64` 바인딩 또는 반환 타입이 있으면 `E4017`을, 그 밖의 경우에는 `W4019`를 표시한다. 경고가 표시된 본문은 기존 백엔드로 실행할 수 있다.
 
@@ -268,6 +270,7 @@ pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
 - C 호출은 `ffi { ... }` 블록으로 감싸며, 전달된 버퍼는 호출 기간 중 자동 Pinning(`flags.pinned = 1`)된다.
 - **Null 체크 필수 (`E6022`):** C 포인터는 `ffi.Ptr<T>?`로 매핑되므로 `?` 또는 `??`로 검증해야 한다.
 - **외부 뷰 탈출 금지 (`E6010`):** `ffi.View<T>`는 구조체 저장·함수 반환이 불가하며, 장기 보관 시 `.to_owned()`로 복사한다.
+- **동기 콜백:** `int64_t invoke(int64_t (*callback)(void *, int64_t), void *context, int64_t value)`로 선언된 C 함수는 `ffi { c.invoke(closure, value) }` 형태로 `fn(i64) -> i64` 값을 받는다. Avocet이 컨텍스트를 제공하고 호출이 끝날 때까지 캡처한 문자열과 리스트를 고정한다. C는 호출 스레드에서 반환 전에만 콜백을 호출하며 콜백과 컨텍스트를 보관할 수 없다. Python에는 일반 변환 인자를 전달하며 Avocet 클로저의 소유권을 넘기는 경로는 제공하지 않는다.
 - **리소스 해제 경고 (`W6030`):** C 리소스 생성 함수(`*_open`, `*_create`, `malloc`)는 반드시 `defer ffi { ... }`와 짝지어야 한다.
 - **비동기·장기 포인터:** 호출 경계를 넘어 포인터가 유지될 때는 `let guard = ffi.pin(buf)` (`ffi.PinGuard<T>`)를 사용한다. 해제는 `defer guard.release()`로 한다 (누락 시 `W6030`).
 - **Pinning 4대 규칙 (RFC-0004):** (1) 외부 호출 인자는 호출 동안 Pinning되며 `drop`은 호출 이후로 지연된다; (2) Pinning된 객체는 FBIP 재사용·제자리 해제가 금지되며, 재진입 변경 시 먼저 복사(CoW)하고 기존 버퍼는 마지막 unpin 시 해제한다; (3) `ffi.View<T>`는 2급 시민이다 (구조체 필드·반환·`Ok`/`Some` 페이로드 불가); (4) `ffi.pin` 가드는 `release()` 전까지 호출 경계를 넘어 유지된다.
@@ -285,7 +288,7 @@ CPython을 프로세스 내 C-API로 직접 호출하며, 모든 Python 예외�
 - **스레드 격리:** `py.Object`는 `task.scope`의 `spawn` 경계를 직접 넘길 수 없으며, 순수 Avocet 값 타입으로 변환하거나 `py.Shared<T>`를 사용한다.
 - **스텁 타입 검사 (Week 43):** `use py "m"`은 모듈의 `.pyi` 스텁을 읽는다. 검색 순서는 소스 파일 옆, `-I` 디렉터리, `AVOCET_PY_STUB_PATH`, 호스트 인터프리터의 `sys.path`이며, 스텁을 함께 배포하는 패키지(NumPy)는 설치만 하면 된다. 오버로드, PEP 695 제네릭, 재노출(`from numpy._core.fromnumeric import mean`)을 따라간다. 모든 호출과 속성 읽기(`math.pi?`)는 `Result<T, PyError>`를 반환한다. `T`는 스텁에서 정해지고(`float` → `f64`, `int` → `i64`, `bool`, `str`, `None` → `()`, `list[float]` → `[f64]`), 스텁이 하나의 타입을 주지 않으면 문맥이 정하며(`let m: f32 = np.mean(a)?`), 그 밖에는 `py.Object`이다. 진단: `E4002`(스텁에 없는 이름), `E4003`(위치 인자 개수), `E4001`(인자 타입 불일치 또는 변환 불가). 스텁이 없는 모듈은 동적으로 호출한다.
 - **값 변환:** 인자는 정적 Avocet 타입에 따라 변환된다. 숫자, `bool`, `str`, 이들의 리스트(Python 리스트로 복사), `py.Object`를 전달할 수 있다. `py.Object` 메서드: `attr(name)`, `to_f64()`, `to_f32()`, `to_i64()`, `to_bool()`, `to_str()`, `to_f64_list()`, `to_i64_list()`, `len()`이며 모두 `Result<_, PyError>`를 반환한다. `PyError`는 `type_name()`, `message()`를 제공한다. 내장 함수: `py.as_buffer(xs)`, `py.eval(src)`, `py.available()`, `py.free_threaded()`, `py.version()`.
-- **런타임:** CPython은 링크하지 않고 프로그램 실행 시 로드한다. 경로는 `AVOCET_PYTHON_LIB`로 지정하거나, `AVOCET_PYTHON` / `python3` / `python`에 질의해 찾는다(가상 환경의 site-packages는 `sys.path`에 추가된다). 모든 호출은 GIL을 잡고(`PyGILState_Ensure`) 실행되며, Free-Threaded 3.13+ 빌드를 감지한다. `py.as_buffer`는 리스트 자체 메모리를 가리키는 읽기 전용 `memoryview`를 반환한다(64비트보다 좁은 원소 타입은 8바이트 stride). Python 뷰가 열려 있는 동안 리스트는 Pinning된다. 키워드 인자, `py.Object`의 메서드 호출, 프로그램 종료 전 `py.Object` 핸들 해제는 아직 지원하지 않는다.
+- **런타임:** CPython은 실행 시 `AVOCET_PYTHON_LIB` 또는 `AVOCET_PYTHON` / `python3` / `python`으로 찾아 로드한다. 호출과 네이티브 객체 해제는 GIL을 잡고 실행한다. `py.as_buffer`의 읽기 전용 `memoryview`는 Python이 뷰를 해제할 때까지 리스트를 고정한다. 네이티브 CFG로 하강할 수 있는 본문에는 `py.Object`와 `PyError`의 Perceus 해제를 삽입한다.
 - **MCP:** `avocet_query_symbol("py:numpy:mean")`은 스텁 오버로드와 투영된 Avocet 호출 시그니처를 반환한다.
 
 ---

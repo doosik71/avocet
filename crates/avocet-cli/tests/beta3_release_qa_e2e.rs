@@ -551,7 +551,7 @@ fn mcp_self_healing_loop_applies_every_safe_ffi_and_gpu_patch() {
 fn shipped_examples_report_native_and_wasm_support() {
     let root = workspace_root();
     let mut checked = 0;
-    for dir in ["tutorials", "recipes", "check-only", "gpu"] {
+    for dir in ["tutorials", "recipes", "gpu"] {
         for entry in fs::read_dir(root.join("docs/examples").join(dir)).unwrap() {
             let path = entry.unwrap().path();
             if path.extension().is_none_or(|e| e != "avo") {
@@ -562,20 +562,7 @@ fn shipped_examples_report_native_and_wasm_support() {
                 .arg(&path)
                 .output()
                 .unwrap();
-            if dir == "check-only" {
-                let report: Value = serde_json::from_slice(&out.stdout).unwrap();
-                assert_eq!(out.status.code(), Some(1), "{}", path.display());
-                assert!(
-                    report["diagnostics"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|d| d["code"] == "E4017"),
-                    "{report}"
-                );
-            } else {
-                assert_success(&out, &format!("avocet check {}", path.display()));
-            }
+            assert_success(&out, &format!("avocet check {}", path.display()));
             checked += 1;
         }
     }

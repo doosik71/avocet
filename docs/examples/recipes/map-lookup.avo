@@ -6,3 +6,7 @@ pub fn book_price() -> i64 {
     let prices = sample_prices()
     return prices["book"]
 }
+
+pub fn main() { print(book_price()) }
+
+test "look up a string key" { assert book_price() == 9 }

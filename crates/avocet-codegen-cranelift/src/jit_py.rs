@@ -30,7 +30,7 @@ fn named_is(ty: &Ty, name: &str) -> bool {
 }
 
 /// Runtime conversion kind (`avocet_rt::PY_KIND_*`) of an Avocet type.
-fn py_kind(ty: &Ty) -> i64 {
+pub(super) fn py_kind(ty: &Ty) -> i64 {
     match ty {
         Ty::I64 => PY_KIND_I64,
         Ty::F64 => PY_KIND_F64,
@@ -51,11 +51,56 @@ fn py_kind(ty: &Ty) -> i64 {
 }
 
 /// `T` of a `Result<T, PyError>` call type.
-fn result_ok(ty: &Ty) -> &Ty {
+pub(super) fn result_ok(ty: &Ty) -> &Ty {
     match ty {
         Ty::Result { ok, .. } => ok,
         other => other,
     }
+}
+
+pub(super) fn module_call(callee: &str) -> Option<(&str, &str)> {
+    if callee == "py.eval" {
+        Some(("builtins", "eval"))
+    } else {
+        callee.strip_prefix("py.__call$")?.split_once('$')
+    }
+}
+
+pub(super) fn argument_supported(ty: &Ty) -> bool {
+    match ty {
+        Ty::List(elem) => !matches!(elem.as_ref(), Ty::List(_)) && argument_supported(elem),
+        Ty::Named { name, .. } => name == PY_OBJECT,
+        _ => matches!(
+            ty,
+            Ty::I64 | Ty::F64 | Ty::F32 | Ty::Str | Ty::Bool | Ty::Unit
+        ),
+    }
+}
+
+pub(super) fn method(receiver: &Ty, name: &str) -> Option<(&'static str, Option<i64>)> {
+    if named_is(receiver, PY_ERROR) {
+        return match name {
+            ".type_name" => Some(("avocet_py_err_type", None)),
+            ".message" => Some(("avocet_py_err_message", None)),
+            _ => None,
+        };
+    }
+    if !named_is(receiver, PY_OBJECT) {
+        return None;
+    }
+    let kind = match name {
+        ".attr" => return Some(("avocet_py_getattr", None)),
+        ".len" => return Some(("avocet_py_len", None)),
+        ".to_f64" => PY_KIND_F64,
+        ".to_f32" => PY_KIND_F32,
+        ".to_i64" => PY_KIND_I64,
+        ".to_bool" => PY_KIND_BOOL,
+        ".to_str" => PY_KIND_STRINGIFY,
+        ".to_f64_list" => PY_KIND_LIST | PY_KIND_F64,
+        ".to_i64_list" => PY_KIND_LIST | PY_KIND_I64,
+        _ => return None,
+    };
+    Some(("avocet_py_convert", Some(kind)))
 }
 
 impl FnTranslator<'_, '_, '_> {

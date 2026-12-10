@@ -5,12 +5,8 @@
 //! `avocet test`, `avocet run` and `avocet build`. Instead of failing later inside code
 //! generation with an internal message, `check` reports the construct at its source span.
 //!
-//! Not compiled yet (remediation plan LANG-9; code generation is scheduled with `std.json`):
-//! - map literals `{k: v}`;
-//! - closure values: a lambda anywhere except as the kernel argument of `std.par.*`
-//!   (`map`/`filter`/`fold`/`sort_by`... are expanded into loops in HIR before this pass);
-//! - function references used as values (`let f = add`);
-//! - calls through a function value (`f(x)` where `f` is a parameter or local of `fn` type).
+//! Lambdas that remain after outlining are allowed only in inline kernels. A general native
+//! closure captures immutable values, and never captures a scoped task capability.
 
 use std::collections::HashSet;
 
@@ -160,7 +156,6 @@ impl Visitor<'_, '_> {
     fn expr(&mut self, e: &MirExpr) {
         match &e.kind {
             MirExprKind::MapLit(entries) => {
-                self.report(e, "Map values ('{K: V}')", "map literal");
                 for entry in entries {
                     self.expr(&entry.key);
                     self.expr(&entry.value);
@@ -169,8 +164,8 @@ impl Visitor<'_, '_> {
             MirExprKind::Lambda { body, .. } => {
                 self.report(
                     e,
-                    "Closure values (a lambda stored, passed to a user function, or returned)",
-                    "closure value",
+                    "closures with mutable or scoped captures",
+                    "capture immutable values",
                 );
                 self.expr(body);
             }
@@ -210,6 +205,7 @@ impl Visitor<'_, '_> {
                         MirExprKind::EnumVariant { .. } => {}
                         // An expression that failed to type-check was reported already.
                         MirExprKind::Error => {}
+                        _ if matches!(inner.ty, avocet_hir::Ty::Fn { .. }) => self.expr(inner),
                         _ => self.report(
                             inner,
                             "Calls through a function value",

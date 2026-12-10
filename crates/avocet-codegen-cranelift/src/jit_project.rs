@@ -32,7 +32,11 @@ pub fn native_codegen_diagnostics(
             mir.functions
                 .iter()
                 .chain(mir.impls.iter().flat_map(|imp| &imp.methods))
-                .all(|f| !f.sig.is_async)
+                .all(|f| !f.sig.is_async && !super::jit_values::requires_native(&f.cfg))
+                && mir
+                    .tests
+                    .iter()
+                    .all(|test| !super::jit_values::requires_native(&test.cfg))
         })
     {
         return Vec::new();
@@ -161,11 +165,14 @@ pub fn native_codegen_diagnostics(
             );
         let mut reported = HashSet::new();
         for (cfg, span) in bodies {
-            if !async_spans.contains(&span) && super::jit_task::uses_task_closures(cfg) {
+            if !async_spans.contains(&span)
+                && (super::jit_task::uses_task_closures(cfg)
+                    || super::jit_values::requires_native(cfg))
+            {
                 diagnostics.push(
                     Diagnostic::builder(
                         ErrorCode::E4017,
-                        "This body uses a structured task call that the native backend cannot compile.",
+                        "This body uses a task, map, or callable value with a type or operation unavailable in native code.",
                     )
                     .with_span(source.diagnostic_span(span, SpanRole::Primary, None, true))
                     .build(),

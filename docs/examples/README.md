@@ -122,11 +122,9 @@ avocet run docs/examples/packages/checkout
 | [contract-failure.avo](diagnostics/contract-failure.avo) | `avocet test docs/examples/diagnostics/contract-failure.avo` | `E3012` 호출 시 사전 조건 위반 |
 | [diagnostic.avo](diagnostics/diagnostic.avo) | `avocet check docs/examples/diagnostics/diagnostic.avo --error-format=ai-json` | `E4001`과 명시적 변환 패치 |
 
-## 정적 검사로 살펴보는 문법
+## 맵과 함수 값
 
-아래 예제는 아직 네이티브 실행을 지원하지 않는 문법을 보여 줍니다. `avocet check`는 해당 구문에 `E4017`을 표시합니다.
-
-| 소스 | 확인할 문법 | 명령 |
+| 소스 | 동작 | 명령 |
 | --- | --- | --- |
-| [map-lookup.avo](check-only/map-lookup.avo) | 맵 타입과 리터럴, 키 조회 | `avocet check docs/examples/check-only/map-lookup.avo` |
-| [function-values.avo](check-only/function-values.avo) | 함수 타입, 람다, 간접 호출 | `avocet check docs/examples/check-only/function-values.avo` |
+| [map-lookup.avo](recipes/map-lookup.avo) | 문자열 키로 가격을 조회해 `9` 출력 | `avocet run docs/examples/recipes/map-lookup.avo` |
+| [function-values.avo](recipes/function-values.avo) | 인수로 받은 람다를 호출해 `42` 출력 | `avocet run docs/examples/recipes/function-values.avo` |

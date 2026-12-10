@@ -55,10 +55,7 @@ pub fn needs_rc(ty: &Ty) -> bool {
         // Opaque C handles (`c:sqlite3.h.sqlite3`) are only ever reached through `ffi.Ptr`.
         Ty::Named { name, .. } if avocet_ffi::is_foreign_module(name) => false,
         // RFC-0004 짠3 Python handles: `py.Object` owns a CPython reference and `PyError` a boxed
-        // exception record; both are released by the Python runtime glue, not by Perceus.
-        Ty::Named { name, .. } if name == avocet_ffi::PY_OBJECT || name == avocet_ffi::PY_ERROR => {
-            false
-        }
+        // exception record. The native layout releases both through the Python runtime.
         Ty::Str | Ty::List(_) | Ty::Map { .. } | Ty::Named { .. } | Ty::Fn { .. } => true,
         // `Some`/`Ok`/`Err` allocate a tagged box even around a plain scalar payload.
         Ty::Optional(inner) => needs_rc(inner) || is_plain_scalar(inner),

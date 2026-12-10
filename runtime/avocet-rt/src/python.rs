@@ -23,9 +23,8 @@
 //!   (RFC-0004 rule 1/2: no in-place reuse, CoW on mutation) while at least one Python view is
 //!   open; the last `bf_releasebuffer` unpins it.
 //!
-//! `py.Object` handles are owned references (`Py_IncRef`'d) and `PyError` handles are boxed
-//! Rust values. The tree-MIR code generator does not emit Perceus drops yet, so both live until
-//! process exit; temporaries created for argument passing are released after each call.
+//! A native `py.Object` owns one Python reference. Avocet aliases share its Perceus
+//! wrapper, whose destructor releases the Python reference with the GIL held.
 
 #![allow(unsafe_code)]
 
@@ -47,6 +46,51 @@ pub struct PyObject {
 }
 
 type Obj = *mut PyObject;
+
+struct ObjectHandle(Obj);
+
+impl Drop for ObjectHandle {
+    fn drop(&mut self) {
+        let _ = with_gil(|api| {
+            unsafe { (api.Py_DecRef)(self.0) };
+            Ok(())
+        });
+    }
+}
+
+fn into_object_handle(owned: Obj) -> i64 {
+    crate::alloc::alloc_typed(ObjectHandle(owned)).as_ptr() as i64
+}
+
+unsafe fn raw_object(handle: Obj, api: &Api) -> Obj {
+    if handle.is_null() {
+        api.none
+    } else {
+        unsafe { (*handle.cast::<ObjectHandle>()).0 }
+    }
+}
+
+/// Releases one native wrapper reference.
+///
+/// # Safety
+/// `handle` must be null or an owned reference returned by the Python bridge.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_py_object_drop(handle: *mut u8) {
+    if let Some(handle) = std::ptr::NonNull::new(handle.cast::<ObjectHandle>()) {
+        unsafe { crate::alloc::drop_typed(handle) };
+    }
+}
+
+/// Releases one native exception reference.
+///
+/// # Safety
+/// `handle` must be null or an owned Python error payload.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_py_error_drop(handle: *mut u8) {
+    if let Some(handle) = std::ptr::NonNull::new(handle.cast::<PyErrorData>()) {
+        unsafe { crate::alloc::drop_typed(handle) };
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Value kinds shared with the code generator (`avocet_py_arg`, return conversions).
@@ -92,7 +136,7 @@ impl PyErrorData {
     }
 
     fn into_handle(self) -> i64 {
-        Box::into_raw(Box::new(self)) as i64
+        crate::alloc::alloc_typed(self).as_ptr() as i64
     }
 }
 
@@ -742,10 +786,7 @@ unsafe fn to_python(api: &Api, value: i64, kind: i64) -> Result<Obj, PyErrorData
                     let s = avocet_str(value as *const u8);
                     (api.PyUnicode_FromStringAndSize)(s.as_ptr().cast(), s.len() as isize)
                 }
-                PY_KIND_OBJECT => {
-                    let o = value as Obj;
-                    if o.is_null() { api.none } else { o }.tap(|o| (api.Py_IncRef)(*o))
-                }
+                PY_KIND_OBJECT => raw_object(value as Obj, api).tap(|o| (api.Py_IncRef)(*o)),
                 PY_KIND_UNIT => {
                     (api.Py_IncRef)(api.none);
                     api.none
@@ -840,7 +881,7 @@ unsafe fn from_python(api: &Api, o: Obj, kind: i64) -> Result<i64, PyErrorData> 
             }
             PY_KIND_OBJECT => {
                 (api.Py_IncRef)(o);
-                Ok(o as i64)
+                Ok(into_object_handle(o))
             }
             PY_KIND_UNIT => Ok(0),
             _ => {
@@ -1186,12 +1227,12 @@ pub unsafe extern "C" fn avocet_py_getattr(obj: *mut PyObject, name: *const u8) 
     let name = unsafe { avocet_str(name) };
     result_box(with_gil(|api| unsafe {
         let c = CString::new(name).map_err(|_| PyErrorData::new("ValueError", "NUL in name"))?;
-        let o = if obj.is_null() { api.none } else { obj };
+        let o = raw_object(obj, api);
         let r = (api.PyObject_GetAttrString)(o, c.as_ptr());
         if r.is_null() {
             Err(fetch_error(api))
         } else {
-            Ok(r as i64)
+            Ok(into_object_handle(r))
         }
     }))
 }
@@ -1203,7 +1244,7 @@ pub unsafe extern "C" fn avocet_py_getattr(obj: *mut PyObject, name: *const u8) 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn avocet_py_convert(obj: *mut PyObject, kind: i64) -> *mut u8 {
     result_box(with_gil(|api| unsafe {
-        let o = if obj.is_null() { api.none } else { obj };
+        let o = raw_object(obj, api);
         from_python(api, o, kind)
     }))
 }
@@ -1215,7 +1256,7 @@ pub unsafe extern "C" fn avocet_py_convert(obj: *mut PyObject, kind: i64) -> *mu
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn avocet_py_len(obj: *mut PyObject) -> *mut u8 {
     result_box(with_gil(|api| unsafe {
-        let o = if obj.is_null() { api.none } else { obj };
+        let o = raw_object(obj, api);
         let n = (api.PyObject_Size)(o);
         if n < 0 {
             Err(fetch_error(api))
@@ -1273,7 +1314,7 @@ pub unsafe extern "C" fn avocet_py_as_buffer(list: *mut u8, elem_kind: i64) -> *
         if view.is_null() {
             return Err(fetch_error(api));
         }
-        Ok(view as i64)
+        Ok(into_object_handle(view))
     }))
 }
 

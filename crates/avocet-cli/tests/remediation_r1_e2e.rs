@@ -29,13 +29,11 @@ fn checked_ui_fixtures_can_execute_inline_tests() {
         ("calls_fields_indices.avo", "E4001"),
         ("collections_and_optional_coalesce.avo", "E4017"),
         ("ebnf_full_coverage.avo", "E4017"),
-        ("generics_and_fn_types.avo", "E4017"),
+        ("for_and_defer_control_flow.avo", "E4017"),
         ("let_mut_and_types.avo", "E4001"),
         ("load_config_result_match.avo", "E4017"),
-        ("match_guards_and_lambdas.avo", "E4017"),
         ("mvs_disjoint_field_and_index.avo", "E4017"),
         ("newline_disambiguation.avo", "E4001"),
-        ("tuple_and_nested_collections.avo", "E4017"),
     ]);
     for entry in fs::read_dir(pass).unwrap() {
         let path = entry.unwrap().path();

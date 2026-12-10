@@ -200,8 +200,9 @@ test "first works" {
     assert double(2) == 4
 }
 
-test "uses a closure value" {
-    let f = |x: i64| x + 1
+test "captures a mutable binding" {
+    let mut base = 1
+    let f = |x: i64| x + base
     assert f(1) == 2
 }
 
@@ -223,7 +224,7 @@ test "last works" {
     assert!(out.contains("test \"first works\" ... ok"), "{out}");
     assert!(out.contains("test \"last works\" ... ok"), "{out}");
     assert!(
-        out.contains("test \"uses a closure value\" ... FAILED"),
+        out.contains("test \"captures a mutable binding\" ... FAILED"),
         "{out}"
     );
     assert!(out.contains("test \"type error\" ... FAILED"), "{out}");

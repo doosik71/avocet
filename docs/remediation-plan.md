@@ -359,6 +359,12 @@ Windows x86_64에서 `avocet build --release`로 생성한 [할당 탐침](../te
 - `sort_bench`의 MLIR 분석에서 경계 검사 15개 중 6개를 제거했다. 분기에서 인덱스를 덮어쓰면 해당 검사 근거를 재사용하지 않으며 LLVM 실행 파일에서 범위 밖 접근이 트랩을 일으키는 것을 확인했다.
 - CPU·CoW·SIMD 수치와 재현 명령은 [Week 58 통합 성능 보고서](reports/week58-performance.md)에 기록했다. CPU 세 항목이 C `-O3`의 90%에 미달했다. SIMD는 Cranelift가 호출하는 런타임 커널을 측정했고, MLIR 벡터 IR은 별도로 검사했다.
 
+#### Week 59 맵·클로저 값과 콜백 (LANG-9, FFI-2, FFI-4)
+
+- 네이티브 맵은 리터럴, 키 조회, 길이와 copy-on-write 원소 대입을 지원한다. 함수 값과 클로저를 저장·전달·반환할 수 있고, 클로저는 생성 시 불변 캡처를 보관한다. [실행 예제](examples/README.md#맵과-함수-값)
+- C는 정해진 함수 포인터·컨텍스트 ABI를 통해 같은 스레드에서 동기 재진입한다. 호출 중 캡처한 문자열과 리스트를 고정한다. Python은 Avocet 클로저를 소유하지 않으며, 네이티브 `py.Object`의 마지막 해제는 GIL을 잡고 `Py_DecRef`를 호출한다. [소유권 규칙](spec/avocet-spec.ko.md#3-메모리-모델-및-배타적-접근-규칙-mvs--perceus)
+- [Week 59 CLI 테스트](../crates/avocet-cli/tests/week59_values_e2e.rs)는 엄격 JIT와 Debug·Release에서 맵·클로저 소유권과 C 재진입, 프로세스 종료 전 CPython 종료자를 확인한다. Linux CI는 실제 C 컴파일러와 CPython을 요구한다.
+
 ### 6.3 기존 마일스톤 주차에 흡수할 항목
 
 2026-12-09에 남은 항목을 모두 [`milestone.md`](milestone.md#보완-항목-배치표)의 정규 주차로 편성했다. 아래 주차는 새 번호이며, 괄호 안은 이전 계획의 주차다.

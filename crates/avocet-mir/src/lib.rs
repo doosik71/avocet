@@ -90,16 +90,8 @@ fn lower_with_imports(
     kernel_safety::run_kernel_safety_pass(source, &program, &mut builder.diagnostics);
     monomorphize_with_cfgs(source, &mut program);
     if for_codegen {
-        let outlined = task_outline::outline_tasks(&mut program);
-        if outlined
-            || program
-                .functions
-                .iter()
-                .chain(program.impls.iter().flat_map(|imp| &imp.methods))
-                .any(|f| f.sig.is_async)
-        {
-            rebuild_cfgs(source, &mut program, true);
-        }
+        task_outline::outline_tasks(&mut program);
+        rebuild_cfgs(source, &mut program, true);
     }
     perceus::run_perceus_with_imports(&mut program, imported_modes);
     program.owned_imports = imported_modes

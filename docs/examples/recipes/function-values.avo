@@ -5,3 +5,7 @@ fn apply(value: i64, transform: fn(i64) -> i64) -> i64 {
 pub fn double_sample() -> i64 {
     return apply(21, |number| number * 2)
 }
+
+pub fn main() { print(double_sample()) }
+
+test "call an immutable function value" { assert double_sample() == 42 }

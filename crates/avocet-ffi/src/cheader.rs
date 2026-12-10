@@ -61,7 +61,8 @@ impl CType {
     /// Returns `true` for pointer-sized values passed in an integer register: data pointers
     /// and function pointers (`Unknown("fn_ptr")`).
     pub fn is_pointer_like(&self) -> bool {
-        matches!(self, Self::Ptr { .. }) || matches!(self, Self::Unknown(k) if k == "fn_ptr")
+        matches!(self, Self::Ptr { .. })
+            || matches!(self, Self::Unknown(k) if matches!(k.as_str(), "fn_ptr" | "i64_context_callback"))
     }
 
     /// Renders the type back in C syntax (used by MCP / diagnostics context symbols).
@@ -174,6 +175,30 @@ pub struct CFnSig {
 }
 
 impl CFnSig {
+    /// A synchronous callback, followed by its opaque context and one signed word.
+    pub fn is_i64_callback_bridge(&self) -> bool {
+        let [callback, context, value] = self.params.as_slice() else {
+            return false;
+        };
+        !self.variadic
+            && matches!(&callback.ty, CType::Unknown(kind) if kind == "i64_context_callback")
+            && matches!(&context.ty, CType::Ptr { pointee, .. } if **pointee == CType::Void)
+            && matches!(
+                value.ty,
+                CType::Int {
+                    bits: 64,
+                    signed: true
+                }
+            )
+            && matches!(
+                self.ret,
+                CType::Int {
+                    bits: 64,
+                    signed: true
+                }
+            )
+    }
+
     /// Renders the prototype in C syntax, e.g. `int sqlite3_open(const char* filename, sqlite3** ppDb)`.
     pub fn to_c_string(&self) -> String {
         let mut params: Vec<String> = self
@@ -1218,9 +1243,44 @@ fn parse_param(group: &[Tok], header: &CHeader) -> CParam {
             [Tok::Punct('('), Tok::Punct('*'), Tok::Ident(n)] => Some(n.clone()),
             _ => None,
         });
+        let mut kind = "fn_ptr";
+        if let Some(start) = group.windows(4).position(|w| {
+            matches!(
+                w,
+                [
+                    Tok::Punct('('),
+                    Tok::Punct('*'),
+                    Tok::Ident(_),
+                    Tok::Punct(')')
+                ]
+            )
+        }) && group.get(start + 4) == Some(&Tok::Punct('('))
+            && group.last() == Some(&Tok::Punct(')'))
+            && matches!(
+                parse_type_tokens(&group[..start], header),
+                CType::Int {
+                    bits: 64,
+                    signed: true
+                }
+            )
+        {
+            let params = split_top_level_commas(&group[start + 5..group.len() - 1]);
+            if let [context, value] = params.as_slice()
+                && matches!(parse_param(context, header).ty, CType::Ptr { pointee, .. } if *pointee == CType::Void)
+                && matches!(
+                    parse_param(value, header).ty,
+                    CType::Int {
+                        bits: 64,
+                        signed: true
+                    }
+                )
+            {
+                kind = "i64_context_callback";
+            }
+        }
         return CParam {
             name,
-            ty: CType::Unknown("fn_ptr".to_string()),
+            ty: CType::Unknown(kind.to_string()),
         };
     }
     // Arrays decay to pointers: `char buf[]` / `int v[4]`.

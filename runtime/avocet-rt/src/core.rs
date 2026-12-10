@@ -69,12 +69,18 @@ pub struct CoreFnDesc {
 unsafe impl Sync for CoreFnDesc {}
 
 use crate::promote::avocet_promote_list;
+use crate::python::{avocet_py_error_drop, avocet_py_object_drop};
 use crate::task::{
     avocet_task_await_words, avocet_task_cancel_siblings, avocet_task_current_cancelled,
     avocet_task_last_run_completed, avocet_task_restore_trap, avocet_task_run,
     avocet_task_scope_cancel, avocet_task_scope_close, avocet_task_scope_enter,
     avocet_task_spawn_words, avocet_task_take_trap, avocet_task_timeout_message,
     avocet_task_timeout_words,
+};
+use crate::values::{
+    avocet_closure_capture, avocet_closure_drop, avocet_closure_entry, avocet_closure_new,
+    avocet_invoke_i64_callback, avocet_map_copy, avocet_map_drop, avocet_map_get,
+    avocet_map_insert, avocet_map_len, avocet_map_new,
 };
 use CoreAbi::{F64, I64};
 
@@ -95,6 +101,19 @@ macro_rules! core_fns {
 }
 
 core_fns! {
+    avocet_invoke_i64_callback(I64, I64, I64) -> I64;
+    avocet_py_error_drop(I64);
+    avocet_py_object_drop(I64);
+    avocet_map_new(I64, I64) -> I64;
+    avocet_map_copy(I64) -> I64;
+    avocet_map_insert(I64, I64, I64);
+    avocet_map_get(I64, I64, I64) -> I64;
+    avocet_map_len(I64) -> I64;
+    avocet_map_drop(I64);
+    avocet_closure_new(I64, I64, I64) -> I64;
+    avocet_closure_entry(I64) -> I64;
+    avocet_closure_capture(I64, I64) -> I64;
+    avocet_closure_drop(I64);
     avocet_task_run(I64, I64) -> I64;
     avocet_task_last_run_completed() -> I64;
     avocet_task_current_cancelled() -> I64;

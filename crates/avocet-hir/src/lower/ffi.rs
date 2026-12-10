@@ -437,40 +437,56 @@ impl BodyChecker<'_, '_> {
                     .entry(module.to_string())
                     .or_default()
                     .insert(sig.name.clone(), sig.clone());
-                let arity_ok = if sig.variadic {
-                    args.len() >= sig.params.len()
-                } else {
-                    args.len() == sig.params.len()
-                };
-                if !arity_ok {
-                    self.lowerer.emit_error(
-                        ErrorCode::E4003,
-                        format!(
-                            "C function '{}' expects {}{} argument(s), found {}.",
-                            field.name,
-                            if sig.variadic { "at least " } else { "" },
-                            sig.params.len(),
-                            args.len()
-                        ),
-                        span,
-                        format!("C prototype: {}", sig.to_c_string()),
+                if sig.is_i64_callback_bridge() && args.len() == 2 {
+                    let callback_type = Ty::Fn {
+                        params: vec![Ty::I64],
+                        ret: Box::new(Ty::I64),
+                    };
+                    let callback = self.check_expr(&args[0], Some(&callback_type));
+                    self.expect_assignable(
+                        &callback_type,
+                        &callback.ty,
+                        callback.span,
+                        "C callback",
                     );
-                }
-                for (i, arg) in args.iter().enumerate() {
-                    let param = sig.params.get(i);
-                    let expected = param.map(|p| project_c_type(module, &p.ty, false));
-                    let hint = expected.as_ref().filter(|t| !t.is_error());
-                    let checked = self.check_expr(arg, hint);
-                    if let (Some(p), Some(exp)) = (param, &expected) {
-                        if p.ty.is_pointer() {
-                            if !is_c_pointer_compatible(&checked.ty) {
-                                let label = if checked.ty == Ty::Str {
-                                    "Avocet 'str' is not NUL-terminated; pass 's.as_c_str()'"
-                                        .to_string()
-                                } else {
-                                    format!("expected a C pointer for '{}'", p.ty.to_c_string())
-                                };
-                                self.lowerer.emit_error(
+                    let value = self.check_expr(&args[1], Some(&Ty::I64));
+                    self.expect_assignable(&Ty::I64, &value.ty, value.span, "C callback argument");
+                    lowered.extend([callback, value]);
+                } else {
+                    let arity_ok = if sig.variadic {
+                        args.len() >= sig.params.len()
+                    } else {
+                        args.len() == sig.params.len()
+                    };
+                    if !arity_ok {
+                        self.lowerer.emit_error(
+                            ErrorCode::E4003,
+                            format!(
+                                "C function '{}' expects {}{} argument(s), found {}.",
+                                field.name,
+                                if sig.variadic { "at least " } else { "" },
+                                sig.params.len(),
+                                args.len()
+                            ),
+                            span,
+                            format!("C prototype: {}", sig.to_c_string()),
+                        );
+                    }
+                    for (i, arg) in args.iter().enumerate() {
+                        let param = sig.params.get(i);
+                        let expected = param.map(|p| project_c_type(module, &p.ty, false));
+                        let hint = expected.as_ref().filter(|t| !t.is_error());
+                        let checked = self.check_expr(arg, hint);
+                        if let (Some(p), Some(exp)) = (param, &expected) {
+                            if p.ty.is_pointer() {
+                                if !is_c_pointer_compatible(&checked.ty) {
+                                    let label = if checked.ty == Ty::Str {
+                                        "Avocet 'str' is not NUL-terminated; pass 's.as_c_str()'"
+                                            .to_string()
+                                    } else {
+                                        format!("expected a C pointer for '{}'", p.ty.to_c_string())
+                                    };
+                                    self.lowerer.emit_error(
                                     ErrorCode::E4001,
                                     format!(
                                         "Argument {} to C function '{}' must be a pointer ('{}'), found '{}'.",
@@ -482,17 +498,18 @@ impl BodyChecker<'_, '_> {
                                     checked.span,
                                     label,
                                 );
+                                }
+                            } else if !exp.is_error() {
+                                self.expect_assignable(
+                                    exp,
+                                    &checked.ty,
+                                    checked.span,
+                                    &format!("argument {} to C function '{}'", i + 1, field.name),
+                                );
                             }
-                        } else if !exp.is_error() {
-                            self.expect_assignable(
-                                exp,
-                                &checked.ty,
-                                checked.span,
-                                &format!("argument {} to C function '{}'", i + 1, field.name),
-                            );
                         }
+                        lowered.push(checked);
                     }
-                    lowered.push(checked);
                 }
                 project_c_type(module, &sig.ret, true)
             }

@@ -50,6 +50,16 @@ jobs:
           cargo test -p avocet-parser --test fmt_tests
           cargo test -p avocet-parser --test fuzz_proptest --release
 
+      - name: Require native C callbacks and CPython finalization
+        if: runner.os == 'Linux'
+        env:
+          AVOCET_TEST_REQUIRE_CALLBACK: "1"
+          AVOCET_TEST_REQUIRE_PYTHON: "1"
+          AVOCET_PYTHON: python3
+        run: |
+          cargo build -p avocet-rt
+          cargo test -p avocet-cli --test week59_values_e2e
+
       - name: Build avocet CLI and run Python prototype regression parity
         run: |
           cargo build -p avocet-cli

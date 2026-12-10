@@ -87,7 +87,9 @@ fn clif_c_type(ct: &CType, ptr_ty: Type) -> Result<Option<(Type, ArgumentExtensi
         CType::Float => (types::F32, NoExt),
         CType::Double => (types::F64, NoExt),
         CType::Ptr { .. } => (ptr_ty, NoExt),
-        CType::Unknown(k) if k == "fn_ptr" => (ptr_ty, NoExt),
+        CType::Unknown(k) if matches!(k.as_str(), "fn_ptr" | "i64_context_callback") => {
+            (ptr_ty, NoExt)
+        }
         other => {
             return Err(format!(
                 "C type '{}' cannot cross the FFI boundary by value yet (pass a pointer)",

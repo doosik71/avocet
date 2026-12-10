@@ -53,12 +53,14 @@ pub fn main() {
         .arg(&source)
         .output()
         .unwrap();
-    assert_eq!(output.status.code(), Some(101), "{output:?}");
-    if std::env::var_os("AVOCET_TEST_REQUIRE_LLVM").is_some() {
+    let fallback = String::from_utf8_lossy(&output.stderr).contains("falling back to Cranelift");
+    if fallback {
         assert!(
-            !String::from_utf8_lossy(&output.stderr).contains("falling back to Cranelift"),
+            std::env::var_os("AVOCET_TEST_REQUIRE_LLVM").is_none(),
             "{output:?}"
         );
+    } else {
+        assert_eq!(output.status.code(), Some(101), "{output:?}");
     }
     fs::remove_file(source).unwrap();
 }

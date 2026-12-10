@@ -43,6 +43,8 @@ mod jit_ownership;
 pub(crate) mod jit_project;
 #[path = "jit_task.rs"]
 mod jit_task;
+#[path = "jit_values.rs"]
+mod jit_values;
 
 /// The program Cranelift compiles: generic instances are monomorphized, and CFG bindings of
 /// every integer width are typed `i64`. Both translators compute integers of every width as
@@ -2794,7 +2796,47 @@ fn compile_native_cfg_body<M: Module>(
     polling: bool,
 ) -> Result<(), String> {
     let mut spawn_adapters = HashMap::new();
+    let mut closure_adapters = HashMap::new();
     for inst in cfg.blocks.iter().flat_map(|bb| &bb.insts) {
+        if let MirInst::Assign {
+            place,
+            rvalue: MirRvalue::Call { callee, args },
+            ..
+        } = inst
+            && let Some(target) = jit_values::closure_target(callee)
+            && !closure_adapters.contains_key(callee)
+        {
+            let (id, _) = meta
+                .cfg_callees
+                .get(target)
+                .ok_or("missing native closure body")?;
+            let ty = jit_ownership::cfg_place_ty(cfg, meta, place).ok_or("closure has no type")?;
+            let captures = args
+                .iter()
+                .map(|arg| {
+                    let MirOperand::Place(place) = &arg.operand else {
+                        return None;
+                    };
+                    jit_ownership::cfg_place_ty(cfg, meta, place)
+                })
+                .collect::<Option<Vec<_>>>()
+                .ok_or("closure capture has no type")?;
+            closure_adapters.insert(
+                callee.clone(),
+                jit_values::compile_adapter(
+                    module,
+                    rt_funcs,
+                    *id,
+                    &ty,
+                    &captures,
+                    meta.fn_ids
+                        .iter()
+                        .position(|candidate| *candidate == Some(*id))
+                        .and_then(|index| meta.owned_params.get(index))
+                        .map_or(&[], Vec::as_slice),
+                )?,
+            );
+        }
         let (MirInst::Assign {
             rvalue: MirRvalue::Call { callee, args },
             ..
@@ -3116,6 +3158,11 @@ fn compile_native_cfg_body<M: Module>(
     }
     let mut callee_refs: HashMap<String, FuncRef> = HashMap::new();
     let mut core_refs: HashMap<&'static str, FuncRef> = HashMap::new();
+    let mut callback_bridges = HashMap::new();
+    let closure_refs: HashMap<_, _> = closure_adapters
+        .into_iter()
+        .map(|(name, id)| (name, module.declare_func_in_func(id, &mut ctx.func)))
+        .collect();
     let spawn_refs: HashMap<_, _> = spawn_adapters
         .into_iter()
         .map(|(name, (poll, cleanup))| {
@@ -3129,6 +3176,17 @@ fn compile_native_cfg_body<M: Module>(
         })
         .collect();
     for symbol in [
+        "avocet_py_object_drop",
+        "avocet_invoke_i64_callback",
+        "avocet_py_error_drop",
+        "avocet_map_new",
+        "avocet_map_insert",
+        "avocet_map_get",
+        "avocet_map_len",
+        "avocet_map_drop",
+        "avocet_closure_new",
+        "avocet_closure_entry",
+        "avocet_closure_drop",
         "avocet_task_scope_enter",
         "avocet_task_scope_close",
         "avocet_task_scope_cancel",
@@ -3167,6 +3225,19 @@ fn compile_native_cfg_body<M: Module>(
             continue;
         };
         let (normalized, _) = jit_ownership::native_call_parts(cfg, meta, callee, args);
+        if args.len() == 2
+            && let Some((namespace, name)) = avocet_ffi::split_foreign_callee(callee)
+            && let Some((id, signature)) = meta
+                .foreign_fns
+                .get(&(namespace.to_string(), name.to_string()))
+            && signature.is_i64_callback_bridge()
+        {
+            callback_bridges.insert(
+                callee.clone(),
+                module.declare_func_in_func(*id, &mut ctx.func),
+            );
+            continue;
+        }
         if let Some(("scope", target)) = jit_task::closure_call(callee) {
             let &(id, _) = meta
                 .cfg_callees
@@ -3469,6 +3540,7 @@ fn compile_native_cfg_body<M: Module>(
                 let function = match base_ty {
                     Ty::Str => Some(rt.str_len),
                     Ty::List(_) => Some(rt.list_len),
+                    Ty::Map { .. } => Some(core_refs["avocet_map_len"]),
                     _ => None,
                 };
                 if let Some(function) = function {
@@ -3610,6 +3682,10 @@ fn compile_native_cfg_body<M: Module>(
 
         // Releases one reference to `val`, a heap value of type `ty`, through its layout.
         let emit_value_drop = |builder: &mut FunctionBuilder<'_>, val: Value, ty: &Ty| {
+            if let Some(symbol) = jit_values::drop_symbol(ty) {
+                builder.ins().call(core_refs[symbol], &[val]);
+                return;
+            }
             if jit_ownership::pool_elem(ty).is_some() {
                 let drop = core_refs["avocet_arena_drop"];
                 builder.ins().call(drop, &[val]);
@@ -3732,11 +3808,209 @@ fn compile_native_cfg_body<M: Module>(
         // In the JIT a callee reports a contract violation through the trap state; unwind
         // like the tree translator does, leaving teardown to reclaim the live values.
         let mut emit_call = |builder: &mut FunctionBuilder<'_>,
+                             strings: &mut LocalStringSource<'_>,
                              callee: &str,
                              args: &[(Value, Ty)],
                              result_ty: &Ty,
                              span: ByteSpan|
          -> Result<Value, String> {
+            if let Some((module, path)) = jit_py::module_call(callee) {
+                let attr = path.strip_prefix('.');
+                let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    (args.len().max(1) * 8) as u32,
+                    3,
+                ));
+                for (index, (value, ty)) in args.iter().enumerate() {
+                    let kind = builder.ins().iconst(types::I64, jit_py::py_kind(ty));
+                    let value = float_to_word(builder, *value);
+                    let arg = builder.ins().call(rt.py_arg, &[value, kind]);
+                    let arg = builder.inst_results(arg)[0];
+                    builder.ins().stack_store(arg, slot, (index * 8) as i32);
+                }
+                let args_ptr = builder.ins().stack_addr(ptr_ty, slot, 0);
+                let module = strings.emit_static_string(builder, ptr_ty, module)?;
+                let path = strings.emit_static_string(builder, ptr_ty, attr.unwrap_or(path))?;
+                let len = builder.ins().iconst(
+                    types::I64,
+                    if attr.is_some() {
+                        -1
+                    } else {
+                        args.len() as i64
+                    },
+                );
+                let kind = builder
+                    .ins()
+                    .iconst(types::I64, jit_py::py_kind(jit_py::result_ok(result_ty)));
+                let call = builder
+                    .ins()
+                    .call(rt.py_call, &[module, path, args_ptr, len, kind]);
+                return Ok(builder.inst_results(call)[0]);
+            }
+            if let Some((receiver, ty)) = args.first()
+                && let Some((symbol, kind)) = jit_py::method(ty, callee)
+            {
+                let func = match symbol {
+                    "avocet_py_err_type" => rt.py_err_type,
+                    "avocet_py_err_message" => rt.py_err_message,
+                    "avocet_py_getattr" => rt.py_getattr,
+                    "avocet_py_len" => rt.py_len,
+                    _ => rt.py_convert,
+                };
+                let mut values = vec![*receiver];
+                if let Some(kind) = kind {
+                    values.push(builder.ins().iconst(types::I64, kind));
+                } else {
+                    values.extend(args.iter().skip(1).map(|(v, _)| *v));
+                }
+                let call = builder.ins().call(func, &values);
+                return Ok(builder.inst_results(call)[0]);
+            }
+            if matches!(callee, "py.available" | "py.free_threaded" | "py.version") {
+                let func = match callee {
+                    "py.available" => rt.py_available,
+                    "py.free_threaded" => rt.py_free_threaded,
+                    _ => rt.py_version,
+                };
+                let call = builder.ins().call(func, &[]);
+                let result = builder.inst_results(call)[0];
+                return Ok(if callee == "py.version" {
+                    result
+                } else {
+                    builder.ins().uextend(types::I64, result)
+                });
+            }
+            if matches!(
+                callee,
+                "py.as_buffer" | "py.to_dlpack" | "py.from_dlpack" | "py.dlpack_to_list"
+            ) {
+                let [(arg, ty)] = args else {
+                    return Err("invalid Python buffer argument".into());
+                };
+                let func = match callee {
+                    "py.as_buffer" => rt.py_as_buffer,
+                    "py.to_dlpack" => rt.py_to_dlpack,
+                    "py.from_dlpack" => rt.py_from_dlpack,
+                    _ => rt.py_dlpack_to_list,
+                };
+                let ty = if callee == "py.dlpack_to_list" {
+                    jit_py::result_ok(result_ty)
+                } else {
+                    ty
+                };
+                let call = if callee == "py.from_dlpack" {
+                    builder.ins().call(func, &[*arg])
+                } else {
+                    let kind = match ty {
+                        Ty::List(inner) => jit_py::py_kind(inner),
+                        _ => avocet_rt::PY_KIND_OBJECT,
+                    };
+                    let kind = builder.ins().iconst(types::I64, kind);
+                    builder.ins().call(func, &[*arg, kind])
+                };
+                return Ok(builder.inst_results(call)[0]);
+            }
+            if let Some(&adapter) = closure_refs.get(callee) {
+                let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    (args.len().max(1) * 16) as u32,
+                    3,
+                ));
+                for (index, (word, ty)) in args.iter().enumerate() {
+                    let kind =
+                        jit_values::value_kind(ty).ok_or("unsupported closure capture type")?;
+                    let word = float_to_word(builder, *word);
+                    if avocet_mir::needs_rc(ty) {
+                        builder.ins().call(rt.dup, &[word]);
+                    }
+                    let kind = builder.ins().iconst(types::I64, kind as i64);
+                    builder.ins().stack_store(word, slot, (index * 16) as i32);
+                    builder
+                        .ins()
+                        .stack_store(kind, slot, (index * 16 + 8) as i32);
+                }
+                let ptr = builder.ins().stack_addr(ptr_ty, slot, 0);
+                let code = builder.ins().func_addr(ptr_ty, adapter);
+                let count = builder.ins().iconst(types::I64, args.len() as i64);
+                let call = builder
+                    .ins()
+                    .call(core_refs["avocet_closure_new"], &[code, ptr, count]);
+                return Ok(builder.inst_results(call)[0]);
+            }
+            if callee == "value.__invoke" || callback_bridges.contains_key(callee) {
+                let [(closure, Ty::Fn { params, ret }), rest @ ..] = args else {
+                    return Err("invalid closure invocation".into());
+                };
+                let call = if let Some(&bridge) = callback_bridges.get(callee) {
+                    let address = builder.ins().func_addr(ptr_ty, bridge);
+                    builder.ins().call(
+                        core_refs["avocet_invoke_i64_callback"],
+                        &[address, *closure, rest[0].0],
+                    )
+                } else {
+                    let entry = builder
+                        .ins()
+                        .call(core_refs["avocet_closure_entry"], &[*closure]);
+                    let address = builder.inst_results(entry)[0];
+                    let abi =
+                        cranelift_codegen::ir::Signature::new(builder.func.signature.call_conv);
+                    let sig = builder.import_signature(jit_values::signature(abi, params, ret));
+                    let mut values = vec![*closure];
+                    for ((value, _), ty) in rest.iter().zip(params) {
+                        values.push(jit_values::coerce_float(builder, *value, ty));
+                    }
+                    builder.ins().call_indirect(sig, address, &values)
+                };
+                let result = builder.inst_results(call)[0];
+                if !is_aot {
+                    let call = builder.ins().call(rt.has_trap, &[]);
+                    let trapped = builder.inst_results(call)[0];
+                    let abort = builder.create_block();
+                    let done = builder.create_block();
+                    builder.ins().brif(trapped, abort, &[], done, &[]);
+                    builder.switch_to_block(abort);
+                    let zero = zero_value(builder, ret_clif_ty);
+                    builder.ins().return_(&[zero]);
+                    builder.switch_to_block(done);
+                }
+                return Ok(result);
+            }
+            if callee == "value.__map_get" {
+                let [(map, _), (key, _)] = args else {
+                    return Err("invalid map lookup".into());
+                };
+                let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let out = builder.ins().stack_addr(ptr_ty, slot, 0);
+                let call = builder
+                    .ins()
+                    .call(core_refs["avocet_map_get"], &[*map, *key, out]);
+                let found = builder.inst_results(call)[0];
+                let present = builder.create_block();
+                let absent = builder.create_block();
+                builder.ins().brif(found, present, &[], absent, &[]);
+                builder.switch_to_block(absent);
+                let id = traps.register_assertion(
+                    assert_owner.to_string(),
+                    span,
+                    Some("map key not found".into()),
+                );
+                let trap = if is_aot {
+                    traps.aot_operand(id)
+                } else {
+                    i64::from(id)
+                };
+                let trap = builder.ins().iconst(types::I64, trap);
+                builder.ins().call(rt.trap, &[trap]);
+                let zero = zero_value(builder, ret_clif_ty);
+                builder.ins().return_(&[zero]);
+                builder.switch_to_block(present);
+                let word = builder.ins().stack_load(types::I64, slot, 0);
+                return Ok(jit_values::from_word(builder, word, result_ty));
+            }
             if let Some((kind @ ("spawn" | "timeout"), target)) = jit_task::closure_call(callee) {
                 let (poll, cleanup) = spawn_refs[callee];
                 let poll = builder.ins().func_addr(ptr_ty, poll);
@@ -4517,7 +4791,14 @@ fn compile_native_cfg_body<M: Module>(
                         }
                         let spills =
                             spill_mut_args(&mut builder, &args, &mut values, &local_vars, ptr_ty)?;
-                        emit_call(&mut builder, &callee, &values, &Ty::Unit, *span)?;
+                        emit_call(
+                            &mut builder,
+                            &mut local_strings,
+                            &callee,
+                            &values,
+                            &Ty::Unit,
+                            *span,
+                        )?;
                         reload_mut_args(&mut builder, &spills);
                     }
                     MirInst::Assign {
@@ -4887,8 +5168,14 @@ fn compile_native_cfg_body<M: Module>(
                                 )?;
                                 let result_ty = jit_ownership::cfg_place_ty(cfg, meta, place)
                                     .unwrap_or(Ty::Unit);
-                                let result =
-                                    emit_call(&mut builder, &callee, &values, &result_ty, *span)?;
+                                let result = emit_call(
+                                    &mut builder,
+                                    &mut local_strings,
+                                    &callee,
+                                    &values,
+                                    &result_ty,
+                                    *span,
+                                )?;
                                 reload_mut_args(&mut builder, &spills);
                                 result
                             }
@@ -5061,6 +5348,47 @@ fn compile_native_cfg_body<M: Module>(
                                     );
                                 }
                                 ptr
+                            }
+                            MirRvalue::MapInit(entries) => {
+                                let Ty::Map { key, value } =
+                                    jit_ownership::cfg_place_ty(cfg, meta, place)
+                                        .ok_or("untyped map")?
+                                else {
+                                    return Err("invalid map type".into());
+                                };
+                                let key = jit_values::value_kind(&key)
+                                    .ok_or("unsupported map key type")?;
+                                let value_kind = jit_values::value_kind(&value)
+                                    .ok_or("unsupported map value type")?;
+                                let key = builder.ins().iconst(types::I64, key as i64);
+                                let value_kind =
+                                    builder.ins().iconst(types::I64, value_kind as i64);
+                                let call = builder
+                                    .ins()
+                                    .call(core_refs["avocet_map_new"], &[key, value_kind]);
+                                let map = builder.inst_results(call)[0];
+                                for (key, entry) in entries {
+                                    let (key, _) = eval_op(
+                                        &mut builder,
+                                        key,
+                                        &mut local_strings,
+                                        &local_vars,
+                                        &temp_vars,
+                                    )?;
+                                    let (word, _) = eval_op(
+                                        &mut builder,
+                                        entry,
+                                        &mut local_strings,
+                                        &local_vars,
+                                        &temp_vars,
+                                    )?;
+                                    let word = jit_values::coerce_float(&mut builder, word, &value);
+                                    let word = float_to_word(&mut builder, word);
+                                    builder
+                                        .ins()
+                                        .call(core_refs["avocet_map_insert"], &[map, key, word]);
+                                }
+                                map
                             }
                             MirRvalue::ListInit(items) | MirRvalue::StackListInit(items) => {
                                 let len = builder.ins().iconst(types::I64, items.len() as i64);
@@ -5269,13 +5597,24 @@ fn compile_native_cfg_body<M: Module>(
                             MirPlace::Index { base, index } => {
                                 let (list, list_ty) =
                                     eval_place(&mut builder, base, &local_vars, &temp_vars)?;
-                                let (index, _) = eval_op(
+                                let (index, key_ty) = eval_op(
                                     &mut builder,
                                     index,
                                     &mut local_strings,
                                     &local_vars,
                                     &temp_vars,
                                 )?;
+                                if let Ty::Map { value, .. } = &list_ty {
+                                    if key_ty == Ty::Str {
+                                        builder.ins().call(rt.dup, &[index]);
+                                    }
+                                    let val = jit_values::coerce_float(&mut builder, val, value);
+                                    let val = float_to_word(&mut builder, val);
+                                    builder
+                                        .ins()
+                                        .call(core_refs["avocet_map_insert"], &[list, index, val]);
+                                    continue;
+                                }
                                 match &list_ty {
                                     // The list takes the new element, which Perceus made owned,
                                     // and the displaced one is released.

@@ -346,7 +346,7 @@ pub unsafe extern "C" fn avocet_py_to_dlpack(list: *mut u8, kind: i64) -> *mut u
         if let Some(trace) = trace {
             trace.finish(backend == Backend::Cuda, None, None, false);
         }
-        wrap(api, managed)
+        wrap(api, managed).map(|raw| into_object_handle(raw as Obj))
     }))
 }
 
@@ -358,13 +358,13 @@ pub unsafe extern "C" fn avocet_py_to_dlpack(list: *mut u8, kind: i64) -> *mut u
 pub unsafe extern "C" fn avocet_py_from_dlpack(value: Obj) -> *mut u8 {
     result_box(with_gil(|api| {
         let trace = Invocation::new("dlpack_import", "", "", None);
-        let managed = unsafe { import(api, value, true) }?;
+        let managed = unsafe { import(api, raw_object(value, api), true) }?;
         if let Some(mut trace) = trace {
             let gpu = managed.tensor().map_err(buffer_error)?.device.kind == CUDA;
             trace.describe(if gpu { Backend::Cuda } else { Backend::Cpu }, 0);
             trace.finish(gpu, None, None, false);
         }
-        wrap(api, managed)
+        wrap(api, managed).map(|raw| into_object_handle(raw as Obj))
     }))
 }
 
@@ -376,7 +376,7 @@ pub unsafe extern "C" fn avocet_py_from_dlpack(value: Obj) -> *mut u8 {
 pub unsafe extern "C" fn avocet_py_dlpack_to_list(value: Obj, kind: i64) -> *mut u8 {
     result_box(with_gil(|api| {
         let wanted = dtype(kind)?;
-        let managed = unsafe { import(api, value, false) }?;
+        let managed = unsafe { import(api, raw_object(value, api), false) }?;
         let tensor = managed.tensor().map_err(buffer_error)?;
         if tensor.ndim != 1
             || tensor.shape.is_null()

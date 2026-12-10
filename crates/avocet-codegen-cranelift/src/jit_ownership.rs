@@ -896,6 +896,8 @@ fn cfg_body_supported(
                     && matches!(
                         **index,
                         MirOperand::ConstInt(_)
+                            | MirOperand::ConstStr(_)
+                            | MirOperand::ConstBool(_)
                             | MirOperand::Place(MirPlace::Local { .. } | MirPlace::Temp(_))
                     )
             }
@@ -956,7 +958,7 @@ fn cfg_body_supported(
             if arena_id(&base_ty) {
                 // `id.index` / `id.generation` unpack the handle's two 32-bit halves.
                 matches!(field.as_str(), "index" | "generation").then_some(Ty::I64)
-            } else if field == "len" && matches!(base_ty, Ty::Str | Ty::List(_)) {
+            } else if field == "len" && matches!(base_ty, Ty::Str | Ty::List(_) | Ty::Map { .. }) {
                 Some(Ty::I64)
             } else if let Ty::Tuple(elems) = &base_ty {
                 elems.get(field.parse::<usize>().ok()?).cloned()
@@ -967,6 +969,7 @@ fn cfg_body_supported(
         }
         MirOperand::Place(MirPlace::Index { base, .. }) => match path_ty(base)? {
             Ty::List(elem) => Some(*elem),
+            Ty::Map { value, .. } => Some(*value),
             _ => None,
         },
         MirOperand::Place(place) => binding_ty(place),
@@ -997,6 +1000,7 @@ fn cfg_body_supported(
     let storable = |ty: &Ty| value(ty) || *ty == Ty::Str || boxed_elem(ty);
     let supported_ty = |ty: &Ty| {
         pool_elem(ty).is_some_and(|elem| storable(&elem))
+            || super::jit_values::drop_symbol(ty).is_some()
             || value(ty)
             || *ty == Ty::Str
             || matches!(ty, Ty::List(elem) if value(elem) || **elem == Ty::Str || boxed_elem(elem)
@@ -1181,6 +1185,52 @@ fn cfg_body_supported(
         }
     };
     let call_supported = |callee: &str, args: &[avocet_mir::MirCfgArg], discarded: bool| {
+        if callee.starts_with(avocet_ffi::C_MODULE_PREFIX)
+            && let [callback, value] = args
+            && matches!(operand_ty(&callback.operand), Some(Ty::Fn { params, ret }) if params == [Ty::I64] && *ret == Ty::I64)
+        {
+            return arg_supported(callback)
+                && arg_supported(value)
+                && operand_ty(&value.operand) == Some(Ty::I64);
+        }
+        if super::jit_py::module_call(callee).is_some() {
+            return args.iter().all(|arg| {
+                arg_supported(arg)
+                    && operand_ty(&arg.operand)
+                        .is_some_and(|ty| super::jit_py::argument_supported(&ty))
+            });
+        }
+        if matches!(callee, "py.available" | "py.free_threaded" | "py.version") {
+            return args.is_empty();
+        }
+        if matches!(
+            callee,
+            "py.as_buffer" | "py.to_dlpack" | "py.from_dlpack" | "py.dlpack_to_list"
+        ) {
+            return matches!(args, [arg] if arg_supported(arg));
+        }
+        if let Some(receiver) = args.first().and_then(|arg| operand_ty(&arg.operand))
+            && super::jit_py::method(&receiver, callee).is_some()
+        {
+            return args.iter().all(arg_supported);
+        }
+        if let Some(target) = super::jit_values::closure_target(callee) {
+            return callees.contains_key(target)
+                && args.iter().all(|arg| {
+                    !arg.pass_by_mut
+                        && operand_ty(&arg.operand)
+                            .and_then(|ty| super::jit_values::value_kind(&ty))
+                            .is_some()
+                });
+        }
+        if callee == "value.__map_get" {
+            return matches!(args, [map, key] if args.iter().all(arg_supported)
+                && matches!(operand_ty(&map.operand), Some(Ty::Map { key: k, .. }) if operand_ty(&key.operand).as_ref() == Some(k.as_ref())));
+        }
+        if callee == "value.__invoke" {
+            return matches!(args, [value, rest @ ..] if args.iter().all(|arg| !arg.pass_by_mut && arg_supported(arg))
+                && matches!(operand_ty(&value.operand), Some(Ty::Fn { params, .. }) if params.len() == rest.len()));
+        }
         if let Some((kind, target)) = super::jit_task::closure_call(callee) {
             return callees.get(target).is_some_and(|ret| {
                 kind != "timeout" || super::jit_task::timeout_variant(meta, ret).is_some()
@@ -1497,6 +1547,8 @@ fn cfg_body_supported(
                         || !stack_records.contains(&format!("{root:?}"))
                             && !stack_lists.contains(&format!("{root:?}")))
                     && match operand_ty(&MirOperand::Place((**base).clone())) {
+                        Some(ty @ Ty::Map { .. }) =>
+                            matches!(**base, MirPlace::Local { .. }) && supported_ty(&ty),
                         Some(Ty::List(elem)) if value(&elem) => true,
                         // String literals are immortal constants (`StaticConst`).
                         Some(Ty::List(elem)) => {
@@ -1812,6 +1864,7 @@ fn cfg_body_supported(
                     MirRvalue::StackStructInit {
                         type_name, fields, ..
                     } => allow_stack && struct_supported(type_name, fields),
+                    MirRvalue::MapInit(entries) => entries.iter().all(|(k, v)| op_supported(k) && op_supported(v)),
                     MirRvalue::ListInit(items) => items.iter().all(op_supported),
                     MirRvalue::StackListInit(items) => {
                         allow_stack && items.iter().all(op_supported)
@@ -2060,7 +2113,7 @@ pub(super) fn native_call_parts(
     callee: &str,
     args: &[avocet_mir::MirCfgArg],
 ) -> (String, Vec<avocet_mir::MirCfgArg>) {
-    if callee.starts_with("task.") {
+    if callee.starts_with("task.") || callee.starts_with("value.__") || callee.starts_with("py.") {
         return (callee.to_string(), args.to_vec());
     }
     if let Some(key) = user_method_key(cfg, callee, args, |k| meta.cfg_callees.contains_key(k)) {
@@ -2870,6 +2923,7 @@ pub(super) fn compile_record_scanners<M: Module>(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Payload {
     Scalar,
+    Managed(&'static str),
     Str,
     /// A native record (see [`native_record`]), by struct name.
     Record(String),
@@ -2950,6 +3004,9 @@ pub(super) fn leaf_enum_instance(meta: &ProgramMeta<'_>, ty: &Ty) -> Option<Vec<
 }
 
 pub(super) fn payload_kind(meta: &ProgramMeta<'_>, ty: &Ty) -> Option<Payload> {
+    if let Some(symbol) = super::jit_values::drop_symbol(ty) {
+        return Some(Payload::Managed(symbol));
+    }
     match ty {
         Ty::I64 | Ty::F64 | Ty::F32 | Ty::Bool | Ty::Unit => Some(Payload::Scalar),
         Ty::Str => Some(Payload::Str),
@@ -3094,6 +3151,18 @@ pub(super) fn compile_tagged_scanner<M: Module>(
     let drop_str_list = module.declare_func_in_func(rt.list_drop_str, &mut ctx.func);
     let enqueue = module.declare_func_in_func(rt.enqueue_deferred_child, &mut ctx.func);
     let mut scanner_refs = HashMap::new();
+    let mut managed_refs = HashMap::new();
+    for (_, payloads) in &variants {
+        for payload in payloads {
+            if let Payload::Managed(symbol) = payload {
+                let index = avocet_rt::core_fn_index(symbol).expect("managed value drop ABI");
+                managed_refs.insert(
+                    *symbol,
+                    module.declare_func_in_func(rt.core[index], &mut ctx.func),
+                );
+            }
+        }
+    }
     for (name, scanner) in &child_scanners {
         let scanner = scanner.map(|id| module.declare_func_in_func(id, &mut ctx.func));
         scanner_refs.insert(name.clone(), scanner);
@@ -3128,6 +3197,11 @@ pub(super) fn compile_tagged_scanner<M: Module>(
             let offset = ((1 + slot) * 8) as i32;
             let (name, size) = match kind {
                 Payload::Scalar => continue,
+                Payload::Managed(symbol) => {
+                    let child = builder.ins().load(ptr_ty, MemFlags::new(), payload, offset);
+                    builder.ins().call(managed_refs[symbol], &[child]);
+                    continue;
+                }
                 Payload::Str => {
                     let child = builder.ins().load(ptr_ty, MemFlags::new(), payload, offset);
                     builder.ins().call(drop_str, &[child]);

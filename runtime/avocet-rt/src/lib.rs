@@ -92,3 +92,5 @@ pub use task::{
     avocet_task_scope_enter, avocet_task_scope_exit, avocet_task_sleep_ms, avocet_task_spawn,
     block_on, task_scope, task_scope_with_token, task_timeout,
 };
+mod values;
+pub use values::ValueKind;

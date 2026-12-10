@@ -14,6 +14,7 @@ use cranelift_codegen::ir::Block;
 /// The runtime copies of the `std.collections` and `std.arena` layouts.
 #[derive(Clone, Copy)]
 pub(super) struct CowRefs {
+    map_copy: FuncRef,
     pub(super) list_copy: FuncRef,
     pub(super) arena_clone: FuncRef,
 }
@@ -24,6 +25,7 @@ impl CowRefs {
             core(symbol).ok_or_else(|| format!("runtime symbol '{symbol}' is not in CORE_FNS"))
         };
         Ok(Self {
+            map_copy: get("avocet_map_copy")?,
             list_copy: get("avocet_list_copy")?,
             arena_clone: get("avocet_arena_clone")?,
         })
@@ -65,7 +67,7 @@ pub(super) fn updated_receiver<'a>(
 
 /// Whether copy-on-write can copy a value of type `ty`.
 pub(super) fn copyable(meta: &ProgramMeta<'_>, ty: &Ty) -> bool {
-    matches!(ty, Ty::List(_) | Ty::Tuple(_))
+    matches!(ty, Ty::List(_) | Ty::Tuple(_) | Ty::Map { .. })
         || jit_ownership::pool_elem(ty).is_some()
         || meta.struct_def(ty).is_some()
 }
@@ -96,6 +98,10 @@ pub(super) fn copy_value(
     old: Value,
     ty: &Ty,
 ) -> Result<Value, String> {
+    if matches!(ty, Ty::Map { .. }) {
+        let call = builder.ins().call(cow.map_copy, &[old]);
+        return Ok(builder.inst_results(call)[0]);
+    }
     if let Ty::List(elem) = ty {
         let call = builder.ins().call(cow.list_copy, &[old]);
         let copy = builder.inst_results(call)[0];

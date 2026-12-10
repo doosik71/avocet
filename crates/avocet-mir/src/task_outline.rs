@@ -13,6 +13,16 @@ pub(crate) fn outline_tasks(program: &mut MirProgram) -> bool {
     let mut outliner = Outliner {
         first: program.functions.len(),
         outlined: Vec::new(),
+        value_targets: program
+            .functions
+            .iter()
+            .filter(|f| {
+                !f.sig.is_async
+                    && f.sig.generic_params.is_empty()
+                    && f.sig.params.iter().all(|p| !p.is_mut)
+            })
+            .map(|f| (f.sig.id, f.sig.name.clone()))
+            .collect(),
     };
     for f in program
         .functions
@@ -53,6 +63,7 @@ fn keep_used_locals(body: &MirBlock, locals: &mut [LocalInfo], params: &[HirPara
 struct Outliner {
     first: usize,
     outlined: Vec<MirFn>,
+    value_targets: std::collections::HashMap<FnId, String>,
 }
 
 impl Outliner {
@@ -149,8 +160,50 @@ impl Outliner {
                     }
                     _ => {}
                 }
-                for arg in args {
-                    self.expr(&mut arg.expr, locals, cfg);
+                let kernel = match callee {
+                    MirCallee::ImportedFunction { module, name } => {
+                        crate::kernel_safety::kernel_arg_index(module, name)
+                    }
+                    _ => None,
+                };
+                for (index, arg) in args.iter_mut().enumerate() {
+                    if Some(index) != kernel {
+                        self.expr(&mut arg.expr, locals, cfg);
+                    }
+                }
+            }
+            MirExprKind::Lambda { params, body } => {
+                if let Some(captures) = self.outline("closure", params, body, locals, cfg) {
+                    let target = &self.outlined.last().unwrap().sig.name;
+                    expr.kind = MirExprKind::Call {
+                        callee: MirCallee::ImportedFunction {
+                            module: "value".into(),
+                            name: format!("__closure${target}"),
+                        },
+                        args: captures
+                            .into_iter()
+                            .map(|expr| MirCallArg {
+                                span: expr.span,
+                                expr,
+                                pass_by_mut: false,
+                            })
+                            .collect(),
+                    };
+                }
+            }
+            MirExprKind::FnRef(id) if self.value_targets.contains_key(id) => {
+                expr.kind = MirExprKind::Call {
+                    callee: MirCallee::ImportedFunction {
+                        module: "value".into(),
+                        name: format!("__closure${}", self.value_targets[id]),
+                    },
+                    args: Vec::new(),
+                };
+            }
+            MirExprKind::MapLit(entries) => {
+                for entry in entries {
+                    self.expr(&mut entry.key, locals, cfg);
+                    self.expr(&mut entry.value, locals, cfg);
                 }
             }
             MirExprKind::Unary { operand, .. }
@@ -285,7 +338,7 @@ impl Outliner {
             sig: FnSig {
                 id: FnId(id),
                 is_pub: false,
-                is_async: true,
+                is_async: kind != "closure",
                 name,
                 generic_params: Vec::new(),
                 generic_bounds: Vec::new(),
