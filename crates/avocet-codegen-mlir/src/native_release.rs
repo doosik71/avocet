@@ -1,6 +1,6 @@
 //! Selects the optimized MLIR operations with executable host runtime lowering.
 
-use std::fmt::Write;
+use std::{collections::HashSet, fmt::Write};
 
 use avocet_hir::Ty;
 use avocet_mir::{MirProgram, ParamOwnership};
@@ -10,10 +10,14 @@ use crate::llvm_lower::{
     builtin_name, emit_llvm_module, host_llvm_triple, native_user_symbol, string_attr,
     verify_llvm_ir,
 };
+use crate::{ContractOptStats, MlirLowerOptions, lower_mir_to_mlir, verify_mlir_module};
 
-/// Checks that every emitted body uses the executable LLVM subset. Analysis IR can represent
-/// more operations, including operations for which the textual emitter uses stand-ins.
-pub fn native_release_support(program: &MirProgram, module: &MlirModule) -> Result<(), String> {
+/// Lowers a host module for executable LLVM emission, preserving the source CFG's loop exits
+/// and signed arithmetic. Analysis IR also offers structured loop and SIMD lowerings.
+pub fn prepare_native_release(
+    program: &MirProgram,
+    options: &MlirLowerOptions,
+) -> Result<(MlirModule, ContractOptStats), String> {
     let supported_ty = |ty: &Ty| {
         matches!(ty, Ty::I64 | Ty::Bool | Ty::Str | Ty::Unit)
             || matches!(ty, Ty::List(elem) if **elem == Ty::I64)
@@ -40,12 +44,36 @@ pub fn native_release_support(program: &MirProgram, module: &MlirModule) -> Resu
             ));
         }
     }
+    let mut module = lower_mir_to_mlir(program, options);
+    verify_mlir_module(&module)?;
+    let mut checks = ContractOptStats::default();
+    for func in &mut module.functions {
+        if func.blocks.is_empty() {
+            continue;
+        }
+        let redundant = crate::bounds_flow::redundant_checks(func);
+        for (block_idx, block) in func.blocks.iter_mut().enumerate() {
+            let mut op_idx = 0;
+            block.ops.retain(|op| {
+                let remove = redundant.contains(&(block_idx, op_idx));
+                op_idx += 1;
+                if matches!(op, MlirOp::AvocetBoundsCheck { .. }) {
+                    checks.total_bounds_checks += 1;
+                    checks.eliminated_bounds_checks += usize::from(remove);
+                    checks.retained_bounds_checks += usize::from(!remove);
+                }
+                !remove
+            });
+        }
+    }
+    crate::scf_memref_lower::lower_scf_memref(&mut module, false);
+    verify_mlir_module(&module)?;
     for func in &module.functions {
         if func.blocks.is_empty() {
             return Err(format!("native LLVM has no body for '{}'", func.name));
         }
         for block in &func.blocks {
-            check_ops(&block.ops, module).map_err(|op| {
+            check_ops(&block.ops, &module).map_err(|op| {
                 format!(
                     "operation '{op}' in '{}' has no executable LLVM lowering",
                     func.name
@@ -53,14 +81,20 @@ pub fn native_release_support(program: &MirProgram, module: &MlirModule) -> Resu
             })?;
         }
     }
-    Ok(())
+    Ok((module, checks))
 }
 
 fn check_ops(ops: &[MlirOp], module: &MlirModule) -> Result<(), String> {
+    let mut positive_constants = HashSet::new();
     for op in ops {
         let supported = match op {
-            MlirOp::ConstInt { .. }
-            | MlirOp::ConstBool { .. }
+            MlirOp::ConstInt { result, value, ty } => {
+                if *ty == MlirType::I64 && *value > 0 {
+                    positive_constants.insert(result);
+                }
+                true
+            }
+            MlirOp::ConstBool { .. }
             | MlirOp::ConstIndex { .. }
             | MlirOp::IndexCast { .. }
             | MlirOp::CmpI { .. }
@@ -68,9 +102,12 @@ fn check_ops(ops: &[MlirOp], module: &MlirModule) -> Result<(), String> {
             | MlirOp::AvocetAssume { .. }
             | MlirOp::AvocetAssert { .. }
             | MlirOp::AvocetDup { .. } => true,
-            MlirOp::ArithIntBin { op, .. } => {
-                !matches!(op, ArithIntBinOp::DivSI | ArithIntBinOp::RemSI)
-            }
+            MlirOp::ArithIntBin { op, rhs, ty, .. } => match op {
+                ArithIntBinOp::DivSI | ArithIntBinOp::RemSI => {
+                    *ty == MlirType::I64 && positive_constants.contains(rhs)
+                }
+                _ => true,
+            },
             MlirOp::AvocetDrop { ty, .. } => *ty == MlirType::AvocetStr || is_word_list(ty),
             MlirOp::MemRefDim { memref_ty, .. } => is_word_list(memref_ty),
             MlirOp::MemRefLoad {
@@ -135,7 +172,7 @@ fn is_word_list(ty: &MlirType) -> bool {
     matches!(ty, MlirType::MemRefDyn(elem) | MlirType::TensorDyn(elem) if **elem == MlirType::I64)
 }
 
-/// Emits host LLVM IR after [`native_release_support`] has approved the optimized module.
+/// Emits host LLVM IR from a module produced by [`prepare_native_release`].
 pub fn native_release_ir(
     module: &MlirModule,
     require_main: bool,

@@ -17,6 +17,53 @@ fn temp_file(prefix: &str, ext: &str) -> std::path::PathBuf {
 }
 
 #[test]
+fn release_while_keeps_the_check_after_an_index_overwrite() {
+    let source = temp_file("avocet_llvm_while_guard", "avo");
+    fs::write(
+        &source,
+        r#"
+fn make_list() -> [i64] {
+    return [10, 20]
+}
+
+fn collect(xs: [i64], rounds: i64, reset: bool) -> i64 {
+    let mut pos = 0
+    let mut remaining = rounds
+    let mut total = 0
+    while remaining > 0 {
+        total += xs[pos]
+        if reset {
+            pos = -1
+        }
+        total += xs[pos]
+        total += xs[pos]
+        remaining -= 1
+    }
+    return total
+}
+
+pub fn main() {
+    print(collect(make_list(), 2, true))
+}
+"#,
+    )
+    .unwrap();
+    let output = Command::new(avocet_bin())
+        .args(["run", "--release"])
+        .arg(&source)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(101), "{output:?}");
+    if std::env::var_os("AVOCET_TEST_REQUIRE_LLVM").is_some() {
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("falling back to Cranelift"),
+            "{output:?}"
+        );
+    }
+    fs::remove_file(source).unwrap();
+}
+
+#[test]
 fn release_uses_llvm_for_runtime_calls_and_matches_debug_and_fallback() {
     let source = temp_file("avocet_llvm_runtime", "avo");
     let exe_ext = if cfg!(windows) { "exe" } else { "bin" };

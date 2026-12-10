@@ -1,7 +1,7 @@
 // Week 37 SIMD Benchmark 1: `scale_add` (DAXPY) + `par.reduce` checksum
 // Hardware-independent Avocet source lowered through:
 //   MLIR: `std.par.zip_map` -> `linalg.generic` -> One-Shot Bufferization -> `affine.for` + `vector.fma`
-//   Native: `avocet-rt::simd` AVX2+FMA (`_mm256_fmadd_pd`) / ARM NEON (`vfmaq_f64`)
+//   Timed native executable: Cranelift calls avocet-rt SIMD with separate multiply and add.
 
 pub fn scale_add(a: [f64], b: [f64], alpha: f64) -> [f64]
     requires a.len == b.len

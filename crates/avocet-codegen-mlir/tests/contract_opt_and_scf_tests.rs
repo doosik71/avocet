@@ -18,6 +18,33 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
+#[test]
+fn while_bounds_facts_survive_only_checked_paths() {
+    let (_, _, stats, lowered) = compile_scf_memref(
+        "while_paths.avo",
+        r#"
+pub fn collect(xs: [i64], initial: i64, rounds: i64, reset: bool) -> i64 {
+    let mut pos = initial
+    let mut left = rounds
+    let mut result = 0
+    while left > 0 {
+        result += xs[pos]
+        if reset {
+            pos = -1
+        }
+        result += xs[pos]
+        result += xs[pos]
+        left -= 1
+    }
+    return result
+}
+"#,
+    );
+    assert_eq!(stats.total_bounds_checks, 3);
+    assert_eq!(stats.eliminated_bounds_checks, 1);
+    assert_eq!(lowered.lowered_bounds_traps, 2);
+}
+
 fn compile_scf_memref(
     name: &str,
     code: &str,

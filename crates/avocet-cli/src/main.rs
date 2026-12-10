@@ -1889,28 +1889,32 @@ fn build_with_profile(
                 .as_ref()
                 .map(|_| "explicit native targets use Cranelift"))
             .map_or_else(
-                || llvm::native_release_support(mir, &rel.module),
+                || llvm::prepare_native_release(mir, &opts),
                 |reason| Err(reason.into()),
             )
-            .and_then(|()| {
+            .and_then(|prepared| {
                 llvm::find_llvm_o3_compiler()
+                    .map(|tool| (prepared, tool))
                     .ok_or_else(|| "LLVM compiler unavailable (clang or llc)".into())
             });
         match selection {
-            Ok(tool) => {
+            Ok(((module, checks), tool)) => {
                 let report =
                     avocet_codegen_cranelift::build_host_object(mir, build, |emit_c_main| {
                         let start = Instant::now();
-                        let ir = llvm::native_release_ir(
-                            &rel.module,
-                            !build.emit_object_only,
-                            emit_c_main,
-                        )?;
+                        let ir =
+                            llvm::native_release_ir(&module, !build.emit_object_only, emit_c_main)?;
                         write_ir(&ir)?;
                         let object = llvm::compile_llvm_ir_with(&tool, &ir)?;
                         Ok((object, start.elapsed().as_secs_f64() * 1000.0))
                     })?;
-                return Ok((report, format!("{summary} [LLVM -O3: {tool}]")));
+                return Ok((
+                    report,
+                    format!(
+                        "{summary} [LLVM -O3: {tool}, cfg-bce={}/{}]",
+                        checks.eliminated_bounds_checks, checks.total_bounds_checks
+                    ),
+                ));
             }
             Err(reason) => {
                 eprintln!("warning: LLVM Release unavailable: {reason}; falling back to Cranelift")

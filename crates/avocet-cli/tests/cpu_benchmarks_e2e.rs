@@ -146,6 +146,22 @@ fn mir_and_mlir_tuning_passes_inline_hot_loops_promote_stack_and_elide_fbip_dups
     );
 
     // 3. `parser_scan.avo`: `is_digit` helper must be inlined into the inner digit-scanning loop!
+    let sort = Command::new(avocet_bin())
+        .args(["emit-mlir", "--pretty", "--lower-scf"])
+        .arg(cpu_dir.join("sort_bench.avo"))
+        .output()
+        .unwrap();
+    assert!(sort.status.success(), "{sort:?}");
+    let sort = String::from_utf8(sort.stdout).unwrap();
+    assert!(
+        sort.lines().any(|line| {
+            line.contains("@sift_down(")
+                && line
+                    .split_once("avocet.bounds_checks_eliminated = ")
+                    .is_some_and(|(_, rest)| rest.starts_with(|c: char| matches!(c, '1'..='9')))
+        }),
+        "heapsort should eliminate at least one check inside sift_down"
+    );
     let parse_path = cpu_dir.join("parser_scan.avo");
     let parse_src = SourceFile::new("parser_scan.avo", fs::read_to_string(&parse_path).unwrap());
     let parse_ast = avocet_parser::parse(&parse_src);
@@ -238,10 +254,10 @@ fn cpu_benchmarks_parity_and_timing_against_c_o3_and_rust_o3() {
         .is_ok_and(|o| o.status.success());
 
     let benches = [
-        ("numeric_loop", "2400000000"),
-        ("sort_bench", "3220961263"),
-        ("tree_update", "39999997"),
-        ("parser_scan", "938116320"),
+        ("numeric_loop", "2399999909"),
+        ("sort_bench", "3218632609"),
+        ("tree_update", "199999997"),
+        ("parser_scan", "3752465280"),
     ];
 
     // Measure empty-program process startup baseline for each toolchain so short-benchmark
@@ -258,6 +274,25 @@ fn cpu_benchmarks_parity_and_timing_against_c_o3_and_rust_o3() {
         .expect("build noop avo");
     assert!(nb.status.success());
     let (_, avo_startup_ms) = measure_median_ms(&noop_avo_bin, 5);
+    let has_llvm = String::from_utf8_lossy(&nb.stdout).contains("[LLVM -O3:");
+    let cranelift_startup_ms = if has_llvm {
+        let nb = Command::new(avocet_bin())
+            .args(["build", "--release"])
+            .arg(&noop_avo_src)
+            .arg("-o")
+            .arg(&noop_avo_bin)
+            .env(
+                "AVOCET_LLVM_CLANG",
+                noop_avo_src.with_extension("missing-llvm"),
+            )
+            .output()
+            .unwrap();
+        assert!(nb.status.success(), "{nb:?}");
+        assert!(String::from_utf8_lossy(&nb.stdout).contains("[Cranelift fallback]"));
+        measure_median_ms(&noop_avo_bin, 5).1
+    } else {
+        avo_startup_ms
+    };
     let _ = fs::remove_file(&noop_avo_src);
     let _ = fs::remove_file(&noop_avo_bin);
 
@@ -300,7 +335,7 @@ fn cpu_benchmarks_parity_and_timing_against_c_o3_and_rust_o3() {
     };
 
     println!(
-        "\n=== Phase 2 CPU Benchmark Results (median of 5 runs; startup: avo={avo_startup_ms:.2}ms, c={}, rs={}) ===",
+        "\n=== CPU benchmarks (median of 5 runs; startup: release={avo_startup_ms:.2}ms, Cranelift={cranelift_startup_ms:.2}ms, C={}, Rust={}) ===",
         c_startup_ms.map_or_else(|| "n/a".into(), |v| format!("{v:.2}ms")),
         rs_startup_ms.map_or_else(|| "n/a".into(), |v| format!("{v:.2}ms")),
     );
@@ -310,7 +345,7 @@ fn cpu_benchmarks_parity_and_timing_against_c_o3_and_rust_o3() {
     );
     println!("{}", "-".repeat(82));
 
-    for (name, expected_hint) in benches {
+    for (name, expected) in benches {
         let avo_src = cpu_dir.join(format!("{name}.avo"));
         let avo_bin = temp_bin(&format!("{name}_avo"));
 
@@ -330,6 +365,13 @@ fn cpu_benchmarks_parity_and_timing_against_c_o3_and_rust_o3() {
         );
 
         let (avo_out, avo_ms) = measure_median_ms(&avo_bin, 5);
+        assert_eq!(avo_out, expected, "unexpected Avocet checksum for {name}");
+        let build_stdout = String::from_utf8_lossy(&build.stdout);
+        let llvm = build_stdout.contains("[LLVM -O3:");
+        let backend = if llvm { "LLVM" } else { "Cranelift" };
+        if !llvm {
+            println!("{name}: {}", String::from_utf8_lossy(&build.stderr).trim());
+        }
         let _ = fs::remove_file(&avo_bin);
 
         // 2. Compile & run C `-O3` reference if clang/gcc is installed.
@@ -386,8 +428,12 @@ fn cpu_benchmarks_parity_and_timing_against_c_o3_and_rust_o3() {
             None
         };
 
-        let _ = expected_hint;
-        let avo_net = (avo_ms - avo_startup_ms).max(0.1);
+        let startup = if llvm {
+            avo_startup_ms
+        } else {
+            cranelift_startup_ms
+        };
+        let avo_net = (avo_ms - startup).max(0.1);
         let c_net = c_res.zip(c_startup_ms).map(|(v, st)| (v - st).max(0.1));
         let rs_net = rs_res.zip(rs_startup_ms).map(|(v, st)| (v - st).max(0.1));
         let c_str = c_res.map_or_else(|| "n/a".to_string(), |v| format!("{v:.2}"));
@@ -398,7 +444,7 @@ fn cpu_benchmarks_parity_and_timing_against_c_o3_and_rust_o3() {
             |cn| format!("{:.1}%", (cn / avo_net) * 100.0),
         );
         println!(
-            "{name:<14} | {avo_ms:>10.2} | {c_str:>10} | {avo_net:>10.2} | {c_net_str:>10} | {ratio_str:>10}  (rs_net={rs_net_str}, out={avo_out})"
+            "{name:<14} | {avo_ms:>10.2} | {c_str:>10} | {avo_net:>10.2} | {c_net_str:>10} | {ratio_str:>10}  (backend={backend}, rs_net={rs_net_str}, out={avo_out})"
         );
     }
 }

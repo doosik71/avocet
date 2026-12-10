@@ -41,9 +41,13 @@ pub struct ScfMemRefLowerStats {
 
 /// Progressively lowers an `avocet` [`MlirModule`] into `scf` + `memref` + `arith` dialects.
 pub fn lower_avocet_to_scf_memref(module: &mut MlirModule) -> ScfMemRefLowerStats {
+    lower_scf_memref(module, true)
+}
+
+pub(crate) fn lower_scf_memref(module: &mut MlirModule, lift_loops: bool) -> ScfMemRefLowerStats {
     let mut stats = ScfMemRefLowerStats::default();
     for func in &mut module.functions {
-        let fstats = lower_func_to_scf_memref(func);
+        let fstats = lower_func_to_scf_memref(func, lift_loops);
         stats.bufferized_slots += fstats.bufferized_slots;
         stats.memref_loads += fstats.memref_loads;
         stats.memref_stores += fstats.memref_stores;
@@ -91,7 +95,7 @@ impl FreshSsa {
     }
 }
 
-fn lower_func_to_scf_memref(func: &mut MlirFunc) -> ScfMemRefLowerStats {
+fn lower_func_to_scf_memref(func: &mut MlirFunc, lift_loops: bool) -> ScfMemRefLowerStats {
     let mut stats = ScfMemRefLowerStats::default();
     if func.blocks.is_empty() {
         return stats;
@@ -700,7 +704,9 @@ fn lower_func_to_scf_memref(func: &mut MlirFunc) -> ScfMemRefLowerStats {
     }
 
     // Phase C: Lift canonical counted `while i < upper { ...; i += step }` CFG loops into `scf.for`!
-    stats.scf_for_loops += lift_canonical_while_loops(func, &mut fresh);
+    if lift_loops {
+        stats.scf_for_loops += lift_canonical_while_loops(func, &mut fresh);
+    }
 
     stats
 }

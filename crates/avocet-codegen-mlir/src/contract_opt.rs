@@ -348,6 +348,7 @@ fn optimize_func_contracts(func: &mut MlirFunc) -> ContractOptStats {
     if func.blocks.is_empty() {
         return stats;
     }
+    let redundant = crate::bounds_flow::redundant_checks(func);
 
     // 1. Build SSA -> SymTerm provenance map across the function.
     let mut ssa_term: HashMap<String, SymTerm> = HashMap::new();
@@ -465,7 +466,7 @@ fn optimize_func_contracts(func: &mut MlirFunc) -> ContractOptStats {
         }
 
         let mut new_ops = Vec::with_capacity(bb.ops.len());
-        for op in std::mem::take(&mut bb.ops) {
+        for (op_idx, op) in std::mem::take(&mut bb.ops).into_iter().enumerate() {
             if let MlirOp::AvocetBoundsCheck {
                 ref base_name,
                 ref index,
@@ -483,7 +484,7 @@ fn optimize_func_contracts(func: &mut MlirFunc) -> ContractOptStats {
                     .as_ref()
                     .is_some_and(|t| env.proves_in_bounds(t, base_name));
 
-                if proven {
+                if proven || redundant.contains(&(bb_idx, op_idx)) {
                     stats.eliminated_bounds_checks += 1;
                     // Proven safe: eliminate bounds check completely!
                     continue;

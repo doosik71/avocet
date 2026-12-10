@@ -1,8 +1,8 @@
-/* Week 37 SIMD Benchmark 1 (Reference): Manual C AVX2+FMA `scale_add` (DAXPY) + sum reduction */
+/* Manual C AVX2 scale-add and sum with separately rounded multiplication and addition. */
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX2__)
 #include <immintrin.h>
 #endif
 
@@ -11,7 +11,7 @@ static double *scale_add_simd(const double *restrict a, const double *restrict b
     double *out = (double *)malloc(n * sizeof(double));
     if (!out) exit(1);
     size_t i = 0;
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX2__)
     __m256d va = _mm256_set1_pd(alpha);
     for (; i + 16 <= n; i += 16) {
         __m256d a0 = _mm256_loadu_pd(a + i);
@@ -22,15 +22,15 @@ static double *scale_add_simd(const double *restrict a, const double *restrict b
         __m256d b2 = _mm256_loadu_pd(b + i + 8);
         __m256d a3 = _mm256_loadu_pd(a + i + 12);
         __m256d b3 = _mm256_loadu_pd(b + i + 12);
-        _mm256_storeu_pd(out + i, _mm256_fmadd_pd(va, a0, b0));
-        _mm256_storeu_pd(out + i + 4, _mm256_fmadd_pd(va, a1, b1));
-        _mm256_storeu_pd(out + i + 8, _mm256_fmadd_pd(va, a2, b2));
-        _mm256_storeu_pd(out + i + 12, _mm256_fmadd_pd(va, a3, b3));
+        _mm256_storeu_pd(out + i, _mm256_add_pd(_mm256_mul_pd(va, a0), b0));
+        _mm256_storeu_pd(out + i + 4, _mm256_add_pd(_mm256_mul_pd(va, a1), b1));
+        _mm256_storeu_pd(out + i + 8, _mm256_add_pd(_mm256_mul_pd(va, a2), b2));
+        _mm256_storeu_pd(out + i + 12, _mm256_add_pd(_mm256_mul_pd(va, a3), b3));
     }
     for (; i + 4 <= n; i += 4) {
         __m256d x = _mm256_loadu_pd(a + i);
         __m256d y = _mm256_loadu_pd(b + i);
-        _mm256_storeu_pd(out + i, _mm256_fmadd_pd(va, x, y));
+        _mm256_storeu_pd(out + i, _mm256_add_pd(_mm256_mul_pd(va, x), y));
     }
 #endif
     for (; i < n; ++i) {

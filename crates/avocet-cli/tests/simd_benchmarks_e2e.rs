@@ -8,15 +8,16 @@
 //! 3. `avocet test` / Cranelift JIT & AOT execute `std.par.map`, `std.par.zip_map`, and
 //!    `std.par.reduce` (both hardware SIMD fast-paths and general arbitrary lambdas across
 //!    `f32`, `f64`, and `i64`) with exact numerical accuracy.
-//! 4. Release native benchmarks (`scale_add` DAXPY and fused `dot_reduce`) match manual C
-//!    AVX2+FMA SIMD (`gcc -O3 -mavx2 -mfma` with `<immintrin.h>`) in both output parity and
-//!    throughput!
+//! 4. Release native benchmarks link the runtime SIMD kernels and compare checksums and
+//!    throughput against C intrinsics implementations.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
+
+use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -251,6 +252,10 @@ fn simd_benchmarks_scale_add_and_dot_reduce_match_manual_c_simd() {
     fs::write(&empty_avo, "pub fn main() {}\n").unwrap();
     let st = Command::new(avocet_bin())
         .args(["build", "--release", "-o"])
+        .env(
+            "AVOCET_LLVM_CLANG",
+            empty_avo.with_extension("missing-llvm"),
+        )
         .arg(&empty_avo_bin)
         .arg(&empty_avo)
         .output()
@@ -280,15 +285,15 @@ fn simd_benchmarks_scale_add_and_dot_reduce_match_manual_c_simd() {
     };
 
     eprintln!(
-        "\n=== Week 37 SIMD Benchmarks vs Manual C AVX2+FMA (startup baseline: avo={avo_base_ms:.2}ms, c={:?}ms) ===",
+        "\n=== Runtime SIMD vs manual C SIMD (startup: Cranelift={avo_base_ms:.2}ms, C={:?}ms) ===",
         c_base_ms.map(|v| format!("{v:.2}"))
     );
 
-    for (name, bytes_per_run) in [
+    for (name, bytes_per_run, runtime_symbol) in [
         // scale_add: 1M f64 * (8B read a + 8B read b + 8B write c + 8B read c in sum) * 25 iters = 800 MB
-        ("scale_add", 800.0e6_f64),
+        ("scale_add", 800.0e6_f64, "avocet_par_scale_add_f64"),
         // dot_reduce: 2M f64 * (8B read a + 8B read b) * 150 iters = 4800 MB
-        ("dot_reduce", 4800.0e6_f64),
+        ("dot_reduce", 4800.0e6_f64, "avocet_par_dot_f64"),
     ] {
         let avo_src = simd_dir.join(format!("{name}.avo"));
         let avo_bin = temp_path(&format!("{name}_avo"), ext);
@@ -304,6 +309,35 @@ fn simd_benchmarks_scale_add_and_dot_reduce_match_manual_c_simd() {
             String::from_utf8_lossy(&build.stdout),
             String::from_utf8_lossy(&build.stderr)
         );
+        let obj_path = temp_path(name, "o");
+        let object_build = Command::new(avocet_bin())
+            .args(["build", "--release", "--emit-obj", "-o"])
+            .arg(&obj_path)
+            .arg(&avo_src)
+            .output()
+            .unwrap();
+        assert!(object_build.status.success(), "{object_build:?}");
+        let bytes = fs::read(&obj_path).unwrap();
+        let object = object::File::parse(bytes.as_slice()).unwrap();
+        assert!(
+            object.sections().any(|section| {
+                section.relocations().any(|(_, relocation)| {
+                    let RelocationTarget::Symbol(index) = relocation.target() else {
+                        return false;
+                    };
+                    object.symbol_by_index(index).is_ok_and(|symbol| {
+                        symbol.is_undefined()
+                            && symbol
+                                .name()
+                                .is_ok_and(|name| name.trim_start_matches('_') == runtime_symbol)
+                    })
+                })
+            }),
+            "{name} should reference {runtime_symbol} from generated code"
+        );
+        fs::remove_file(obj_path).unwrap();
+        assert!(String::from_utf8_lossy(&build.stdout).contains("[Cranelift fallback]"));
+        eprintln!("{name}: Cranelift calls {runtime_symbol}");
         let (avo_out, avo_raw_ms) = measure_median_ms(&avo_bin, 5);
         let avo_net_ms = (avo_raw_ms - avo_base_ms).max(0.1);
         let avo_gbps = (bytes_per_run / 1e9) / (avo_net_ms / 1000.0);
@@ -316,7 +350,13 @@ fn simd_benchmarks_scale_add_and_dot_reduce_match_manual_c_simd() {
             cmd.arg("-O3");
             #[cfg(target_arch = "x86_64")]
             {
-                cmd.args(["-mavx2", "-mfma"]);
+                cmd.arg("-mavx2");
+                if name == "dot_reduce" {
+                    cmd.arg("-mfma");
+                }
+            }
+            if name == "scale_add" {
+                cmd.arg("-ffp-contract=off");
             }
             let c_build = cmd
                 .arg("-o")
