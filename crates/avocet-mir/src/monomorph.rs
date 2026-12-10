@@ -445,7 +445,8 @@ fn subst_contract(c: &mut HirContract, subst: &HashMap<String, Ty>) {
     subst_hir_expr(&mut c.condition, subst);
 }
 
-fn subst_hir_expr(expr: &mut HirExpr, subst: &HashMap<String, Ty>) {
+/// Substitutes type parameters in contract and invariant expressions.
+pub fn subst_hir_expr(expr: &mut HirExpr, subst: &HashMap<String, Ty>) {
     expr.ty = subst_ty(&expr.ty, subst);
     match &mut expr.kind {
         HirExprKind::Unary { operand, .. }

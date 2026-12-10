@@ -1107,7 +1107,7 @@ impl<'a> CfgFnBuilder<'a> {
                             },
                             condition: strip_contract_keyword(&inv.raw_text, "invariant"),
                             target: Some(target_name.clone()),
-                            operand: None,
+                            operand: Some(result_op.clone()),
                             message: None,
                             site: None,
                             span: inv.span,
@@ -1242,7 +1242,15 @@ impl<'a> CfgFnBuilder<'a> {
                             operand: recv_op,
                             pass_by_mut: *is_mut_self,
                         });
-                        (format!(".{method}"), v)
+                        let imported_type = receiver.ty.named_type_name().filter(|name| {
+                            self.ctx.imported_structs.iter().any(|s| s.name == *name)
+                                || self.ctx.imported_enums.iter().any(|e| e.name == *name)
+                        });
+                        let callee = match imported_type {
+                            Some(name) => format!("{name}::{method}"),
+                            None => format!(".{method}"),
+                        };
+                        (callee, v)
                     }
                     MirCallee::BuiltinCast(ty) => (ty.to_string(), Vec::with_capacity(args.len())),
                     MirCallee::BuiltinPrint => {

@@ -780,6 +780,22 @@ fn compile_workspace_to_mir(
                 );
             }
         }
+        for imp in &mir_res.program.impls {
+            let Some(name) = imp.target_type.named_type_name() else {
+                continue;
+            };
+            if !imp.generic_params.is_empty() || name.contains('.') {
+                continue;
+            }
+            for method in &imp.methods {
+                if method.sig.is_pub && method.sig.generic_params.is_empty() {
+                    imported_modes.insert(
+                        format!("{}.{name}::{}", pkg.module_name, method.sig.name),
+                        method.cfg.params.iter().map(|p| p.ownership).collect(),
+                    );
+                }
+            }
+        }
         diagnostics.extend(mir_res.diagnostics);
         mir_programs.push(mir_res.program);
     }
@@ -851,10 +867,16 @@ fn run_check_dispatch(
                 Ok(c) => c,
                 Err(code) => return code,
             };
-            let mut diagnostics = Vec::new();
-            for module in &compiled.modules {
-                check_strict_memory(&module.source, &module.mir, &mut diagnostics);
-            }
+            let diagnostics = if strict_memory_check_requested() {
+                let modules: Vec<_> = compiled
+                    .modules
+                    .iter()
+                    .map(|module| (module.pkg.module_name.as_str(), &module.source, &module.mir))
+                    .collect();
+                avocet_codegen_cranelift::memory_coverage_diagnostics(&modules)
+            } else {
+                Vec::new()
+            };
             if dump_mir && diagnostics.is_empty() {
                 for m in &compiled.modules {
                     println!("=== module {} ===\n{}", m.pkg.name, m.mir.dump_cfg());
@@ -1315,8 +1337,12 @@ fn run_check(path: &Path, error_format: ErrorFormat, dump_mir: bool) -> ExitCode
 
         let mir = avocet_mir::lower_and_check_for_codegen(&source, &hir.program);
         diagnostics.extend(mir.diagnostics);
-        if !has_errors(&diagnostics) {
-            check_strict_memory(&source, &mir.program, &mut diagnostics);
+        if !has_errors(&diagnostics) && strict_memory_check_requested() {
+            diagnostics.extend(avocet_codegen_cranelift::memory_coverage_diagnostics(&[(
+                "",
+                &source,
+                &mir.program,
+            )]));
         }
         if dump_mir && diagnostics.is_empty() {
             mir_dump = Some(mir.program.dump_cfg());
@@ -1332,43 +1358,8 @@ fn run_check(path: &Path, error_format: ErrorFormat, dump_mir: bool) -> ExitCode
     emit_report(&report, error_format)
 }
 
-fn check_strict_memory(
-    source: &SourceFile,
-    program: &avocet_mir::MirProgram,
-    diagnostics: &mut Vec<avocet_diag::Diagnostic>,
-) {
-    use avocet_diag::{Diagnostic, ErrorCode, SpanRole};
-    use avocet_hir::Ty;
-
-    if std::env::var("AVOCET_STRICT_ALLOC_AUDIT").as_deref() != Ok("1") {
-        return;
-    }
-    let bodies = program
-        .functions
-        .iter()
-        .chain(program.impls.iter().flat_map(|imp| &imp.methods))
-        .filter(|f| f.sig.generic_params.is_empty())
-        .map(|f| (&f.cfg, f.sig.span))
-        .chain(program.tests.iter().map(|t| (&t.cfg, t.span)));
-    for (cfg, span) in bodies {
-        // u64 bindings use the tree emitter, which does not manage Perceus references.
-        let has_u64_binding = cfg.return_type == Ty::U64
-            || cfg.params.iter().any(|p| p.ty == Ty::U64)
-            || cfg.locals.iter().any(|l| l.ty == Ty::U64);
-        let has_heap_values = avocet_mir::needs_rc(&cfg.return_type)
-            || cfg.locals.iter().any(|l| avocet_mir::needs_rc(&l.ty))
-            || cfg.temps.iter().any(|t| avocet_mir::needs_rc(&t.ty));
-        if has_u64_binding && has_heap_values {
-            diagnostics.push(
-                Diagnostic::builder(
-                    ErrorCode::E4017,
-                    "Strict allocation auditing cannot track heap values in a body with u64 bindings.",
-                )
-                .with_span(source.diagnostic_span(span, SpanRole::Primary, None, true))
-                .build(),
-            );
-        }
-    }
+fn strict_memory_check_requested() -> bool {
+    std::env::var("AVOCET_STRICT_ALLOC_AUDIT").as_deref() == Ok("1")
 }
 
 fn run_test(path: &Path, filter: Option<&str>, error_format: ErrorFormat) -> ExitCode {

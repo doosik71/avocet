@@ -115,7 +115,7 @@ jobs:
           chmod +x "$probe_dir/bin/cc"
           PATH="$probe_dir/bin:$PATH" AVOCET_RT_DIR="$probe_dir/runtime/x86_64-unknown-linux-gnu/debug" \
             target/debug/avocet build --manifest-path "$workspace" -p app -o "$probe_dir/workspace_probe"
-          test "$("$probe_dir/workspace_probe")" = 14890000
+          test "$("$probe_dir/workspace_probe")" = 15890000
           cat > "$probe_dir/main.c" <<'EOF'
           #include <stdint.h>
           extern int64_t avocet_user_main(void);

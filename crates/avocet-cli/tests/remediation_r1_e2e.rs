@@ -123,6 +123,36 @@ fn strict_check_diagnoses_heap_values_in_u64_tree_bodies() {
 }
 
 #[test]
+fn strict_check_reports_other_heap_bodies_selected_for_the_tree_emitter() {
+    let dir = std::env::temp_dir().join(format!("avocet_strict_coverage_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("coverage.avo");
+    fs::write(
+        &file,
+        "fn legacy(d: i64) -> i64 {\n    let value = \"number {d}\"\n    return value.len() / d\n}\n\nfn native(n: i64) -> str {\n    return \"number {n}\"\n}\n",
+    )
+    .unwrap();
+    for (strict, count) in [("1", 1), ("0", 0)] {
+        let checked = avocet()
+            .env("AVOCET_STRICT_ALLOC_AUDIT", strict)
+            .args(["check", "--error-format", "ai-json"])
+            .arg(&file)
+            .output()
+            .unwrap();
+        let report = report(&checked);
+        assert!(checked.status.success(), "{report}");
+        let diagnostics = report["diagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), count, "{report}");
+        if let Some(diagnostic) = diagnostics.first() {
+            assert_eq!(diagnostic["code"], "W4019", "{report}");
+            assert_eq!(diagnostic["severity"], "warning", "{report}");
+            assert_eq!(diagnostic["spans"][0]["line"], 1, "{report}");
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn native_executables_report_zero_divisors_and_invalid_structs() {
     let dir = std::env::temp_dir().join(format!("avocet_r1_aot_{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();

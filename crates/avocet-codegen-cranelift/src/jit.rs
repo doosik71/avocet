@@ -692,8 +692,9 @@ impl<'a> ProgramMeta<'a> {
                         let owned = self
                             .owned_method_params
                             .get(&(tname.clone(), method.clone()))
-                            .is_some_and(|flags| flags.contains(&true));
-                        (local && callable && !owned).then(|| {
+                            .cloned()
+                            .unwrap_or_default();
+                        (local && callable).then(|| {
                             (
                                 jit_ownership::method_key(
                                     &format!("{module_name}.{tname}"),
@@ -701,7 +702,7 @@ impl<'a> ProgramMeta<'a> {
                                 ),
                                 NativeExport {
                                     return_type: qualify(ret),
-                                    owned_params: Vec::new(),
+                                    owned_params: owned,
                                 },
                             )
                         })

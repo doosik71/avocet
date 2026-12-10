@@ -8,10 +8,166 @@
 
 use std::collections::{HashMap, HashSet};
 
+use avocet_diag::{Diagnostic, ErrorCode, SourceFile, SpanRole};
 use avocet_hir::{HirEnum, HirEnumVariantKind, HirStruct, Ty};
 use avocet_mir::{MirFn, MirProgram};
+use cranelift_module::FuncId;
 
-use crate::jit::target_type_name;
+use crate::jit::{ProgramMeta, inline_imported_consts, prepare_program, target_type_name};
+
+/// Reports heap-using bodies selected for the tree emitter without compiling or running code.
+pub fn memory_coverage_diagnostics(
+    modules: &[(&str, &SourceFile, &MirProgram)],
+) -> Vec<Diagnostic> {
+    let raw: Vec<_> = modules.iter().map(|(name, _, mir)| (*name, *mir)).collect();
+    let prepared: Vec<_> = raw
+        .iter()
+        .map(|(name, mir)| {
+            let mut mir = prepare_program(mir);
+            inline_imported_consts(&mut mir, name, &raw);
+            mir
+        })
+        .collect();
+    let project: Vec<_> = raw
+        .iter()
+        .zip(&prepared)
+        .map(|((name, _), mir)| (*name, mir))
+        .collect();
+    // Selection needs unique IDs to associate call sites with definitions. No symbols or
+    // machine code are generated for these IDs.
+    let mut ids = (0..).map(FuncId::from_u32);
+    let mut imported_fns = HashMap::new();
+    let mut imported_native = HashMap::new();
+    let mut method_ids = HashMap::new();
+    let mut diagnostics = Vec::new();
+    for (index, ((name, source, _), mir)) in modules.iter().zip(&prepared).enumerate() {
+        let (structs, enums) = project_types(index, &project);
+        let mut methods = HashMap::new();
+        let mut owned_method_params = HashMap::new();
+        add_foreign_methods(
+            &foreign_methods(index, &project),
+            |method| {
+                method_ids
+                    .get(&(method.module, method.imp_idx, method.meth_idx))
+                    .copied()
+            },
+            &mut methods,
+            &mut owned_method_params,
+        );
+        let mut method_bodies = Vec::new();
+        for (imp_idx, imp) in mir.impls.iter().enumerate() {
+            if !imp.generic_params.is_empty() {
+                continue;
+            }
+            let ty = target_type_name(&imp.target_type);
+            for (meth_idx, method) in imp.methods.iter().enumerate() {
+                if method.sig.generic_params.is_empty() {
+                    let id = ids.next().unwrap();
+                    method_ids.insert((index, imp_idx, meth_idx), id);
+                    methods.insert(
+                        (ty.clone(), method.sig.name.clone()),
+                        (id, method.sig.return_type.clone(), false),
+                    );
+                    method_bodies.push((method, id));
+                }
+            }
+        }
+        let fn_ids = mir
+            .functions
+            .iter()
+            .map(|f| f.sig.generic_params.is_empty().then(|| ids.next().unwrap()))
+            .collect();
+        let mut meta = ProgramMeta {
+            gpu_sites: HashMap::new(),
+            structs: &structs,
+            struct_by_name: structs
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.name.clone(), i))
+                .collect(),
+            enums: &enums,
+            enum_by_name: enums
+                .iter()
+                .enumerate()
+                .map(|(i, e)| (e.name.clone(), i))
+                .collect(),
+            methods,
+            imported_fns: imported_fns.clone(),
+            fn_ids,
+            unique_fbip_fns: HashMap::new(),
+            foreign_fns: HashMap::new(),
+            owned_cfg_fns: HashSet::new(),
+            cfg_callees: HashMap::new(),
+            owned_params: Vec::new(),
+            owned_method_params,
+            imported_native: imported_native.clone(),
+            owned_imports: &mir.owned_imports,
+        };
+        meta.select_owned_cfg(&mir.functions, &mir.impls);
+        let native_ids: HashSet<_> = meta.cfg_callees.values().map(|(id, _)| *id).collect();
+        let bodies = mir
+            .functions
+            .iter()
+            .zip(&meta.fn_ids)
+            .filter_map(|(f, id)| Some((f, (*id)?)))
+            .chain(method_bodies)
+            .filter(|(f, id)| {
+                !meta.owned_cfg_fns.contains(id)
+                    && !(native_ids.contains(id)
+                        && (super::use_fbip_cfg_path(f)
+                            || super::contracted_fbip_general(f).is_some()
+                            || super::jit_ownership::par_kernel_fn(f)))
+            })
+            .map(|(f, _)| (&f.cfg, f.sig.span))
+            .chain(
+                mir.tests
+                    .iter()
+                    .filter(|test| !super::jit_ownership::use_owned_cfg_test(&test.cfg, &meta))
+                    .map(|test| (&test.cfg, test.span)),
+            );
+        let mut reported = HashSet::new();
+        for (cfg, span) in bodies {
+            use super::jit_ownership::passes_str_literal;
+            use avocet_mir::needs_rc;
+            let heap = needs_rc(&cfg.return_type)
+                || cfg.params.iter().any(|p| needs_rc(&p.ty))
+                || cfg.locals.iter().any(|l| needs_rc(&l.ty))
+                || cfg.temps.iter().any(|t| needs_rc(&t.ty))
+                || passes_str_literal(cfg);
+            if !heap || !reported.insert(span) {
+                continue;
+            }
+            let u64_binding = cfg.return_type == Ty::U64
+                || cfg.params.iter().any(|p| p.ty == Ty::U64)
+                || cfg.locals.iter().any(|l| l.ty == Ty::U64);
+            let (code, message) = if u64_binding {
+                (ErrorCode::E4017, "Strict allocation auditing cannot track heap values in a body with u64 bindings.".to_string())
+            } else {
+                (
+                    ErrorCode::W4019,
+                    format!(
+                        "Heap values in '{}' use the tree emitter and are outside Perceus reference tracking.",
+                        cfg.name
+                    ),
+                )
+            };
+            diagnostics.push(
+                Diagnostic::builder(code, message)
+                    .with_span(source.diagnostic_span(span, SpanRole::Primary, None, true))
+                    .build(),
+            );
+        }
+        imported_native.extend(meta.native_exports(name, mir));
+        for (f, id) in mir.functions.iter().zip(meta.fn_ids) {
+            if let Some(id) = id
+                && f.sig.is_pub
+            {
+                imported_fns.insert((name.to_string(), f.sig.name.clone()), id);
+            }
+        }
+    }
+    diagnostics
+}
 
 /// `ty` as another module spells it: a struct or enum `local` to `module` becomes
 /// `module.Name`.

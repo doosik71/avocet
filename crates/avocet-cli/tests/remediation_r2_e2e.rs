@@ -174,8 +174,22 @@ fn values_returned_across_packages_are_released() {
     assert!(checked.status.success(), "{checked:?}");
     let dump = String::from_utf8(checked.stdout).unwrap();
     assert!(dump.contains("drop_reuse(c)"), "{dump}");
+    assert!(dump.contains("drop_reuse(self)"), "{dump}");
+    assert!(dump.contains("geo.Counter::step(counter)"), "{dump}");
     assert!(!dump.contains("dup(counter)"), "{dump}");
     assert!(dump.contains("dup(original)"), "{dump}");
+    let coverage = Command::new(avocet)
+        .env("AVOCET_STRICT_ALLOC_AUDIT", "1")
+        .args(["check", "--error-format", "ai-json", "--manifest-path"])
+        .arg(&manifest)
+        .output()
+        .unwrap();
+    let coverage_report: serde_json::Value = serde_json::from_slice(&coverage.stdout).unwrap();
+    assert!(coverage.status.success(), "{coverage_report}");
+    assert_eq!(
+        coverage_report["summary"]["warnings"], 0,
+        "{coverage_report}"
+    );
     let inline = Command::new(avocet)
         .env("AVOCET_STRICT_ALLOC_AUDIT", "1")
         .arg("test")
@@ -213,7 +227,7 @@ fn values_returned_across_packages_are_released() {
             String::from_utf8_lossy(&run.stderr)
         );
         let stdout = String::from_utf8_lossy(&run.stdout);
-        assert_eq!(stdout.lines().last().unwrap_or_default().trim(), "14890000");
+        assert_eq!(stdout.lines().last().unwrap_or_default().trim(), "15890000");
     }
     let _ = fs::remove_dir_all(&root);
 }

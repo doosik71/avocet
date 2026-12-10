@@ -65,7 +65,7 @@ fn week51_programs_print_the_same_lines_in_debug_and_release() {
         ),
         (
             "remediation_r3_generic_struct.avo",
-            &["boxed 4 1 x", "small", "value 42"],
+            &["boxed 4 1 x", "small", "value 42", "checked 4"],
         ),
     ];
     let dir = scratch("native");
@@ -95,6 +95,36 @@ fn week51_inline_tests_pass_on_the_jit() {
         assert!(output.status.success(), "{name}: {}", text(&output));
         assert!(!text(&output).contains("memory audit failed"), "{name}");
     }
+}
+
+#[test]
+fn generic_record_invariants_trap_on_construction_and_assignment() {
+    let dir = scratch("generic_invariants");
+    let source = dir.join("main.avo");
+    let header = "struct Checked<T> {\n    value: T\n    count: i64\n    invariant count >= 0\n}\n";
+    for body in [
+        "let x = Checked<str> { value: \"x\", count: -1 }",
+        "let mut x = Checked<str> { value: \"x\", count: 1 }\n    x.count = -1",
+    ] {
+        fs::write(
+            &source,
+            format!("{header}fn main() {{\n    {body}\n}}\ntest \"invalid\" {{\n    {body}\n}}\n"),
+        )
+        .unwrap();
+        let jit = avocet()
+            .env("AVOCET_STRICT_ALLOC_AUDIT", "1")
+            .arg("test")
+            .arg(&source)
+            .output()
+            .unwrap();
+        assert_eq!(jit.status.code(), Some(1), "{}", text(&jit));
+        assert!(text(&jit).contains("E3014"), "{}", text(&jit));
+        for (profile, run) in run_native(&source, &dir) {
+            assert_eq!(run.status.code(), Some(101), "{profile}: {}", text(&run));
+            assert!(text(&run).contains("E3014"), "{profile}: {}", text(&run));
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

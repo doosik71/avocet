@@ -11,6 +11,7 @@ fn churn(n: i64) -> i64 {
         let xs = geo.squares(4)
         total += w.len() + xs[3]
         counter = geo.increment(counter)
+        counter = counter.step()
         i += 1
     }
     return total + counter.value
@@ -21,7 +22,7 @@ pub fn main() {
 }
 
 test "values from another package are released" {
-    assert churn(3) == 3 + 9 + 3 + 9 + 3 + 9 + 3
+    assert churn(3) == 3 + 9 + 3 + 9 + 3 + 9 + 6
 }
 
 test "shared records retain their value across a module call" {
@@ -30,4 +31,8 @@ test "shared records retain their value across a module call" {
     assert original.value == 0
     assert next.value == 1
     assert next.label == original.label
+    let stepped = original.step()
+    assert original.value == 0
+    assert stepped.value == 1
+    assert stepped.label == original.label
 }

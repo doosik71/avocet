@@ -9,6 +9,16 @@ struct Pair<A, B> {
     second: B
 }
 
+struct Checked<T> {
+    value: T
+    count: i64
+    invariant count >= 0
+}
+
+fn checked_text(n: i64) -> Checked<str> {
+    Checked<str> { value: "checked {n}", count: n }
+}
+
 fn unbox(b: Box<i64>) -> i64 {
     b.value
 }
@@ -47,6 +57,10 @@ test "heap fields are released in generic records and borrowed by scalar functio
     assert original.value == "value 7"
     assert copy.value == "updated"
     assert read_summary(Summary { values: [42] }) == 42
+    let mut checked = checked_text(7)
+    checked.count -= 1
+    assert checked.count == 6
+    assert checked.value == "checked 7"
 }
 
 fn main() {
@@ -59,4 +73,6 @@ fn main() {
     }
     let text = boxed_text(read_summary(Summary { values: [42] }))
     print(text.value)
+    let checked = checked_text(4)
+    print(checked.value)
 }

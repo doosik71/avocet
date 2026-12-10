@@ -610,7 +610,7 @@ pub(super) fn for_each_operand_mut(
 /// into locals and returns `std.par.map` / `zip_map` / `reduce` over its parameters with a
 /// lambda. The tree translator compiles the call into a fresh result list (or a scalar) and
 /// allocates nothing else, so native callers may treat the result as their own.
-fn par_kernel_fn(f: &MirFn) -> bool {
+pub(super) fn par_kernel_fn(f: &MirFn) -> bool {
     let cfg = &f.cfg;
     let scalar = |ty: &Ty| matches!(ty, Ty::I64 | Ty::F64 | Ty::F32 | Ty::Bool);
     let result_ok = match &cfg.return_type {
@@ -732,6 +732,12 @@ pub(super) fn specialize_cfg_records(program: &mut avocet_mir::MirProgram) {
                         field.ty = field.ty.substitute(&substitutions);
                         specialize(&mut field.ty, templates, instances, depth + 1);
                     }
+                    for invariant in &mut def.invariants {
+                        avocet_mir::monomorph::subst_hir_expr(
+                            &mut invariant.condition,
+                            &substitutions,
+                        );
+                    }
                     instances.insert(instance.clone(), def);
                 }
                 *ty = Ty::Named {
@@ -746,7 +752,7 @@ pub(super) fn specialize_cfg_records(program: &mut avocet_mir::MirProgram) {
     let templates: HashMap<_, _> = program
         .structs
         .iter()
-        .filter(|s| !s.generic_params.is_empty() && s.invariants.is_empty())
+        .filter(|s| !s.generic_params.is_empty())
         .map(|s| (s.name.clone(), s.clone()))
         .collect();
     if templates.is_empty() {
@@ -773,6 +779,17 @@ pub(super) fn specialize_cfg_records(program: &mut avocet_mir::MirProgram) {
                 | MirInst::Drop { ty, .. }
                 | MirInst::MakeUnique { ty, .. } => {
                     visit(ty);
+                }
+                MirInst::ContractCheck {
+                    kind: ContractCheckKind::Invariant { struct_name, .. },
+                    operand: Some(MirOperand::Place(record)),
+                    ..
+                } if templates.contains_key(struct_name) => {
+                    if let Some(Ty::Named { name, args }) = cfg_binding_ty(cfg, record)
+                        && args.is_empty()
+                    {
+                        *struct_name = name;
+                    }
                 }
                 MirInst::Assign { place, rvalue, .. } => {
                     let (record, type_name) = match rvalue {
@@ -820,7 +837,7 @@ pub(super) fn use_owned_cfg_test(cfg: &avocet_mir::MirCfgBody, meta: &ProgramMet
 /// Whether a call in `cfg` passes a string literal or an operator reads one (`s == "ok"`).
 /// The tree translator allocates such a literal and never releases it, so even an otherwise
 /// scalar body is emitted natively.
-fn passes_str_literal(cfg: &avocet_mir::MirCfgBody) -> bool {
+pub(super) fn passes_str_literal(cfg: &avocet_mir::MirCfgBody) -> bool {
     let literal = |op: &MirOperand| matches!(op, MirOperand::ConstStr(_));
     cfg.blocks
         .iter()
@@ -1960,7 +1977,7 @@ pub(super) fn resolve_shadowed_receivers(cfg: &mut avocet_mir::MirCfgBody) {
             let names_shadowed = callee
                 .split(['.', '[', ']'])
                 .any(|part| shadowed.contains(part));
-            if callee.starts_with('.') || !names_shadowed {
+            if callee.starts_with('.') || callee.contains("::") || !names_shadowed {
                 continue;
             }
             let binding = |name: &str| {

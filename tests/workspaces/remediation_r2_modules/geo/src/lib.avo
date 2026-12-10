@@ -32,3 +32,9 @@ pub fn increment(c: Counter) -> Counter
 {
     Counter { value: c.value + 1, label: c.label }
 }
+
+impl Counter {
+    pub fn step(self) -> Counter {
+        Counter { value: self.value + 1, label: self.label }
+    }
+}
