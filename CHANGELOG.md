@@ -134,6 +134,7 @@ Release 7 (Weeks 49–60) closes the remediation sprints R1–R5 and MEM-8: comp
 - `--release` uses LLVM for supported single-module host programs and falls back to Cranelift otherwise. Three CPU benchmarks miss the 90%-of-C target (`sort_bench` 40.8%, `tree_update` 76.2%, `parser_scan` 28.4%); tuning is scheduled for Week 79 (REL-2).
 - WebAssembly supports scalar function exports of core modules. WASI imports, the heap runtime and Component Model exports are scheduled for Weeks 61–62; `std.fs`, `std.path` and `std.time` are rejected on `wasm32-wasip2`.
 - `str.slice` takes byte offsets; use `chars()` for character positions.
+- The CI ASAN job excludes the Cranelift `aot_build_tests` and `ui_jit_tests`. AOT tests link a runtime built with the sanitizer through plain rustc, and cranelift-jit 0.116 overflows X86PCRel4 relocations under ASAN. Upgrading Cranelift or fixing JIT memory placement is scheduled for Week 70 (CI-7). Leaks that CPython itself (`libpython`) holds are suppressed in LSAN.
 
 ## [0.1.0-beta.3] - 2026-12-08
 

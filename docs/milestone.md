@@ -242,7 +242,7 @@ Week 50 이후 [보완 계획](remediation-plan.md)의 R1·R2와 MVS copy-on-wri
 | **Week 67** | Python / Rust → Avocet 코드 변환기 (기존 Week 55) | • 오픈소스 Python/Rust 코드를 관용적 Avocet(`.avo`) + 계약(`requires`/`ensures`)으로 변환하는 트랜스파일러 구축<br>• MCP 검증 루프 연계 고품질 합성 데이터셋 파이프라인 가동 | `tools/` | 1,000개 이상 검증 통과 `.avo` 합성 샘플 자동 생성 파이프라인 동작 |
 | **Week 68** | AI 자가 치유 종합 벤치마크 & 튜닝 (기존 Week 56) | • 100개 실전 과제(CLI, 웹 API, 그래프, FFI, GPU 병렬) 대상 실제 LLM(녹화 또는 실시간) 하네스, 루프 상한 제거(CI-3)<br>• 실패 패턴 분석 후 `avocet-spec.md`·AI-JSON 패치 생성기 개선 | `tests/benchmarks`, `avocet-diag`, `docs/spec` | 1~2회 루프 자가 치유 성공률 ≥ 90% 달성 |
 | **Week 69** | 패키지 레지스트리 & 문서 생성기(`avocet doc`) (기존 Week 57) | • `avocet pkg publish`/레지스트리 인덱스 프로토콜 구현<br>• 계약·불변식·인라인 예제를 자동 추출하는 `avocet doc` (`llms.txt` 출력 포함) 구현<br>• `stdlib/std` 선언 전용 `.avo` 소스(STD-1), CLI 증분 캐시 연결(TOOL-2), LSP 기능별 테스트(TOOL-4) | `avocet-cli`, `stdlib/std`, `avocet-lsp` | 표준 라이브러리 전체 HTML + `llms.txt` 문서 자동 생성 확인, 두 번째 `build`가 캐시 사용 |
-| **Week 70** | 보안·메모리·퍼징 종합 감사 (기존 Week 58) | • 컴파일러 프론트엔드/MIR/FFI/HAL 전 계층 퍼징 및 메모리 안전성 감사<br>• 계약 위반·Aliasing·MVS copy-on-write·FFI Pinning 경계 취약점 점검<br>• FFI·GPU E2E를 의존성을 갖춘 CI 잡으로 실행하고 건너뛴 테스트 수 보고(CI-1), 교차 링크 필수화(CI-2), 프로토타입 대조 확장(CI-4), 스냅샷 게이트 문구 정리(CI-5), 쓰기 가능 PEP 3118 버퍼와 3.13t(FFI-3) | 전체 워크스페이스, `tests`, CI | Critical/High 버그 0건, ASAN/TSAN 전수 통과, 릴리스 QA에서 건너뛴 E2E 0건 |
+| **Week 70** | 보안·메모리·퍼징 종합 감사 (기존 Week 58) | • 컴파일러 프론트엔드/MIR/FFI/HAL 전 계층 퍼징 및 메모리 안전성 감사<br>• 계약 위반·Aliasing·MVS copy-on-write·FFI Pinning 경계 취약점 점검<br>• FFI·GPU E2E를 의존성을 갖춘 CI 잡으로 실행하고 건너뛴 테스트 수 보고(CI-1), 교차 링크 필수화(CI-2), 프로토타입 대조 확장(CI-4), 스냅샷 게이트 문구 정리(CI-5), 쓰기 가능 PEP 3118 버퍼와 3.13t(FFI-3)<br>• Cranelift 업그레이드 또는 JIT 코드·데이터 배치 수정으로 ASAN에서 `ui_jit_tests`를 통과시키고, `aot_build_tests`를 ASAN 런타임으로 링크해 ASAN 잡에 다시 포함(CI-7) | 전체 워크스페이스, `tests`, CI | Critical/High 버그 0건, ASAN/TSAN 전수 통과, 릴리스 QA에서 건너뛴 E2E 0건 |
 | **Week 71** | Feature Freeze & RC 후보 통합 테스트 (기존 Week 59) | • `v0.1.0` 공개 기능 동결(Feature Freeze) 선언<br>• 3개 실전 데모 앱(고속 웹 서버, 데이터/NumPy 파이프라인, GPU 연산 앱) 빌드·검증 | 전체 워크스페이스 | 3개 실전 앱 Debug/Release(LLVM)/WASM 빌드, 출력 일치 및 장기 안정성 통과 |
 | **Week 72** | **`v0.1.0-rc.1` 릴리스 후보 배포** (기존 Week 60) | • RC 릴리스 노트, 설치 스크립트(Homebrew/Cargo/WinGet), 공식 `avocet-spec.md` v1.0 초안 공개<br>• 외부 얼리어답터 피드백 수집 시작 | 전체 워크스페이스, `docs` | `v0.1.0-rc.1` 태그 발행 및 전 플랫폼 인스톨러 배포 완료 |
 
@@ -287,7 +287,7 @@ Week 50 이후 [보완 계획](remediation-plan.md)의 R1·R2와 MVS copy-on-wri
 | CONC-1/2 | Week 55 | WASM-3/4 | Week 62 |
 | CONC-1 완료, CONC-3/4 | Week 56 | FFI-1 | Week 65 |
 | GPU-2/3/4/5 | Week 66 | CI-3 | Week 68 |
-| STD-1, TOOL-2/4 | Week 69 | CI-1/2/4/5, FFI-3 | Week 70 |
+| STD-1, TOOL-2/4 | Week 69 | CI-1/2/4/5/7, FFI-3 | Week 70 |
 | REL-2(달성) | Week 79 ~ 82 | | |
 
 ---

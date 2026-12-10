@@ -46,7 +46,7 @@ Week 59 adds `week59_values_e2e` (4/4 with `AVOCET_TEST_REQUIRE_CALLBACK=1` and 
 | WebAssembly | WASM-2 | WASM-1, WASM-5 (Week 61); WASM-3, WASM-4 (Week 62) |
 | GPU | GPU-1 | GPU-2–5 (Week 66) |
 | FFI | FFI-2, FFI-4 | FFI-1 (Week 65), FFI-3 (Week 70) |
-| Tests and CI | CI-6 | CI-3 (Week 68); CI-1, CI-2, CI-4, CI-5 (Week 70) |
+| Tests and CI | CI-6 | CI-3 (Week 68); CI-1, CI-2, CI-4, CI-5, CI-7 (Week 70) |
 | Standard library sources | — | STD-1 (Week 69) |
 | Documents | DOC-1–9 | — |
 
@@ -74,7 +74,8 @@ Week 59 adds `week59_values_e2e` (4/4 with `AVOCET_TEST_REQUIRE_CALLBACK=1` and 
 - The Python FFI passes positional arguments only and cannot call methods on a `py.Object`.
 - LLVM Release covers supported single-module host programs; other programs fall back to Cranelift with a warning. Three CPU benchmarks miss 90% of C `-O3` (`sort_bench` 40.8%, `tree_update` 76.2%, `parser_scan` 28.4%), as measured in Week 58.
 - WebAssembly supports scalar function exports of core modules. WASI imports, the heap runtime and Component Model exports follow in Weeks 61–62.
-- Items still to be verified outside this host: the LLVM Release path, ASAN/LSAN/TSAN and the Linux 10 MiB peak memory check (CI jobs), and the NumPy/PyTorch checks (release workflow).
+- Items still to be verified outside this host: the LLVM Release path, ASAN/LSAN/TSAN and the Linux 10 MiB peak memory check (CI jobs), and the NumPy/PyTorch checks (release workflow). Until 2026-12-10 the CI jobs other than Build, Lint & Test never ran, because the runners lacked sccache. Earlier CI results in this report describe what those jobs check, not runs that passed.
+- The ASAN job excludes the Cranelift `aot_build_tests` and `ui_jit_tests` (CI-7, Week 70). AOT tests link a runtime built with the sanitizer through plain rustc. Under ASAN's memory layout, cranelift-jit 0.116 overflows X86PCRel4 relocations. In WSL Ubuntu, the other Cranelift tests, `avocet-rt` and `avocet-mir` report 0 ASAN/LSAN errors. Leaks that CPython itself (`libpython`) holds are suppressed.
 
 ## 6. Reproducing the release
 

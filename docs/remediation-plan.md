@@ -49,6 +49,8 @@
 
 2026-12-09 추가 발견: High 2건(MEM-7, MEM-8), Medium 4건(LANG-15, LANG-16, REL-5, FFI-4), Low 1건(CI-6). 이 중 MEM-7은 해결했고, LANG-15는 Week 51, LANG-16은 Week 52에 해결했다.
 
+2026-12-10 추가 발견: Medium 1건(CI-7). sccache 설정 때문에 Build, Lint & Test를 제외한 CI 잡은 그동안 실행되지 않았다. 처음 실행된 잡에서 CI-7이 드러났다.
+
 ---
 
 ## 3. 사실과 다른 보고 및 문서 (즉시 정정 대상)
@@ -175,6 +177,7 @@
 | CI-4 | W5 | L | Python 프로토타입 대조가 8건이고 코드·심각도만 비교한다(span·메시지·패치는 비교하지 않음) | E1010–E1013 사례와 edit 비교 추가 | S |
 | CI-5 | W12 | L | "UI 스냅샷 100건" 게이트가 모호하다(alpha.2 당시 `.avo` 105개, `.snap` 56개) | 게이트 문구 명확화 | S |
 | CI-6 | R2 | L | CI의 ASAN 루프가 작업 공간 탐침(`remediation_r2_modules`)을 포함하지 않는다. 그 루프는 `--emit-obj`로 객체 하나만 만들어 링크하는데, 작업 공간 빌드는 진입 모듈 객체만 내기 때문이다. 이 탐침은 최대 메모리만 검사한다 | 작업 공간의 모든 모듈 객체를 내보내거나 ASAN 런타임으로 직접 링크 | S |
+| CI-7 | W60 | M | CI의 ASAN 잡이 Cranelift `aot_build_tests`·`ui_jit_tests`를 제외한다. AOT 테스트는 sanitizer로 빌드한 런타임을 일반 rustc로 링크하지 못한다. cranelift-jit 0.116은 ASAN 메모리 배치에서 X86PCRel4 재배치가 넘친다(`compiled_blob.rs:58`) | Cranelift 업그레이드 또는 JIT 코드·데이터를 2 GiB 안에 배치. AOT 테스트는 ASAN 런타임으로 링크 | M |
 
 ### 4.10 표준 라이브러리 소스
 
@@ -380,6 +383,7 @@ Known limitations(`v0.1.0-beta.4` 기준):
 - Python FFI는 키워드 인수와 `py.Object`의 메서드 호출을 지원하지 않는다.
 - CPU 벤치마크 세 개가 C `-O3`의 90%에 미달한다(REL-2, Week 79~82).
 - WASI와 Component Model은 Week 61~62에서 다룬다(R6).
+- CI의 ASAN 잡은 Cranelift `aot_build_tests`·`ui_jit_tests`를 제외한다(CI-7, Week 70). CPython 자체(`libpython`)가 남기는 누수는 LSAN에서 억제한다.
 - 남은 보완 항목과 배치 주차는 [보완 항목 배치표](milestone.md#보완-항목-배치표)를 따른다.
 
 ### 6.3 기존 마일스톤 주차에 흡수할 항목
@@ -393,7 +397,7 @@ Known limitations(`v0.1.0-beta.4` 기준):
 | GPU-2/3/5, GPU-4 문서화 | Week 66 `std.par`/`std.tensor` (기존 54) | 텐서·행렬 연산과 DLPack 연동 주차 |
 | CI-3 (실제 LLM 벤치마크) | Week 68 (기존 56) | 원래 계획된 실전 자가 치유 벤치마크 |
 | STD-1 (`.avo` 선언 소스), TOOL-2, TOOL-4 | Week 69 `avocet doc` (기존 57) | 문서 생성 입력과 개발 경험 개선 |
-| CI-1/2/4/5, FFI-3 | Week 70 보안·감사 (기존 58) | 테스트 신뢰성 점검 주차 |
+| CI-1/2/4/5/7, FFI-3 | Week 70 보안·감사 (기존 58) | 테스트 신뢰성 점검 주차 |
 | REL-2 달성(성능 튜닝) | Week 79 ~ 82 (기존 67 ~ 70) | 최종 성능 리포트 전 목표 달성 |
 
 ### 6.4 의존 관계
