@@ -855,6 +855,8 @@ mod tests {
 
     #[test]
     fn string_primitives() {
+        // Reclaims the strings and lists the assertions leave behind (LSAN in CI).
+        let _heap = crate::alloc::JitAllocScope::enter();
         unsafe {
             assert_eq!(text(avocet_str_trim(s("  hi \n"))), "hi");
             assert_eq!(text(avocet_str_to_upper(s("straße"))), "STRASSE");
@@ -897,6 +899,8 @@ mod tests {
 
     #[test]
     fn list_primitives() {
+        // Reclaims the strings and lists the assertions leave behind (LSAN in CI).
+        let _heap = crate::alloc::JitAllocScope::enter();
         let ints = new_list(&[3, -1, 2]);
         unsafe {
             assert_eq!(list_elems_raw(avocet_list_sorted_i64(ints)), [-1, 2, 3]);
@@ -922,6 +926,8 @@ mod tests {
 
     #[test]
     fn format_specs() {
+        // Reclaims the strings and lists the assertions leave behind (LSAN in CI).
+        let _heap = crate::alloc::JitAllocScope::enter();
         let f = |x: f64, spec: &str| text(unsafe { avocet_fmt_f64(x, s(spec)) });
         let i = |x: i64, spec: &str| text(unsafe { avocet_fmt_i64(x, s(spec)) });
         let st = |x: &str, spec: &str| text(unsafe { avocet_fmt_str(s(x), s(spec)) });

@@ -1354,6 +1354,12 @@ pub(crate) fn compile_and_run_tests(
 
     // Keep string pool alive until all JIT test calls complete.
     drop(string_pool);
+    // Every test has returned and its allocation scope reclaimed its objects, so no code
+    // pointer from this module is used again.
+    #[allow(unsafe_code)]
+    unsafe {
+        module.free_memory()
+    };
 
     let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
     Ok(TestRunReport {
@@ -1766,6 +1772,11 @@ pub(crate) fn compile_and_run_project_tests(
     }
 
     drop(string_pool);
+    // Every test has returned and its allocation scope reclaimed its objects.
+    #[allow(unsafe_code)]
+    unsafe {
+        jit_mod.free_memory()
+    };
 
     let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
     Ok(TestRunReport {

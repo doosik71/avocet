@@ -77,7 +77,8 @@ test "stub-typed calls convert floats and ints" {
 }
 
 test "python exceptions become PyError" {
-    assert(describe_root(-1.0) == "ValueError: math domain error")
+    // The message text varies by CPython version ("math domain error" before 3.14).
+    assert(describe_root(-1.0).slice(0, 12) == "ValueError: ")
     assert(describe_root(9.0) == "3")
 }
 

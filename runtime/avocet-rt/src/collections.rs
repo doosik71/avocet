@@ -756,6 +756,8 @@ mod c_string_tests {
 
     #[test]
     fn heap_strings_are_nul_terminated_for_zero_cost_c_views() {
+        // Reclaims the strings the assertions leave behind (LSAN in CI).
+        let _heap = crate::alloc::JitAllocScope::enter();
         unsafe {
             let s = avocet_str_new(b"sqlite".as_ptr(), 6);
             let c = avocet_str_as_c_str(s);

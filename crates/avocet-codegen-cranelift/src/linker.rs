@@ -84,7 +84,8 @@ pub struct BuildReport {
 struct RtArtifacts {
     rlib: Option<PathBuf>,
     staticlib: Option<PathBuf>,
-    deps_dir: Option<PathBuf>,
+    /// `-L dependency=` directories holding the rlibs `avocet-rt` depends on.
+    dep_dirs: Vec<PathBuf>,
 }
 
 /// Compiles `mir` via `cranelift-object` and (unless `emit_object_only`) statically links it
@@ -178,14 +179,8 @@ pub fn build_host_object(
         link_with_cc(&obj_paths, staticlib, &native, &opts.output_path)
             .map(|()| "cc (staticlib)".to_string())
     } else if let Some(rlib) = &rt.rlib {
-        link_with_rustc(
-            &obj_paths,
-            rlib,
-            rt.deps_dir.as_deref(),
-            &native,
-            &opts.output_path,
-        )
-        .map(|()| "rustc (native linker + avocet-rt)".to_string())
+        link_with_rustc(&obj_paths, rlib, &rt.dep_dirs, &native, &opts.output_path)
+            .map(|()| "rustc (native linker + avocet-rt)".to_string())
     } else {
         Err(
             "could not locate `libavocet_rt.rlib` or `libavocet_rt.a`; build `avocet-rt` first (`cargo build -p avocet-rt`) or set AVOCET_RT_DIR"
@@ -327,14 +322,8 @@ pub(crate) fn build_project_native(
         link_with_cc(&tmp_objs, staticlib, &native, &opts.output_path)
             .map(|()| "cc (staticlib)".to_string())
     } else if let Some(rlib) = &rt.rlib {
-        link_with_rustc(
-            &tmp_objs,
-            rlib,
-            rt.deps_dir.as_deref(),
-            &native,
-            &opts.output_path,
-        )
-        .map(|()| "rustc (native linker + avocet-rt)".to_string())
+        link_with_rustc(&tmp_objs, rlib, &rt.dep_dirs, &native, &opts.output_path)
+            .map(|()| "rustc (native linker + avocet-rt)".to_string())
     } else {
         Err(
             "could not locate `libavocet_rt.rlib` or `libavocet_rt.a`; build `avocet-rt` first (`cargo build -p avocet-rt`) or set AVOCET_RT_DIR"
@@ -394,7 +383,7 @@ fn link_with_cc(
 fn link_with_rustc(
     obj_paths: &[PathBuf],
     rlib_path: &Path,
-    deps_dir: Option<&Path>,
+    dep_dirs: &[PathBuf],
     native: &NativeLibs,
     output_path: &Path,
 ) -> Result<(), String> {
@@ -432,7 +421,7 @@ fn main() {
     for obj in obj_paths {
         cmd.arg("-C").arg(format!("link-arg={}", obj.display()));
     }
-    if let Some(deps) = deps_dir {
+    for deps in dep_dirs {
         cmd.arg("-L").arg(format!("dependency={}", deps.display()));
     }
     // `use c` libraries (RFC-0004): `-l sqlite3` → `sqlite3.lib` (MSVC) / `-lsqlite3`.
@@ -505,7 +494,39 @@ fn find_rt_artifacts() -> Result<RtArtifacts, String> {
     Ok(scan_rt_artifacts(&search_dirs))
 }
 
+/// The per-unit output directories (`<profile>/build/<crate>/<hash>/out`) that newer Cargo
+/// releases use instead of `<profile>/deps`.
+fn unit_out_dirs(profile: &Path, krate: Option<&str>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let Ok(crates) = fs::read_dir(profile.join("build")) else {
+        return dirs;
+    };
+    for krate_dir in crates.flatten() {
+        if krate.is_some_and(|k| krate_dir.file_name() != k) {
+            continue;
+        }
+        let Ok(units) = fs::read_dir(krate_dir.path()) else {
+            continue;
+        };
+        for unit in units.flatten() {
+            let out = unit.path().join("out");
+            if out.is_dir() {
+                dirs.push(out);
+            }
+        }
+    }
+    dirs
+}
+
 fn scan_rt_artifacts(search_dirs: &[PathBuf]) -> RtArtifacts {
+    let search_dirs: Vec<PathBuf> = search_dirs
+        .iter()
+        .flat_map(|dir| {
+            let mut dirs = vec![dir.clone()];
+            dirs.extend(unit_out_dirs(dir, Some("avocet-rt")));
+            dirs
+        })
+        .collect();
     let mut rlib: Option<(PathBuf, SystemTime)> = None;
     let mut staticlib: Option<(PathBuf, SystemTime)> = None;
     let host_archive = if cfg!(target_env = "msvc") {
@@ -514,7 +535,7 @@ fn scan_rt_artifacts(search_dirs: &[PathBuf]) -> RtArtifacts {
         "libavocet_rt.a"
     };
 
-    for dir in search_dirs {
+    for dir in &search_dirs {
         let Ok(entries) = fs::read_dir(dir) else {
             continue;
         };
@@ -536,25 +557,40 @@ fn scan_rt_artifacts(search_dirs: &[PathBuf]) -> RtArtifacts {
                 && rlib.as_ref().is_none_or(|(_, t)| mtime >= *t)
             {
                 rlib = Some((path.clone(), mtime));
-            } else if name == host_archive && staticlib.as_ref().is_none_or(|(_, t)| mtime >= *t) {
+            } else if (name == host_archive
+                || (cfg!(unix) && name.starts_with("libavocet_rt-") && name.ends_with(".a")))
+                && staticlib.as_ref().is_none_or(|(_, t)| mtime >= *t)
+            {
                 staticlib = Some((path.clone(), mtime));
             }
         }
     }
 
-    let deps_dir = rlib.as_ref().and_then(|(p, _)| p.parent()).map(|dir| {
+    let mut dep_dirs = Vec::new();
+    if let Some(dir) = rlib.as_ref().and_then(|(p, _)| p.parent()) {
+        // `<profile>/deps/x.rlib`, `<profile>/x.rlib`, or `<profile>/build/<crate>/<hash>/out/x.rlib`.
+        let profile = if dir.file_name().is_some_and(|n| n == "out") {
+            dir.ancestors().nth(4)
+        } else if dir.file_name().is_some_and(|n| n == "deps") {
+            dir.parent()
+        } else {
+            Some(dir)
+        };
         let deps = dir.join("deps");
-        if deps.is_dir() {
+        dep_dirs.push(if deps.is_dir() {
             deps
         } else {
             dir.to_path_buf()
+        });
+        if let Some(profile) = profile {
+            dep_dirs.extend(unit_out_dirs(profile, None));
         }
-    });
+    }
 
     RtArtifacts {
         rlib: rlib.map(|(p, _)| p),
         staticlib: staticlib.map(|(p, _)| p),
-        deps_dir,
+        dep_dirs,
     }
 }
 

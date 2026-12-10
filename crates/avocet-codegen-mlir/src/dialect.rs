@@ -847,7 +847,8 @@ pub(crate) fn print_op(out: &mut String, op: &MlirOp, mode: MlirPrintMode, inden
             let _ = writeln!(out, "{result} = arith.constant {formatted} : {ty}");
         }
         MlirOp::ConstBool { result, value } => {
-            let _ = writeln!(out, "{result} = arith.constant {value} : i1");
+            // A boolean attribute carries its `i1` type; MLIR rejects a `: i1` suffix here.
+            let _ = writeln!(out, "{result} = arith.constant {value}");
         }
         MlirOp::ConstIndex { result, value } => {
             let _ = writeln!(out, "{result} = arith.constant {value} : index");

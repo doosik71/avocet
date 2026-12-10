@@ -1376,7 +1376,10 @@ mod tests {
             if *slots == 0 {
                 Ok(*slots.add(1))
             } else {
-                Err((*(*slots.add(1) as *const PyErrorData)).clone())
+                let handle = *slots.add(1) as *mut u8;
+                let error = (*(handle as *const PyErrorData)).clone();
+                avocet_py_error_drop(handle);
+                Err(error)
             }
         }
     }
@@ -1399,6 +1402,8 @@ mod tests {
         if !python() {
             return;
         }
+        // Reclaims the strings and lists the assertions leave behind (LSAN in CI).
+        let _heap = crate::alloc::JitAllocScope::enter();
         let arg = unsafe { avocet_py_arg(16.0f64.to_bits() as i64, PY_KIND_F64) };
         let r = unsafe { avocet_py_call(s("math"), s("sqrt"), &arg, 1, PY_KIND_F64) };
         assert_eq!(unwrap_result(r).map(|b| f64::from_bits(b as u64)), Ok(4.0));
@@ -1407,7 +1412,11 @@ mod tests {
         let r = unsafe { avocet_py_call(s("math"), s("sqrt"), &arg, 1, PY_KIND_F64) };
         let e = unwrap_result(r).unwrap_err();
         assert_eq!(e.type_name, "ValueError");
-        assert!(e.message.contains("math domain error"), "{e:?}");
+        // CPython 3.14 replaced "math domain error" with a message naming the input.
+        assert!(
+            e.message.contains("math domain error") || e.message.contains("nonnegative"),
+            "{e:?}"
+        );
 
         let r = unsafe { avocet_py_call(s("no_such_module_avocet"), s("f"), ptr::null(), 0, 0) };
         assert_eq!(
@@ -1428,6 +1437,8 @@ mod tests {
         if !python() {
             return;
         }
+        // Reclaims the strings and lists the assertions leave behind (LSAN in CI).
+        let _heap = crate::alloc::JitAllocScope::enter();
         let list = avocet_list_new(3);
         for v in [1.5f64, 2.5, 5.0] {
             unsafe { avocet_list_push(list, v.to_bits() as i64) };
