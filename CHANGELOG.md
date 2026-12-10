@@ -7,6 +7,19 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
 
 ### Fixed
 
+- **More bodies are emitted natively with reference counting (MEM-8-1).** Before this change, the following forms sent a function to the tree translator, which never released its heap values:
+  - field updates through a path (`o.inner.x = 5`, `xs[0].x = 7`, `o.inner.items[0] = 9`, `u.1[0] = 99`), which now copy each shared object on the path first;
+  - string literals stored into a field or element (`a.name = "z"`, `rows[0][0] = "z"`);
+  - `push` onto a list inside a record or list element (`o[0].items.push(1)`);
+  - lists of lists (`[[i64]]`, `[[str]]`), released through the new `avocet_list_drop_lists`;
+  - tuples that hold a list (`(i64, [i64])`);
+  - enums with record or list payloads (`Shape.Circle(In)`, `Holder.Many([i64])`), as well as `Result` with such payloads;
+  - walking an optional chain with `while`/`match` (`cur = m.next`);
+  - FBIP reuse of a record with an optional self field (`Node { val, next: Some(a) }`), which releases the displaced `next`;
+  - a method called on a pattern binding whose name another `match` arm also binds (`v.items.len()`).
+
+  [`mvs_value_independence.avo`](tests/ui/pass/mvs_value_independence.avo) now passes `AVOCET_STRICT_ALLOC_AUDIT=1`, and so does [`remediation_r3_lang.avo`](tests/ui/pass/remediation_r3_lang.avo).
+- **A pattern binding stays alive after its box is released.** The `dup`/`drop` pair elision removed the reference a binding such as `xs` in `Holder.Many(xs) => xs.len()` took to its payload. It did so even though `drop(h)` could free the box, and with it the payload, before `xs.len()` ran. A pair is now kept when the value the binding was loaded from (a variant payload, a field or an element) is dropped or overwritten in between.
 - **Records, enums, constants and methods of another module compile** (`geo.Acc.hits` was `unknown field` in code generation). An imported enum variant no longer resolves to a local enum with the same index, and a dotted module path (`geometry.temp`) is no longer split at its first dot.
 - **A test that does not compile fails alone.** An error inside a `test` block, or a construct code generation does not support there, fails that test with its diagnostic; the other tests still run. An error outside every test still stops the run.
 - `Avocet.lock` records a path dependency outside the workspace root relative to it (`path:../shared`) instead of as an absolute path.

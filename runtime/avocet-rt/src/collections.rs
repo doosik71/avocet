@@ -526,6 +526,47 @@ pub unsafe extern "C" fn avocet_list_drop_str(list: *mut u8) -> bool {
     }
 }
 
+unsafe extern "C" fn drop_list_list_buffer(payload: *mut u8) {
+    let l = unsafe { &*(payload as *const AvocetList) };
+    for i in 0..l.len {
+        unsafe { avocet_list_drop(*l.data.add(i) as *mut u8) };
+    }
+    unsafe { drop_list_buffer(payload) };
+}
+
+unsafe extern "C" fn drop_str_list_list_buffer(payload: *mut u8) {
+    let l = unsafe { &*(payload as *const AvocetList) };
+    for i in 0..l.len {
+        unsafe { avocet_list_drop_str(*l.data.add(i) as *mut u8) };
+    }
+    unsafe { drop_list_buffer(payload) };
+}
+
+/// Drops a Perceus heap list of lists (`[[i64]]`, or `[[str]]` when `strings` is set): when
+/// the last owner drops, each inner list loses the outer list's reference before the backing
+/// buffer is freed. Inner lists hold values or strings, so the release is two levels deep.
+///
+/// # Safety
+/// `list` must be null or a valid pointer returned by [`avocet_list_new`] whose elements are
+/// all null or lists the list owns, of `str` elements when `strings` is set and of plain
+/// values otherwise.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_list_drop_lists(list: *mut u8, strings: bool) -> bool {
+    let dtor: unsafe extern "C" fn(*mut u8) = if strings {
+        drop_str_list_list_buffer
+    } else {
+        drop_list_list_buffer
+    };
+    unsafe {
+        avocet_drop_with_dtor(
+            list,
+            size_of::<AvocetList>(),
+            align_of::<AvocetList>(),
+            Some(dtor),
+        )
+    }
+}
+
 /// Takes one more reference to every element of `list`. The `std.collections` runtime copies
 /// element words into a new list (`reversed`, `slice`, `concat`, `sorted`); a list of heap
 /// values then shares its elements, and each needs a reference of its own.

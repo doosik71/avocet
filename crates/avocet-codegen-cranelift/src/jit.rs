@@ -129,6 +129,7 @@ pub(crate) fn prepare_program(raw: &MirProgram) -> MirProgram {
         .chain(mir.tests.iter_mut().map(|t| &mut t.cfg));
     for cfg in bodies {
         jit_ownership::widen_int_types(cfg);
+        jit_ownership::resolve_shadowed_receivers(cfg);
         jit_ownership::type_f32_literals(cfg, &structs, &params);
         jit_ownership::for_each_operand_mut(cfg, &mut |op| {
             if let avocet_mir::MirOperand::ConstRef(name) = op
@@ -171,6 +172,7 @@ pub(crate) struct RtFuncs {
     str_drop: FuncId,
     list_drop: FuncId,
     list_drop_str: FuncId,
+    list_drop_lists: FuncId,
     list_drop_boxed: FuncId,
     list_dup_elems: FuncId,
     list_replace: FuncId,
@@ -250,6 +252,7 @@ struct LocalRtRefs {
     str_drop: FuncRef,
     list_drop: FuncRef,
     list_drop_str: FuncRef,
+    list_drop_lists: FuncRef,
     list_drop_boxed: FuncRef,
     list_dup_elems: FuncRef,
     list_replace: FuncRef,
@@ -347,6 +350,7 @@ impl RtFuncs {
             str_drop: module.declare_func_in_func(self.str_drop, func),
             list_drop: module.declare_func_in_func(self.list_drop, func),
             list_drop_str: module.declare_func_in_func(self.list_drop_str, func),
+            list_drop_lists: module.declare_func_in_func(self.list_drop_lists, func),
             list_drop_boxed: module.declare_func_in_func(self.list_drop_boxed, func),
             list_dup_elems: module.declare_func_in_func(self.list_dup_elems, func),
             list_replace: module.declare_func_in_func(self.list_replace, func),
@@ -1762,6 +1766,10 @@ fn register_runtime_symbols(jit_builder: &mut JITBuilder) {
         avocet_rt::avocet_list_drop_str as *const u8,
     );
     jit_builder.symbol(
+        "avocet_list_drop_lists",
+        avocet_rt::avocet_list_drop_lists as *const u8,
+    );
+    jit_builder.symbol(
         "avocet_list_drop_boxed",
         avocet_rt::avocet_list_drop_boxed as *const u8,
     );
@@ -1980,6 +1988,12 @@ pub(crate) fn declare_runtime_funcs<M: Module>(
         str_drop: declare_import(module, "avocet_str_drop", &[i64t], Some(types::I8))?,
         list_drop: declare_import(module, "avocet_list_drop", &[i64t], Some(types::I8))?,
         list_drop_str: declare_import(module, "avocet_list_drop_str", &[i64t], Some(types::I8))?,
+        list_drop_lists: declare_import(
+            module,
+            "avocet_list_drop_lists",
+            &[i64t, types::I8],
+            Some(types::I8),
+        )?,
         list_drop_boxed: declare_import(
             module,
             "avocet_list_drop_boxed",
@@ -2804,7 +2818,8 @@ fn compile_native_cfg_body<M: Module>(
         };
         match ty {
             Ty::Tuple(elems)
-                if elems.contains(&Ty::Str) && !tuple_scanners.contains_key(&ty.to_string()) =>
+                if jit_ownership::tuple_needs_scanner(elems)
+                    && !tuple_scanners.contains_key(&ty.to_string()) =>
             {
                 let id = jit_ownership::compile_tuple_scanner(module, rt_funcs, elems, ptr_ty)?;
                 tuple_scanners.insert(
@@ -2815,7 +2830,7 @@ fn compile_native_cfg_body<M: Module>(
             Ty::List(elem) if !list_elems.contains_key(&ty.to_string()) => {
                 let layout = match elem.as_ref() {
                     Ty::Tuple(tys) => {
-                        let scan = if tys.contains(&Ty::Str) {
+                        let scan = if jit_ownership::tuple_needs_scanner(tys) {
                             Some(jit_ownership::compile_tuple_scanner(
                                 module, rt_funcs, tys, ptr_ty,
                             )?)
@@ -2872,6 +2887,22 @@ fn compile_native_cfg_body<M: Module>(
                 .iter()
                 .map(|l| &l.ty)
                 .chain(cfg.temps.iter().map(|t| &t.ty))
+                .filter(|ty| matches!(ty, Ty::Optional(_))),
+        )
+        // The optional record fields a reused record releases (`next: Node?`).
+        .chain(
+            cfg.blocks
+                .iter()
+                .flat_map(|bb| &bb.insts)
+                .filter_map(|inst| match inst {
+                    MirInst::Assign {
+                        rvalue: MirRvalue::DropReuse { type_name, .. },
+                        ..
+                    } => meta.struct_by_name.get(type_name.as_str()),
+                    _ => None,
+                })
+                .flat_map(|&id| &meta.structs[id].fields)
+                .map(|f| &f.ty)
                 .filter(|ty| matches!(ty, Ty::Optional(_))),
         )
         .collect();
@@ -2991,7 +3022,7 @@ fn compile_native_cfg_body<M: Module>(
         let layout = if elem == Ty::Str {
             (1, 0, None)
         } else if let Ty::Tuple(tys) = &elem {
-            let scan = if tys.contains(&Ty::Str) {
+            let scan = if jit_ownership::tuple_needs_scanner(tys) {
                 Some(jit_ownership::compile_tuple_scanner(
                     module, rt_funcs, tys, ptr_ty,
                 )?)
@@ -3092,22 +3123,17 @@ fn compile_native_cfg_body<M: Module>(
             }
         };
 
-        // `xs[i]`: out-of-range reads yield 0 on both paths (`avocet_list_get`).
-        let eval_index = |builder: &mut FunctionBuilder<'_>,
-                          base: &MirPlace,
+        // `list[index]` of a list value already loaded, such as the field in `r.items[0]`.
+        let index_list = |builder: &mut FunctionBuilder<'_>,
+                          list: Value,
+                          ty: &Ty,
                           index: &MirOperand,
                           local_vars: &HashMap<usize, (Variable, Type, Ty)>,
                           temp_vars: &HashMap<usize, (Variable, Type, Ty)>|
          -> Result<(Value, Ty), String> {
-            let (var, _, ty) = match base {
-                MirPlace::Local { id, .. } => &local_vars[&id.0],
-                MirPlace::Temp(id) => &temp_vars[&id.0],
-                _ => return Err("unsupported CFG list base".to_string()),
-            };
             let Ty::List(elem) = ty else {
                 return Err("unsupported CFG list index".to_string());
             };
-            let list = builder.use_var(*var);
             let index = match index {
                 MirOperand::ConstInt(raw) => {
                     builder.ins().iconst(types::I64, parse_int_literal(raw)?)
@@ -3122,6 +3148,109 @@ fn compile_native_cfg_body<M: Module>(
             let bits = builder.inst_results(call)[0];
             let value = word_to_value(builder, bits, elem);
             Ok((value, elem.as_ref().clone()))
+        };
+
+        // `xs[i]`: out-of-range reads yield 0 on both paths (`avocet_list_get`).
+        let eval_index = |builder: &mut FunctionBuilder<'_>,
+                          base: &MirPlace,
+                          index: &MirOperand,
+                          local_vars: &HashMap<usize, (Variable, Type, Ty)>,
+                          temp_vars: &HashMap<usize, (Variable, Type, Ty)>|
+         -> Result<(Value, Ty), String> {
+            let (var, _, ty) = match base {
+                MirPlace::Local { id, .. } => &local_vars[&id.0],
+                MirPlace::Temp(id) => &temp_vars[&id.0],
+                _ => return Err("unsupported CFG list base".to_string()),
+            };
+            let list = builder.use_var(*var);
+            index_list(builder, list, ty, index, local_vars, temp_vars)
+        };
+
+        // `r.size.x`, `xs[i].name`: a field at the end of a path of records.
+        let eval_field = |builder: &mut FunctionBuilder<'_>,
+                          base: &MirPlace,
+                          field: &String,
+                          local_vars: &HashMap<usize, (Variable, Type, Ty)>,
+                          temp_vars: &HashMap<usize, (Variable, Type, Ty)>|
+         -> Result<(Value, Ty), String> {
+            // `r.size.x`: load each record on the path from the root binding.
+            let mut path = Vec::new();
+            let mut root = base;
+            while let MirPlace::Field { base, field } = root {
+                path.push(field.as_str());
+                root = base.as_ref();
+            }
+            let (mut base_ptr, mut base_ty) = match root {
+                MirPlace::Local { id, .. } => {
+                    let (v, _, ref ty) = local_vars[&id.0];
+                    (builder.use_var(v), ty.clone())
+                }
+                MirPlace::Temp(tid) => {
+                    let (v, _, ref ty) = temp_vars[&tid.0];
+                    (builder.use_var(v), ty.clone())
+                }
+                // `xs[i].name`: a field of a record element.
+                MirPlace::Index { base, index } => {
+                    eval_index(builder, base.as_ref(), index, local_vars, temp_vars)?
+                }
+                other => {
+                    return Err(format!("unsupported CFG field base: {other}"));
+                }
+            };
+            for step in path.into_iter().rev() {
+                let sname = target_type_name(&base_ty);
+                let (idx, fty) = meta
+                    .struct_field_index(&sname, step)
+                    .ok_or_else(|| format!("unknown field '{sname}.{step}' in CFG"))?;
+                base_ptr = builder
+                    .ins()
+                    .load(ptr_ty, MemFlags::new(), base_ptr, (idx * 8) as i32);
+                base_ty = fty.clone();
+            }
+            let sname = target_type_name(&base_ty);
+            // `Id<T>` packs `(generation << 32) | index`.
+            if jit_ownership::arena_id(&base_ty) {
+                let val = match field.as_str() {
+                    "index" => builder.ins().band_imm(base_ptr, 0xffff_ffff),
+                    "generation" => builder.ins().ushr_imm(base_ptr, 32),
+                    other => return Err(format!("unknown arena handle field '{other}'")),
+                };
+                return Ok((val, Ty::I64));
+            }
+            if field == "len" {
+                let function = match base_ty {
+                    Ty::Str => Some(rt.str_len),
+                    Ty::List(_) => Some(rt.list_len),
+                    _ => None,
+                };
+                if let Some(function) = function {
+                    let call = builder.ins().call(function, &[base_ptr]);
+                    return Ok((builder.inst_results(call)[0], Ty::I64));
+                }
+            }
+            if let Ty::Tuple(elems) = &base_ty
+                && let Some(ety) = field
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| elems.get(i).map(|ety| (i, ety)))
+            {
+                let (index, ety) = ety;
+                let val = builder.ins().load(
+                    clif_val_ty(ety),
+                    MemFlags::new(),
+                    base_ptr,
+                    (index * 8) as i32,
+                );
+                return Ok((val, ety.clone()));
+            }
+            let (fidx, fty) = meta
+                .struct_field_index(&sname, field)
+                .ok_or_else(|| format!("unknown field '{sname}.{field}' in FBIP"))?;
+            let offset = (fidx * 8) as i32;
+            let val = builder
+                .ins()
+                .load(clif_val_ty(fty), MemFlags::new(), base_ptr, offset);
+            Ok((val, fty.clone()))
         };
 
         let eval_place = |builder: &mut FunctionBuilder<'_>,
@@ -3140,90 +3269,28 @@ fn compile_native_cfg_body<M: Module>(
                 }
                 MirPlace::ReturnSlot => Ok((builder.use_var(ret_var), cfg.return_type.clone())),
                 MirPlace::Field { base, field } => {
-                    // `r.size.x`: load each record on the path from the root binding.
-                    let mut path = Vec::new();
-                    let mut root = base.as_ref();
-                    while let MirPlace::Field { base, field } = root {
-                        path.push(field);
-                        root = base;
-                    }
-                    let (mut base_ptr, mut base_ty) = match root {
-                        MirPlace::Local { id, .. } => {
-                            let (v, _, ref ty) = local_vars[&id.0];
-                            (builder.use_var(v), ty.clone())
-                        }
-                        MirPlace::Temp(tid) => {
-                            let (v, _, ref ty) = temp_vars[&tid.0];
-                            (builder.use_var(v), ty.clone())
-                        }
-                        // `xs[i].name`: a field of a record element.
-                        MirPlace::Index { base, index } => {
-                            eval_index(builder, base, index, local_vars, temp_vars)?
-                        }
-                        other => {
-                            return Err(format!("unsupported CFG field base: {other}"));
-                        }
-                    };
-                    for step in path.into_iter().rev() {
-                        let sname = target_type_name(&base_ty);
-                        let (idx, fty) = meta
-                            .struct_field_index(&sname, step)
-                            .ok_or_else(|| format!("unknown field '{sname}.{step}' in CFG"))?;
-                        base_ptr =
-                            builder
-                                .ins()
-                                .load(ptr_ty, MemFlags::new(), base_ptr, (idx * 8) as i32);
-                        base_ty = fty.clone();
-                    }
-                    let sname = target_type_name(&base_ty);
-                    // `Id<T>` packs `(generation << 32) | index`.
-                    if jit_ownership::arena_id(&base_ty) {
-                        let val = match field.as_str() {
-                            "index" => builder.ins().band_imm(base_ptr, 0xffff_ffff),
-                            "generation" => builder.ins().ushr_imm(base_ptr, 32),
-                            other => return Err(format!("unknown arena handle field '{other}'")),
-                        };
-                        return Ok((val, Ty::I64));
-                    }
-                    if field == "len" {
-                        let function = match base_ty {
-                            Ty::Str => Some(rt.str_len),
-                            Ty::List(_) => Some(rt.list_len),
-                            _ => None,
-                        };
-                        if let Some(function) = function {
-                            let call = builder.ins().call(function, &[base_ptr]);
-                            return Ok((builder.inst_results(call)[0], Ty::I64));
-                        }
-                    }
-                    if let Ty::Tuple(elems) = &base_ty
-                        && let Some(ety) = field
-                            .parse::<usize>()
-                            .ok()
-                            .and_then(|i| elems.get(i).map(|ety| (i, ety)))
-                    {
-                        let (index, ety) = ety;
-                        let val = builder.ins().load(
-                            clif_val_ty(ety),
-                            MemFlags::new(),
-                            base_ptr,
-                            (index * 8) as i32,
-                        );
-                        return Ok((val, ety.clone()));
-                    }
-                    let (fidx, fty) = meta
-                        .struct_field_index(&sname, field)
-                        .ok_or_else(|| format!("unknown field '{sname}.{field}' in FBIP"))?;
-                    let offset = (fidx * 8) as i32;
-                    let val =
-                        builder
-                            .ins()
-                            .load(clif_val_ty(fty), MemFlags::new(), base_ptr, offset);
-                    Ok((val, fty.clone()))
+                    eval_field(builder, base, field, local_vars, temp_vars)
                 }
-                MirPlace::Index { base, index } => {
-                    eval_index(builder, base, index, local_vars, temp_vars)
-                }
+                // `r.items[i]`: an element of a list field.
+                MirPlace::Index { base, index } => match base.as_ref() {
+                    MirPlace::Field {
+                        base: record,
+                        field,
+                    } => {
+                        let (list, ty) = eval_field(builder, record, field, local_vars, temp_vars)?;
+                        index_list(builder, list, &ty, index, local_vars, temp_vars)
+                    }
+                    // `xss[i][j]`: an element of an inner list.
+                    MirPlace::Index {
+                        base: outer,
+                        index: outer_index,
+                    } => {
+                        let (list, ty) =
+                            eval_index(builder, outer, outer_index, local_vars, temp_vars)?;
+                        index_list(builder, list, &ty, index, local_vars, temp_vars)
+                    }
+                    _ => eval_index(builder, base, index, local_vars, temp_vars),
+                },
             }
         };
 
@@ -3310,6 +3377,16 @@ fn compile_native_cfg_body<M: Module>(
                     None => builder.ins().iconst(ptr_ty, 0),
                 };
                 builder.ins().call(rt.list_drop_boxed, &[val, size, scan]);
+                return;
+            }
+            // `[[i64]]` / `[[str]]`: each inner list loses the outer list's reference.
+            if let Ty::List(elem) = ty
+                && let Ty::List(inner) = elem.as_ref()
+            {
+                let strings = builder
+                    .ins()
+                    .iconst(types::I8, i64::from(**inner == Ty::Str));
+                builder.ins().call(rt.list_drop_lists, &[val, strings]);
                 return;
             }
             if *ty == Ty::Str || matches!(ty, Ty::List(_)) {

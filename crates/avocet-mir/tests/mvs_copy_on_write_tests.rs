@@ -215,3 +215,38 @@ fn read_only(n: i64) -> i64 {
     let read = cfg(&program, "read_only");
     assert!(!read.dump().contains("make_unique"), "{}", read.dump());
 }
+
+#[test]
+fn rc_pairs_are_not_elided_once_the_value_a_binding_borrows_from_is_dropped() {
+    let program = lower(&format!(
+        "{RECORDS}
+enum Holder {{
+    Full(In)
+    Many([i64])
+    Empty
+}}
+
+fn both() -> i64 {{
+    let h = Holder.Many([1, 2])
+    let m = Holder.Full(In {{ x: 1, items: [5, 6, 7] }})
+    let x = match h {{
+        Holder.Full(v) => v.items[0] * 10 + v.items.len()
+        Holder.Many(xs) => xs.len()
+        Holder.Empty => 0
+    }}
+    let y = match m {{
+        Holder.Full(v) => v.items.len()
+        Holder.Many(xs) => xs[1]
+        Holder.Empty => 0
+    }}
+    return x * 10 + y
+}}
+"
+    ));
+    let body = cfg(&program, "both");
+    let dump = body.dump();
+    // Each pattern binding borrows its payload from the box that `drop(h)` / `drop(m)` may free
+    // before `xs.len()` / `v.items.len()` reads it: the pair's reference keeps it alive.
+    assert_eq!(dump.matches("dup(xs)").count(), 2, "{dump}");
+    assert_eq!(dump.matches("dup(v)").count(), 2, "{dump}");
+}

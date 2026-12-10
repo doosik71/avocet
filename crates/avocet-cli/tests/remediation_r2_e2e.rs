@@ -128,6 +128,17 @@ fn consumed_receivers_are_released() {
     verify_memory_program("remediation_r2_receivers", "4000101");
 }
 
+/// Week 53 (MEM-8-1): path updates, string literal stores, lists of lists, tuples holding a
+/// list, enums with record and list payloads, optional-chain loops, FBIP reuse with an
+/// optional self field and shadowed pattern bindings are emitted natively and released.
+#[test]
+fn native_coverage_forms_are_released() {
+    verify_memory_program(
+        "remediation_r2_coverage",
+        "4103-1004-312-279-2512-azb-1259-3270-23-ab01",
+    );
+}
+
 /// A native loop in one package releases the strings and lists that functions of a package
 /// it depends on return.
 #[test]

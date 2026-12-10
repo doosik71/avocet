@@ -1,0 +1,176 @@
+// Week 53 (MEM-8-1) native Perceus coverage: every function below is emitted natively with
+// reference counting, so the strict allocation audit sees each heap value released. The
+// forms: nested and element field updates (copy-on-write of the inner record or list first),
+// string-literal fields and elements, `while`/`match` over an optional chain (`cur = m.next`),
+// `??` with a record default, FBIP reuse of a record with an optional self field, lists of
+// lists, tuples that hold a list, enums with record and list payloads, and method calls on a
+// pattern binding whose name another `match` also binds.
+
+struct Node {
+    val: i64
+    next: Node?
+}
+
+struct Box2 {
+    items: [i64]
+    tag: str
+}
+
+enum Holder {
+    Full(Box2)
+    Many([i64])
+    Empty
+}
+
+fn len(n: Node) -> i64 {
+    let mut d = 1
+    let mut cur = n.next
+    while d < 100 {
+        match cur {
+            Some(m) => {
+                d += 1
+                cur = m.next
+            }
+            none => {
+                return d
+            }
+        }
+    }
+    return d
+}
+
+fn chain(n: i64) -> Node {
+    let mut a = Node { val: 0, next: none }
+    let mut i = 1
+    while i < n {
+        a = Node { val: i, next: Some(a) }
+        i += 1
+    }
+    return a
+}
+
+// FBIP: a unique `n` is reused in place; its `next` is kept or released.
+fn bump_keep(n: Node) -> Node {
+    return Node { val: n.val + 100, next: n.next }
+}
+
+fn cut(n: Node) -> Node {
+    return Node { val: n.val, next: none }
+}
+
+fn reuse_keep() -> i64 {
+    let a = chain(4)
+    let b = bump_keep(a)
+    return len(b) * 1000 + b.val
+}
+
+fn reuse_cut() -> i64 {
+    let a = chain(5)
+    let b = cut(a)
+    return len(b) * 1000 + b.val
+}
+
+fn reuse_shared() -> i64 {
+    let a = chain(3)
+    let keep = a
+    let b = cut(a)
+    return len(keep) * 100 + len(b) * 10 + b.val
+}
+
+fn default_record() -> i64 {
+    let none_node: Node? = none
+    let d = none_node ?? Node { val: 7, next: Some(Node { val: 8, next: none }) }
+    let s = Some(Node { val: 9, next: none })
+    let e = s ?? Node { val: 1, next: none }
+    return len(d) * 100 + d.val * 10 + e.val
+}
+
+fn grid() -> i64 {
+    let mut rows: [[i64]] = []
+    let mut r = [1, 2, 3]
+    rows.push(r)
+    r[0] = 10
+    rows.push(r)
+    let mut copy = rows
+    copy[0][1] = 50
+    return rows[0][1] * 1000 + copy[0][1] * 10 + rows[1][0] + copy.len()
+}
+
+fn str_grid() -> str {
+    let mut rows: [[str]] = []
+    rows.push(["a", "b"])
+    let mut other = rows
+    other[0][0] = "z"
+    return "{rows[0][0]}{other[0][0]}{other[0][1]}"
+}
+
+fn tuples() -> i64 {
+    let mut t = (1, [1, 2], "s")
+    let u = t
+    t.1[1] = 9
+    t.0 = 5
+    return u.0 * 1000 + u.1[1] * 100 + t.0 * 10 + t.1[1]
+}
+
+fn enums() -> i64 {
+    let b = Box2 { items: [3, 4], tag: "q" }
+    let h = Holder.Full(b)
+    let m = Holder.Many([5, 6, 7])
+    let mut c = b
+    c.items[0] = 0
+    c.tag = "w"
+    let x = match h {
+        Holder.Full(v) => v.items[0] * 10 + v.items.len()
+        Holder.Many(xs) => xs.len()
+        Holder.Empty => 0
+    }
+    let y = match m {
+        Holder.Full(v) => v.items.len()
+        Holder.Many(xs) => xs[2]
+        Holder.Empty => 0
+    }
+    return x * 100 + y * 10 + c.items[0]
+}
+
+// Both `match`es bind `v` and `xs`; each arm that runs reads its own binding after the box
+// it came from is released.
+fn shadowed_bindings() -> i64 {
+    let h = Holder.Many([1, 2])
+    let m = Holder.Full(Box2 { items: [5, 6, 7], tag: "t" })
+    let x = match h {
+        Holder.Full(v) => v.items[0] * 10 + v.items.len()
+        Holder.Many(xs) => xs.len()
+        Holder.Empty => 0
+    }
+    let y = match m {
+        Holder.Full(v) => v.items.len()
+        Holder.Many(xs) => xs[1]
+        Holder.Empty => 0
+    }
+    return x * 10 + y
+}
+
+fn nested_str() -> str {
+    let mut o = [Box2 { items: [], tag: "a" }]
+    let snap = o
+    o[0].tag = "b"
+    o[0].items.push(1)
+    return "{snap[0].tag}{o[0].tag}{snap[0].items.len()}{o[0].items.len()}"
+}
+
+pub fn main() {
+    print("{reuse_keep()}-{reuse_cut()}-{reuse_shared()}-{default_record()}-{grid()}-{str_grid()}-{tuples()}-{enums()}-{shadowed_bindings()}-{nested_str()}")
+}
+
+test "native coverage keeps every binding independent" {
+    assert reuse_keep() == 4103
+    assert reuse_cut() == 1004
+    assert reuse_shared() == 312
+    assert default_record() == 279
+    assert grid() == 2512
+    assert str_grid() == "azb"
+    assert tuples() == 1259
+    assert enums() == 3270
+    assert shadowed_bindings() == 23
+    assert nested_str() == "ab01"
+}

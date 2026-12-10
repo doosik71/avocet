@@ -411,8 +411,33 @@ fn find_elidable_rc_pair(
         // before `drop(dup_place)`, the +1/-1 refcount pair nets to 0 and can be elided!
         let mut aliases: Vec<MirPlace> = Vec::new();
         let mut blocked = false;
+        // A binding loaded out of another value (`xs = variant_field(h, 0)`, `n = m.next`)
+        // borrows from it: the pair's reference is what keeps it alive once the source is
+        // dropped or overwritten, so the pair stays.
+        let source = insts[..dup_idx].iter().rev().find_map(|prev| match prev {
+            MirInst::Assign { place, rvalue, .. } if place == dup_place => Some(match rvalue {
+                MirRvalue::VariantField {
+                    operand: MirOperand::Place(src),
+                    ..
+                }
+                | MirRvalue::UnwrapTry(MirOperand::Place(src)) => Some(root_place(src).clone()),
+                MirRvalue::Use(MirOperand::Place(
+                    src @ (MirPlace::Field { .. } | MirPlace::Index { .. }),
+                )) => Some(root_place(src).clone()),
+                _ => None,
+            }),
+            _ => None,
+        });
+        let source = source.flatten();
 
         for (j, cur) in insts.iter().enumerate().skip(dup_idx + 1) {
+            if let Some(src) = &source
+                && let MirInst::Drop { place, .. } | MirInst::Assign { place, .. } = cur
+                && places_overlap(place, src)
+            {
+                blocked = true;
+                break;
+            }
             if let MirInst::Drop {
                 place: drop_place, ..
             } = cur

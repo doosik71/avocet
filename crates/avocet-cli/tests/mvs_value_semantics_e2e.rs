@@ -43,7 +43,9 @@ fn updates_reach_only_the_binding_they_name_on_every_native_path() {
     let avocet = env!("CARGO_BIN_EXE_avocet");
     let fixture = workspace_root().join("tests/ui/pass/mvs_value_independence.avo");
 
+    // Every body is native, so the strict audit sees each heap value released (MEM-8-1).
     let tests = Command::new(avocet)
+        .env("AVOCET_STRICT_ALLOC_AUDIT", "1")
         .arg("test")
         .arg(&fixture)
         .output()
