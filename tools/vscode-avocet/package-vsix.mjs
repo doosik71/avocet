@@ -60,10 +60,10 @@ function xmlEscape(s) {
 function buildContentTypesXml() {
   return `<?xml version="1.0" encoding="utf-8"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension=".json" ContentType="application/json"/>
-  <Default Extension=".js" ContentType="application/javascript"/>
-  <Default Extension=".md" ContentType="text/markdown"/>
-  <Default Extension=".vsixmanifest" ContentType="text/xml"/>
+  <Default Extension="json" ContentType="application/json"/>
+  <Default Extension="js" ContentType="application/javascript"/>
+  <Default Extension="md" ContentType="text/markdown"/>
+  <Default Extension="vsixmanifest" ContentType="text/xml"/>
 </Types>
 `;
 }
@@ -79,11 +79,25 @@ function buildVsixManifestXml(manifest) {
     <Description xml:space="preserve">${xmlEscape(manifest.description)}</Description>
     <Tags>${xmlEscape(tags)}</Tags>
     <Categories>${xmlEscape(categories)}</Categories>
-    <GalleryFlags>Preview</GalleryFlags>
+    <GalleryFlags>Public</GalleryFlags>
     <Properties>
-      <Property Id="Microsoft.VisualStudio.Code.Engine" Value="${xmlEscape(manifest.engines?.vscode || "^1.90.0")}"/>
-      <Property Id="Microsoft.VisualStudio.Code.ExtensionDependencies" Value=""/>
-      <Property Id="Microsoft.VisualStudio.Services.Links.Source" Value="${xmlEscape(manifest.repository?.url || "")}"/>
+      <Property Id="Microsoft.VisualStudio.Code.Engine"
+                Value="${xmlEscape(manifest.engines?.vscode || "^1.90.0")}"/>
+
+      <Property Id="Microsoft.VisualStudio.Code.ExtensionDependencies"
+                Value=""/>
+
+      <Property Id="Microsoft.VisualStudio.Code.ExtensionPack"
+                Value=""/>
+
+      <Property Id="Microsoft.VisualStudio.Services.Links.Source"
+                Value="${xmlEscape(manifest.repository?.url || "")}"/>
+
+      <Property Id="Microsoft.VisualStudio.Services.Links.GitHub"
+                Value="${xmlEscape(manifest.repository?.url || "")}"/>
+
+      <Property Id="Microsoft.VisualStudio.Code.ExecutesCode"
+                Value="true"/>
     </Properties>
   </Metadata>
   <Installation>

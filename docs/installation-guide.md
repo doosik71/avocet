@@ -79,10 +79,10 @@ avocet --version
 
 ### VSIX 파일 준비
 
-릴리스에 `avocet-lang-v0.1.0-beta.3.vsix`가 첨부되어 있으면 내려받아 사용하세요. 직접 패키징할 때는 Node.js를 준비하고 저장소 루트에서 다음 명령을 실행합니다. 아래 예시는 `target/avocet-lang.vsix`를 생성합니다.
+릴리스에 `avocet-language-support-v0.1.0-beta.3.vsix`가 첨부되어 있으면 내려받아 사용하세요. 직접 패키징할 때는 Node.js를 준비하고 저장소 루트에서 다음 명령을 실행합니다. 아래 예시는 `dist/avocet-language-support.vsix`를 생성합니다.
 
 ```sh
-node tools/vscode-avocet/package-vsix.mjs target/avocet-lang.vsix
+node tools/vscode-avocet/package-vsix.mjs dist/avocet-language-support.vsix
 ```
 
 ### 확장 설치
@@ -92,7 +92,7 @@ VS Code 또는 Cursor의 **확장** 보기에서 **… → Install from VSIX…*
 VS Code에서는 저장소 루트에서 다음 명령으로 위에서 만든 확장을 설치하고 버전을 확인할 수도 있습니다. 내려받은 파일을 사용할 때는 설치 명령에 그 파일의 경로를 넘기세요.
 
 ```sh
-code --install-extension ./target/avocet-lang.vsix
+code --install-extension ./dist/avocet-language-support.vsix
 code --list-extensions --show-versions
 ```
 

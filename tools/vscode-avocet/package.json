@@ -1,13 +1,21 @@
 {
-  "name": "avocet-lang",
-  "displayName": "Avocet (.avo) Language Support",
-  "description": "Official VS Code and Cursor IDE extension for Avocet (.avo): TextMate syntax highlighting, built-in `avocet lsp` (diagnostics, hover, go-to-definition, completion, AI-JSON Quick Fix, inline test CodeLens, `avocet fmt`), and automatic `avocet mcp` integration.",
-  "version": "0.1.0-beta.3",
-  "publisher": "avocet-lang",
+  "name": "avocet",
+  "displayName": "Avocet",
+  "description": "Official Avocet language support for VS Code and Cursor with syntax highlighting, built-in LSP, AI quick fixes, inline testing, code formatting, and seamless MCP integration.",
+  "version": "0.0.3",
+  "publisher": "doosik71",
+  "author": {
+    "name": "Doosik Kim"
+  },
   "license": "Apache-2.0 OR MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/avocet-lang/avocet"
+    "url": "https://github.com/doosik71/avocet.git",
+    "directory": "tools/vscode-avocet"
+  },
+  "homepage": "https://github.com/doosik71/avocet/tree/main/tools/vscode-avocet",
+  "bugs": {
+    "url": "https://github.com/doosik71/avocet/issues"
   },
   "engines": {
     "vscode": "^1.90.0"
@@ -29,7 +37,6 @@
     "mlir"
   ],
   "activationEvents": [
-    "onLanguage:avocet",
     "workspaceContains:**/*.avo",
     "workspaceContains:Avocet.toml"
   ],
