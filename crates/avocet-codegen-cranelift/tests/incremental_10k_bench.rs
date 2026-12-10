@@ -172,9 +172,16 @@ fn incremental_10k_line_project_single_function_edit_under_100ms() {
     assert_eq!(incr.functions_cached, incr.total_functions - 1);
 
     // Week 24 Exit Criterion: < 100ms incremental rebuild on 10,000+ lines!
+    // AddressSanitizer slows the rebuild several times (about 180ms in CI); the CI ASAN step
+    // sets ASAN_OPTIONS, which stable Rust cannot detect at compile time.
+    let limit_ms = if std::env::var_os("ASAN_OPTIONS").is_some() {
+        500.0
+    } else {
+        100.0
+    };
     assert!(
-        incr.total_ms < 100.0,
-        "Week 24 exit criterion failed: incremental rebuild took {:.2}ms (must be < 100ms)",
+        incr.total_ms < limit_ms,
+        "Week 24 exit criterion failed: incremental rebuild took {:.2}ms (must be < {limit_ms}ms)",
         incr.total_ms
     );
 }
