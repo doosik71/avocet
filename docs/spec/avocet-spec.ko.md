@@ -43,11 +43,30 @@ Avocet은 정적 타입·네이티브 컴파일·이기종(CPU, WASM, GPU) 언�
 | Optional | `T?` (`Option<T>` 축약), 값은 `none` | `null`/`nil`/`None` 금지 |
 | Result | `Result<T, E>` (`Ok(v)` / `Err(e)`) | 모든 실패 경로 명시 (`.map`, `.map_err`) |
 | 람다 | `\|a, b\| a + b`, `\|\| expr`, `\|x\| { ... }` | 양방향 타입 추론 지원 |
-| 모듈·가시성 | `use std.http` / `use std.json as j` | 외부 모듈 접근 시 `pub` 필수 (`E4011`). 모듈은 파일이다. 단일 파일 빌드에서 `use geo.shapes`는 빌드하는 파일의 디렉터리 아래 `geo/shapes.avo`를 가리키고, `Avocet.toml`의 `geo = { path = "..." }`로는 패키지의 진입 파일(`src/main.avo` 또는 `src/lib.avo`)을 가리킨다. 다른 모듈의 타입은 별칭으로 부른다(`sh.Box`, `sh.Shape.Dot(p)`). 둘 다 아닌 `use`는 `E4002`다 |
+| 모듈·가시성 | `use std.http` / `use std.json as j` | 모듈 간 접근에는 `pub`이 필요하다(`E4011`). CLI에 `.avo` 경로를 직접 넘기면 `use geo.shapes`는 진입 파일 디렉터리를 기준으로 `geo/shapes.avo`를 찾는다. 현재 매니페스트 빌드에서 `use geo`는 의존 패키지의 진입 모듈을 가리킨다. 다른 모듈의 타입은 모듈 이름이나 별칭으로 한정한다(`sh.Box`, `sh.Shape.Dot(p)`). 해석할 수 없는 `use`는 `E4002`다 |
 | 빌드·실행 | `avocet build [--release]` / `avocet run [--release] [-- ARGS]` | Debug는 Cranelift AOT를 사용한다. Release는 지원되는 호스트 프로그램을 MLIR과 LLVM `-O3`로 컴파일하며, 폴백 시 경고와 함께 Cranelift를 사용한다. |
 | 진입점 | `pub fn main()` / `pub fn main() -> i32` | 매개변수 없음: 인자는 `std.env.args()`로 읽는다. 반환한 `i32`가 종료 코드이며, `std.process.exit(code)`로 일찍 끝낼 수 있다 |
 | 패키지 관리 | `Avocet.toml`, `Avocet.lock`, `avocet pkg <init\|add\|lock\|tree>` | 로컬·Git 의존성, 멀티 패키지 워크스페이스 지원 |
 | 정규 포매터 | `avocet fmt <paths> [--check]` | 멱등 AST 기반 One-Obvious-Way 포매터 |
+
+### 패키지 모듈과 공개 범위
+
+**설계 확정, 구현 예정.** [Week 69 마일스톤](../milestone.md#week-69-패키지-모듈)을 참조한다.
+
+매니페스트 빌드에서는 `use`로 같은 패키지의 `.avo` 파일을 가져올 수 있다. 로컬 import에서는 패키지 진입 파일이 있는 디렉터리를 기준으로 점으로 구분된 경로를 해석한다. 하위 모듈에서 `use`를 사용할 때도 이 기준을 적용한다. `[package].entry`를 지정하면 해당 파일의 디렉터리를 기준으로 삼는다.
+
+선택 항목인 `[package].exports` 배열에는 외부 패키지에 공개할 모듈의 전체 점 경로를 적는다. 목록을 생략하거나 비워 두면 모든 하위 모듈은 패키지 내부에서만 접근할 수 있다. 진입 모듈은 기존대로 `use pricing`으로 가져올 수 있다. 공개 모듈에서도 다른 모듈이 접근할 수 있는 항목은 `pub`으로 선언한 항목이다. 공개 목록에 있는 모듈은 진입 모듈에서 가져오지 않아도 컴파일 대상에 포함한다.
+
+```toml
+[package]
+name = "pricing"
+version = "0.1.0"
+exports = ["amounts"]
+```
+
+진입 파일이 `src/lib.avo`라면 외부 패키지는 `use pricing.amounts`로 `src/amounts.avo`를 가져올 수 있다. `src/internal.avo` 같은 파일은 해당 모듈 경로를 공개 목록에 추가하기 전까지 `pricing` 패키지 내부에서만 접근할 수 있다.
+
+`use` 경로의 첫 부분이 가져오는 쪽에서 참조할 수 있는 의존 패키지 이름과 일치하면, 전체 경로를 그 패키지에서 해석한다. `use pricing.amounts`는 `pricing` 패키지의 공개 목록에서 `amounts`를 찾는다. 하위 모듈이 없거나 비공개이면 오류를 내며, 가져오는 쪽에 로컬 `pricing/amounts.avo`가 있어도 탐색하지 않는다. 일치하는 패키지 이름이 없을 때 로컬 경로를 탐색한다. 표준 라이브러리와 FFI import는 기존 규칙을 적용한다.
 
 ### 제어 흐름 및 데이터 정의
 

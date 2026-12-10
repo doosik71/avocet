@@ -41,11 +41,30 @@ Avocet is a statically typed, natively compiled, heterogeneous language (CPU, WA
 | Optional | `T?` (`Option<T>` sugar), value `none` | Never `null`/`nil`/`None` |
 | Result | `Result<T, E>` (`Ok(v)` / `Err(e)`) | Exhaustive error paths (`.map`, `.map_err`) |
 | Lambda | `\|a, b\| a + b`, `\|\| expr`, `\|x\| { ... }` | Bidirectional type inference |
-| Imports & Privacy | `use std.http` / `use std.json as j` | `pub` required for cross-module access (`E4011`). A module is a file: `use geo.shapes` names `geo/shapes.avo` under the directory of the file being built (in a single-file build), or a package's entry file (`src/main.avo` or `src/lib.avo`) through `geo = { path = "..." }` in `Avocet.toml`. Another module's types are named through it (`sh.Box`, `sh.Shape.Dot(p)`). A `use` that names neither is `E4002` |
+| Imports & Privacy | `use std.http` / `use std.json as j` | Cross-module access requires `pub` (`E4011`). When the CLI takes a `.avo` path directly, `use geo.shapes` resolves to `geo/shapes.avo` relative to the entry file's directory. The current manifest build resolves `use geo` to the dependency package's entry module. Qualify imported types with the module name or alias (`sh.Box`, `sh.Shape.Dot(p)`). An unresolved `use` is `E4002` |
 | Build & Run | `avocet build [--release]` / `avocet run [--release] [-- ARGS]` | Debug uses Cranelift AOT. Release uses MLIR and LLVM `-O3` for supported host programs, with a warning and Cranelift fallback when needed. |
 | Entry Point | `pub fn main()` / `pub fn main() -> i32` | No parameters: read arguments with `std.env.args()`. The returned `i32` is the exit status; `std.process.exit(code)` ends the process early |
 | Packages | `Avocet.toml`, `Avocet.lock`, `avocet pkg <init\|add\|lock\|tree>` | Local path & Git deps, multi-package workspaces |
 | Canonical Format | `avocet fmt <paths> [--check]` | Idempotent One-Obvious-Way AST formatter |
+
+### Package Modules and Exports
+
+**Approved design, pending implementation.** See the [Week 69 milestone](../milestone.md#week-69-패키지-모듈).
+
+In a manifest build, a package can import its own `.avo` files using `use`. For local imports, resolve dotted paths relative to the package entry file's directory, including from nested modules. A custom `[package].entry` sets that directory in the same way.
+
+The optional `[package].exports` array lists the exact dotted module paths available to other packages. An omitted or empty list keeps every submodule internal. The entry module remains available as `use pricing`. Within an exported module, only `pub` items are available to other modules. Every listed module is a compilation root alongside the entry module, even when the entry module does not import it.
+
+```toml
+[package]
+name = "pricing"
+version = "0.1.0"
+exports = ["amounts"]
+```
+
+With `src/lib.avo` as the entry file, a consumer can import `src/amounts.avo` as `use pricing.amounts`. A file such as `src/internal.avo` is accessible only within `pricing` unless its module path is listed.
+
+If the first segment of a `use` path matches a dependency package name available to the importing package, resolve the entire path in that package. `use pricing.amounts` looks for `amounts` in the `pricing` package's exports. A missing or private submodule is an error. The resolver does not search the importing package's local `pricing/amounts.avo`, even when that file exists. Local path lookup applies when there is no matching package name. Standard library and FFI imports follow their existing rules.
 
 ### Data Definitions & Control Flow
 

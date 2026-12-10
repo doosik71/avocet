@@ -241,10 +241,16 @@ Week 50 이후 [보완 계획](remediation-plan.md)의 R1·R2와 MVS copy-on-wri
 | **Week 66** | `std.par` & `std.tensor` 완성 (기존 Week 54) | • 다차원 텐서(`std.tensor.Tensor<T>`), 브로드캐스팅, 행렬곱(`matmul`), DLPack·MLIR 퓨전 연동<br>• GPU 커널 부분집합 확대(`select`·형변환·리덕션, GPU-2), 연속 커널의 장치 상주(GPU-3), DLPack 장치 협상(GPU-5), 직접 방출기 설계 문서화(GPU-4) | `stdlib/std`, `avocet-codegen-mlir`, `runtime/avocet-hal`, `avocet-ffi` | CPU SIMD 및 GPU 백엔드 행렬 연산 정확성·성능 벤치마크 통과, CPU 전용 torch에서 DLPack 테스트 통과 |
 | **Week 67** | Python / Rust → Avocet 코드 변환기 (기존 Week 55) | • 오픈소스 Python/Rust 코드를 관용적 Avocet(`.avo`) + 계약(`requires`/`ensures`)으로 변환하는 트랜스파일러 구축<br>• MCP 검증 루프 연계 고품질 합성 데이터셋 파이프라인 가동 | `tools/` | 1,000개 이상 검증 통과 `.avo` 합성 샘플 자동 생성 파이프라인 동작 |
 | **Week 68** | AI 자가 치유 종합 벤치마크 & 튜닝 (기존 Week 56) | • 100개 실전 과제(CLI, 웹 API, 그래프, FFI, GPU 병렬) 대상 실제 LLM(녹화 또는 실시간) 하네스, 루프 상한 제거(CI-3)<br>• 실패 패턴 분석 후 `avocet-spec.md`·AI-JSON 패치 생성기 개선 | `tests/benchmarks`, `avocet-diag`, `docs/spec` | 1~2회 루프 자가 치유 성공률 ≥ 90% 달성 |
-| **Week 69** | 패키지 레지스트리 & 문서 생성기(`avocet doc`) (기존 Week 57) | • `avocet pkg publish`/레지스트리 인덱스 프로토콜 구현<br>• 계약·불변식·인라인 예제를 자동 추출하는 `avocet doc` (`llms.txt` 출력 포함) 구현<br>• `stdlib/std` 선언 전용 `.avo` 소스(STD-1), CLI 증분 캐시 연결(TOOL-2), LSP 기능별 테스트(TOOL-4) | `avocet-cli`, `stdlib/std`, `avocet-lsp` | 표준 라이브러리 전체 HTML + `llms.txt` 문서 자동 생성 확인, 두 번째 `build`가 캐시 사용 |
+| **Week 69** | 패키지 모듈·레지스트리·문서 생성기(`avocet doc`) (기존 Week 57) | • [패키지 내부 다중 파일 모듈과 매니페스트 공개 목록](#week-69-패키지-모듈)<br>• `avocet pkg publish`/레지스트리 인덱스 프로토콜 구현<br>• 계약·불변식·인라인 예제를 자동 추출하는 `avocet doc` (`llms.txt` 출력 포함) 구현<br>• `stdlib/std` 선언 전용 `.avo` 소스(STD-1), CLI 증분 캐시 연결(TOOL-2), LSP 기능별 테스트(TOOL-4) | `avocet-pkg`, `avocet-hir`, `avocet-cli`, `avocet-lsp`, `avocet-mcp`, `stdlib/std` | 패키지 모듈의 공개·비공개 및 이름 충돌 검증, Debug·Release 실행 결과 일치, 표준 라이브러리 전체 HTML + `llms.txt` 문서 자동 생성 확인, 두 번째 `build`가 캐시 사용 |
 | **Week 70** | 보안·메모리·퍼징 종합 감사 (기존 Week 58) | • 컴파일러 프론트엔드/MIR/FFI/HAL 전 계층 퍼징 및 메모리 안전성 감사<br>• 계약 위반·Aliasing·MVS copy-on-write·FFI Pinning 경계 취약점 점검<br>• FFI·GPU E2E를 의존성을 갖춘 CI 잡으로 실행하고 건너뛴 테스트 수 보고(CI-1), 교차 링크 필수화(CI-2), 프로토타입 대조 확장(CI-4), 스냅샷 게이트 문구 정리(CI-5), 쓰기 가능 PEP 3118 버퍼와 3.13t(FFI-3)<br>• Cranelift 업그레이드 또는 JIT 코드·데이터 배치 수정으로 ASAN에서 `ui_jit_tests`를 통과시키고, `aot_build_tests`를 ASAN 런타임으로 링크해 ASAN 잡에 다시 포함(CI-7) | 전체 워크스페이스, `tests`, CI | Critical/High 버그 0건, ASAN/TSAN 전수 통과, 릴리스 QA에서 건너뛴 E2E 0건 |
 | **Week 71** | Feature Freeze & RC 후보 통합 테스트 (기존 Week 59) | • `v0.1.0` 공개 기능 동결(Feature Freeze) 선언<br>• 3개 실전 데모 앱(고속 웹 서버, 데이터/NumPy 파이프라인, GPU 연산 앱) 빌드·검증 | 전체 워크스페이스 | 3개 실전 앱 Debug/Release(LLVM)/WASM 빌드, 출력 일치 및 장기 안정성 통과 |
 | **Week 72** | **`v0.1.0-rc.1` 릴리스 후보 배포** (기존 Week 60) | • RC 릴리스 노트, 설치 스크립트(Homebrew/Cargo/WinGet), 공식 `avocet-spec.md` v1.0 초안 공개<br>• 외부 얼리어답터 피드백 수집 시작 | 전체 워크스페이스, `docs` | `v0.1.0-rc.1` 태그 발행 및 전 플랫폼 인스톨러 배포 완료 |
+
+#### Week 69 패키지 모듈
+
+- 진입 파일과 `[package].exports`에 명시된 파일에서 시작해 같은 패키지의 `use`를 해석한다. 기존 진입 모듈은 패키지 이름으로 가져올 수 있고, 외부 패키지에서 가져올 수 있는 하위 모듈은 공개 목록으로 제한한다. [한국어 명세](spec/avocet-spec.ko.md#패키지-모듈과-공개-범위)
+- `use pricing.amounts`의 첫 이름이 의존 패키지와 일치하면 `pricing`의 공개 목록에서만 `amounts`를 해석한다. 로컬 `pricing/amounts.avo`가 있어도 비공개 모듈과 존재하지 않는 모듈은 각각의 이유를 진단한다. 의존 패키지 이름이 일치하지 않는 경우에는 로컬 파일을 가져올 수 있음을 검증한다.
+- 앱과 라이브러리를 각각 여러 `.avo` 파일로 나눈 예제로 `check`, `run`, `test`, 네이티브 Debug·Release `build`를 검증한다. 진입 파일에서 참조하지 않는 공개 모듈도 외부에서 가져올 수 있고, 공개 목록을 생략한 기존 패키지의 진입 모듈을 계속 사용할 수 있어야 한다. LSP와 MCP에서도 같은 import 대상과 접근 결과를 확인한다.
 
 ---
 
