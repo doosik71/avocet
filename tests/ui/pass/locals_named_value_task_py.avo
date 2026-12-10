@@ -1,0 +1,51 @@
+// Locals named `value`, `task` or `py` share a prefix with calls the compiler emits
+// (`value.__invoke`, `task.__await`, `py.__call$…`); their methods must still lower as
+// ordinary method calls.
+
+fn formatting() -> str {
+    let value = 255
+    return "{value:>8} {value:08b} {value:08x}"
+}
+
+fn searching() -> i64 {
+    let value = "avocet"
+    return value.find("cet") ?? -1
+}
+
+fn reversing() -> i64 {
+    let value = [1, 2, 3]
+    let back = value.reversed()
+    return back[0]
+}
+
+fn task_named() -> str {
+    let task = 42
+    return "{task:>4}|{task:x}"
+}
+
+fn py_named() -> i64 {
+    let py = [4, 5, 6]
+    return py.len()
+}
+
+test "format specs on a local named value" {
+    assert formatting() == "     255 11111111 000000ff"
+}
+
+test "builtin methods on a local named value" {
+    assert searching() == 3
+    assert reversing() == 3
+}
+
+test "methods on locals named task and py" {
+    assert task_named() == "  42|2a"
+    assert py_named() == 3
+}
+
+pub fn main() {
+    print(formatting())
+    print(searching())
+    print(reversing())
+    print(task_named())
+    print(py_named())
+}

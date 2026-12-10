@@ -149,6 +149,38 @@ fn strict_check_reports_other_heap_bodies_selected_for_the_tree_emitter() {
 }
 
 #[test]
+fn methods_on_locals_named_like_builtin_callees_run_natively() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/ui/pass/locals_named_value_task_py.avo");
+    let dir = std::env::temp_dir().join(format!("avocet_r1_names_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let executable = dir.join(format!("main{}", std::env::consts::EXE_SUFFIX));
+    for flags in [&[][..], &["--release"][..]] {
+        let build = avocet()
+            .arg("build")
+            .args(flags)
+            .arg("-o")
+            .arg(&executable)
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            build.status.success(),
+            "{flags:?}: {}",
+            String::from_utf8_lossy(&build.stderr)
+        );
+        let run = Command::new(&executable).output().unwrap();
+        assert!(run.status.success(), "{flags:?}: {run:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
+            "     255 11111111 000000ff\n3\n3\n  42|2a\n3\n",
+            "{flags:?}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn native_executables_report_zero_divisors_and_invalid_structs() {
     let dir = std::env::temp_dir().join(format!("avocet_r1_aot_{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();

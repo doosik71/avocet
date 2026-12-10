@@ -2061,7 +2061,7 @@ pub(super) fn resolve_shadowed_receivers(cfg: &mut avocet_mir::MirCfgBody) {
                 .any(|part| shadowed.contains(part));
             if callee.starts_with('.')
                 || callee.contains("::")
-                || callee.starts_with("task.")
+                || builtin_callee(&locals, callee)
                 || !names_shadowed
             {
                 continue;
@@ -2105,6 +2105,37 @@ pub(super) fn resolve_shadowed_receivers(cfg: &mut avocet_mir::MirCfgBody) {
     }
 }
 
+/// Whether `callee` names a call the compiler emits itself (`value.__invoke`,
+/// `value.__map_get`, `task.__await`, `task.__cancel`, the `task.is_cancelled` checkpoint,
+/// or a `$`-qualified target such as `value.__closure$…`, `task.__scope$…`, `py.__call$…`)
+/// or a `task`/`py` module function. A method on a local named `value`, `task` or `py`
+/// (`value.__fmt`, `task.__find`, `py.len`) is neither: builtin method names never contain
+/// `$`, and a local shadows the module of the same name.
+fn builtin_callee(locals: &[avocet_mir::MirCfgLocal], callee: &str) -> bool {
+    if matches!(
+        callee,
+        "value.__invoke"
+            | "value.__map_get"
+            | "task.__await"
+            | "task.__cancel"
+            | "task.is_cancelled"
+    ) || ["value.__", "task.__", "py.__"].iter().any(|prefix| {
+        callee
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.contains('$'))
+    }) {
+        return true;
+    }
+    let Some(root) = ["task", "py"].into_iter().find(|root| {
+        callee
+            .strip_prefix(root)
+            .is_some_and(|r| r.starts_with('.'))
+    }) else {
+        return false;
+    };
+    !locals.iter().any(|local| local.name == root)
+}
+
 /// The callee and arguments a native call emits: builtin methods become `.method` with the
 /// receiver first (see [`method_call`]); every other call is unchanged.
 pub(super) fn native_call_parts(
@@ -2113,7 +2144,7 @@ pub(super) fn native_call_parts(
     callee: &str,
     args: &[avocet_mir::MirCfgArg],
 ) -> (String, Vec<avocet_mir::MirCfgArg>) {
-    if callee.starts_with("task.") || callee.starts_with("value.__") || callee.starts_with("py.") {
+    if builtin_callee(&cfg.locals, callee) {
         return (callee.to_string(), args.to_vec());
     }
     if let Some(key) = user_method_key(cfg, callee, args, |k| meta.cfg_callees.contains_key(k)) {
