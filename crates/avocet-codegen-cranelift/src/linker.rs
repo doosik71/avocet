@@ -421,9 +421,20 @@ fn main() {
     for obj in obj_paths {
         cmd.arg("-C").arg(format!("link-arg={}", obj.display()));
     }
-    for deps in dep_dirs {
-        cmd.arg("-L").arg(format!("dependency={}", deps.display()));
-    }
+    // Cargo's newer build-dir layout gives every unit its own directory; passing them
+    // through an argument file keeps the command under the Windows length limit.
+    let argfile_path = std::env::temp_dir().join(format!("avocet_link_{pid}_{seq}.args"));
+    let argfile: String = dep_dirs
+        .iter()
+        .map(|deps| format!("-L\ndependency={}\n", deps.display()))
+        .collect();
+    fs::write(&argfile_path, argfile).map_err(|e| {
+        format!(
+            "failed to write linker argument file '{}': {e}",
+            argfile_path.display()
+        )
+    })?;
+    cmd.arg(format!("@{}", argfile_path.display()));
     // `use c` libraries (RFC-0004): `-l sqlite3` → `sqlite3.lib` (MSVC) / `-lsqlite3`.
     for dir in &native.dirs {
         cmd.arg("-L").arg(format!("native={}", dir.display()));
@@ -437,6 +448,7 @@ fn main() {
         .output()
         .map_err(|e| format!("failed to invoke linker driver 'rustc': {e}"))?;
     let _ = fs::remove_file(&shim_path);
+    let _ = fs::remove_file(&argfile_path);
 
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);

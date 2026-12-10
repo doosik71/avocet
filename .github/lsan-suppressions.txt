@@ -1,0 +1,3 @@
+# CPython is initialized once per test process and never finalized, so the
+# interpreter state it allocates is still reachable only from libpython at exit.
+leak:libpython

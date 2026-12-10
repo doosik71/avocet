@@ -136,7 +136,13 @@ impl PyErrorData {
     }
 
     fn into_handle(self) -> i64 {
-        crate::alloc::alloc_typed(self).as_ptr() as i64
+        unsafe extern "C" fn drop_payload(raw: *mut u8) {
+            unsafe { std::ptr::drop_in_place(raw.cast::<PyErrorData>()) };
+        }
+        let handle = crate::alloc::alloc_typed(self).as_ptr().cast::<u8>();
+        // Lets a reclaiming scope free the strings of an error that outlives the program.
+        crate::alloc::register_alloc_dtor(handle, drop_payload);
+        handle as i64
     }
 }
 

@@ -88,11 +88,16 @@ jobs:
         env:
           RUSTFLAGS: "-Z sanitizer=address"
           ASAN_OPTIONS: "detect_leaks=1:strict_string_checks=1:detect_stack_use_after_return=1"
+          LSAN_OPTIONS: "suppressions=${{ github.workspace }}/.github/lsan-suppressions.txt"
           INSTA_UPDATE: "no"
         run: |
           cargo test -Z build-std --target x86_64-unknown-linux-gnu -p avocet-rt --tests
           cargo test -Z build-std --target x86_64-unknown-linux-gnu -p avocet-mir --tests
-          cargo test -Z build-std --target x86_64-unknown-linux-gnu -p avocet-codegen-cranelift --tests
+          # aot_build_tests and ui_jit_tests are excluded (known limitation): AOT
+          # links a sanitizer-built runtime with plain rustc, and cranelift-jit
+          # 0.116 overflows X86PCRel4 relocations under ASAN's memory layout.
+          cargo test -Z build-std --target x86_64-unknown-linux-gnu -p avocet-codegen-cranelift \
+            --lib --test ffi_c_tests --test ffi_py_tests --test incremental_10k_bench
 
       - name: Run compiled Avocet memory probe with ASAN and LSAN
         env:

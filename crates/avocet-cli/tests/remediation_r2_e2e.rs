@@ -204,7 +204,8 @@ fn values_returned_across_packages_are_released() {
         String::from_utf8_lossy(&inline.stdout),
         String::from_utf8_lossy(&inline.stderr),
     );
-    let path = root.join(format!("app{}", std::env::consts::EXE_SUFFIX));
+    // `app` is the package directory, so the executable needs another name.
+    let path = root.join(format!("app-bin{}", std::env::consts::EXE_SUFFIX));
     for flags in [&[][..], &["--release"][..]] {
         let build = Command::new(avocet)
             .arg("build")

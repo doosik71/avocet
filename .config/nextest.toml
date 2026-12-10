@@ -7,3 +7,14 @@ slow-timeout = { period = "30s", terminate-after = 2 }
 fail-fast = false
 retries = 0
 status-level = "all"
+
+# Wall-clock assertions run alone so parallel tests on a busy runner do not skew them.
+[[profile.default.overrides]]
+filter = "test(=tests::executes_bank_ok_natively_under_50ms) | test(=fetch_pair_runs_concurrently_and_executes_parent_defer)"
+threads-required = "num-test-threads"
+
+# The R2 memory programs build and run Debug and Release executables; CI runners need
+# close to a minute for the longest one.
+[[profile.default.overrides]]
+filter = "binary(remediation_r2_e2e)"
+slow-timeout = { period = "60s", terminate-after = 3 }

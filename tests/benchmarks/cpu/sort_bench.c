@@ -31,7 +31,7 @@ static void sift_down(int64_t* xs, int64_t start, int64_t end) {
     }
 }
 
-static void heapsort(int64_t* xs, int64_t n) {
+static void heap_sort(int64_t* xs, int64_t n) {
     for (int64_t start = (n - 2) / 2; start >= 0; start--) {
         sift_down(xs, start, n - 1);
     }
@@ -52,7 +52,7 @@ int main(int argc, char** argv) {
         seed = lcg_next(seed);
         xs[i] = seed;
     }
-    heapsort(xs, n);
+    heap_sort(xs, n);
     int64_t checksum = xs[0] + xs[n / 2] + xs[n - 1];
     printf("%lld\n", (long long)checksum);
     free(xs);
