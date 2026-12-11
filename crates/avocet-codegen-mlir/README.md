@@ -22,6 +22,19 @@ CLI의 기본 `mlir` 기능이 이 백엔드를 사용합니다.
   - CLI: `avocet emit-mlir --gpu`, `--emit-ptx`, `--emit-nvvm`, `--emit-spirv`, `--emit-msl`
 - WASI 0.2 Component Model용 WIT 명세 자동 생성
 
+## WebAssembly와 WASI
+
+`avocet build --target=wasm32-wasip2 -o demo.wasm <파일.avo>`는 코어 `demo.wasm`, 컴포넌트 `demo.component.wasm`, `demo.wit`를 생성합니다. Wasmtime의 Component API에서 WIT 인터페이스로 공개 함수를 호출하거나 `wasi:cli/run`으로 매개변수와 반환값이 없는 `main`을 실행할 수 있습니다. canonical ABI는 스칼라, 문자열, 리스트, 튜플, 레코드, 열거형, `Option`·`Result`를 지원하며 `mut` 매개변수의 변경 결과는 WIT 반환값에 포함됩니다. 맵, 함수 값, 제네릭 명명 타입, 값으로 전달하는 `()`는 컴포넌트 인터페이스에 내보낼 수 없습니다.
+
+컴포넌트는 Preview 2 표준 출력과 `std.fs`, `std.path`, `std.time`을 지원합니다. 게스트에서 `fs.temp_dir()`가 반환하는 `/tmp`에 파일을 쓰려면 호스트가 디렉터리를 해당 경로로 미리 열어 주어야 합니다. 파일시스템·시간을 사용하는 빌드의 코어 파일은 컴포넌트가 제공하는 시스템 런타임을 가져옵니다. 이 경우 Wasmtime과 같은 Preview 2 호스트에서 `.component.wasm`을 실행합니다. [Wasmtime 호스트 예제](../../tests/wasm/host_component.py)
+
+시스템 런타임의 소스를 변경하면 저장소 루트에서 다음 명령으로 번들 컴포넌트를 다시 빌드하고, 생성된 `target/avocet-wasi/wasm32-wasip2/release/avocet_wasi.wasm`을 `runtime/avocet-wasi/avocet_wasi.wasm`으로 복사합니다.
+
+```sh
+rustup target add wasm32-wasip2
+cargo build --locked --release --target wasm32-wasip2 --target-dir target/avocet-wasi --manifest-path runtime/avocet-wasi/Cargo.toml
+```
+
 ## 네이티브 Release
 
 `avocet build --release`와 `avocet run --release`는 실행 가능한 LLVM 하강이 있는 단일 모듈을 선택합니다. 현재 범위는 `i64`, `bool`, 문자열 리터럴, `[i64]` 힙 리스트와 이 타입의 지원 연산을 포함합니다. 리스트에는 런타임의 할당, 인덱스 접근, 참조 계수와 `avocet_cow_list`를 사용합니다. `AVOCET_LLVM_CLANG`으로 `clang` 또는 `llc` 실행 파일을 지정할 수 있습니다.

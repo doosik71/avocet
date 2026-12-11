@@ -840,12 +840,25 @@ impl<'a> FnLowerer<'a> {
             };
             return Some((receiver.clone(), method, args));
         }
-        let place = if let Some(&id) = named_receivers.get(name) {
-            MirPlace::Local { id, name: name.to_string() }
+        // A dynamic call such as `entry.points.push(value)` is represented in CFG
+        // MIR by its dotted name. Recover the field place for copy-on-write and writeback.
+        let mut projections = name.split('.');
+        let root = projections.next()?;
+        let mut place = if let Some(&id) = named_receivers.get(root) {
+            MirPlace::Local {
+                id,
+                name: root.to_string(),
+            }
         } else {
-            let id = name.strip_prefix("_t")?.parse().ok()?;
+            let id = root.strip_prefix("_t")?.parse().ok()?;
             MirPlace::Temp(avocet_mir::TempId(id))
         };
+        for field in projections {
+            place = MirPlace::Field {
+                base: Box::new(place),
+                field: field.to_string(),
+            };
+        }
         Some((place, method, args))
     }
 

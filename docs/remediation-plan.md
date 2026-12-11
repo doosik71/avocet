@@ -390,7 +390,12 @@ Known limitations(`v0.1.0-beta.4` 기준):
 
 - `wasm32-wasip2`의 코어 모듈은 `print`를 WASI Preview 1 `fd_write`로 연결한다. Wasmtime 검증은 리스트 확장과 copy-on-write, 열거형 페이로드, UTF-8 문자열, 풀 복사와 오래된 핸들 무효화의 출력을 네이티브 Debug 빌드와 비교한다. 범위 밖 리스트 접근과 메모리 증가 후 기존 바이트 보존도 검사한다. [CLI 테스트](../crates/avocet-cli/tests/wasm_cli_e2e.rs)
 - 교차 컴파일 CI에서는 Wasmtime 설치와 import가 성공해야 하며, Wasmtime을 사용할 수 없으면 CLI 테스트가 실패한다. [CI 워크플로](../.github/workflows/ci.yml)
-- Preview 2 stdout과 파일시스템·시간은 Week 62의 컴포넌트 작업과 연결한다. 코어 모듈은 참조 계수를 copy-on-write에 사용하며, 할당한 선형 메모리는 인스턴스가 종료될 때 회수된다. 실행 중 메모리 재사용과 `std.par` 커널은 남은 과제다.
+- 코어 모듈은 참조 계수를 copy-on-write에 사용하며, 할당한 선형 메모리는 인스턴스가 종료될 때 회수된다. 실행 중 메모리 재사용과 `std.par` 커널은 남은 과제다.
+
+#### Week 62 Component Model과 WASI 파일시스템·시간 (WASM-3, WASM-4)
+
+- `wasm32-wasip2` 빌드가 WIT와 일치하는 canonical ABI 컴포넌트를 생성한다. Wasmtime Component API로 UTF-8 문자열, 리스트, 레코드, 열거형, `Option`·`Result`를 교환하고 `mut` 레코드의 변경 결과를 확인한다. [ABI 테스트 예제](../tests/wasm/component_values.avo) · [Wasmtime 호스트](../tests/wasm/host_component.py)
+- Preview 2 컴포넌트에서 `print`, `std.fs`, `std.path`, `std.time`을 사용할 수 있다. Week 50의 `std_fs_path_time` 테스트 5개를 컴포넌트에서 실행하고, 같은 프로그램의 `wasi:cli/run` 표준 출력과 호스트가 열어 주지 않은 경로의 접근 실패도 검증한다. [CLI 테스트](../crates/avocet-cli/tests/wasm_cli_e2e.rs)
 
 ### 6.3 기존 마일스톤 주차에 흡수할 항목
 

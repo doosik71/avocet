@@ -5,7 +5,7 @@
 //! without raw pointers or explicit lifetimes, they project losslessly into WASI Component Model
 //! WIT (`record`, `enum`, `variant`, `option`, `result`, `list`, `tuple`, `func`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use avocet_hir::{HirEnum, HirEnumVariantKind, HirStruct, Ty};
@@ -45,6 +45,8 @@ pub struct WitGenerationReport {
     pub enums: Vec<String>,
     pub variants: Vec<String>,
     pub functions: Vec<String>,
+    /// Unescaped WIT export names mapped to their original core functions.
+    pub core_exports: BTreeMap<String, String>,
     pub wit_text: String,
 }
 
@@ -115,6 +117,10 @@ pub fn to_wit_ident(raw: &str) -> String {
             prev_was_lower_or_digit = false;
             prev_was_sep = false;
         } else if ch.is_ascii_alphanumeric() {
+            if prev_was_sep && ch.is_ascii_digit() {
+                // WIT requires a letter at the start of every hyphen-separated segment.
+                out.push_str(if out.is_empty() { "item" } else { "n" });
+            }
             out.push(ch.to_ascii_lowercase());
             prev_was_lower_or_digit = ch.is_ascii_lowercase() || ch.is_ascii_digit();
             prev_was_sep = false;
@@ -124,8 +130,8 @@ pub fn to_wit_ident(raw: &str) -> String {
     while out.ends_with('-') {
         out.pop();
     }
-    if out.is_empty() || out.as_bytes()[0].is_ascii_digit() {
-        out.insert_str(0, "item-");
+    if out.is_empty() {
+        out.push_str("item");
     }
     if WIT_KEYWORDS.contains(&out.as_str()) {
         format!("%{out}")
@@ -134,7 +140,7 @@ pub fn to_wit_ident(raw: &str) -> String {
     }
 }
 
-/// Maps an Avocet [`Ty`] losslessly into its WASI Component Model WIT type string.
+/// Formats a WIT type spelling. [`generate_wit`] checks which types the canonical ABI supports.
 pub fn ty_to_wit(ty: &Ty) -> String {
     match ty {
         Ty::Bool => "bool".to_string(),
@@ -171,6 +177,45 @@ pub fn ty_to_wit(ty: &Ty) -> String {
     }
 }
 
+fn unsupported_component_type(ty: &Ty) -> Option<&Ty> {
+    match ty {
+        Ty::Map { .. } | Ty::Fn { .. } | Ty::Unit | Ty::Error => Some(ty),
+        Ty::Named { args, .. } if !args.is_empty() => Some(ty),
+        Ty::List(inner) | Ty::Optional(inner) => unsupported_component_type(inner),
+        Ty::Tuple(elems) if elems.is_empty() => Some(ty),
+        Ty::Tuple(elems) => elems.iter().find_map(unsupported_component_type),
+        Ty::Result { ok, err } => [ok.as_ref(), err.as_ref()]
+            .into_iter()
+            .filter(|arm| **arm != Ty::Unit)
+            .find_map(unsupported_component_type),
+        _ => None,
+    }
+}
+
+fn validate_component_types<'a>(
+    declaration: &str,
+    types: impl IntoIterator<Item = &'a Ty>,
+) -> Result<(), String> {
+    if let Some(ty) = types.into_iter().find_map(unsupported_component_type) {
+        return Err(format!(
+            "WIT export '{declaration}' uses type '{ty}', which is unsupported by the WebAssembly component ABI"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_component_function(f: &MirFn) -> Result<(), String> {
+    let ret = &f.sig.return_type;
+    validate_component_types(
+        &f.cfg.name,
+        f.sig
+            .params
+            .iter()
+            .map(|p| &p.ty)
+            .chain((ret != &Ty::Unit).then_some(ret)),
+    )
+}
+
 /// Generates a complete, verified WASI 0.2 Component Model WIT specification from `program`.
 pub fn generate_wit(
     program: &MirProgram,
@@ -188,6 +233,14 @@ pub fn generate_wit(
     let mut enums = Vec::new();
     let mut variants = Vec::new();
     let mut functions = Vec::new();
+    let mut core_exports = BTreeMap::new();
+    let mut record_export = |wit_name: String, core_name: &str| {
+        core_exports.insert(
+            wit_name.trim_start_matches('%').to_owned(),
+            core_name.to_owned(),
+        );
+        functions.push(wit_name);
+    };
 
     let mut out = String::new();
     let _ = writeln!(
@@ -202,6 +255,7 @@ pub fn generate_wit(
         if !s.is_pub || !s.generic_params.is_empty() {
             continue;
         }
+        validate_component_types(&s.name, s.fields.iter().map(|field| &field.ty))?;
         emit_wit_record(&mut out, s, &mut records);
     }
 
@@ -209,6 +263,15 @@ pub fn generate_wit(
     for e in &program.enums {
         if !e.is_pub || !e.generic_params.is_empty() {
             continue;
+        }
+        for variant in &e.variants {
+            match &variant.kind {
+                HirEnumVariantKind::Unit => {}
+                HirEnumVariantKind::Tuple(types) => validate_component_types(&e.name, types)?,
+                HirEnumVariantKind::Struct(fields) => {
+                    validate_component_types(&e.name, fields.iter().map(|field| &field.ty))?
+                }
+            }
         }
         emit_wit_enum_or_variant(&mut out, e, &mut records, &mut enums, &mut variants);
     }
@@ -218,7 +281,8 @@ pub fn generate_wit(
         if !f.sig.is_pub || !f.sig.generic_params.is_empty() || f.sig.name == "main" {
             continue;
         }
-        emit_wit_func(&mut out, f, &mut functions);
+        validate_component_function(f)?;
+        record_export(emit_wit_func(&mut out, f), &f.cfg.name);
     }
 
     // 4. Export public inherent methods on `pub struct` / `pub enum` as `<type>-<method>` funcs.
@@ -250,7 +314,8 @@ pub fn generate_wit(
             if !m.sig.is_pub || !m.sig.generic_params.is_empty() {
                 continue;
             }
-            emit_wit_method(&mut out, target_name, m, &mut functions);
+            validate_component_function(m)?;
+            record_export(emit_wit_method(&mut out, target_name, m), &m.cfg.name);
         }
     }
 
@@ -269,6 +334,7 @@ pub fn generate_wit(
         enums,
         variants,
         functions,
+        core_exports,
         wit_text: out,
     })
 }
@@ -368,9 +434,8 @@ fn emit_wit_enum_or_variant(
     out.push_str("    }\n\n");
 }
 
-fn emit_wit_func(out: &mut String, f: &MirFn, functions: &mut Vec<String>) {
+fn emit_wit_func(out: &mut String, f: &MirFn) -> String {
     let wname = to_wit_ident(&f.sig.name);
-    functions.push(wname.clone());
     for ct in &f.sig.contract_texts {
         let _ = writeln!(out, "    /// {}", ct.trim());
     }
@@ -385,11 +450,11 @@ fn emit_wit_func(out: &mut String, f: &MirFn, functions: &mut Vec<String>) {
     }
     let ret_part = format_wit_return(&f.sig.return_type, &mut_return_tys);
     let _ = writeln!(out, "    {wname}: func({}){ret_part};", params.join(", "));
+    wname
 }
 
-fn emit_wit_method(out: &mut String, target_name: &str, m: &MirFn, functions: &mut Vec<String>) {
+fn emit_wit_method(out: &mut String, target_name: &str, m: &MirFn) -> String {
     let wname = to_wit_ident(&format!("{target_name}_{}", m.sig.name));
-    functions.push(wname.clone());
     for ct in &m.sig.contract_texts {
         let _ = writeln!(out, "    /// {}", ct.trim());
     }
@@ -413,6 +478,7 @@ fn emit_wit_method(out: &mut String, target_name: &str, m: &MirFn, functions: &m
     }
     let ret_part = format_wit_return(&m.sig.return_type, &mut_return_tys);
     let _ = writeln!(out, "    {wname}: func({}){ret_part};", params.join(", "));
+    wname
 }
 
 fn format_wit_return(ret_ty: &Ty, mut_return_tys: &[String]) -> String {
@@ -428,60 +494,18 @@ fn format_wit_return(ret_ty: &Ty, mut_return_tys: &[String]) -> String {
     }
 }
 
-/// Validates structural well-formedness of a generated WIT document:
-/// - `package <ns>:<name>[@ver];` header
-/// - Balanced `{}` and `<>` delimiters
-/// - At least one `interface` and `world` block with matching export
+/// Parses and resolves the generated WIT package, including its interface and world.
 pub fn verify_wit(wit: &str) -> Result<(), String> {
-    let mut has_package = false;
-    let mut has_interface = false;
-    let mut has_world = false;
-    let mut brace_depth = 0i32;
-
-    for (line_no, raw_line) in wit.lines().enumerate() {
-        let line = raw_line.split("//").next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line.starts_with("package ") && line.ends_with(';') {
-            has_package = true;
-        }
-        if line.starts_with("interface ") && line.ends_with('{') {
-            has_interface = true;
-        }
-        if line.starts_with("world ") && line.ends_with('{') {
-            has_world = true;
-        }
-        for ch in line.chars() {
-            match ch {
-                '{' => brace_depth += 1,
-                '}' => {
-                    brace_depth -= 1;
-                    if brace_depth < 0 {
-                        return Err(format!(
-                            "WIT verify error at line {}: unmatched '}}'",
-                            line_no + 1
-                        ));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    if !has_package {
-        return Err("WIT verify error: missing `package <ns>:<name>;` declaration".to_string());
-    }
-    if !has_interface {
+    let mut resolve = wit_parser::Resolve::default();
+    let id = resolve
+        .push_str("avocet.wit", wit)
+        .map_err(|error| format!("WIT verify error: {error:#}"))?;
+    let package = &resolve.packages[id];
+    if package.interfaces.is_empty() {
         return Err("WIT verify error: missing `interface` declaration".to_string());
     }
-    if !has_world {
+    if package.worlds.is_empty() {
         return Err("WIT verify error: missing `world` declaration".to_string());
-    }
-    if brace_depth != 0 {
-        return Err(format!(
-            "WIT verify error: unbalanced braces (remaining depth = {brace_depth})"
-        ));
     }
     Ok(())
 }

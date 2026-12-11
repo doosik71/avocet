@@ -279,3 +279,17 @@ pub async fn run_scoped(p: Payload) -> i64 {
         "{error}"
     );
 }
+
+#[test]
+fn wit_generator_rejects_types_without_a_component_representation() {
+    for ty in ["{str: i64}", "()?", "fn(i64) -> i64"] {
+        let source = format!("pub fn echo(value: {ty}) -> {ty} {{\n    return value\n}}\n");
+        let mir = compile_mir("component_types.avo", &source);
+        let err = generate_wit(&mir, &WitOptions::for_module("component_types")).unwrap_err();
+        assert!(err.contains("WIT export 'echo'"), "{err}");
+        assert!(
+            err.contains("unsupported by the WebAssembly component ABI"),
+            "{err}"
+        );
+    }
+}

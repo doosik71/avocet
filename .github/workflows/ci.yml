@@ -246,7 +246,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu gcc-riscv64-linux-gnu qemu-user
           python -m pip install wasmtime
-          python -c 'import wasmtime'
+          python -c 'from wasmtime.component import Linker; assert hasattr(Linker, "add_wasip2")'
 
       - name: Cross-build and test `avocet-rt` on ARM64 (qemu-aarch64) & RISC-V (qemu-riscv64)
         env:

@@ -9,6 +9,10 @@ pub enum Status {
     Rejected { reason: str, code: i32 }
 }
 
+fn mirrorText(text: str) -> str {
+    return text
+}
+
 pub fn mirror_text(text: str) -> str {
     return "{text}!"
 }

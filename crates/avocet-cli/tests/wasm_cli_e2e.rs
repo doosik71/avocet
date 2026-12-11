@@ -288,6 +288,21 @@ fn component_canonical_abi_round_trips_aggregate_values() {
 }
 
 #[test]
+fn component_main_is_callable_without_io_imports() {
+    let dir = temp_file("component_main", "");
+    fs::create_dir(&dir).unwrap();
+    let guest = dir.join("command.avo");
+    let wasm = dir.join("command.wasm");
+    fs::write(&guest, "pub fn main() {}\n").unwrap();
+    build_component(&guest, &wasm);
+    if let Some(python) = python_with_wasmtime() {
+        let run = run_component(python, "command", &wasm.with_extension("component.wasm"));
+        assert!(run.stdout.is_empty());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn week_50_file_path_and_time_tests_run_with_wasip2() {
     use std::fmt::Write;
 
@@ -317,13 +332,19 @@ fn week_50_file_path_and_time_tests_run_with_wasip2() {
 pub fn can_write(destination: str) -> bool {
     return fs.write_new(destination, "") == Ok(())
 }
+
+pub fn main() {
+    assert run_cases()
+    print("WASI fs and time passed")
+}
 "#);
     let guest = dir.join("week62_fs.avo");
     let wasm = dir.join("system.wasm");
     fs::write(&guest, runner).unwrap();
     build_component(&guest, &wasm);
     if let Some(python) = python_with_wasmtime() {
-        run_component(python, "system", &wasm.with_extension("component.wasm"));
+        let run = run_component(python, "system", &wasm.with_extension("component.wasm"));
+        assert_eq!(run.stdout, b"WASI fs and time passed\n");
     }
     fs::remove_dir_all(dir).unwrap();
 }

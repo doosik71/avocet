@@ -262,12 +262,9 @@ pub(crate) fn emit_wasm_module(
 
     let (resolve, world) = parse_component_wit(&wit.wit_text, false)?;
     let wrappers = crate::wasm_canonical::export_wrappers(&resolve, world, imports, |name| {
-        let functions = &module.functions;
-        let function = functions.iter().find(|f| to_wit_ident(&f.name).trim_start_matches('%') == name)
-            .or_else(|| functions.iter().find(|f| {
-                f.name.contains('.') && to_wit_ident(&f.name.replace('.', "_")).trim_start_matches('%') == name
-            }))?;
-        fn_index_map.get(&function.name).map(|(index, _)| (*index, function))
+        let core_name = wit.core_exports.get(name)?;
+        let function = module.functions.iter().find(|f| &f.name == core_name)?;
+        fn_index_map.get(core_name).map(|(index, _)| (*index, function))
     })?;
     let mut canonical_exports = Vec::new();
     for (name, sig, code) in wrappers {
@@ -355,8 +352,7 @@ pub(crate) fn emit_wasm_module(
             continue;
         }
         let fn_idx = user_function_start + i as u32;
-        if (has_stdout || has_system)
-            && f.name == "main"
+        if f.name == "main"
             && f.params.is_empty()
             && f.return_ty.is_none()
             && seen_export_names.insert("_start".to_string())

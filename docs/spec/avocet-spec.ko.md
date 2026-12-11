@@ -135,7 +135,9 @@ while cond { ... }
 
 문자열 보간의 서식 지정자는 `{value:[[fill]align][+][0][width][.precision][type]}`입니다. 정렬은 `<` `>` `^`, 타입은 정수용 `x` `X` `b` `o`와 부동소수점용 `e`(지수 표기)입니다. `str`과 `bool`에는 채움 문자·정렬·너비만 쓸 수 있습니다. 잘못된 지정자는 `E4016`입니다.
 
-모듈 함수는 `std.fs.read_text(p)`로 부르거나 `use std.fs` 뒤에 `fs.read_text(p)`로 부른다. `std.fs`, `std.path`, `std.time`, `std.env`, `std.io`, `std.process`는 네이티브 타깃에서 실행되며 `wasm32-wasip2` 빌드에서 사용하면 오류가 발생한다. 코어 WebAssembly에서는 문자열, 부호 있는 정수, 불리언의 `print`가 WASI Preview 1 표준 출력(`fd_write`)을 사용한다. 실행 가능한 코어 모듈은 리스트·문자열·열거형 페이로드·풀을 확장 가능한 선형 메모리에 저장한다. 일반 힙 회수, 부동소수점 출력과 명시적 보간 포맷, `std.par` 커널은 후속 작업이다. Preview 2 컴포넌트 연결은 Week 62 작업이다.
+모듈 함수는 `std.fs.read_text(p)`로 부르거나 `use std.fs` 뒤에 `fs.read_text(p)`로 부른다. `std.fs`, `std.path`, `std.time`은 네이티브 타깃과 `wasm32-wasip2` 컴포넌트에서 실행된다. 게스트의 파일 접근에는 호스트가 미리 열어 준 디렉터리가 필요하다. 게스트의 `fs.temp_dir()`는 `/tmp`를 반환하므로 임시 파일을 쓰려면 호스트가 `/tmp`를 열어 주어야 한다. `std.env`, `std.io`, `std.process`는 네이티브 타깃에서만 지원한다.
+
+코어 WebAssembly의 `print`는 WASI Preview 1 `fd_write`로 출력한다. WASI Preview 2 컴포넌트는 그 출력을 Preview 2 표준 출력 스트림에 연결하며, 공개 함수를 canonical ABI로 내보낸다. `print`는 문자열, 부호 있는 정수, 불리언을 지원한다. 게스트는 리스트·문자열·열거형 페이로드·풀을 확장 가능한 선형 메모리에 저장한다. 일반 힙 회수, 부동소수점 출력, 명시적 보간 포맷, WASM `std.par` 커널은 후속 작업이다.
 
 ```avocet
 let names = scores.filter(|s| s.points > 5).sort_by(|a, b| a.points > b.points).map(|s| s.name)
