@@ -17,6 +17,7 @@ use crate::protocol::{
 const AVOCET_KEYWORDS: &[&str] = &[
     "pub",
     "fn",
+    "extern",
     "async",
     "await",
     "let",

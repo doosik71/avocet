@@ -163,6 +163,31 @@ pub fn module_interface(db: &dyn salsa::Database, file: SourceModule) -> ModuleI
                     f.name.name
                 ));
             }
+            Item::ExternFn(f) => {
+                let vis = if f.is_pub { "pub " } else { "" };
+                let async_kw = if f.signature.is_async { "async " } else { "" };
+                let generics =
+                    format_generics(&f.signature.generic_params, &f.signature.generic_bounds);
+                let params = f
+                    .signature
+                    .params
+                    .iter()
+                    .map(|p| {
+                        let m = if p.is_mut { "mut " } else { "" };
+                        format!("{}:{m}{}", p.name.name, format_type_expr(&p.ty))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let ret = f
+                    .signature
+                    .return_type
+                    .as_ref()
+                    .map_or_else(|| "()".to_string(), format_type_expr);
+                item_signatures.push(format!(
+                    "{vis}extern {async_kw}fn {}{generics}({params})->{ret}",
+                    f.signature.name.name
+                ));
+            }
             Item::Struct(s) => {
                 let vis = if s.is_pub { "pub " } else { "" };
                 let generics = format_generics(&s.generic_params, &s.generic_bounds);

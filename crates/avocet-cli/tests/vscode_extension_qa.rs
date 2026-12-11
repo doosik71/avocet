@@ -84,6 +84,7 @@ fn vscode_cursor_extension_manifest_grammar_snippets_and_runtime_are_valid() {
         "requires|ensures|invariant",
         "old|result",
         "and|or|not",
+        "pub|mut|async|extern|ffi",
         "i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|str",
         "invalid.illegal.forbidden-syntax.avocet",
         "meta.interpolation.avocet",

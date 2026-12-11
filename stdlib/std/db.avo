@@ -1,0 +1,3 @@
+// Native database pool constructors. See db.md for transactions and parameter binding.
+pub extern fn sqlite(path: str, capacity: i64) -> Result<Pool, str>
+pub extern fn postgres(dsn: str, capacity: i64) -> Result<Pool, str>

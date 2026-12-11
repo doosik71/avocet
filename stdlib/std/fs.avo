@@ -1,0 +1,21 @@
+// Native filesystem API declarations. Runtime implementations live in avocet-rt.
+pub extern fn read_text(path: str) -> Result<str, str>
+pub extern fn read_lines(path: str) -> Result<[str], str>
+pub extern fn write_text(path: str, text: str) -> Result<(), str>
+pub extern fn write_new(path: str, text: str) -> Result<(), str>
+pub extern fn rename_new(from: str, to: str) -> Result<(), str>
+pub extern fn append_text(path: str, text: str) -> Result<(), str>
+pub extern fn exists(path: str) -> bool
+pub extern fn is_file(path: str) -> bool
+pub extern fn is_dir(path: str) -> bool
+pub extern fn create_dir(path: str) -> Result<(), str>
+pub extern fn list_dir(path: str) -> Result<[str], str>
+pub extern fn file_size(path: str) -> Result<i64, str>
+pub extern fn modified_ms(path: str) -> Result<i64, str>
+pub extern fn copy(from: str, to: str) -> Result<i64, str>
+pub extern fn rename(from: str, to: str) -> Result<(), str>
+pub extern fn remove_file(path: str) -> Result<(), str>
+pub extern fn remove_dir(path: str) -> Result<(), str>
+pub extern fn remove_dir_all(path: str) -> Result<(), str>
+pub extern fn temp_dir() -> str
+pub extern fn current_dir() -> Result<str, str>

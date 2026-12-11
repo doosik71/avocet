@@ -3,11 +3,11 @@ use avocet_lexer::{Token, TokenKind};
 
 use crate::ast::{
     AssertStmt, AssignOp, AssignStmt, BinaryOp, Block, ConstDecl, ContractClause, ContractKind,
-    DeferStmt, ElseBranch, EnumDecl, EnumVariant, EnumVariantKind, Expr, ExprKind, FieldPattern,
-    FnDecl, FnSignature, ForStmt, ForeignLang, ForeignSource, GenericBound, Ident, ImplDecl,
-    InvariantClause, Item, LambdaParam, LetStmt, MapEntry, MatchArm, Param, Path, Pattern,
-    PatternKind, Program, ReturnStmt, Stmt, StringPart, StructDecl, StructField, StructLitField,
-    TestDecl, TraitDecl, TypeExpr, TypeKind, UnaryOp, UseDecl, WhileStmt,
+    DeferStmt, ElseBranch, EnumDecl, EnumVariant, EnumVariantKind, Expr, ExprKind, ExternFnDecl,
+    FieldPattern, FnDecl, FnSignature, ForStmt, ForeignLang, ForeignSource, GenericBound, Ident,
+    ImplDecl, InvariantClause, Item, LambdaParam, LetStmt, MapEntry, MatchArm, Param, Path,
+    Pattern, PatternKind, Program, ReturnStmt, Stmt, StringPart, StructDecl, StructField,
+    StructLitField, TestDecl, TraitDecl, TypeExpr, TypeKind, UnaryOp, UseDecl, WhileStmt,
 };
 
 pub(crate) struct Parser<'a> {
@@ -239,6 +239,7 @@ impl<'a> Parser<'a> {
             TokenKind::Enum => self.parse_enum_decl(false, start).map(Item::Enum),
             TokenKind::Trait => self.parse_trait_decl(false, start).map(Item::Trait),
             TokenKind::Impl => self.parse_impl_decl(start).map(Item::Impl),
+            TokenKind::Extern => self.parse_extern_fn_decl(false, start).map(Item::ExternFn),
             TokenKind::Fn | TokenKind::Async => self.parse_fn_decl(false, start).map(Item::Fn),
             TokenKind::Pub => {
                 self.bump();
@@ -246,6 +247,7 @@ impl<'a> Parser<'a> {
                     TokenKind::Fn | TokenKind::Async => {
                         self.parse_fn_decl(true, start).map(Item::Fn)
                     }
+                    TokenKind::Extern => self.parse_extern_fn_decl(true, start).map(Item::ExternFn),
                     TokenKind::Const => self.parse_const_decl(true, start).map(Item::Const),
                     TokenKind::Struct => self.parse_struct_decl(true, start).map(Item::Struct),
                     TokenKind::Enum => self.parse_enum_decl(true, start).map(Item::Enum),
@@ -961,6 +963,41 @@ impl<'a> Parser<'a> {
             contracts,
             body,
             span,
+        })
+    }
+
+    fn parse_extern_fn_decl(&mut self, is_pub: bool, start: ByteSpan) -> Option<ExternFnDecl> {
+        self.expect(&TokenKind::Extern, ErrorCode::E1020)?;
+        let is_async = self.eat(&TokenKind::Async).is_some();
+        self.expect(&TokenKind::Fn, ErrorCode::E1020)?;
+        let name = self.parse_ident("external function name")?;
+        let (generic_params, generic_bounds) = if self.check(&TokenKind::Lt) {
+            self.parse_generic_params()
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let params = self.parse_param_list();
+        let return_type = if self.eat(&TokenKind::Arrow).is_some() {
+            Some(self.parse_type())
+        } else {
+            None
+        };
+        let contracts = self.parse_contract_clauses();
+        let end = self.prev_span();
+        let signature = FnSignature {
+            is_async,
+            name,
+            generic_params,
+            generic_bounds,
+            params,
+            return_type,
+            contracts,
+            span: start.merge(end),
+        };
+        Some(ExternFnDecl {
+            is_pub,
+            signature,
+            span: start.merge(end),
         })
     }
 

@@ -4,10 +4,11 @@ use avocet_diag::{Diagnostic, SourceFile};
 
 use crate::ast::{
     AssertStmt, AssignOp, AssignStmt, BinaryOp, Block, ConstDecl, ContractClause, ContractKind,
-    DeferStmt, ElseBranch, EnumDecl, EnumVariant, EnumVariantKind, Expr, ExprKind, FieldPattern,
-    FnDecl, FnSignature, ForStmt, GenericBound, Ident, ImplDecl, Item, LambdaParam, LetStmt,
-    MapEntry, MatchArm, Param, Path, Pattern, PatternKind, Program, ReturnStmt, Stmt, StringPart,
-    StructDecl, StructField, TestDecl, TraitDecl, TypeExpr, TypeKind, UnaryOp, UseDecl, WhileStmt,
+    DeferStmt, ElseBranch, EnumDecl, EnumVariant, EnumVariantKind, Expr, ExprKind, ExternFnDecl,
+    FieldPattern, FnDecl, FnSignature, ForStmt, GenericBound, Ident, ImplDecl, Item, LambdaParam,
+    LetStmt, MapEntry, MatchArm, Param, Path, Pattern, PatternKind, Program, ReturnStmt, Stmt,
+    StringPart, StructDecl, StructField, TestDecl, TraitDecl, TypeExpr, TypeKind, UnaryOp, UseDecl,
+    WhileStmt,
 };
 
 /// Parses and formats an Avocet source file into canonical form.
@@ -169,8 +170,29 @@ impl Formatter<'_> {
             Item::Trait(t) => self.fmt_trait(t),
             Item::Impl(imp) => self.fmt_impl(imp),
             Item::Fn(f) => self.fmt_fn(f),
+            Item::ExternFn(f) => self.fmt_extern_fn(f),
             Item::Test(t) => self.fmt_test(t),
         }
+    }
+
+    fn fmt_extern_fn(&mut self, f: &ExternFnDecl) {
+        self.write_indent();
+        if f.is_pub {
+            self.push("pub ");
+        }
+        self.push("extern ");
+        if f.signature.is_async {
+            self.push("async ");
+        }
+        self.push("fn ");
+        self.push(&f.signature.name.name);
+        self.fmt_generic_params(&f.signature.generic_params, &f.signature.generic_bounds);
+        self.fmt_param_list(&f.signature.params);
+        if let Some(ret) = &f.signature.return_type {
+            self.push(" -> ");
+            self.fmt_type(ret);
+        }
+        self.fmt_contracts(&f.signature.contracts);
     }
 
     fn fmt_use(&mut self, u: &UseDecl) {
@@ -1091,6 +1113,7 @@ const fn item_start(item: &Item) -> usize {
         Item::Trait(t) => t.span.start,
         Item::Impl(i) => i.span.start,
         Item::Fn(f) => f.span.start,
+        Item::ExternFn(f) => f.span.start,
         Item::Test(t) => t.span.start,
     }
 }

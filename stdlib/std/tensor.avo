@@ -1,0 +1,3 @@
+// Native tensor constructors. Tensor operations are implemented by the tensor runtime.
+pub extern fn from_list<T>(values: [T], shape: [i64]) -> Result<Tensor<T>, str>
+pub extern fn from_dlpack<T>(value: py.Object) -> Result<Tensor<T>, PyError>

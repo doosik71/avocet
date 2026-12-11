@@ -628,6 +628,7 @@ impl<'a> Lexer<'a> {
         let span = ByteSpan::new(start, self.pos);
         let kind = match lexeme {
             "pub" => TokenKind::Pub,
+            "extern" => TokenKind::Extern,
             "async" => TokenKind::Async,
             "fn" => TokenKind::Fn,
             "let" => TokenKind::Let,

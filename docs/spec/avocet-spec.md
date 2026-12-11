@@ -382,3 +382,4 @@ pub fn torch_gelu(data: [f32]) -> Result<py.Object, PyError> {
 3. **Apply deterministic patches:** If a diagnostic includes a patch with `safe_auto_apply: true`, invoke `avocet_apply_patch(file, patch_id)` before regenerating code.
 4. **Escalation guardrail:** If the same `(file, code, line)` error repeats twice or `escalation_recommended: true` is returned, stop guessing and ask the user with a structured summary.
 5. **Verify before saving:** Run `avocet_run_tests` to confirm inline `test` blocks and `ensures` postconditions pass before committing to disk.
+`pub extern fn` declares a native API signature without an Avocet body. These metadata-only declarations are used by the standard-library API docs generator; they are not executable foreign calls. Avocet code calls compiler-provided `std.*` APIs through their built-in definitions. For user C or Python functions, use `use c` or `use py` as described in [Zero-Cost C & Python FFI](#7-zero-cost-c--python-ffi).

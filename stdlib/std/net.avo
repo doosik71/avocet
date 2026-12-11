@@ -1,0 +1,9 @@
+// Native TCP and TLS API declarations. Runtime implementations live in avocet-rt.
+pub extern async fn connect(address: str) -> Result<Stream, str>
+pub extern async fn connect_tls(address: str, server_name: str, ca_file: str) -> Result<Stream, str>
+pub extern fn listen(address: str) -> Result<Listener, str>
+pub extern fn listen_tls(address: str, cert_file: str, key_file: str) -> Result<Listener, str>
+pub extern async fn accept(listener: Listener) -> Result<Stream, str>
+pub extern fn address(listener: Listener) -> Result<str, str>
+pub extern async fn read(stream: Stream, max_bytes: i64) -> Result<[i64], str>
+pub extern async fn write(stream: Stream, bytes: [i64]) -> Result<(), str>

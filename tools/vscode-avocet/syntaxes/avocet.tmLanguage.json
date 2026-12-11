@@ -125,7 +125,7 @@
         },
         {
           "name": "storage.modifier.avocet",
-          "match": "\\b(pub|mut|async|ffi)\\b"
+          "match": "\\b(pub|mut|async|extern|ffi)\\b"
         },
         {
           "name": "keyword.other.avocet",

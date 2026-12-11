@@ -15,6 +15,7 @@ pub struct Token {
 pub enum TokenKind {
     // Keywords
     Pub,
+    Extern,
     Async,
     Fn,
     Let,
@@ -100,6 +101,7 @@ impl TokenKind {
     pub fn describe(&self) -> &'static str {
         match self {
             Self::Pub => "'pub'",
+            Self::Extern => "'extern'",
             Self::Async => "'async'",
             Self::Fn => "'fn'",
             Self::Let => "'let'",

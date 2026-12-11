@@ -16,7 +16,15 @@ pub enum Item {
     Trait(TraitDecl),
     Impl(ImplDecl),
     Fn(FnDecl),
+    ExternFn(ExternFnDecl),
     Test(TestDecl),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternFnDecl {
+    pub is_pub: bool,
+    pub signature: FnSignature,
+    pub span: ByteSpan,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

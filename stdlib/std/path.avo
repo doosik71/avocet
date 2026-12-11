@@ -1,0 +1,12 @@
+// Lexical path helpers. These functions do not access the filesystem.
+pub extern fn join(base: str, child: str) -> str
+pub extern fn parent(path: str) -> str?
+pub extern fn file_name(path: str) -> str?
+pub extern fn stem(path: str) -> str?
+pub extern fn extension(path: str) -> str?
+pub extern fn with_extension(path: str, ext: str) -> str
+pub extern fn is_absolute(path: str) -> bool
+pub extern fn normalize(path: str) -> str
+pub extern fn components(path: str) -> [str]
+pub extern fn to_native(path: str) -> str
+pub extern fn separator() -> str

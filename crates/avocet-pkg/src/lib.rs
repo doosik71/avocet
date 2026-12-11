@@ -768,6 +768,238 @@ pub fn init_package(dir: &Path, name: Option<&str>, is_lib: bool) -> Result<Path
     Ok(manifest_path)
 }
 
+/// Publishes a package snapshot and a deterministic version record to a local directory
+/// registry. The registry layout is `packages/<name>/<version>/` plus
+/// `index/<name>/<version>.toml`.
+pub fn publish_local_package(
+    manifest_path: &Path,
+    registry_root: &Path,
+) -> Result<(String, String, String), String> {
+    let manifest_path = discover_manifest(manifest_path)?;
+    let manifest = Manifest::load(&manifest_path)?;
+    let package = manifest
+        .package
+        .as_ref()
+        .ok_or_else(|| "cannot publish a virtual workspace; pass a package manifest".to_string())?;
+    validate_registry_component("package name", &package.name)?;
+    validate_registry_component("package version", &package.version)?;
+
+    let package_root = manifest_path.parent().ok_or_else(|| {
+        format!(
+            "manifest '{}' has no parent directory",
+            manifest_path.display()
+        )
+    })?;
+    let checksum = compute_package_checksum(package_root)?;
+    let published_dir = registry_root
+        .join("packages")
+        .join(&package.name)
+        .join(&package.version);
+    let index_dir = registry_root.join("index").join(&package.name);
+    let index_file = index_dir.join(format!("{}.toml", package.version));
+    if published_dir.exists() || index_file.exists() {
+        return Err(format!(
+            "{} {} is already published in registry '{}'",
+            package.name,
+            package.version,
+            registry_root.display()
+        ));
+    }
+
+    let packages_parent = published_dir
+        .parent()
+        .expect("version path has package parent");
+    let index_temp = index_dir.join(format!(".{}.{}.tmp", package.version, std::process::id()));
+    fs::create_dir_all(packages_parent)
+        .and_then(|_| fs::create_dir_all(&index_dir))
+        .map_err(|e| {
+            format!(
+                "failed to create local registry '{}': {e}",
+                registry_root.display()
+            )
+        })?;
+    let package_temp = published_dir.with_extension(format!("{}.tmp", std::process::id()));
+    let result = (|| {
+        copy_package_tree(package_root, &package_temp)?;
+        fs::write(
+            &index_temp,
+            format!(
+                "protocol_version = 1\nname = \"{}\"\nversion = \"{}\"\nchecksum = \"{}\"\npackage = \"../../packages/{}/{}\"\n",
+                escape_toml_str(&package.name),
+                escape_toml_str(&package.version),
+                checksum,
+                escape_toml_str(&package.name),
+                escape_toml_str(&package.version),
+            ),
+        )
+        .map_err(|e| format!("failed to write registry index '{}': {e}", index_temp.display()))?;
+        fs::rename(&package_temp, &published_dir).map_err(|e| {
+            format!(
+                "failed to publish package into '{}': {e}",
+                published_dir.display()
+            )
+        })?;
+        if let Err(e) = fs::rename(&index_temp, &index_file) {
+            let _ = fs::remove_dir_all(&published_dir);
+            return Err(format!(
+                "failed to publish registry index '{}': {e}",
+                index_file.display()
+            ));
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&package_temp);
+        let _ = fs::remove_file(&index_temp);
+    }
+    result?;
+    Ok((package.name.clone(), package.version.clone(), checksum))
+}
+
+/// Resolves and verifies a package version from the local registry index protocol.
+pub fn resolve_local_registry_package(
+    registry_root: &Path,
+    name: &str,
+    version: &str,
+) -> Result<PathBuf, String> {
+    validate_registry_component("package name", name)?;
+    validate_registry_component("package version", version)?;
+    let index_path = registry_root
+        .join("index")
+        .join(name)
+        .join(format!("{version}.toml"));
+    let index = fs::read_to_string(&index_path).map_err(|e| {
+        format!(
+            "failed to read registry index '{}': {e}",
+            index_path.display()
+        )
+    })?;
+    let mut protocol = None;
+    let mut indexed_name = None;
+    let mut indexed_version = None;
+    let mut expected_checksum = None;
+    let mut package_rel = None;
+    for line in logical_toml_lines(&index) {
+        let Some((key, raw)) = split_key_value(&line) else {
+            continue;
+        };
+        match key {
+            "protocol_version" => protocol = raw.parse::<u32>().ok(),
+            "name" => indexed_name = Some(parse_toml_string(raw)?),
+            "version" => indexed_version = Some(parse_toml_string(raw)?),
+            "checksum" => expected_checksum = Some(parse_toml_string(raw)?),
+            "package" => package_rel = Some(parse_toml_string(raw)?),
+            other => {
+                return Err(format!(
+                    "unknown registry index field '{other}' in '{}'",
+                    index_path.display()
+                ));
+            }
+        }
+    }
+    if protocol != Some(1)
+        || indexed_name.as_deref() != Some(name)
+        || indexed_version.as_deref() != Some(version)
+    {
+        return Err(format!(
+            "registry index '{}' has an unsupported protocol or mismatched package identity",
+            index_path.display()
+        ));
+    }
+    let expected_checksum = expected_checksum
+        .ok_or_else(|| format!("registry index '{}' has no checksum", index_path.display()))?;
+    let package_rel = package_rel.ok_or_else(|| {
+        format!(
+            "registry index '{}' has no package path",
+            index_path.display()
+        )
+    })?;
+    let registry_root = canonicalize_clean(registry_root)?;
+    let package_dir = canonicalize_clean(
+        &index_path
+            .parent()
+            .expect("index path has a parent")
+            .join(package_rel),
+    )?;
+    if !package_dir.starts_with(&registry_root) {
+        return Err(format!(
+            "registry index '{}' points outside registry root",
+            index_path.display()
+        ));
+    }
+    let package_manifest = Manifest::load(&package_dir.join(MANIFEST_FILE))?;
+    let package_meta = package_manifest.package.ok_or_else(|| {
+        format!(
+            "published package '{}' is a virtual workspace",
+            package_dir.display()
+        )
+    })?;
+    if package_meta.name != name || package_meta.version != version {
+        return Err(format!(
+            "published package at '{}' does not match registry index identity",
+            package_dir.display()
+        ));
+    }
+    let actual_checksum = compute_package_checksum(&package_dir)?;
+    if actual_checksum != expected_checksum {
+        return Err(format!(
+            "checksum mismatch for {name} {version}: index has {expected_checksum}, package has {actual_checksum}"
+        ));
+    }
+    Ok(package_dir)
+}
+
+fn validate_registry_component(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty()
+        || value == "."
+        || value == ".."
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+    {
+        return Err(format!("invalid {label} '{value}' for local registry path"));
+    }
+    Ok(())
+}
+
+fn copy_package_tree(source: &Path, destination: &Path) -> Result<(), String> {
+    fs::create_dir_all(destination).map_err(|e| {
+        format!(
+            "failed to create package snapshot '{}': {e}",
+            destination.display()
+        )
+    })?;
+    for entry in fs::read_dir(source)
+        .map_err(|e| format!("failed to read package '{}': {e}", source.display()))?
+    {
+        let entry = entry.map_err(|e| format!("package directory entry error: {e}"))?;
+        let name = entry.file_name();
+        let name_text = name.to_string_lossy();
+        if matches!(name_text.as_ref(), ".git" | ".avocet" | "target") {
+            continue;
+        }
+        let from = entry.path();
+        let to = destination.join(&name);
+        let kind = entry
+            .file_type()
+            .map_err(|e| format!("failed to inspect '{}': {e}", from.display()))?;
+        if kind.is_symlink() {
+            return Err(format!("cannot publish symlink '{}'", from.display()));
+        }
+        if kind.is_dir() {
+            copy_package_tree(&from, &to)?;
+        } else if kind.is_file() {
+            fs::copy(&from, &to).map_err(|e| {
+                format!(
+                    "failed to copy '{}' into package snapshot: {e}",
+                    from.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// Adds or updates a dependency entry in `Avocet.toml`, then resolves and refreshes `Avocet.lock`.
 pub fn add_dependency(
     manifest_path: &Path,

@@ -1,0 +1,9 @@
+// Native monotonic and wall-clock API declarations. Runtime implementations live in avocet-rt.
+pub extern fn now() -> Instant
+pub extern fn unix_ms() -> i64
+pub extern fn sleep(d: Duration)
+pub extern fn sec(n: i64) -> Duration
+pub extern fn ms(n: i64) -> Duration
+pub extern fn us(n: i64) -> Duration
+pub extern fn ns(n: i64) -> Duration
+pub extern fn secs_f64(s: f64) -> Duration

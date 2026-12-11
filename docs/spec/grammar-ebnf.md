@@ -9,7 +9,7 @@ Avocet의 문법은 **AI의 코드 생성·수정 정확도(AST 안정성)**와 
 ```ebnf
 (* 1. 프로그램 및 최상위 선언 *)
 Program        = { TopLevelDecl } ;
-TopLevelDecl   = UseDecl | FnDecl | StructDecl | EnumDecl | TraitDecl | ImplDecl | ConstDecl | TestDecl ;
+TopLevelDecl   = UseDecl | FnDecl | ExternFnDecl | StructDecl | EnumDecl | TraitDecl | ImplDecl | ConstDecl | TestDecl ;
 
 UseDecl        = "use" Path [ "as" IDENT ]
                | "use" ( "c" | "py" ) STRING [ "as" IDENT ] ;  (* 외부 헤더/모듈 임포트 (RFC-0004) *)
@@ -21,6 +21,9 @@ FnDecl         = [ "pub" ] [ "async" ] "fn" IDENT [ GenericParams ]
                  "(" [ ParamList ] ")" [ "->" Type ]
                  { ContractClause }
                  Block ;
+ExternFnDecl   = [ "pub" ] "extern" [ "async" ] "fn" IDENT [ GenericParams ]
+                 "(" [ ParamList ] ")" [ "->" Type ]
+                 { ContractClause } ; (* native API signature; semicolon-free and metadata-only *)
 
 ParamList      = Param { "," Param } [ "," ] ;
 Param          = IDENT ":" [ "mut" ] Type [ "=" Expr ] ;

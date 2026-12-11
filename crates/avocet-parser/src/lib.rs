@@ -87,6 +87,34 @@ test "withdraw updates balance" {
     }
 
     #[test]
+    fn parses_and_formats_extern_function_signatures() {
+        let source = SourceFile::new(
+            "stdlib/std/fs.avo",
+            "pub extern fn read_text(path: str) -> Result<str, str>\n    ensures result.is_ok\n\nextern async fn read_text_async(path: str) -> Result<str, str>\n",
+        );
+        let parsed = parse(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        assert_eq!(parsed.program.items.len(), 2);
+        match &parsed.program.items[0] {
+            Item::ExternFn(function) => {
+                assert!(function.is_pub);
+                assert_eq!(function.signature.name.name, "read_text");
+                assert_eq!(function.signature.contracts.len(), 1);
+            }
+            other => panic!("expected ExternFn, got {other:?}"),
+        }
+        let formatted = format_source(&source).unwrap();
+        assert!(formatted.contains("pub extern fn read_text(path: str) -> Result<str, str>"));
+        assert!(
+            formatted.contains("extern async fn read_text_async(path: str) -> Result<str, str>")
+        );
+        assert_eq!(
+            format_source(&SourceFile::new("formatted.avo", formatted.clone())).unwrap(),
+            formatted
+        );
+    }
+
+    #[test]
     fn recovers_without_panicking_on_broken_input() {
         let src = SourceFile::new(
             "broken.avo",

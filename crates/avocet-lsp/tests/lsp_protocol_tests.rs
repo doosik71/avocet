@@ -15,6 +15,42 @@ use avocet_lsp::{LspServer, read_lsp_message, write_lsp_message};
 use serde_json::{Value, json};
 
 #[test]
+fn extern_declarations_are_valid_and_extern_is_a_completion_keyword() {
+    let mut server = LspServer::new();
+    let uri = "file:///workspace/src/native_api.avo";
+    let source = "pub extern fn lookup(key: str) -> i64?\n";
+    let opened = server.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": {
+            "textDocument": { "uri": uri, "languageId": "avocet", "version": 1, "text": source }
+        }
+    }));
+    let diagnostics = opened[0]["params"]["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.is_empty(),
+        "extern declaration diagnostics: {diagnostics:?}"
+    );
+
+    let completion = server.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "textDocument/completion",
+        "params": {
+            "textDocument": { "uri": uri },
+            "position": { "line": 1, "character": 0 }
+        }
+    }));
+    let labels: Vec<&str> = completion[0]["result"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["label"].as_str().unwrap())
+        .collect();
+    assert!(labels.contains(&"extern"), "completion labels={labels:?}");
+}
+
+#[test]
 fn lsp_initialize_diagnostics_and_quickfix_code_action_roundtrip() {
     let mut server = LspServer::new();
 

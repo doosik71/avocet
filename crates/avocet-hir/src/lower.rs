@@ -379,6 +379,9 @@ impl<'a> Lowerer<'a> {
                     }
                     self.fn_sigs.push(sig);
                 }
+                // Metadata-only native API signatures are valid declarations. They do not
+                // produce executable Avocet bodies; executable FFI remains `use c` / `use py`.
+                ast::Item::ExternFn(_) => {}
                 ast::Item::Struct(s) => {
                     let id = StructId(self.structs.len());
                     let mut fields = Vec::with_capacity(s.fields.len());
@@ -597,6 +600,7 @@ impl<'a> Lowerer<'a> {
                     tests.push(hir_test);
                 }
                 ast::Item::Use(_) => {}
+                ast::Item::ExternFn(_) => {}
             }
         }
 

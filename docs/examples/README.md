@@ -112,6 +112,23 @@ avocet run docs/examples/packages/checkout
 
 의존성 트리에서 `checkout` 아래에 `pricing`이 표시되고, 프로그램은 `total=17`을 출력합니다. 생성된 `Avocet.lock`은 로컬 의존성의 절대 경로를 담으므로 예제 폴더에서 각자 생성합니다.
 
+## API 문서와 로컬 레지스트리
+
+`avocet doc`은 현재 패키지나 소스 파일의 공개 API를 HTML과 `llms.txt`로 만듭니다. 표준 라이브러리 전체 문서는 다음 명령으로 생성합니다.
+
+```sh
+avocet doc --stdlib --output target/doc
+```
+
+로컬 디렉터리 레지스트리에 패키지를 게시하고 정확한 버전을 의존성으로 추가할 수 있습니다.
+
+```sh
+avocet pkg publish --registry ../avocet-registry
+avocet pkg add arithmetic --version 0.1.0 --registry ../avocet-registry
+```
+
+인덱스 형식과 게시 규칙은 [패키지 레지스트리 프로토콜](../package-registry.md)을 참고하세요.
+
 ## 진단 실습
 
 다음 명령은 표의 진단을 내고 종료 코드 1을 반환합니다. 계약 위반은 `check`를 통과한 뒤 `test`가 해당 호출을 실행할 때 발생합니다.

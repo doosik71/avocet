@@ -1,3 +1,4 @@
+mod docgen;
 mod siblings;
 mod test_isolation;
 mod workspace_modules;
@@ -73,6 +74,15 @@ enum McpTransport {
 
 #[derive(Subcommand, Debug)]
 enum PkgCommands {
+    /// Publish an immutable package version to a local directory registry.
+    Publish {
+        /// Optional path to `Avocet.toml` (auto-discovered if omitted).
+        #[arg(long)]
+        manifest_path: Option<PathBuf>,
+        /// Local registry directory to receive the package snapshot and index record.
+        #[arg(long, value_name = "DIR")]
+        registry: PathBuf,
+    },
     /// Initialize a new Avocet package (`Avocet.toml` + `src/main.avo` or `src/lib.avo`).
     Init {
         /// Target directory to initialize (defaults to current directory).
@@ -84,13 +94,19 @@ enum PkgCommands {
         #[arg(long)]
         lib: bool,
     },
-    /// Add or update a local (`--path`) or Git (`--git`) dependency in `Avocet.toml` and update `Avocet.lock`.
+    /// Add or update a local, Git, or exact-version local-registry dependency.
     Add {
         /// Dependency package name.
         name: String,
         /// Relative or absolute filesystem path to the dependency package.
         #[arg(long)]
         path: Option<String>,
+        /// Exact package version (required with `--registry`).
+        #[arg(long, requires = "registry")]
+        version: Option<String>,
+        /// Local directory registry from which to resolve an exact published version.
+        #[arg(long, conflicts_with_all = ["path", "git"], requires = "version")]
+        registry: Option<PathBuf>,
         /// Git repository URL or local Git path.
         #[arg(long)]
         git: Option<String>,
@@ -130,6 +146,20 @@ enum Commands {
     Pkg {
         #[command(subcommand)]
         command: PkgCommands,
+    },
+    /// Generate static HTML API pages and an `llms.txt` index.
+    Doc {
+        /// Path to a `.avo` file, package directory, or `Avocet.toml`.
+        file: Option<PathBuf>,
+        /// Explicit path to `Avocet.toml`.
+        #[arg(long)]
+        manifest_path: Option<PathBuf>,
+        /// Documentation output directory.
+        #[arg(short, long, default_value = "target/doc")]
+        output: PathBuf,
+        /// Generate documentation for the built-in standard library.
+        #[arg(long, conflicts_with_all = ["file", "manifest_path"])]
+        stdlib: bool,
     },
     /// Lex, parse, type-check (HIR), and verify MVS safety (MIR) for a `.avo` file or workspace.
     Check {
@@ -335,6 +365,12 @@ fn main() -> ExitCode {
 
     match cli.command {
         Commands::Pkg { command } => run_pkg(command),
+        Commands::Doc {
+            file,
+            manifest_path,
+            output,
+            stdlib,
+        } => run_doc(file.as_deref(), manifest_path.as_deref(), &output, stdlib),
         Commands::Check {
             file,
             manifest_path,
@@ -461,6 +497,25 @@ fn main() -> ExitCode {
 
 fn run_pkg(command: PkgCommands) -> ExitCode {
     match command {
+        PkgCommands::Publish {
+            manifest_path,
+            registry,
+        } => {
+            let start = manifest_path.unwrap_or_else(|| PathBuf::from("."));
+            match pkg::publish_local_package(&start, &registry) {
+                Ok((name, version, checksum)) => {
+                    println!(
+                        "Published {name} {version} ({checksum}) to {}",
+                        registry.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::from(2)
+                }
+            }
+        }
         PkgCommands::Init { dir, name, lib } => {
             let target_dir = dir.unwrap_or_else(|| PathBuf::from("."));
             match pkg::init_package(&target_dir, name.as_deref(), lib) {
@@ -481,6 +536,8 @@ fn run_pkg(command: PkgCommands) -> ExitCode {
         PkgCommands::Add {
             name,
             path,
+            version,
+            registry,
             git,
             branch,
             tag,
@@ -495,9 +552,27 @@ fn run_pkg(command: PkgCommands) -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
+            let resolved_path = match registry {
+                Some(registry) => match version.as_deref() {
+                    Some(version) => {
+                        match pkg::resolve_local_registry_package(&registry, &name, version) {
+                            Ok(path) => Some(path.to_string_lossy().into_owned()),
+                            Err(err) => {
+                                eprintln!("error: {err}");
+                                return ExitCode::from(2);
+                            }
+                        }
+                    }
+                    None => {
+                        eprintln!("error: `--registry` requires `--version <VERSION>`");
+                        return ExitCode::from(2);
+                    }
+                },
+                None => path,
+            };
             let spec = pkg::DependencySpec {
-                version: None,
-                path,
+                version,
+                path: resolved_path,
                 git,
                 branch,
                 tag,
@@ -609,6 +684,173 @@ fn run_pkg(command: PkgCommands) -> ExitCode {
             }
         }
     }
+}
+
+fn run_doc(
+    file: Option<&Path>,
+    manifest_path: Option<&Path>,
+    output: &Path,
+    stdlib: bool,
+) -> ExitCode {
+    let mut sources = Vec::<(String, SourceFile)>::new();
+    if stdlib {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib/std");
+        let mut paths = Vec::new();
+        if let Err(error) = collect_avo_sources(&root, &mut paths) {
+            eprintln!("error: {error}");
+            return ExitCode::from(2);
+        }
+        for path in paths {
+            match load_source(&path) {
+                Ok(source) => {
+                    let module = avocet_hir::module_name_from_path(&source.name());
+                    sources.push((module, source));
+                }
+                Err(code) => return code,
+            }
+        }
+    } else {
+        let target = match resolve_target_input(file, manifest_path) {
+            Ok(target) => target,
+            Err(code) => return code,
+        };
+        match target {
+            TargetInput::SingleFile(path) => match load_source(&path) {
+                Ok(source) => {
+                    let module = avocet_hir::module_name_from_path(&source.name());
+                    sources.push((module, source));
+                }
+                Err(code) => return code,
+            },
+            TargetInput::Workspace(input) => {
+                let loaded = match &input {
+                    WorkspaceInput::Manifest(manifest_path) => {
+                        let workspace = match pkg::resolve_workspace(manifest_path) {
+                            Ok(workspace) => workspace,
+                            Err(error) => {
+                                eprintln!("error: {error}");
+                                return ExitCode::from(2);
+                            }
+                        };
+                        workspace_modules::load(&workspace).map(|modules| {
+                            modules
+                                .into_iter()
+                                .map(|module| (module.module.name, module.source))
+                                .collect::<Vec<_>>()
+                        })
+                    }
+                    WorkspaceInput::Siblings(_, workspace) => workspace_modules::load(workspace)
+                        .map(|modules| {
+                            modules
+                                .into_iter()
+                                .map(|module| (module.module.name, module.source))
+                                .collect::<Vec<_>>()
+                        }),
+                };
+                let modules = match loaded {
+                    Ok(modules) => modules,
+                    Err(code) => return code,
+                };
+                sources.extend(modules);
+            }
+        }
+    }
+
+    let mut indexes = Vec::new();
+    let mut diagnostics = Vec::new();
+    for (module_name, source) in &sources {
+        let parsed = avocet_parser::parse(source);
+        diagnostics.extend(parsed.diagnostics.iter().cloned());
+        if parsed.has_errors() {
+            continue;
+        }
+        let hir = lower_hir(source, &parsed.program);
+        diagnostics.extend(hir.diagnostics.iter().cloned());
+        let mut index = avocet_hir::build_module_index(source, &hir.program);
+        if index.module_name != *module_name {
+            let previous = index.module_name.clone();
+            index.module_name = module_name.clone();
+            for symbol in &mut index.symbols {
+                if symbol.module == previous {
+                    symbol.qualified_name = symbol
+                        .qualified_name
+                        .strip_prefix(&format!("{previous}."))
+                        .map(|suffix| format!("{module_name}.{suffix}"))
+                        .unwrap_or_else(|| format!("{module_name}.{}", symbol.name));
+                    symbol.module = module_name.clone();
+                }
+            }
+        }
+        for declaration in &parsed.program.items {
+            let avocet_parser::Item::ExternFn(declaration) = declaration else {
+                continue;
+            };
+            let signature = source.slice(declaration.span).trim().to_string();
+            let name = declaration.signature.name.name.clone();
+            let module = module_name.clone();
+            index.symbols.push(avocet_hir::IndexedSymbol {
+                kind: avocet_hir::SymbolKind::Function,
+                name: name.clone(),
+                qualified_name: format!("{module}.{name}"),
+                module,
+                file: source.name().replace('\\', "/"),
+                line: source.line_col(declaration.span.start).line,
+                end_line: source.line_col(declaration.span.end).line,
+                is_pub: declaration.is_pub,
+                signature: signature.clone(),
+                compact_decl: signature.clone(),
+                contracts: declaration
+                    .signature
+                    .contracts
+                    .iter()
+                    .map(|contract| contract.raw_text.clone())
+                    .collect(),
+                invariants: Vec::new(),
+                members: Vec::new(),
+                usage_examples: Vec::new(),
+                direct_calls: Vec::new(),
+                referenced_types: Vec::new(),
+                referenced_consts: Vec::new(),
+                source_text: signature,
+                span: declaration.span,
+                is_builtin_std: false,
+            });
+        }
+        indexes.push(index);
+    }
+    if has_errors(&diagnostics) {
+        return emit_report(
+            &AiJsonReport::from_diagnostics(diagnostics),
+            ErrorFormat::Human,
+        );
+    }
+    match docgen::generate(&indexes, output, stdlib) {
+        Ok(symbols) => {
+            println!(
+                "Generated API docs for {symbols} public symbol(s) in {}",
+                output.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn collect_avo_sources(root: &Path, output: &mut Vec<PathBuf>) -> io::Result<()> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_avo_sources(&path, output)?;
+        } else if path.extension().and_then(|extension| extension.to_str()) == Some("avo") {
+            output.push(path);
+        }
+    }
+    output.sort();
+    Ok(())
 }
 
 enum TargetInput {
@@ -997,6 +1239,132 @@ fn default_workspace_output(
         .join(format!("{pkg_name}{ext}"))
 }
 
+struct BuildCache {
+    workspace: pkg::ResolvedWorkspace,
+    output: PathBuf,
+    fingerprint: String,
+}
+
+fn workspace_build_cache(
+    input: &WorkspaceInput,
+    package: Option<&str>,
+    output: Option<&Path>,
+    target: Option<&str>,
+    release: bool,
+    emit_obj: bool,
+    gpu: GpuBuild,
+    emit_llvm_ir: Option<&Path>,
+) -> Option<BuildCache> {
+    if emit_llvm_ir.is_some() {
+        return None;
+    }
+    let WorkspaceInput::Manifest(manifest_path) = input else {
+        return None;
+    };
+    let workspace = pkg::resolve_workspace(manifest_path).ok()?;
+    if workspace.packages.iter().any(package_uses_ffi) {
+        return None;
+    }
+    let entry = workspace.select_entry_package(package).ok()?;
+    let output = output.map(Path::to_path_buf).unwrap_or_else(|| {
+        default_workspace_output(&workspace.root_dir, &entry.name, release, emit_obj)
+    });
+    let inputs = workspace
+        .packages
+        .iter()
+        .map(|resolved| {
+            format!(
+                "{}:{}:{}",
+                resolved.name, resolved.version, resolved.checksum
+            )
+        })
+        .collect::<Vec<_>>();
+    let fingerprint = build_cache_fingerprint(&inputs, &output, target, release, emit_obj, gpu)?;
+    Some(BuildCache {
+        workspace,
+        output,
+        fingerprint,
+    })
+}
+
+fn package_uses_ffi(package: &pkg::ResolvedPackage) -> bool {
+    let Some(root) = package.manifest_path.parent() else {
+        return true;
+    };
+    let mut files = Vec::new();
+    if collect_avo_sources(root, &mut files).is_err() {
+        return true;
+    }
+    files.into_iter().any(|path| {
+        fs::read_to_string(path)
+            .map(|source| source.contains("use c ") || source.contains("use py "))
+            .unwrap_or(true)
+    })
+}
+
+fn build_cache_fingerprint(
+    inputs: &[String],
+    output: &Path,
+    target: Option<&str>,
+    release: bool,
+    emit_obj: bool,
+    gpu: GpuBuild,
+) -> Option<String> {
+    use std::hash::{Hash, Hasher};
+    let executable = std::env::current_exe().ok()?;
+    let metadata = fs::metadata(executable).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    "avocet-cli-build-cache-v1".hash(&mut hasher);
+    inputs.hash(&mut hasher);
+    output.hash(&mut hasher);
+    target.hash(&mut hasher);
+    release.hash(&mut hasher);
+    emit_obj.hash(&mut hasher);
+    gpu.fat.hash(&mut hasher);
+    gpu.strict_gpu.hash(&mut hasher);
+    metadata.len().hash(&mut hasher);
+    metadata.modified().ok()?.hash(&mut hasher);
+    Some(format!("{:016x}", hasher.finish()))
+}
+
+fn cache_marker(output: &Path) -> PathBuf {
+    let mut path = output.as_os_str().to_os_string();
+    path.push(".avocet-cache");
+    PathBuf::from(path)
+}
+
+fn output_fingerprint(path: &Path) -> Option<String> {
+    use std::hash::Hasher;
+    let bytes = fs::read(path).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hasher.write(&bytes);
+    Some(format!("{:016x}", hasher.finish()))
+}
+
+fn build_cache_hit(output: &Path, fingerprint: &str) -> bool {
+    if !output.is_file() {
+        return false;
+    }
+    let Some(content) = fs::read_to_string(cache_marker(output)).ok() else {
+        return false;
+    };
+    let Some((stored_fingerprint, stored_output)) = content.trim().split_once(' ') else {
+        return false;
+    };
+    stored_fingerprint == fingerprint
+        && output_fingerprint(output).as_deref() == Some(stored_output)
+}
+
+fn write_build_cache(output: &Path, fingerprint: &str) {
+    let Some(binary_fingerprint) = output_fingerprint(output) else {
+        return;
+    };
+    let _ = fs::write(
+        cache_marker(output),
+        format!("{fingerprint} {binary_fingerprint}\n"),
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_build_dispatch(
     file: Option<&Path>,
@@ -1038,6 +1406,36 @@ fn run_build_dispatch(
             run_build(&p, &opts, release, gpu, emit_llvm_ir, error_format)
         }
         Ok(TargetInput::Workspace(mp)) => {
+            let cache = workspace_build_cache(
+                &mp,
+                package,
+                output,
+                target,
+                release,
+                emit_obj,
+                gpu,
+                emit_llvm_ir,
+            );
+            if let Some(cached) = &cache
+                && build_cache_hit(&cached.output, &cached.fingerprint)
+            {
+                if let Err(error) = cached.workspace.write_lockfile() {
+                    eprintln!("error: {error}");
+                    return ExitCode::from(2);
+                }
+                match error_format {
+                    ErrorFormat::Human => println!(
+                        "Reused cached [{}] build {}",
+                        if release { "release" } else { "debug" },
+                        cached.output.display()
+                    ),
+                    ErrorFormat::AiJson => {
+                        let _ =
+                            emit_report(&AiJsonReport::from_diagnostics(Vec::new()), error_format);
+                    }
+                }
+                return ExitCode::SUCCESS;
+            }
             let compiled = match compile_workspace_to_mir(&mp, error_format, None) {
                 Ok(c) => c,
                 Err(code) => return code,
@@ -1122,6 +1520,9 @@ fn run_build_dispatch(
             );
             match build {
                 Ok((report, release_note)) => {
+                    if let Some(cached) = &cache {
+                        write_build_cache(&report.output_path, &cached.fingerprint);
+                    }
                     match error_format {
                         ErrorFormat::AiJson => {
                             let ok = AiJsonReport::from_diagnostics(Vec::new());

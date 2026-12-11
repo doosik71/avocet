@@ -1,0 +1,14 @@
+// Native HTTP client and server API declarations. See network.md for protocol behavior.
+pub extern async fn get_text(url: str) -> Result<str, str>
+pub extern async fn get_json<T: Deserialize>(url: str) -> Result<T, str>
+pub extern async fn request(method: str, url: str, body: str) -> Result<(i64, str), str>
+pub extern async fn request_with_options(method: str, url: str, body: str, ca_file: str, http2_prior_knowledge: bool) -> Result<(i64, str), str>
+pub extern fn listen(address: str) -> Result<Server, str>
+pub extern fn listen_tls(address: str, cert_file: str, key_file: str) -> Result<Server, str>
+pub extern async fn accept(server: Server) -> Result<Request, str>
+pub extern fn address(server: Server) -> Result<str, str>
+pub extern fn method(request: Request) -> str
+pub extern fn target(request: Request) -> str
+pub extern fn body(request: Request) -> str
+pub extern fn protocol(request: Request) -> str
+pub extern fn respond(request: Request, status: i64, body: str) -> Result<(), str>
