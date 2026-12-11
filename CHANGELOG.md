@@ -5,6 +5,10 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
 
 ## [Unreleased]
 
+### Added
+
+- **`std.par` and `std.tensor` (Week 66).** Add multidimensional CPU/CUDA tensors with broadcasting, vector and batched matrix multiplication, and CPU/CUDA DLPack interoperability. GPU kernels now support scalar comparisons, selection, numeric conversions, CUDA sum reductions, and resident-buffer reuse across consecutive dispatches. See [`std.tensor`](stdlib/std/tensor.md) and the [Week 66 milestone](docs/milestone.md).
+
 ## [0.1.0-beta.4] - 2026-12-10
 
 Release 7 (Weeks 49–60) closes the remediation sprints R1–R5 and MEM-8: compiled programs reclaim their heap values, updates follow mutable value semantics on every path, `task.scope` runs natively, `--release` links LLVM objects, and maps and closures are values. Gate results are in [`docs/reports/phase4a-v0.1.0-beta.4.md`](docs/reports/phase4a-v0.1.0-beta.4.md).
