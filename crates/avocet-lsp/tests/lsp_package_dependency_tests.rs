@@ -183,72 +183,587 @@ fn dependencies_of_the_manifest_resolve_by_package_name() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+
 #[test]
 fn definitions_follow_the_binding_at_the_cursor() {
+    use std::path::Path;
+
+    // ------------------------------------------------------------
+    // Diagnostic helpers
+    // ------------------------------------------------------------
+
+    fn dump_path(label: &str, path: &Path) {
+        eprintln!("[PATH] {label}");
+        eprintln!("  path      : {}", path.display());
+        eprintln!("  exists    : {}", path.exists());
+        eprintln!("  canonical : {:?}", path.canonicalize());
+        eprintln!("  uri       : {}", path_to_uri(path));
+    }
+
+    fn dump_source(label: &str, source: &str) {
+        eprintln!("\n[SOURCE] {label}");
+
+        for (line, text) in source.lines().enumerate() {
+            eprintln!("  {line:3} | {text}");
+        }
+    }
+
+    // Find a cursor position using source text rather than
+    // hard-coded line and character offsets.
+    //
+    // Both line and character are zero-based.
+    // Character offsets are measured in UTF-16 code units.
+    fn position(
+        source: &str,
+        line_text: &str,
+        symbol: &str,
+        occurrence: usize,
+    ) -> (u32, u32) {
+        let (line, text) = source
+            .lines()
+            .enumerate()
+            .find(|(_, text)| text.trim() == line_text.trim())
+            .unwrap_or_else(|| {
+                panic!("Source line not found: {line_text}")
+            });
+
+        let (offset, _) = text
+            .match_indices(symbol)
+            .nth(occurrence)
+            .unwrap_or_else(|| {
+                panic!(
+                    "Symbol '{symbol}' occurrence {occurrence} \
+                     not found in '{text}'"
+                )
+            });
+
+        // Place the cursor inside the symbol.
+        let inside_symbol = if symbol.len() > 1 { 1 } else { 0 };
+
+        let character = text[..offset].encode_utf16().count()
+            + inside_symbol;
+
+        (line as u32, character as u32)
+    }
+
+    fn check_definition(
+        server: &mut LspServer,
+        source_path: &Path,
+        source: &str,
+        label: &str,
+        line_text: &str,
+        symbol: &str,
+        occurrence: usize,
+        expected: Option<(&Path, u32)>,
+        failures: &mut Vec<String>,
+    ) {
+        let (line, character) =
+            position(source, line_text, symbol, occurrence);
+
+        let target =
+            definition(server, source_path, line, character);
+
+        eprintln!("\n[CHECK] {label}");
+        eprintln!("  source    : {}", line_text.trim());
+        eprintln!("  symbol    : {symbol}");
+        eprintln!("  cursor    : {line}:{character}");
+        eprintln!("  actual    : {target}");
+
+        let failure = match expected {
+            None => {
+                eprintln!("  expected  : null");
+
+                if target.is_null() {
+                    None
+                } else {
+                    Some(format!(
+                        "{label}: unexpected definition: {target}"
+                    ))
+                }
+            }
+
+            Some((expected_path, expected_line)) => {
+                let expected_uri = path_to_uri(expected_path);
+
+                eprintln!("  expected URI  : {expected_uri}");
+                eprintln!("  expected line : {expected_line}");
+
+                let actual_uri = target["uri"].as_str();
+
+                let actual_line =
+                    target["range"]["start"]["line"].as_u64();
+
+                if target.is_null() {
+                    Some(format!(
+                        "{label}: definition returned NULL"
+                    ))
+                } else if actual_uri
+                    != Some(expected_uri.as_str())
+                {
+                    Some(format!(
+                        "{label}: URI mismatch\n\
+                         expected: {expected_uri}\n\
+                         actual:   {actual_uri:?}"
+                    ))
+                } else if actual_line
+                    != Some(expected_line as u64)
+                {
+                    Some(format!(
+                        "{label}: declaration line mismatch\n\
+                         expected: {expected_line}\n\
+                         actual:   {actual_line:?}"
+                    ))
+                } else {
+                    None
+                }
+            }
+        };
+
+        match failure {
+            None => {
+                eprintln!("  result    : PASS");
+            }
+
+            Some(message) => {
+                eprintln!("  result    : FAIL");
+                eprintln!("  reason    : {message}");
+                failures.push(message);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------
+    // 1. Create test workspace
+    // ------------------------------------------------------------
+
+    eprintln!("\n========== WORKSPACE SETUP ==========");
+
     let dir = scratch("definition_scope");
+
     let main = dir.join("app/src/main.avo");
     let shared = dir.join("shared/src/lib.avo");
+
+    let app_manifest = dir.join("app/Avocet.toml");
+    let shared_manifest = dir.join("shared/Avocet.toml");
+
     write(
-        &dir.join("app/Avocet.toml"),
+        &app_manifest,
         &manifest("app", &[("shared", "../shared")]),
     );
-    write(&dir.join("shared/Avocet.toml"), &manifest("shared", &[]));
-    let shared_source = format!(
-        "{SHARED}\nfn hidden() {{}}\n\nimpl Acc {{\n    pub fn read(self) -> i64 {{\n        return self.hits\n    }}\n}}\n"
+
+    write(
+        &shared_manifest,
+        &manifest("shared", &[]),
     );
+
+    let shared_source = format!(
+        "{SHARED}\n\
+         fn hidden() {{}}\n\n\
+         impl Acc {{\n\
+             pub fn read(self) -> i64 {{\n\
+                 return self.hits\n\
+             }}\n\
+         }}\n"
+    );
+
     write(&shared, &shared_source);
+
     write(
         &dir.join("app/tests/other.avo"),
         "pub fn missing() {}\npub fn hits() {}\n",
     );
-    write(
-        &main,
-        concat!(
-            "use shared as dep\n",
-            "pub fn main() {\n",
-            "    let value = 1\n",
-            "    if true {\n",
-            "        let value = value + 1\n",
-            "        print(value)\n",
-            "    }\n",
-            "    print(value)\n",
-            "    missing()\n",
-            "    dep.hidden()\n",
-            "    let item: dep.Acc = dep.make(4)\n",
-            "    let dep = dep.make(2)\n",
-            "    print(dep.hits)\n",
-            "    dep.missing()\n",
-            "    print(dep.read())\n",
-            "}\n",
-        ),
+
+    let main_source = concat!(
+        "use shared as dep\n",
+        "pub fn main() {\n",
+        "    let value = 1\n",
+        "    if true {\n",
+        "        let value = value + 1\n",
+        "        print(value)\n",
+        "    }\n",
+        "    print(value)\n",
+        "    missing()\n",
+        "    dep.hidden()\n",
+        "    let item: dep.Acc = dep.make(4)\n",
+        "    let dep = dep.make(2)\n",
+        "    print(dep.hits)\n",
+        "    dep.missing()\n",
+        "    print(dep.read())\n",
+        "}\n",
     );
 
+    write(&main, main_source);
+
+    // ------------------------------------------------------------
+    // 2. Dump workspace information
+    // ------------------------------------------------------------
+
+    eprintln!("\n========== PATH INFORMATION ==========");
+
+    dump_path("Workspace", &dir);
+    dump_path("Application source", &main);
+    dump_path("Dependency source", &shared);
+    dump_path("Application manifest", &app_manifest);
+    dump_path("Dependency manifest", &shared_manifest);
+
+    eprintln!(
+        "\n[MANIFEST] app/Avocet.toml\n{}",
+        fs::read_to_string(&app_manifest).unwrap()
+    );
+
+    eprintln!(
+        "\n[MANIFEST] shared/Avocet.toml\n{}",
+        fs::read_to_string(&shared_manifest).unwrap()
+    );
+
+    dump_source("app/src/main.avo", main_source);
+    dump_source("shared/src/lib.avo", &shared_source);
+
+    // ------------------------------------------------------------
+    // 3. Initialize LSP
+    // ------------------------------------------------------------
+
+    eprintln!("\n========== LSP INITIALIZATION ==========");
+
     let mut server = LspServer::new();
+
     server.load_workspace_dir(&dir).unwrap();
+
+    eprintln!("[LSP] Workspace loaded");
+
     open(&mut server, &main);
-    for (line, character, declaration) in [(4, 21, 2), (5, 15, 4), (7, 11, 2), (12, 11, 11)] {
-        let target = definition(&mut server, &main, line, character);
-        assert_eq!(target["uri"], path_to_uri(&main), "{target}");
-        assert_eq!(target["range"]["start"]["line"], declaration);
-    }
-    for (line, character) in [(8, 5), (9, 9), (13, 9)] {
-        let target = definition(&mut server, &main, line, character);
-        assert!(target.is_null(), "{target}");
-    }
-    for (line, character, declaration) in [(10, 19, 0), (11, 19, 4), (12, 15, 1), (14, 15, 11)] {
-        let target = definition(&mut server, &main, line, character);
-        assert_eq!(target["uri"], path_to_uri(&shared), "{target}");
-        assert_eq!(target["range"]["start"]["line"], declaration);
+
+    eprintln!("[LSP] Application source opened");
+
+    let mut failures = Vec::<String>::new();
+
+    // ------------------------------------------------------------
+    // 4. Local variable resolution
+    // ------------------------------------------------------------
+
+    eprintln!("\n========== LOCAL BINDINGS ==========");
+
+    check_definition(
+        &mut server,
+        &main,
+        main_source,
+        "Outer value in initializer",
+        "let value = value + 1",
+        "value",
+        1,
+        Some((&main, 2)),
+        &mut failures,
+    );
+
+    check_definition(
+        &mut server,
+        &main,
+        main_source,
+        "Inner value after shadowing",
+        "        print(value)",
+        "value",
+        0,
+        Some((&main, 4)),
+        &mut failures,
+    );
+
+    // Both print(value) lines have the same trimmed text.
+    // Select the outer occurrence explicitly.
+    {
+        let line = 7;
+        let character = 11;
+
+        let target =
+            definition(&mut server, &main, line, character);
+
+        eprintln!("\n[CHECK] Outer value after block");
+        eprintln!("  cursor : {line}:{character}");
+        eprintln!("  actual : {target}");
+
+        if target["uri"] == path_to_uri(&main)
+            && target["range"]["start"]["line"] == 2
+        {
+            eprintln!("  result : PASS");
+        } else {
+            eprintln!("  result : FAIL");
+            failures.push(format!(
+                "Outer value after block: {target}"
+            ));
+        }
     }
 
-    // Moving a declaration without changing the dependency's interface updates navigation.
-    write(&shared, &format!("\n{shared_source}"));
+    check_definition(
+        &mut server,
+        &main,
+        main_source,
+        "Local variable shadows package alias",
+        "print(dep.hits)",
+        "dep",
+        0,
+        Some((&main, 11)),
+        &mut failures,
+    );
+
+    // ------------------------------------------------------------
+    // 5. Unresolved and inaccessible symbols
+    // ------------------------------------------------------------
+
+    eprintln!("\n========== UNRESOLVED SYMBOLS ==========");
+
+    check_definition(
+        &mut server,
+        &main,
+        main_source,
+        "Function outside application module",
+        "missing()",
+        "missing",
+        0,
+        None,
+        &mut failures,
+    );
+
+    check_definition(
+        &mut server,
+        &main,
+        main_source,
+        "Private dependency function",
+        "dep.hidden()",
+        "hidden",
+        0,
+        None,
+        &mut failures,
+    );
+
+    check_definition(
+        &mut server,
+        &main,
+        main_source,
+        "Nonexistent structure method",
+        "dep.missing()",
+        "missing",
+        0,
+        None,
+        &mut failures,
+    );
+
+    // ------------------------------------------------------------
+    // 6. External package symbols
+    // ------------------------------------------------------------
+
+    eprintln!("\n========== EXTERNAL SYMBOLS ==========");
+
+    let external_cases = [
+        (
+            "External package type: Acc",
+            "let item: dep.Acc = dep.make(4)",
+            "Acc",
+            0,
+        ),
+        (
+            "External package function: make",
+            "let dep = dep.make(2)",
+            "make",
+            4,
+        ),
+        (
+            "External structure field: hits",
+            "print(dep.hits)",
+            "hits",
+            1,
+        ),
+        (
+            "External structure method: read",
+            "print(dep.read())",
+            "read",
+            11,
+        ),
+    ];
+
+    for (label, line_text, symbol, declaration) in external_cases {
+        check_definition(
+            &mut server,
+            &main,
+            main_source,
+            label,
+            line_text,
+            symbol,
+            0,
+            Some((&shared, declaration)),
+            &mut failures,
+        );
+    }
+
+    // ------------------------------------------------------------
+    // 7. Diagnostic probe:
+    //    Open dependency source explicitly.
+    //
+    // Use a separate server to avoid affecting the original test.
+    // These results are diagnostic only.
+    // ------------------------------------------------------------
+
+    eprintln!(
+        "\n========== EXPLICIT DEPENDENCY OPEN PROBE =========="
+    );
+
+    {
+        let mut probe_server = LspServer::new();
+
+        probe_server.load_workspace_dir(&dir).unwrap();
+
+        open(&mut probe_server, &shared);
+        open(&mut probe_server, &main);
+
+        let mut probe_failures = Vec::<String>::new();
+
+        for (label, line_text, symbol, declaration) in external_cases {
+            check_definition(
+                &mut probe_server,
+                &main,
+                main_source,
+                label,
+                line_text,
+                symbol,
+                0,
+                Some((&shared, declaration)),
+                &mut probe_failures,
+            );
+        }
+
+        eprintln!(
+            "\n[PROBE SUMMARY] Explicit dependency open: \
+             {} passed, {} failed",
+            external_cases.len() - probe_failures.len(),
+            probe_failures.len()
+        );
+    }
+
+    // ------------------------------------------------------------
+    // 8. Dependency source modification
+    // ------------------------------------------------------------
+
+    eprintln!("\n========== DEPENDENCY UPDATE ==========");
+
+    let updated_shared_source = format!("\n{shared_source}");
+
+    write(&shared, &updated_shared_source);
+
     open(&mut server, &shared);
-    let target = definition(&mut server, &main, 11, 19);
-    assert_eq!(target["uri"], path_to_uri(&shared));
-    assert_eq!(target["range"]["start"]["line"], 5);
-    fs::remove_dir_all(dir).unwrap();
+
+    dump_source(
+        "shared/src/lib.avo after modification",
+        &updated_shared_source,
+    );
+
+    check_definition(
+        &mut server,
+        &main,
+        main_source,
+        "Updated dependency function location",
+        "let dep = dep.make(2)",
+        "make",
+        0,
+        Some((&shared, 5)),
+        &mut failures,
+    );
+
+    // ------------------------------------------------------------
+    // 9. Final report
+    // ------------------------------------------------------------
+
+    eprintln!("\n========== TEST SUMMARY ==========");
+
+    if failures.is_empty() {
+        eprintln!("All required definition checks passed.");
+
+        fs::remove_dir_all(&dir).unwrap();
+    } else {
+        eprintln!("{} check(s) failed:", failures.len());
+
+        for (index, failure) in failures.iter().enumerate() {
+            eprintln!("  {}. {}", index + 1, failure);
+        }
+
+        eprintln!(
+            "\n[DEBUG] Temporary workspace preserved at:\n  {}",
+            dir.display()
+        );
+
+        panic!(
+            "{} definition check(s) failed:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
 }
+
+
+
+// #[test]
+// fn definitions_follow_the_binding_at_the_cursor() {
+//     let dir = scratch("definition_scope");
+//     let main = dir.join("app/src/main.avo");
+//     let shared = dir.join("shared/src/lib.avo");
+//     write(
+//         &dir.join("app/Avocet.toml"),
+//         &manifest("app", &[("shared", "../shared")]),
+//     );
+//     write(&dir.join("shared/Avocet.toml"), &manifest("shared", &[]));
+//     let shared_source = format!(
+//         "{SHARED}\nfn hidden() {{}}\n\nimpl Acc {{\n    pub fn read(self) -> i64 {{\n        return self.hits\n    }}\n}}\n"
+//     );
+//     write(&shared, &shared_source);
+//     write(
+//         &dir.join("app/tests/other.avo"),
+//         "pub fn missing() {}\npub fn hits() {}\n",
+//     );
+//     write(
+//         &main,
+//         concat!(
+//             "use shared as dep\n",
+//             "pub fn main() {\n",
+//             "    let value = 1\n",
+//             "    if true {\n",
+//             "        let value = value + 1\n",
+//             "        print(value)\n",
+//             "    }\n",
+//             "    print(value)\n",
+//             "    missing()\n",
+//             "    dep.hidden()\n",
+//             "    let item: dep.Acc = dep.make(4)\n",
+//             "    let dep = dep.make(2)\n",
+//             "    print(dep.hits)\n",
+//             "    dep.missing()\n",
+//             "    print(dep.read())\n",
+//             "}\n",
+//         ),
+//     );
+
+//     let mut server = LspServer::new();
+//     server.load_workspace_dir(&dir).unwrap();
+//     open(&mut server, &main);
+//     for (line, character, declaration) in [(4, 21, 2), (5, 15, 4), (7, 11, 2), (12, 11, 11)] {
+//         let target = definition(&mut server, &main, line, character);
+//         assert_eq!(target["uri"], path_to_uri(&main), "{target}");
+//         assert_eq!(target["range"]["start"]["line"], declaration);
+//     }
+//     for (line, character) in [(8, 5), (9, 9), (13, 9)] {
+//         let target = definition(&mut server, &main, line, character);
+//         assert!(target.is_null(), "{target}");
+//     }
+//     for (line, character, declaration) in [(10, 19, 0), (11, 19, 4), (12, 15, 1), (14, 15, 11)] {
+//         let target = definition(&mut server, &main, line, character);
+//         assert_eq!(target["uri"], path_to_uri(&shared), "{target}");
+//         assert_eq!(target["range"]["start"]["line"], declaration);
+//     }
+
+//     // Moving a declaration without changing the dependency's interface updates navigation.
+//     write(&shared, &format!("\n{shared_source}"));
+//     open(&mut server, &shared);
+//     let target = definition(&mut server, &main, 11, 19);
+//     assert_eq!(target["uri"], path_to_uri(&shared));
+//     assert_eq!(target["range"]["start"]["line"], 5);
+//     fs::remove_dir_all(dir).unwrap();
+// }
 
 #[test]
 fn inline_test_links_transitive_package_dependencies() {
