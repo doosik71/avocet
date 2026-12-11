@@ -62,6 +62,7 @@ avocet/
 │   ├── ui/                                # 컴파일 성공 및 AI-JSON 에러 스냅샷 테스트
 │   └── benchmarks/                        # 성능 KPI 및 AI 자가 치유율 벤치마크
 └── tools/
+    ├── transpile/                         # Python/Rust → Avocet 변환 및 MCP 검증 데이터셋 생성
     └── proto-py/                          # Phase 0 검증용 Python 프로토타입(avocet_proto.py)
 ```
 
@@ -69,6 +70,7 @@ avocet/
 
 - [Avocet 설치 가이드](docs/installation-guide.md) — 소스 빌드, Windows 시스템 설치, PATH 설정과 설치 확인
 - [Avocet 튜토리얼](docs/tutorials/README.md) — 첫 프로그램, 인라인 테스트, 값 의미론, 패키지까지 단계별 실습
+- [Python / Rust → Avocet 변환기](tools/transpile/README.md) — 스칼라 함수 변환과 MCP 검증 합성 데이터셋
 - [Avocet 예제 모음](docs/examples/README.md) — 튜토리얼 소스, 기능별 실습, 패키지 및 진단 예제
 
 ### 1. 기획 및 실행 계획

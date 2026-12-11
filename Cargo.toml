@@ -15,6 +15,7 @@ members = [
     "crates/avocet-ffi",
     "runtime/avocet-rt",
     "runtime/avocet-hal",
+    "tools/transpile/rust",
 ]
 
 [workspace.package]

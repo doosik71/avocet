@@ -330,6 +330,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "avocet-rust-source"
+version = "0.1.0-beta.4"
+dependencies = [
+ "serde_json",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "bit-set"
 version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
