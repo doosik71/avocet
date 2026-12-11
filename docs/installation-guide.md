@@ -18,11 +18,11 @@ if ($LASTEXITCODE -ne 0) { throw "Avocet 빌드에 실패했습니다." }
 
 기본 Cargo 설정에서는 `target\release`에 다음 파일이 생성됩니다.
 
-| 파일 | 용도 |
-| --- | --- |
-| `avocet.exe` | Avocet CLI |
+| 파일                | 용도                                                                                       |
+| ------------------- | ------------------------------------------------------------------------------------------ |
+| `avocet.exe`        | Avocet CLI                                                                                 |
 | `libavocet_rt.rlib` | `avocet build`와 `avocet run`이 Windows에서 네이티브 실행 파일을 링크할 때 사용하는 런타임 |
-| `deps\*.rlib` | 런타임을 링크할 때 함께 사용하는 의존성 라이브러리 |
+| `deps\*.rlib`       | 런타임을 링크할 때 함께 사용하는 의존성 라이브러리                                         |
 
 `cargo build --release`는 **Avocet 컴파일러 자체**를 최적화해 빌드합니다. `avocet build --release`는 **Avocet 소스 프로그램**을 최적화해 빌드합니다. 기본 Cargo 빌드는 소스 프로그램의 Release 빌드에 필요한 `mlir` 기능을 활성화합니다.
 
@@ -123,11 +123,11 @@ avocet build --release .\docs\examples\tutorials\hello.avo -o .\hello.exe
 
 ## 문제 해결
 
-| 증상 | 확인할 항목 |
-| --- | --- |
-| `avocet` 명령을 찾을 수 없음 | 새 터미널에서 `Get-Command avocet -All`을 실행하고 PATH에 실행 파일이 **들어 있는 폴더**가 등록됐는지 확인합니다. |
-| 이전 버전이 실행됨 | `Get-Command avocet -All`에서 설치 경로와 기존 빌드 폴더의 순서를 확인합니다. |
-| `avocet-rt`를 찾을 수 없음 | CLI와 런타임을 함께 빌드했는지 확인합니다. Windows에서는 `libavocet_rt.rlib`를 CLI 옆에 두거나 `AVOCET_RT_DIR`을 설정합니다. |
+| 증상                             | 확인할 항목                                                                                                                                                                                                   |
+| -------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `avocet` 명령을 찾을 수 없음     | 새 터미널에서 `Get-Command avocet -All`을 실행하고 PATH에 실행 파일이 **들어 있는 폴더**가 등록됐는지 확인합니다.                                                                                             |
+| 이전 버전이 실행됨               | `Get-Command avocet -All`에서 설치 경로와 기존 빌드 폴더의 순서를 확인합니다.                                                                                                                                 |
+| `avocet-rt`를 찾을 수 없음       | CLI와 런타임을 함께 빌드했는지 확인합니다. Windows에서는 `libavocet_rt.rlib`를 CLI 옆에 두거나 `AVOCET_RT_DIR`을 설정합니다.                                                                                  |
 | `rustc` 호출 또는 MSVC 링크 실패 | `rustc --version`으로 PATH를 확인하고, Visual Studio Build Tools의 C++ 워크로드와 Windows SDK 설치를 확인합니다. 런타임과 링크에 쓰는 `rustc`의 버전이 다르면 현재 툴체인으로 CLI와 런타임을 다시 빌드하세요. |
 
 [첫 프로그램 튜토리얼](tutorials/01-getting-started.md) · [Avocet 예제 모음](examples/README.md)

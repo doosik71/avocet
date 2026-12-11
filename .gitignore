@@ -1,8 +1,10 @@
-docs/*.pdf
-PROMPTS.md
-/target/
 *.snap.new
-commit_message.txt
+
+/.venv/
+/commit_message.txt
+/docs/*.pdf
+/PROMPTS.md
+/target/
 
 # Release archives produced by tools/package-release.py
 /dist/

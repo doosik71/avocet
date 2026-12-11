@@ -1,0 +1,12 @@
+use std.tensor
+
+fn broadcast_rows() -> Result<bool, str> {
+    let rows = tensor.from_list<i32>([10, 20], [2, 1])?
+    let columns = tensor.from_list<i32>([1, 2, 3], [3])?
+    let grid = rows.add(columns)?
+    return Ok(grid.shape() == [2, 3] and grid.to_list()? == [11, 12, 13, 21, 22, 23])
+}
+
+test "addition broadcasts singleton and trailing dimensions" {
+    assert broadcast_rows() == Ok(true)
+}

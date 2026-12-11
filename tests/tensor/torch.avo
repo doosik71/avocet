@@ -1,3 +1,8 @@
+// uv venv .venv
+// uv pip install --python .venv\Scripts\python.exe torch
+// set "AVOCET_PYTHON=%CD%\.venv\Scripts\python.exe"
+// cargo run -- test tests\tensor\torch.avo
+
 use std.tensor
 use py "torch" as torch
 

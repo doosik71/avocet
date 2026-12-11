@@ -1,0 +1,12 @@
+use std.par
+
+// Compose element-wise kernels and a reduction before handing values to a tensor.
+pub fn score(items: [f32], weights: [f32]) -> f32 {
+    let positive = par.map(items, |x| if x > f32(0.0) { x } else { f32(0.0) })
+    let weighted = par.zip_map(positive, weights, |x, w| x * w)
+    return par.reduce(weighted, f32(0.0), |sum, value| sum + value)
+}
+
+test "map zip_map and reduce form a numeric pipeline" {
+    assert score([-2.0, 3.0, 4.0], [10.0, 2.0, 0.5]) == 8.0
+}

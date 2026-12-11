@@ -1,0 +1,20 @@
+use std.tensor
+
+fn multiply_batches() -> Result<bool, str> {
+    // Two matrices with batch shape [2, 1], multiplied by three vectors
+    // represented as matrices with batch shape [3].
+    let scales = tensor.from_list<f32>([
+        1.0, 0.0, 0.0, 1.0,
+        2.0, 0.0, 0.0, 2.0,
+    ], [2, 1, 2, 2])?
+    let vectors = tensor.from_list<f32>([1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [3, 2, 1])?
+    let products = scales.matmul(vectors)?
+    return Ok(
+        products.shape() == [2, 3, 2, 1]
+        and products.to_list()? == [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0]
+    )
+}
+
+test "batched matmul broadcasts batch axes and preserves matrix axes" {
+    assert multiply_batches() == Ok(true)
+}

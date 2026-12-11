@@ -45,15 +45,15 @@ avocet-lang/
 
 초기 4주~6개월은 MLIR/LLVM 빌드 병목을 피하고 **프론트엔드·Perceus·MCP 루프**를 빠르게 완성하는 데 집중합니다.
 
-| 계층 | 선정 기술 / 크레이트 | 선정 이유 |
-| :--- | :--- | :--- |
-| **부트스트랩 언어** | Rust (Edition 2024, MSRV 1.85+) | 컴파일러 AST/IR 안전성, Cranelift·Salsa 생태계 직결 |
-| **증분 컴파일 엔진** | `salsa` | `avocet check`, `avocet mcp`, `avocet lsp`가 메모리 내 AST 캐시를 공유 (10ms 미만 응답) |
-| **Debug 코드 생성** | `cranelift-codegen`, `cranelift-jit` | LLVM 대비 빌드 속도 10배 이상 빠름, 순수 Rust 의존성 |
-| **Release / 이기종** | Rust MLIR 표현과 텍스트 방출, 외부 `mlir-opt`와 LLVM 도구 | CLI의 `mlir` 기능으로 제공하며 Week 57에서 구현 방식을 확정 |
-| **CLI 및 직렬화** | `clap`, `serde`, `serde_json`, `miette` | AI-JSON(`--error-format=ai-json`)과 사람용 터미널 출력 동시 지원 |
-| **스냅샷 테스트** | `insta`, `proptest` | 파서 에러 복구·AI-JSON 출력 회귀 검증 및 계약 퍼징 테스트 |
-| **CI / 빌드 가속** | GitHub Actions + `cargo-nextest` + `sccache` | PR마다 UI 스냅샷 테스트와 AI-JSON 스키마 유효성 자동 검증 |
+| 계층                 | 선정 기술 / 크레이트                                      | 선정 이유                                                                               |
+| :------------------- | :-------------------------------------------------------- | :-------------------------------------------------------------------------------------- |
+| **부트스트랩 언어**  | Rust (Edition 2024, MSRV 1.85+)                           | 컴파일러 AST/IR 안전성, Cranelift·Salsa 생태계 직결                                     |
+| **증분 컴파일 엔진** | `salsa`                                                   | `avocet check`, `avocet mcp`, `avocet lsp`가 메모리 내 AST 캐시를 공유 (10ms 미만 응답) |
+| **Debug 코드 생성**  | `cranelift-codegen`, `cranelift-jit`                      | LLVM 대비 빌드 속도 10배 이상 빠름, 순수 Rust 의존성                                    |
+| **Release / 이기종** | Rust MLIR 표현과 텍스트 방출, 외부 `mlir-opt`와 LLVM 도구 | CLI의 `mlir` 기능으로 제공하며 Week 57에서 구현 방식을 확정                             |
+| **CLI 및 직렬화**    | `clap`, `serde`, `serde_json`, `miette`                   | AI-JSON(`--error-format=ai-json`)과 사람용 터미널 출력 동시 지원                        |
+| **스냅샷 테스트**    | `insta`, `proptest`                                       | 파서 에러 복구·AI-JSON 출력 회귀 검증 및 계약 퍼징 테스트                               |
+| **CI / 빌드 가속**   | GitHub Actions + `cargo-nextest` + `sccache`              | PR마다 UI 스냅샷 테스트와 AI-JSON 스키마 유효성 자동 검증                               |
 
 ### 루트 `Cargo.toml` 초기 설정 예시
 
@@ -95,11 +95,11 @@ insta = { version = "1.42", features = ["json"] }
 
 첫 4주의 목표는 거대한 명세를 한 번에 구현하는 것이 아니라, `avocet test`와 `avocet mcp`가 실제 네이티브 기계어(Cranelift JIT)로 동작하는 **최소 수직 슬라이스(Vertical Slice)**를 완성하는 것입니다.
 
-| 주차 | 핵심 목표 | 주요 구현 과제 | 완료 기준 (Exit Criteria) |
-| :--- | :--- | :--- | :--- |
-| **Week 1** | **기반 구축 & 프론트엔드** | • Cargo Workspace·CI(`nextest`, `insta`) 셋업<br>• `avocet-diag` AI-JSON v1.0 스키마 및 `Span` 정의<br>• `avocet-lexer`, `avocet-parser` 핵심 문법(`fn`, `let`/`mut`, `if`, `return`, `requires`/`ensures`, `test`, `assert`) 구현 | • `bank_ok.avo` 등 20개 UI 테스트 파일 파싱 통과<br>• 문법 오류 시 패닉 없이 `E1xxx` AI-JSON 출력 |
-| **Week 2** | **정적 분석 & MVS 안전성** | • `avocet-hir`: 심볼 테이블, 함수 경계 타입 검사, 지역 변수 타입 추론<br>• `avocet-mir`: 배타적 가변 접근(`E2041`) 및 불변 변수 수정(`E2042`) 정적 검사기<br>• `avocet-diag`: `E2041`/`E2042` 자동 수정 패치(`edits`) 생성 | • `transfer(acc, acc, 300)`에서 `primary`+`conflict` 스팬 및 `.clone()` 패치 정확 출력<br>• 스냅샷 테스트 100% 통과 |
-| **Week 3** | **Cranelift 실행 & 계약 검증** | • `avocet-codegen-cranelift`: 정수·불리언·조건문·함수 호출·`mut` 포인터 전달 JIT 컴파일<br>• `requires` / `old(...)` / `ensures` 런타임 단언 코드 생성<br>• `avocet-cli`: `avocet check`, `avocet test` 명령 연결 | • `avocet test bank_ok.avo`가 네이티브 JIT로 50ms 이내 실행·통과<br>• 계약 위반 시 `E3012`/`E3013` AI-JSON 출력 |
+| 주차       | 핵심 목표                        | 주요 구현 과제                                                                                                                                                                                                                              | 완료 기준 (Exit Criteria)                                                                                                                                 |
+| :--------- | :------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | :-------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Week 1** | **기반 구축 & 프론트엔드**       | • Cargo Workspace·CI(`nextest`, `insta`) 셋업<br>• `avocet-diag` AI-JSON v1.0 스키마 및 `Span` 정의<br>• `avocet-lexer`, `avocet-parser` 핵심 문법(`fn`, `let`/`mut`, `if`, `return`, `requires`/`ensures`, `test`, `assert`) 구현          | • `bank_ok.avo` 등 20개 UI 테스트 파일 파싱 통과<br>• 문법 오류 시 패닉 없이 `E1xxx` AI-JSON 출력                                                         |
+| **Week 2** | **정적 분석 & MVS 안전성**       | • `avocet-hir`: 심볼 테이블, 함수 경계 타입 검사, 지역 변수 타입 추론<br>• `avocet-mir`: 배타적 가변 접근(`E2041`) 및 불변 변수 수정(`E2042`) 정적 검사기<br>• `avocet-diag`: `E2041`/`E2042` 자동 수정 패치(`edits`) 생성                  | • `transfer(acc, acc, 300)`에서 `primary`+`conflict` 스팬 및 `.clone()` 패치 정확 출력<br>• 스냅샷 테스트 100% 통과                                       |
+| **Week 3** | **Cranelift 실행 & 계약 검증**   | • `avocet-codegen-cranelift`: 정수·불리언·조건문·함수 호출·`mut` 포인터 전달 JIT 컴파일<br>• `requires` / `old(...)` / `ensures` 런타임 단언 코드 생성<br>• `avocet-cli`: `avocet check`, `avocet test` 명령 연결                           | • `avocet test bank_ok.avo`가 네이티브 JIT로 50ms 이내 실행·통과<br>• 계약 위반 시 `E3012`/`E3013` AI-JSON 출력                                           |
 | **Week 4** | **내장 MCP 서버 & AI 루프 실증** | • `salsa` 기반 메모리 내 가상 버퍼 검증 파이프라인 연결<br>• `avocet-mcp`: stdio 전송, `avocet_check`, `avocet_apply_patch`, `avocet_run_tests`, `avocet://spec/compact` 리소스 구현<br>• Cursor / Claude Code 연동 실전 바이브 코딩 테스트 | • 외부 AI 에이전트가 MCP로 `avocet_check` → `avocet_apply_patch` → `avocet_run_tests` 루프를 2회 이내로 완주<br>• 가상 버퍼 검사 응답 시간 10ms 미만 달성 |
 
 ---
