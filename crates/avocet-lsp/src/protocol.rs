@@ -104,27 +104,8 @@ pub fn json_rpc_notification(method: &str, params: Value) -> Value {
 
 /// Converts a `file://` URI into a normalized forward-slash path string (Windows & Unix safe).
 pub fn uri_to_normalized_path(uri: &str) -> String {
-    let raw = if let Some(rest) = uri.strip_prefix("file:///") {
-        let decoded = percent_decode(rest);
-        // Windows drive letter URI: `file:///D:/path` or `file:///d%3A/path`
-        let bytes = decoded.as_bytes();
-        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-            decoded
-        } else {
-            format!("/{decoded}")
-        }
-    } else if let Some(rest) = uri.strip_prefix("file://") {
-        percent_decode(rest)
-    } else {
-        uri.to_string()
-    };
-    let mut norm = raw.replace('\\', "/");
-    // One key per file: VS Code sends `e:/…`, canonical paths read `E:/…`.
-    let bytes = norm.as_bytes();
-    if bytes.len() >= 2 && bytes[0].is_ascii_uppercase() && bytes[1] == b':' {
-        norm[..1].make_ascii_lowercase();
-    }
-    norm
+    let path = uri_to_path_string(uri);
+    normalized_path_key(Path::new(&path))
 }
 
 /// The key the server files `path` under (the same key its `file://` URI gives).
@@ -134,23 +115,142 @@ pub fn path_to_key(path: &Path) -> String {
 
 /// Converts a `file://` URI into a local [`PathBuf`].
 pub fn uri_to_path_buf(uri: &str) -> PathBuf {
-    PathBuf::from(uri_to_normalized_path(uri))
+    normalized_fs_path(Path::new(&uri_to_path_string(uri)))
 }
 
 /// Converts a filesystem path into a canonical `file:///` URI.
 pub fn path_to_uri(path: &Path) -> String {
+    let path = normalized_fs_path(path);
     let norm = path.to_string_lossy().replace('\\', "/");
-    if norm.starts_with("file://") {
-        return norm;
-    }
     let bytes = norm.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         format!("file:///{}", encode_uri_path(&norm))
+    } else if let Some(unc) = norm.strip_prefix("//") {
+        format!("file://{}", encode_uri_path(unc))
     } else if norm.starts_with('/') {
         format!("file://{}", encode_uri_path(&norm))
     } else {
         format!("file:///{}", encode_uri_path(&norm))
     }
+}
+
+fn uri_to_path_string(uri: &str) -> String {
+    let raw = if let Some(rest) = uri.strip_prefix("file:///") {
+        let decoded = percent_decode(rest);
+        // A drive URI has no leading slash in a native Windows path.
+        let bytes = decoded.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            decoded
+        } else {
+            format!("/{decoded}")
+        }
+    } else if let Some(rest) = uri.strip_prefix("file://localhost/") {
+        let decoded = percent_decode(rest);
+        if decoded.as_bytes().get(1) == Some(&b':') {
+            decoded
+        } else {
+            format!("/{decoded}")
+        }
+    } else if let Some(rest) = uri.strip_prefix("file://") {
+        // The authority is a UNC host (file://server/share/path).
+        format!("//{}", percent_decode(rest))
+    } else {
+        percent_decode(uri)
+    };
+    strip_windows_extended_prefix(&raw).replace('\\', "/")
+}
+
+/// Produces a stable filesystem path for disk access and file identity. Existing paths are
+/// canonicalized so symlink aliases, Windows 8.3 names, and extended-length prefixes resolve
+/// to the same path. Missing/unsaved paths retain a lexical absolute form.
+fn normalized_fs_path(path: &Path) -> PathBuf {
+    let path = strip_extended_path(path);
+    #[cfg(windows)]
+    if path.has_root()
+        && !matches!(
+            path.components().next(),
+            Some(std::path::Component::Prefix(_))
+        )
+    {
+        // Keep root-relative virtual paths intact. They occur in platform-neutral LSP
+        // fixtures; real Windows file URIs carry a drive prefix.
+        return path;
+    }
+    let lexical = lexical_absolute(&path);
+    let mut existing = lexical.as_path();
+    let mut suffix = Vec::new();
+    let canonical = loop {
+        if let Ok(canonical) = dunce::canonicalize(existing) {
+            break Some((canonical, suffix));
+        }
+        let Some(name) = existing.file_name() else {
+            break None;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = existing.parent() else {
+            break None;
+        };
+        existing = parent;
+    };
+    let path = canonical.map_or(lexical, |(mut base, suffix)| {
+        for component in suffix.iter().rev() {
+            base.push(component);
+        }
+        base
+    });
+    strip_extended_path(&path)
+}
+
+fn normalized_path_key(path: &Path) -> String {
+    let mut key = normalized_fs_path(path)
+        .to_string_lossy()
+        .replace('\\', "/");
+    // Windows paths are case-insensitive; lowercase only the drive letter to preserve the
+    // existing key convention and the case of valid case-sensitive Unix paths.
+    let bytes = key.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        key[..1].make_ascii_lowercase();
+    }
+    key
+}
+
+fn strip_windows_extended_prefix(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{rest}")
+    } else {
+        path.strip_prefix("\\\\?\\").unwrap_or(path).to_string()
+    }
+}
+
+fn strip_extended_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn lexical_absolute(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let mut result = PathBuf::new();
+    for component in absolute.components() {
+        use std::path::Component;
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                result.pop();
+            }
+            other => result.push(other.as_os_str()),
+        }
+    }
+    result
 }
 
 fn percent_decode(s: &str) -> String {
@@ -184,10 +284,11 @@ fn hex_val(b: u8) -> Option<u8> {
 fn encode_uri_path(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
-        if b == b' ' {
-            out.push_str("%20");
-        } else {
+        if b.is_ascii_alphanumeric() || b"/-._~:".contains(&b) {
             out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
         }
     }
     out
@@ -272,5 +373,130 @@ pub fn full_document_range(text: &str) -> LspRange {
             line: last_line.saturating_sub(1) as u32,
             character: last_len_utf16 as u32,
         },
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn file_uri_round_trip_escapes_and_decodes_path_bytes() {
+        let dir = std::env::temp_dir().join("avocet uri # ü");
+        let path = dir.join("a%b.avo");
+        let uri = path_to_uri(&path);
+        assert!(uri.contains("%20"));
+        assert!(uri.contains("%23"));
+        assert!(uri.contains("%25"));
+        assert!(uri.contains("%C3%BC"));
+        assert_eq!(uri_to_path_buf(&uri), normalized_fs_path(&path));
+    }
+
+    #[test]
+    fn drive_uris_accept_escaped_colons_and_unc_uris_keep_the_authority() {
+        assert_eq!(
+            uri_to_path_string("file:///c%3A/Users/Runner/project.avo"),
+            "c:/Users/Runner/project.avo"
+        );
+        assert_eq!(
+            uri_to_path_string("file://server/share/project.avo"),
+            "//server/share/project.avo"
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            path_to_uri(Path::new(r"\\server\share\project.avo")),
+            "file://server/share/project.avo"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(unsafe_code)]
+    fn short_long_and_extended_windows_paths_share_identity() {
+        use std::os::windows::ffi::OsStrExt;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetShortPathNameW(input: *const u16, output: *mut u16, size: u32) -> u32;
+        }
+
+        let dir = std::env::temp_dir().join(format!("avocet path identity {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("module.avo");
+        let source =
+            "pub fn target() -> i64 { return 1 }\n\npub fn caller() -> i64 { return target() }\n";
+        std::fs::write(&file, source).unwrap();
+        let wide: Vec<u16> = file.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut short = vec![0u16; 32768];
+        // SAFETY: both buffers are valid UTF-16 buffers and output has ample capacity.
+        let size =
+            unsafe { GetShortPathNameW(wide.as_ptr(), short.as_mut_ptr(), short.len() as u32) };
+        if size > 0 && size < short.len() as u32 {
+            let short_path = PathBuf::from(String::from_utf16_lossy(&short[..size as usize]));
+            assert_ne!(
+                short_path.to_string_lossy().to_lowercase(),
+                file.to_string_lossy().to_lowercase(),
+                "the Windows test volume must expose an 8.3 short path"
+            );
+            assert_eq!(path_to_key(&short_path), path_to_key(&file));
+            assert_eq!(path_to_uri(&short_path), path_to_uri(&file));
+
+            let raw_short_uri = format!(
+                "file:///{}",
+                encode_uri_path(&short_path.to_string_lossy().replace('\\', "/"))
+            );
+            let mut server = crate::LspServer::new();
+            let opened = server.handle_message(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "textDocument/didOpen",
+                "params": { "textDocument": {
+                    "uri": raw_short_uri,
+                    "languageId": "avocet",
+                    "version": 1,
+                    "text": source
+                } }
+            }));
+            assert!(
+                opened[0]["params"]["diagnostics"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+            let definition = server.handle_message(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "textDocument/definition",
+                "params": {
+                    "textDocument": { "uri": path_to_uri(&file) },
+                    "position": { "line": 2, "character": 34 }
+                }
+            }));
+            assert_eq!(definition[0]["result"]["uri"], path_to_uri(&file));
+            assert_eq!(definition[0]["result"]["range"]["start"]["line"], 0);
+        }
+        let extended = PathBuf::from(format!(r"\\?\{}", file.display()));
+        assert_eq!(path_to_key(&extended), path_to_key(&file));
+        let uri = path_to_uri(&extended);
+        assert_eq!(uri, path_to_uri(&file));
+        assert_eq!(uri_to_path_buf(&uri), normalized_fs_path(&file));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_and_real_path_share_identity() {
+        let root = std::env::temp_dir().join(format!("avocet symlink {}", std::process::id()));
+        let real = root.join("real");
+        let alias = root.join("alias");
+        std::fs::create_dir_all(&real).unwrap();
+        let file = real.join("module.avo");
+        std::fs::write(&file, "").unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        assert_eq!(path_to_key(&alias.join("module.avo")), path_to_key(&file));
+        assert_eq!(
+            path_to_key(&alias.join("unsaved.avo")),
+            path_to_key(&real.join("unsaved.avo"))
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

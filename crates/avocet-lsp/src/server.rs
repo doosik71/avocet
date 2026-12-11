@@ -479,7 +479,8 @@ impl LspServer {
 
     fn upsert_uri(&mut self, uri: &str, content: String) -> VirtualFile {
         let key = uri_to_normalized_path(uri);
-        self.key_to_uri.insert(key.clone(), uri.to_string());
+        self.key_to_uri
+            .insert(key.clone(), path_to_uri(Path::new(&key)));
         if let Some(&vfile) = self.files.get(&key) {
             if vfile.text(&self.db) != &content {
                 vfile.set_text(&mut self.db).to(content);
@@ -640,19 +641,10 @@ impl LspServer {
     }
 
     fn resolve_uri_for_key(&self, file_key: &str) -> String {
-        if let Some(u) = self.key_to_uri.get(file_key) {
-            return u.clone();
-        }
-        let norm = file_key.replace('\\', "/");
-        if let Some(u) = self.key_to_uri.get(&norm) {
-            return u.clone();
-        }
-        for (k, u) in &self.key_to_uri {
-            if k.ends_with(&norm) || norm.ends_with(k.as_str()) {
-                return u.clone();
-            }
-        }
-        path_to_uri(Path::new(file_key))
+        self.key_to_uri
+            .get(&path_to_key(Path::new(file_key)))
+            .cloned()
+            .unwrap_or_else(|| path_to_uri(Path::new(file_key)))
     }
 
     fn publish_diagnostics_for_uri(&mut self, uri: &str) -> Value {
@@ -663,7 +655,8 @@ impl LspServer {
             );
         };
         let vdeps = self.deps_for(&key, vfile);
-        let checked = check_virtual_file(&self.db, vfile, vdeps);
+        let db: &dyn salsa::Database = &self.db;
+        let checked = check_virtual_file(db, vfile, vdeps);
         let source = SourceFile::new(&key, vfile.text(&self.db).clone());
         let lsp_diags = to_lsp_diagnostics(uri, &source, &checked.diagnostics, |f| {
             self.resolve_uri_for_key(f)
@@ -804,7 +797,8 @@ impl LspServer {
             cached.clone()
         } else {
             let vdeps = self.deps_for(&key, vfile);
-            let checked = check_virtual_file(&self.db, vfile, vdeps);
+            let db: &dyn salsa::Database = &self.db;
+            let checked = check_virtual_file(db, vfile, vdeps);
             self.last_diagnostics
                 .insert(key.clone(), checked.diagnostics.clone());
             checked.diagnostics
@@ -921,7 +915,8 @@ impl LspServer {
         let mut compiled = Vec::with_capacity(modules.len());
         for (file, deps) in modules {
             let key = file.path(&self.db);
-            let checked = check_virtual_file(&self.db, file, deps);
+            let db: &dyn salsa::Database = &self.db;
+            let checked = check_virtual_file(db, file, deps);
             if !checked.diagnostics.is_empty() {
                 let msg = format!(
                     "Avocet test aborted: {} compile diagnostic(s) in '{key}'.",

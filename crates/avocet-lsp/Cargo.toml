@@ -14,12 +14,10 @@ avocet-mcp.workspace = true
 avocet-mir.workspace = true
 avocet-pkg.workspace = true
 avocet-parser.workspace = true
+dunce = "1"
 salsa.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-
-[dev-dependencies]
-dunce = "1"
 
 [lints]
 workspace = true

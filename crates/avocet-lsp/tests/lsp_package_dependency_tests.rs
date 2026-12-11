@@ -514,3 +514,45 @@ fn package_submodule_definitions_and_tests_use_manifest_exports() {
     );
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn symlink_uri_and_real_uri_share_open_document_and_definition_identity() {
+    use std::os::unix::fs::symlink;
+
+    let dir = scratch("symlink_identity");
+    let real_dir = dir.join("real");
+    let alias_dir = dir.join("alias");
+    fs::create_dir_all(&real_dir).unwrap();
+    symlink(&real_dir, &alias_dir).unwrap();
+    let real_file = real_dir.join("main.avo");
+    write(
+        &real_file,
+        "pub struct Acc {\n    pub hits: i64\n}\n\npub fn main() {\n    let value = Acc { hits: 1 }\n}\n",
+    );
+    let alias_file = alias_dir.join("main.avo");
+    let alias_uri = format!("file://{}", alias_file.to_string_lossy());
+    let real_uri = path_to_uri(&real_file);
+    let mut server = LspServer::new();
+
+    let opened = server.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": { "textDocument": {
+            "uri": alias_uri,
+            "languageId": "avocet",
+            "version": 1,
+            "text": fs::read_to_string(&real_file).unwrap()
+        } }
+    }));
+    assert!(
+        opened[0]["params"]["diagnostics"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let target = definition(&mut server, &real_file, 4, 17);
+    assert_eq!(target["uri"], real_uri);
+    assert_eq!(target["range"]["start"]["line"], 0);
+}
