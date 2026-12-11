@@ -41,7 +41,12 @@ pub(super) fn timeout_variant(meta: &ProgramMeta<'_>, result: &Ty) -> Option<Opt
 }
 
 pub(super) fn promotable(meta: &ProgramMeta<'_>, ty: &Ty, depth: usize) -> bool {
-    if !avocet_mir::needs_rc(ty) || *ty == Ty::Str {
+    if !avocet_mir::needs_rc(ty)
+        || *ty == Ty::Str
+        || ty
+            .named_type_name()
+            .is_some_and(avocet_hir::ty::is_network_handle)
+    {
         return true;
     }
     if let Ty::List(elem) = ty {

@@ -1400,7 +1400,9 @@ impl<'a> CfgFnBuilder<'a> {
                 // Keep the concrete JSON type before the native ABI widens small integers.
                 let json_ty = match (callee_name.as_str(), &expr.ty) {
                     ("std.json.encode", _) => Some(&args[0].expr.ty),
-                    ("std.json.decode", Ty::Result { ok, .. }) => Some(ok.as_ref()),
+                    ("std.json.decode" | "std.http.get_json", Ty::Result { ok, .. }) => {
+                        Some(ok.as_ref())
+                    }
                     _ => None,
                 };
                 let rvalue = MirRvalue::Call {
@@ -1424,7 +1426,10 @@ impl<'a> CfgFnBuilder<'a> {
                     self.assign_temp(expr.ty.clone(), rvalue, expr.span)
                 };
 
-                if callee_name == "std.json.decode" {
+                if matches!(
+                    callee_name.as_str(),
+                    "std.json.decode" | "std.http.get_json"
+                ) {
                     self.check_decoded_json(&result, &expr.ty, expr.span);
                 }
                 if let (Some(src), MirOperand::Place(MirPlace::Temp(t))) = (cstr_source, &result) {

@@ -577,6 +577,42 @@ fn wait_for_task(slot: &Completion) -> bool {
     value.unwrap()
 }
 
+/// Lend a worker slot while the current worker waits on network I/O. Run the queued
+/// job on a different stack: it may need the waiting task to resume before it can finish.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn lend_network_worker() {
+    use std::sync::atomic::AtomicUsize;
+    static HELPERS: AtomicUsize = AtomicUsize::new(0);
+    const MAX_HELPERS: usize = 64;
+    if !POOL_WORKER.get() {
+        return;
+    }
+    if HELPERS.fetch_add(1, Ordering::Relaxed) >= MAX_HELPERS {
+        HELPERS.fetch_sub(1, Ordering::Relaxed);
+        return;
+    }
+    let pool = TaskPool::shared();
+    let Some(job) = pool.take_ready(false) else {
+        HELPERS.fetch_sub(1, Ordering::Release);
+        return;
+    };
+    let pending = Arc::new(Mutex::new(Some(job)));
+    let borrowed = Arc::clone(&pending);
+    if thread::Builder::new()
+        .name("avocet-network-worker".into())
+        .spawn(move || {
+            POOL_WORKER.set(true);
+            let job = borrowed.lock().unwrap().take().unwrap();
+            job.poll_once(pool);
+            HELPERS.fetch_sub(1, Ordering::Release);
+        })
+        .is_err()
+    {
+        pool.submit(pending.lock().unwrap().take().unwrap());
+        HELPERS.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// Offloads a blocking filesystem operation. The operation runs without an Avocet heap
 /// borrow, and its Rust result is handed back to the caller after the worker completes.
 pub(crate) fn offload_io<T: Send, F: FnOnce() -> std::io::Result<T> + Send>(

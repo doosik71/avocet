@@ -241,12 +241,10 @@ The native backend generates coroutine frames for supported word-sized values, i
 - `defer <expr|block>` runs in LIFO order on scope exit (normal return, `?` error propagation, or task cancellation).
 - `task.timeout(ms, || ...)` cancels and joins its callback on expiry. Native fallible callbacks use `str` or an enum with a `Timeout(str)` variant as their error type.
 - `std.fs.read_text_async(path)` and `std.fs.write_text_async(path, text)` perform blocking filesystem operations on the worker pool and preserve the corresponding synchronous functions' `Result` types.
+- Native `std.net` provides TCP and TLS listeners and streams. Native `std.http` provides HTTP/1.1 and HTTP/2 clients and servers. Socket waits participate in task cancellation and fallible operations return `Result<T, str>`. See the [networking API](../../stdlib/std/network.md).
 
 ```avocet
-pub async fn fetch_pair(u1: str, u2: str) -> Result<(str, str), HttpError> {
-    let mut conn = await pool.acquire()?
-    defer conn.release()
-
+pub async fn fetch_pair(u1: str, u2: str) -> Result<(str, str), str> {
     return await task.scope(|s| async {
         let t1 = s.spawn(|| std.http.get_text(u1))
         let t2 = s.spawn(|| std.http.get_text(u2))

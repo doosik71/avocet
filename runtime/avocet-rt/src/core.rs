@@ -69,6 +69,8 @@ pub struct CoreFnDesc {
 // SAFETY: `addr` is the address of a `fn` item; it is never dereferenced as data.
 unsafe impl Sync for CoreFnDesc {}
 
+#[cfg(not(target_family = "wasm"))]
+use crate::net::{http::*, *};
 use crate::promote::avocet_promote_list;
 use crate::python::{avocet_py_error_drop, avocet_py_object_drop};
 use crate::task::{
@@ -86,10 +88,10 @@ use crate::values::{
 use CoreAbi::{F64, I64};
 
 macro_rules! core_fns {
-    ($( $name:ident ( $($p:ident),* ) $(-> $r:ident)? ;)*) => {
+    ($( $(#[$attr:meta])* $name:ident ( $($p:ident),* ) $(-> $r:ident)? ;)*) => {
         /// Every `std.core` / `std.collections` runtime entry point.
         pub static CORE_FNS: &[CoreFnDesc] = &[
-            $( CoreFnDesc {
+            $( $(#[$attr])* CoreFnDesc {
                 name: stringify!($name),
                 addr: $name as *const u8,
                 params: &[$($p),*],
@@ -102,6 +104,50 @@ macro_rules! core_fns {
 }
 
 core_fns! {
+    #[cfg(not(target_family = "wasm"))]
+    avocet_net_drop(I64);
+    #[cfg(not(target_family = "wasm"))]
+    avocet_net_connect(I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_net_connect_tls(I64, I64, I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_net_listen(I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_net_listen_tls(I64, I64, I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_net_accept(I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_net_address(I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_net_read(I64, I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_net_write(I64, I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_http_get_text(I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_http_get_json(I64, I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_http_request(I64, I64, I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_http_request_with_options(I64, I64, I64, I64, I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_http_listen(I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_http_address(I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_http_listen_tls(I64, I64, I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_http_accept(I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_http_method(I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_http_target(I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_http_body(I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_http_protocol(I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_http_respond(I64, I64, I64) -> I64;
     avocet_invoke_i64_callback(I64, I64, I64) -> I64;
     avocet_py_error_drop(I64);
     avocet_py_object_drop(I64);

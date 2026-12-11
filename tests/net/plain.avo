@@ -1,0 +1,85 @@
+use std.net
+use std.http
+
+async fn receive_byte(listener: net.Listener) -> Result<i64, str> {
+    let stream = await net.accept(listener)?
+    let bytes = await net.read(stream, 1)?
+    assert bytes.len == 1
+    let _ = await net.write(stream, [42])?
+    return Ok(bytes[0])
+}
+
+async fn exchange(listener: net.Listener) -> Result<(), str> {
+    let address = net.address(listener)?
+    return await task.scope(|s| async {
+        let receiver = s.spawn(|| receive_byte(listener))
+        let stream = await net.connect(address)?
+        let reading = s.spawn(|| net.read(stream, 1))
+        task.sleep_ms(10)
+        let _ = await net.write(stream, [255])?
+        let response = await reading?
+        assert response.len == 1 and response[0] == 42
+        assert await receiver? == 255
+        return Ok(())
+    })
+}
+
+test "TCP reads and writes binary bytes" {
+    let result = match net.listen("127.0.0.1:0") {
+        Ok(listener) => exchange(listener)
+        Err(error) => Err(error)
+    }
+    assert result == Ok(())
+}
+
+async fn time_out_then_exchange() -> Result<(), str> {
+    let listener = net.listen("127.0.0.1:0")?
+    let expired = await task.timeout(20, || net.accept(listener))
+    let timed_out = match expired {
+        Ok(_) => false
+        Err(message) => message == "task timed out"
+    }
+    assert timed_out
+    return await exchange(listener)
+}
+
+test "cancelling TCP accept leaves listener usable" {
+    assert time_out_then_exchange() == Ok(())
+}
+
+async fn answer_h2(server: http.Server) -> Result<(), str> {
+    let request = await http.accept(server)?
+    assert http.protocol(request) == "HTTP/2"
+    assert http.method(request) == "POST"
+    assert http.target(request) == "/proxy?q=1"
+    assert http.body(request) == "payload"
+    let _ = http.respond(request, 201, "reply")?
+    let duplicate = http.respond(request, 201, "duplicate")
+    assert duplicate != Ok(())
+    return Ok(())
+}
+
+async fn h2_round_trip() -> Result<(), str> {
+    let server = http.listen("127.0.0.1:0")?
+    let address = http.address(server)?
+    return await task.scope(|s| async {
+        let serving = s.spawn(|| answer_h2(server))
+        let response = await http.request_with_options("POST", "http://{address}/proxy?q=1", "payload", "", true)?
+        assert response.0 == 201 and response.1 == "reply"
+        let _ = await serving?
+        return Ok(())
+    })
+}
+
+test "HTTP/2 prior knowledge exchanges a request body and status" {
+    assert h2_round_trip() == Ok(())
+}
+
+test "HTTP rejects relative URLs" {
+    let response = http.get_text("/missing-host")
+    let rejected = match response {
+        Ok(_) => false
+        Err(error) => error.contains("InvalidInput")
+    }
+    assert rejected
+}

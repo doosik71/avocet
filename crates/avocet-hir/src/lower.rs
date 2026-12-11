@@ -1284,7 +1284,14 @@ impl<'a> Lowerer<'a> {
             }),
             ast::TypeKind::Named { path, generic_args } => {
                 let args: Vec<Ty> = generic_args.iter().map(|a| self.resolve_type(a)).collect();
-                if args.is_empty() && self.canonicalize_trait_path_name(path) == std_json::ERROR {
+                let canonical_name = self.canonicalize_trait_path_name(path);
+                if args.is_empty() && crate::ty::is_network_handle(&canonical_name) {
+                    return Ty::Named {
+                        name: canonical_name,
+                        args,
+                    };
+                }
+                if args.is_empty() && canonical_name == std_json::ERROR {
                     self.uses_json = true;
                     return std_json::error_ty();
                 }

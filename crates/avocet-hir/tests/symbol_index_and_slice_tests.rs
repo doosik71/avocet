@@ -115,12 +115,8 @@ test "boiling converts to kelvin" {
     assert_eq!(http_q.status, "ok");
     assert_eq!(http_q.matches[0].qualified_name, "std.http.get_json");
     assert!(http_q.matches[0].signature.contains("async fn get_json"));
-    assert!(
-        http_q.matches[0]
-            .contracts
-            .iter()
-            .any(|c| c.contains("requires"))
-    );
+    assert!(http_q.matches[0].signature.contains("T: Deserialize"));
+    assert!(http_q.matches[0].signature.contains("Result<T, str>"));
 
     // 4. FFI namespace query returns structured Phase 3B status without crashing
     let ffi_q = idx.query("c:sqlite3.h:sqlite3_open", 1);

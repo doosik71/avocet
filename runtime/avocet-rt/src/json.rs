@@ -98,13 +98,8 @@ pub unsafe extern "C" fn avocet_json_encode(word: u64, layout: *const u8) -> *mu
 /// call. `layout` must contain a compiler-generated JSON layout for the result payload.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn avocet_json_decode(raw: *const u8, layout: *const u8) -> *mut u8 {
-    let layout = unsafe { schema(layout) };
-    let mut parser = serde_json::Deserializer::from_slice(unsafe { avocet_str_bytes(raw) });
-    match Seed(&layout).deserialize(&mut parser).and_then(|value| {
-        parser.end()?;
-        Ok(value)
-    }) {
-        Ok(value) => avocet_tagged_new1(0, value.take() as i64),
+    match unsafe { decode(avocet_str_bytes(raw), layout) } {
+        Ok(value) => avocet_tagged_new1(0, value),
         Err(error) => {
             let payload = record(
                 [
@@ -117,6 +112,15 @@ pub unsafe extern "C" fn avocet_json_decode(raw: *const u8, layout: *const u8) -
             avocet_tagged_new1(1, payload as i64)
         }
     }
+}
+
+/// Parses bytes using a live, compiler-generated Avocet layout descriptor.
+pub(crate) unsafe fn decode(raw: &[u8], layout: *const u8) -> serde_json::Result<i64> {
+    let layout = unsafe { schema(layout) };
+    let mut parser = serde_json::Deserializer::from_slice(raw);
+    let value = Seed(&layout).deserialize(&mut parser)?;
+    parser.end()?;
+    Ok(value.take() as i64)
 }
 
 struct Word<'a>(&'a JsonType, u64);

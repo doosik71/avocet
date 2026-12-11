@@ -3207,6 +3207,8 @@ fn compile_native_cfg_body<M: Module>(
         "avocet_map_drop",
         "avocet_json_encode",
         "avocet_json_decode",
+        "avocet_http_get_json",
+        "avocet_net_drop",
         "avocet_closure_new",
         "avocet_closure_entry",
         "avocet_closure_drop",

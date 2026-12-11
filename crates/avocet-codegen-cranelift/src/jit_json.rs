@@ -7,6 +7,7 @@ pub(super) fn runtime_symbol(callee: &str) -> Option<&'static str> {
     match callee.split_once('$')?.0 {
         "std.json.encode" => Some("avocet_json_encode"),
         "std.json.decode" => Some("avocet_json_decode"),
+        "std.http.get_json" => Some("avocet_http_get_json"),
         _ => None,
     }
 }

@@ -437,7 +437,14 @@ pub fn emit_gpu_kernels(
 
 /// The first use of a native-only system module.
 fn wasm_unsupported_std_use(program: &MirProgram) -> Option<String> {
-    const MODULES: [&str; 4] = ["std.env.", "std.io.", "std.process.", "std.json."];
+    const MODULES: &[&str] = &[
+        "std.env.",
+        "std.io.",
+        "std.process.",
+        "std.json.",
+        "std.net.",
+        "std.http.",
+    ];
     let fns = program
         .functions
         .iter()

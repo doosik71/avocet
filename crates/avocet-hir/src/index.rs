@@ -1997,15 +1997,15 @@ fn builtin_std_symbols() -> Vec<IndexedSymbol> {
         std_fn(
             "std.http",
             "get_json",
-            "pub async fn get_json<T>(url: str) -> Result<T, HttpError>",
-            &["requires url.len > 0"],
-            "let user = await std.http.get_json<User>(\"/users/1\")?",
+            "pub async fn get_json<T: Deserialize>(url: str) -> Result<T, str>",
+            &[],
+            "let user = await std.http.get_json<User>(\"https://example.com/users/1\")?",
         ),
         std_fn(
             "std.http",
             "get_text",
-            "pub async fn get_text(url: str) -> Result<str, HttpError>",
-            &["requires url.len > 0"],
+            "pub async fn get_text(url: str) -> Result<str, str>",
+            &[],
             "let body = await std.http.get_text(\"https://example.com\")?",
         ),
         // std.fs / std.path / std.time (Week 50): see `std_sys_symbols`
@@ -2183,10 +2183,123 @@ fn builtin_std_symbols() -> Vec<IndexedSymbol> {
     symbols
 }
 
-/// `std.fs`, `std.path`, `std.time`, `std.env`, `std.io` and `std.process`, as typed in
-/// `lower/std_sys.rs`.
+/// Built-in system and network functions as typed in `lower/std_sys.rs`.
 fn std_sys_symbols() -> Vec<IndexedSymbol> {
     const ENTRIES: &[(&str, &str, &str, &str)] = &[
+        (
+            "std.net",
+            "connect",
+            "pub async fn connect(address: str) -> Result<Stream, str>",
+            "let socket = await net.connect(address)?",
+        ),
+        (
+            "std.net",
+            "connect_tls",
+            "pub async fn connect_tls(address: str, server_name: str, ca_file: str) -> Result<Stream, str>",
+            "let socket = await net.connect_tls(address, host, ca)?",
+        ),
+        (
+            "std.net",
+            "listen",
+            "pub fn listen(address: str) -> Result<Listener, str>",
+            "let listener = net.listen(\"127.0.0.1:0\")?",
+        ),
+        (
+            "std.net",
+            "listen_tls",
+            "pub fn listen_tls(address: str, cert_file: str, key_file: str) -> Result<Listener, str>",
+            "let listener = net.listen_tls(address, cert, key)?",
+        ),
+        (
+            "std.net",
+            "accept",
+            "pub async fn accept(listener: Listener) -> Result<Stream, str>",
+            "let socket = await net.accept(listener)?",
+        ),
+        (
+            "std.net",
+            "address",
+            "pub fn address(listener: Listener) -> Result<str, str>",
+            "let address = net.address(listener)?",
+        ),
+        (
+            "std.net",
+            "read",
+            "pub async fn read(stream: Stream, max_bytes: i64) -> Result<[i64], str>",
+            "let bytes = await net.read(socket, 1024)?",
+        ),
+        (
+            "std.net",
+            "write",
+            "pub async fn write(stream: Stream, bytes: [i64]) -> Result<(), str>",
+            "let _ = await net.write(socket, bytes)?",
+        ),
+        (
+            "std.http",
+            "request",
+            "pub async fn request(method: str, url: str, body: str) -> Result<(i64, str), str>",
+            "let response = await http.request(\"POST\", url, body)?",
+        ),
+        (
+            "std.http",
+            "request_with_options",
+            "pub async fn request_with_options(method: str, url: str, body: str, ca_file: str, http2_prior_knowledge: bool) -> Result<(i64, str), str>",
+            "let response = await http.request_with_options(\"GET\", url, \"\", ca, false)?",
+        ),
+        (
+            "std.http",
+            "listen",
+            "pub fn listen(address: str) -> Result<Server, str>",
+            "let server = http.listen(\"127.0.0.1:0\")?",
+        ),
+        (
+            "std.http",
+            "listen_tls",
+            "pub fn listen_tls(address: str, cert_file: str, key_file: str) -> Result<Server, str>",
+            "let server = http.listen_tls(address, cert, key)?",
+        ),
+        (
+            "std.http",
+            "accept",
+            "pub async fn accept(server: Server) -> Result<Request, str>",
+            "let request = await http.accept(server)?",
+        ),
+        (
+            "std.http",
+            "address",
+            "pub fn address(server: Server) -> Result<str, str>",
+            "let address = http.address(server)?",
+        ),
+        (
+            "std.http",
+            "method",
+            "pub fn method(request: Request) -> str",
+            "let method = http.method(request)",
+        ),
+        (
+            "std.http",
+            "target",
+            "pub fn target(request: Request) -> str",
+            "let target = http.target(request)",
+        ),
+        (
+            "std.http",
+            "body",
+            "pub fn body(request: Request) -> str",
+            "let body = http.body(request)",
+        ),
+        (
+            "std.http",
+            "protocol",
+            "pub fn protocol(request: Request) -> str",
+            "let protocol = http.protocol(request)",
+        ),
+        (
+            "std.http",
+            "respond",
+            "pub fn respond(request: Request, status: i64, body: str) -> Result<(), str>",
+            "let _ = http.respond(request, 200, body)?",
+        ),
         (
             "std.env",
             "args",

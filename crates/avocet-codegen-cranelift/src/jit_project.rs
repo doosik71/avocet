@@ -172,7 +172,7 @@ pub fn native_codegen_diagnostics(
                 diagnostics.push(
                     Diagnostic::builder(
                         ErrorCode::E4017,
-                        "This body uses a task, map, callable value, or JSON call with a type or operation unavailable in native code.",
+                        "This body uses a task, map, callable value, JSON, or network operation unavailable in native code.",
                     )
                     .with_span(source.diagnostic_span(span, SpanRole::Primary, None, true))
                     .build(),

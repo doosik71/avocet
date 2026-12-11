@@ -243,12 +243,10 @@ test "출금 검증" {
 - **`defer` 정리:** 스코프 종료(정상 반환·`?` 에러 전파·태스크 취소 포함) 시 역순(LIFO) 실행된다.
 - `task.timeout(ms, || ...)`은 기한이 지나면 콜백을 취소하고 종료를 기다린다. 네이티브 콜백이 `Result`를 반환하는 경우 오류 타입은 `str` 또는 `Timeout(str)` 변형이 있는 열거형이다.
 - `std.fs.read_text_async(path)`와 `std.fs.write_text_async(path, text)`는 워커 풀에서 블로킹 파일 I/O를 실행하고 대응하는 동기 함수와 같은 `Result` 타입을 반환한다.
+- 네이티브 `std.net`은 TCP·TLS 리스너와 스트림을 제공한다. 네이티브 `std.http`는 HTTP/1.1·HTTP/2 클라이언트와 서버를 제공한다. 태스크를 취소하면 소켓 대기도 중단되며 실패할 수 있는 작업은 `Result<T, str>`을 반환한다. [네트워킹 API](../../stdlib/std/network.md)
 
 ```avocet
-pub async fn fetch_pair(url_a: str, url_b: str) -> Result<(str, str), HttpError> {
-    let mut conn = await pool.acquire()?
-    defer conn.release()
-
+pub async fn fetch_pair(url_a: str, url_b: str) -> Result<(str, str), str> {
     return await task.scope(|s| async {
         let t1 = s.spawn(|| std.http.get_text(url_a))
         let t2 = s.spawn(|| std.http.get_text(url_b))

@@ -1,0 +1,50 @@
+use std.http
+
+struct Summary {
+    value: str
+}
+
+async fn serve_dashboard(server: http.Server) -> Result<(), str> {
+    let first = await http.accept(server)?
+    let second = await http.accept(server)?
+    assert http.protocol(first) == "HTTP/1.1" and http.protocol(second) == "HTTP/1.1"
+    let _ = http.respond(first, 200, "{{\"value\":\"{http.target(first)}\"}}")?
+    let _ = http.respond(second, 200, "{{\"value\":\"{http.target(second)}\"}}")?
+    return Ok(())
+}
+
+pub async fn fetch_dashboard(base: str) -> Result<(str, str), str> {
+    return await task.scope(|scope| async {
+        let profile = scope.spawn(|| http.get_json<Summary>("{base}/profile"))
+        let alerts = scope.spawn(|| http.get_json<Summary>("{base}/alerts"))
+        let user = await profile?
+        let messages = await alerts?
+        return Ok((user.value, messages.value))
+    })
+}
+
+async fn local_dashboard() -> Result<(str, str), str> {
+    let server = http.listen("127.0.0.1:0")?
+    let address = http.address(server)?
+    return await task.scope(|scope| async {
+        let serving = scope.spawn(|| serve_dashboard(server))
+        let result = await fetch_dashboard("http://{address}")?
+        let _ = await serving?
+        return Ok(result)
+    })
+}
+
+pub fn main() {
+    match local_dashboard() {
+        Ok(result) => { print("{result.0} {result.1}") }
+        Err(error) => { print(error) }
+    }
+}
+
+test "dashboard API calls overlap and decode JSON" {
+    let result = local_dashboard()
+    match result {
+        Ok(result) => { assert result.0 == "/profile" and result.1 == "/alerts" }
+        Err(_) => { assert false }
+    }
+}

@@ -33,6 +33,12 @@ pub(super) fn map_key(ty: &Ty) -> bool {
 }
 
 pub(super) fn drop_symbol(ty: &Ty) -> Option<&'static str> {
+    if ty
+        .named_type_name()
+        .is_some_and(avocet_hir::ty::is_network_handle)
+    {
+        return Some("avocet_net_drop");
+    }
     match value_kind(ty)? {
         ValueKind::Map => Some("avocet_map_drop"),
         ValueKind::Closure => Some("avocet_closure_drop"),
@@ -54,7 +60,7 @@ pub(super) fn requires_native(cfg: &avocet_mir::MirCfgBody) -> bool {
         let MirRvalue::Call { callee, args } = rvalue else {
             continue;
         };
-        if super::jit_json::runtime_symbol(callee).is_some() {
+        if super::jit_json::runtime_symbol(callee).is_some() || is_network_call(callee) {
             return true;
         }
         if let Some((module, name)) = callee.rsplit_once('.')
@@ -65,7 +71,17 @@ pub(super) fn requires_native(cfg: &avocet_mir::MirCfgBody) -> bool {
             kernel_lambdas.insert(*id);
         }
     }
-    let managed = |ty: &Ty| matches!(ty, Ty::Map { .. } | Ty::Fn { .. });
+    fn contains_network_handle(ty: &Ty) -> bool {
+        match ty {
+            Ty::Named { name, .. } => avocet_hir::ty::is_network_handle(name),
+            Ty::Result { ok, err } => contains_network_handle(ok) || contains_network_handle(err),
+            Ty::List(elem) | Ty::Optional(elem) => contains_network_handle(elem),
+            Ty::Tuple(elems) => elems.iter().any(contains_network_handle),
+            _ => false,
+        }
+    }
+    let managed =
+        |ty: &Ty| matches!(ty, Ty::Map { .. } | Ty::Fn { .. }) || contains_network_handle(ty);
     managed(&cfg.return_type)
         || cfg.locals.iter().any(|local| managed(&local.ty))
         || cfg
@@ -73,6 +89,10 @@ pub(super) fn requires_native(cfg: &avocet_mir::MirCfgBody) -> bool {
             .iter()
             .enumerate()
             .any(|(id, temp)| managed(&temp.ty) && !kernel_lambdas.contains(&id))
+}
+
+pub(super) fn is_network_call(callee: &str) -> bool {
+    callee.starts_with("std.net.") || callee.starts_with("std.http.")
 }
 
 pub(super) fn closure_target(callee: &str) -> Option<&str> {

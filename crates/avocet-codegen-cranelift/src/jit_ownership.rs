@@ -1294,6 +1294,12 @@ fn cfg_body_supported(
         if super::jit_json::runtime_symbol(callee).is_some() {
             return matches!(args, [arg] if !arg.pass_by_mut && op_supported(&arg.operand));
         }
+        if super::jit_values::is_network_call(callee) {
+            return native_sys_call(callee).is_some()
+                && args
+                    .iter()
+                    .all(|arg| !arg.pass_by_mut && op_supported(&arg.operand));
+        }
         // The runtime borrows its arguments and returns a fresh box or string.
         if native_sys_call(callee).is_some() {
             return args.iter().all(|arg| {
@@ -2435,6 +2441,8 @@ pub(super) fn native_sys_call(callee: &str) -> Option<SysOp> {
         ("std.env.", "avocet_env_"),
         ("std.io.", "avocet_io_"),
         ("std.process.", "avocet_process_"),
+        ("std.net.", "avocet_net_"),
+        ("std.http.", "avocet_http_"),
     ] {
         if let Some(name) = callee.strip_prefix(module) {
             return runtime(prefix, name);

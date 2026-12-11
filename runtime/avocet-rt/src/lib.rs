@@ -20,6 +20,8 @@ pub mod core;
 pub mod deferred;
 pub mod header;
 pub mod json;
+#[cfg(not(target_family = "wasm"))]
+pub mod net;
 pub mod pin;
 pub mod promote;
 pub mod python;

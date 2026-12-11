@@ -25,11 +25,11 @@ const TAG_SOME: i64 = 1;
 
 /// # Safety
 /// `s` must be null or a valid Avocet string.
-unsafe fn arg<'a>(s: *const u8) -> &'a str {
+pub(crate) unsafe fn arg<'a>(s: *const u8) -> &'a str {
     std::str::from_utf8(unsafe { avocet_str_bytes(s) }).unwrap_or("")
 }
 
-fn new_str(s: &str) -> i64 {
+pub(crate) fn new_str(s: &str) -> i64 {
     // SAFETY: `s` is a valid UTF-8 buffer of `s.len()` bytes.
     unsafe { crate::collections::avocet_str_new(s.as_ptr(), s.len()) as i64 }
 }
@@ -57,6 +57,11 @@ pub fn error_kind(e: &io::Error) -> &'static str {
         K::InvalidInput => "InvalidInput",
         K::InvalidData => "InvalidData",
         K::Interrupted => "Interrupted",
+        K::TimedOut => "TimedOut",
+        K::ConnectionRefused => "ConnectionRefused",
+        K::ConnectionReset => "ConnectionReset",
+        K::AddrInUse => "AddrInUse",
+        K::BrokenPipe => "BrokenPipe",
         K::NotADirectory => "NotADirectory",
         K::IsADirectory => "IsADirectory",
         K::DirectoryNotEmpty => "DirectoryNotEmpty",
@@ -70,7 +75,7 @@ fn err(path: &str, e: &io::Error) -> *mut u8 {
     avocet_tagged_new1(TAG_ERR, new_str(&msg))
 }
 
-fn result<T>(path: &str, r: io::Result<T>, payload: impl FnOnce(T) -> i64) -> *mut u8 {
+pub(crate) fn result<T>(path: &str, r: io::Result<T>, payload: impl FnOnce(T) -> i64) -> *mut u8 {
     match r {
         Ok(v) => ok(payload(v)),
         Err(e) => err(path, &e),

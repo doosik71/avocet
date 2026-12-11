@@ -1,0 +1,67 @@
+use std.net
+use std.http
+
+const CA: str = "tests/ui/include/net_tls/ca.pem"
+const CERT: str = "tests/ui/include/net_tls/server.pem"
+const KEY: str = "tests/ui/include/net_tls/server.key.pem"
+
+async fn tls_echo(listener: net.Listener) -> Result<(), str> {
+    let stream = await net.accept(listener)?
+    let received = await net.read(stream, 1)?
+    assert received.len == 1 and received[0] == 21
+    return await net.write(stream, [42])
+}
+
+async fn tls_round_trip() -> Result<(), str> {
+    let listener = net.listen_tls("127.0.0.1:0", CERT, KEY)?
+    let address = net.address(listener)?
+    return await task.scope(|s| async {
+        let server = s.spawn(|| tls_echo(listener))
+        let stream = await net.connect_tls(address, "localhost", CA)?
+        let _ = await net.write(stream, [21])?
+        let bytes = await net.read(stream, 1)?
+        assert bytes.len == 1 and bytes[0] == 42
+        return await server
+    })
+}
+
+test "TCP over verified TLS" {
+    assert tls_round_trip() == Ok(())
+}
+
+async fn serve_tls(server: http.Server) -> Result<(), str> {
+    let request = await http.accept(server)?
+    assert http.protocol(request) == "HTTP/2"
+    return http.respond(request, 200, "secure")
+}
+
+async fn https_round_trip() -> Result<(), str> {
+    let server = http.listen_tls("127.0.0.1:0", CERT, KEY)?
+    let address = http.address(server)?
+    let port = address.split(":")[1]
+    return await task.scope(|s| async {
+        let serving = s.spawn(|| serve_tls(server))
+
+        let unknown_ca = await http.request("GET", "https://localhost:{port}/", "")
+        let rejected = match unknown_ca {
+            Ok(_) => false
+            Err(error) => error.contains("UnknownIssuer") or error.contains("unknown issuer")
+        }
+        assert rejected
+
+        let invalid_name = await http.request_with_options("GET", "https://{address}/", "", CA, false)
+        let rejected = match invalid_name {
+            Ok(_) => false
+            Err(error) => error.contains("not valid") or error.contains("not-valid")
+        }
+        assert rejected
+
+        let response = await http.request_with_options("GET", "https://localhost:{port}/", "", CA, false)?
+        assert response.0 == 200 and response.1 == "secure"
+        return await serving
+    })
+}
+
+test "HTTPS verifies the issuer and name and negotiates HTTP/2" {
+    assert https_round_trip() == Ok(())
+}

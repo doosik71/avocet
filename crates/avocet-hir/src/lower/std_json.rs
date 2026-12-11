@@ -95,14 +95,15 @@ impl BodyChecker<'_, '_> {
 
     pub(super) fn check_json_call(
         &mut self,
+        module: &str,
         field: &ast::Ident,
         type_args: &[Ty],
         args: &[ast::Expr],
         span: ByteSpan,
     ) -> HirExpr {
-        let decode = match field.name.as_str() {
-            "encode" => false,
-            "decode" => true,
+        let decode = match (module, field.name.as_str()) {
+            ("std.json", "encode") => false,
+            ("std.json", "decode") | ("std.http", "get_json") => true,
             _ => {
                 self.lowerer.emit_error(
                     ErrorCode::E4002,
@@ -121,7 +122,7 @@ impl BodyChecker<'_, '_> {
             self.lowerer.emit_error(
                 ErrorCode::E4003,
                 if decode {
-                    "'std.json.decode<T>' expects one type and one string argument"
+                    "JSON decoding expects one type and one string argument"
                 } else {
                     "'std.json.encode' expects one value and at most one type argument"
                 },
@@ -159,10 +160,15 @@ impl BodyChecker<'_, '_> {
             };
         }
         let ty = if decode {
-            self.lowerer.uses_json = true;
+            let err = if module == "std.json" {
+                self.lowerer.uses_json = true;
+                error_ty()
+            } else {
+                Ty::Str
+            };
             Ty::Result {
                 ok: Box::new(value_ty.clone()),
-                err: Box::new(error_ty()),
+                err: Box::new(err),
             }
         } else {
             Ty::Str
@@ -170,7 +176,7 @@ impl BodyChecker<'_, '_> {
         HirExpr {
             kind: HirExprKind::Call {
                 callee: HirCallee::ImportedFunction {
-                    module: "std.json".into(),
+                    module: module.into(),
                     name: field.name.clone(),
                     param_muts: vec![false],
                 },

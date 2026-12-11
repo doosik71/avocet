@@ -27,6 +27,8 @@ pub(crate) const INSTANT: &str = "std.time.Instant";
 const MODULES: &[&str] = &[
     "std.fs",
     "std.json",
+    "std.net",
+    "std.http",
     "std.path",
     "std.time",
     "std.env",
@@ -71,6 +73,31 @@ fn strs() -> Ty {
 /// Function names per module, in documentation order.
 fn functions(module: &str) -> &'static [&'static str] {
     match module {
+        "std.net" => &[
+            "connect",
+            "connect_tls",
+            "listen",
+            "listen_tls",
+            "accept",
+            "address",
+            "read",
+            "write",
+        ],
+        "std.http" => &[
+            "get_text",
+            "get_json",
+            "request",
+            "request_with_options",
+            "listen",
+            "listen_tls",
+            "accept",
+            "address",
+            "method",
+            "target",
+            "body",
+            "protocol",
+            "respond",
+        ],
         "std.fs" => &[
             "read_text",
             "read_text_async",
@@ -121,7 +148,36 @@ fn functions(module: &str) -> &'static [&'static str] {
 /// Parameter and result types of a built-in module function.
 pub(crate) fn signature(module: &str, name: &str) -> Option<(Vec<Ty>, Ty)> {
     let s = || Ty::Str;
+    let named = |name: &str| Ty::Named {
+        name: name.into(),
+        args: vec![],
+    };
+    let stream = || named("std.net.Stream");
+    let listener = || named("std.net.Listener");
+    let server = || named("std.http.Server");
+    let request = || named("std.http.Request");
+    let bytes = || Ty::List(Box::new(Ty::I64));
     Some(match (module, name) {
+        ("std.net", "connect") => (vec![s()], io(stream())),
+        ("std.net", "connect_tls") => (vec![s(), s(), s()], io(stream())),
+        ("std.net", "listen") => (vec![s()], io(listener())),
+        ("std.net", "listen_tls") => (vec![s(), s(), s()], io(listener())),
+        ("std.net", "accept") => (vec![listener()], io(stream())),
+        ("std.net", "address") => (vec![listener()], io(s())),
+        ("std.net", "read") => (vec![stream(), Ty::I64], io(bytes())),
+        ("std.net", "write") => (vec![stream(), bytes()], io(Ty::Unit)),
+        ("std.http", "get_text") => (vec![s()], io(s())),
+        ("std.http", "request") => (vec![s(), s(), s()], io(Ty::Tuple(vec![Ty::I64, s()]))),
+        ("std.http", "request_with_options") => (
+            vec![s(), s(), s(), s(), Ty::Bool],
+            io(Ty::Tuple(vec![Ty::I64, s()])),
+        ),
+        ("std.http", "listen") => (vec![s()], io(server())),
+        ("std.http", "listen_tls") => (vec![s(), s(), s()], io(server())),
+        ("std.http", "accept") => (vec![server()], io(request())),
+        ("std.http", "address") => (vec![server()], io(s())),
+        ("std.http", "method" | "target" | "body" | "protocol") => (vec![request()], s()),
+        ("std.http", "respond") => (vec![request(), Ty::I64, s()], io(Ty::Unit)),
         ("std.fs", "read_text" | "read_text_async") => (vec![s()], io(s())),
         ("std.fs", "read_lines") | ("std.fs", "list_dir") => (vec![s()], io(strs())),
         ("std.fs", "write_text")
@@ -234,8 +290,8 @@ impl BodyChecker<'_, '_> {
         span: ByteSpan,
     ) -> Option<HirExpr> {
         let module = self.std_sys_module(base)?;
-        if module == "std.json" {
-            return Some(self.check_json_call(field, type_args, args, span));
+        if module == "std.json" || module == "std.http" && field.name == "get_json" {
+            return Some(self.check_json_call(module, field, type_args, args, span));
         }
         let Some((params, ret)) = signature(module, &field.name) else {
             let available = functions(module);

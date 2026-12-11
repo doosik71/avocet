@@ -3,6 +3,14 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+/// Native networking handles have their own allocator and release routine.
+pub fn is_network_handle(name: &str) -> bool {
+    matches!(
+        name,
+        "std.net.Stream" | "std.net.Listener" | "std.http.Server" | "std.http.Request"
+    )
+}
+
 /// Static type representation in Avocet HIR.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Ty {

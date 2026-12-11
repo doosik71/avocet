@@ -11,7 +11,8 @@ Avocet 언어로 작성되는 공식 표준 라이브러리 디렉터리입니�
 | `std.fs` | 동기 파일 시스템 I/O (`read_text`, `write_text`, `list_dir`, `remove_dir_all` 등, `Result<T, str>` 반환) — Week 50 구현, 네이티브 타깃 | [avocet-spec.md](../docs/spec/avocet-spec.md) |
 | `std.path` | 디스크를 읽지 않는 경로 조작 (`join`, `parent`, `extension`, `normalize`), 모든 OS에서 `/` 구분자 — Week 50 구현 | [avocet-spec.md](../docs/spec/avocet-spec.md) |
 | `std.json` | `encode`, `decode<T>`, `Serialize`, `Deserialize`를 제공하는 정적 타입 기반 JSON 코덱 (Week 63, 네이티브 타깃) | [언어 명세](../docs/spec/avocet-spec.ko.md#json-stdjson) |
-| `std.http` | 비동기 HTTP 클라이언트 (`get_json`, `get_text`) | [avocet-spec.md](../docs/spec/avocet-spec.md) |
+| `std.net` | TCP·TLS 소켓 연결, 수신, 바이트 I/O (Week 64) | [네트워킹](std/network.md) |
+| `std.http` | HTTP/1.1·HTTP/2 클라이언트와 서버, `get_text`, `get_json<T>` (Week 64) | [네트워킹](std/network.md) |
 | `std.task` | 구조적 동시성 (`task.scope`, `s.spawn`, `.timeout`) | [avocet-spec.md](../docs/spec/avocet-spec.md) |
 | `std.time` | 단조 시계 `Instant`, 부호 있는 나노초 `Duration`, `sleep`, `unix_ms` — Week 50 구현, 네이티브 타깃 | [avocet-spec.md](../docs/spec/avocet-spec.md) |
 | `std.db` | 비동기 DB 커넥션 풀 및 트랜잭션 (`Pool`, `acquire`, `begin`, `commit`) | [grammar-ebnf.md](../docs/spec/grammar-ebnf.md) |
