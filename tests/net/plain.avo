@@ -59,8 +59,7 @@ async fn answer_h2(server: http.Server) -> Result<(), str> {
     return Ok(())
 }
 
-async fn h2_round_trip() -> Result<(), str> {
-    let server = http.listen("127.0.0.1:0")?
+async fn h2_round_trip(server: http.Server) -> Result<(), str> {
     let address = http.address(server)?
     return await task.scope(|s| async {
         let serving = s.spawn(|| answer_h2(server))
@@ -72,7 +71,26 @@ async fn h2_round_trip() -> Result<(), str> {
 }
 
 test "HTTP/2 prior knowledge exchanges a request body and status" {
-    assert h2_round_trip() == Ok(())
+    let result = match http.listen("127.0.0.1:0") {
+        Ok(server) => h2_round_trip(server)
+        Err(error) => Err(error)
+    }
+    assert result == Ok(())
+}
+
+async fn cancel_http_accept_then_exchange() -> Result<(), str> {
+    let server = http.listen("127.0.0.1:0")?
+    let expired = await task.timeout(20, || http.accept(server))
+    let timed_out = match expired {
+        Ok(_) => false
+        Err(error) => error == "task timed out"
+    }
+    assert timed_out
+    return await h2_round_trip(server)
+}
+
+test "cancelling HTTP accept leaves the server usable" {
+    assert cancel_http_accept_then_exchange() == Ok(())
 }
 
 test "HTTP rejects relative URLs" {
@@ -82,4 +100,16 @@ test "HTTP rejects relative URLs" {
         Err(error) => error.contains("InvalidInput")
     }
     assert rejected
+}
+
+fn rejects_invalid_port(url: str) -> bool {
+    return match http.get_text(url) {
+        Ok(_) => false
+        Err(error) => error.contains("invalid URL port")
+    }
+}
+
+test "HTTP rejects invalid explicit ports before connecting" {
+    assert rejects_invalid_port("http://127.0.0.1:65536/")
+    assert rejects_invalid_port("https://[::1]:/")
 }

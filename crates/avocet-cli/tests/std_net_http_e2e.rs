@@ -30,7 +30,7 @@ fn test_program(path: &str, count: usize) {
 
 #[test]
 fn tcp_http2_and_cancellation_release_native_allocations() {
-    test_program("tests/net/plain.avo", 4);
+    test_program("tests/net/plain.avo", 6);
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]

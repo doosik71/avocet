@@ -183,7 +183,6 @@ fn dependencies_of_the_manifest_resolve_by_package_name() {
     fs::remove_dir_all(dir).unwrap();
 }
 
-
 #[test]
 fn definitions_follow_the_binding_at_the_cursor() {
     use std::path::Path;
@@ -213,19 +212,12 @@ fn definitions_follow_the_binding_at_the_cursor() {
     //
     // Both line and character are zero-based.
     // Character offsets are measured in UTF-16 code units.
-    fn position(
-        source: &str,
-        line_text: &str,
-        symbol: &str,
-        occurrence: usize,
-    ) -> (u32, u32) {
+    fn position(source: &str, line_text: &str, symbol: &str, occurrence: usize) -> (u32, u32) {
         let (line, text) = source
             .lines()
             .enumerate()
             .find(|(_, text)| text.trim() == line_text.trim())
-            .unwrap_or_else(|| {
-                panic!("Source line not found: {line_text}")
-            });
+            .unwrap_or_else(|| panic!("Source line not found: {line_text}"));
 
         let (offset, _) = text
             .match_indices(symbol)
@@ -240,8 +232,7 @@ fn definitions_follow_the_binding_at_the_cursor() {
         // Place the cursor inside the symbol.
         let inside_symbol = if symbol.len() > 1 { 1 } else { 0 };
 
-        let character = text[..offset].encode_utf16().count()
-            + inside_symbol;
+        let character = text[..offset].encode_utf16().count() + inside_symbol;
 
         (line as u32, character as u32)
     }
@@ -257,11 +248,9 @@ fn definitions_follow_the_binding_at_the_cursor() {
         expected: Option<(&Path, u32)>,
         failures: &mut Vec<String>,
     ) {
-        let (line, character) =
-            position(source, line_text, symbol, occurrence);
+        let (line, character) = position(source, line_text, symbol, occurrence);
 
-        let target =
-            definition(server, source_path, line, character);
+        let target = definition(server, source_path, line, character);
 
         eprintln!("\n[CHECK] {label}");
         eprintln!("  source    : {}", line_text.trim());
@@ -276,9 +265,7 @@ fn definitions_follow_the_binding_at_the_cursor() {
                 if target.is_null() {
                     None
                 } else {
-                    Some(format!(
-                        "{label}: unexpected definition: {target}"
-                    ))
+                    Some(format!("{label}: unexpected definition: {target}"))
                 }
             }
 
@@ -290,24 +277,17 @@ fn definitions_follow_the_binding_at_the_cursor() {
 
                 let actual_uri = target["uri"].as_str();
 
-                let actual_line =
-                    target["range"]["start"]["line"].as_u64();
+                let actual_line = target["range"]["start"]["line"].as_u64();
 
                 if target.is_null() {
-                    Some(format!(
-                        "{label}: definition returned NULL"
-                    ))
-                } else if actual_uri
-                    != Some(expected_uri.as_str())
-                {
+                    Some(format!("{label}: definition returned NULL"))
+                } else if actual_uri != Some(expected_uri.as_str()) {
                     Some(format!(
                         "{label}: URI mismatch\n\
                          expected: {expected_uri}\n\
                          actual:   {actual_uri:?}"
                     ))
-                } else if actual_line
-                    != Some(expected_line as u64)
-                {
+                } else if actual_line != Some(expected_line as u64) {
                     Some(format!(
                         "{label}: declaration line mismatch\n\
                          expected: {expected_line}\n\
@@ -346,15 +326,9 @@ fn definitions_follow_the_binding_at_the_cursor() {
     let app_manifest = dir.join("app/Avocet.toml");
     let shared_manifest = dir.join("shared/Avocet.toml");
 
-    write(
-        &app_manifest,
-        &manifest("app", &[("shared", "../shared")]),
-    );
+    write(&app_manifest, &manifest("app", &[("shared", "../shared")]));
 
-    write(
-        &shared_manifest,
-        &manifest("shared", &[]),
-    );
+    write(&shared_manifest, &manifest("shared", &[]));
 
     let shared_source = format!(
         "{SHARED}\n\
@@ -473,22 +447,17 @@ fn definitions_follow_the_binding_at_the_cursor() {
         let line = 7;
         let character = 11;
 
-        let target =
-            definition(&mut server, &main, line, character);
+        let target = definition(&mut server, &main, line, character);
 
         eprintln!("\n[CHECK] Outer value after block");
         eprintln!("  cursor : {line}:{character}");
         eprintln!("  actual : {target}");
 
-        if target["uri"] == path_to_uri(&main)
-            && target["range"]["start"]["line"] == 2
-        {
+        if target["uri"] == path_to_uri(&main) && target["range"]["start"]["line"] == 2 {
             eprintln!("  result : PASS");
         } else {
             eprintln!("  result : FAIL");
-            failures.push(format!(
-                "Outer value after block: {target}"
-            ));
+            failures.push(format!("Outer value after block: {target}"));
         }
     }
 
@@ -601,9 +570,7 @@ fn definitions_follow_the_binding_at_the_cursor() {
     // These results are diagnostic only.
     // ------------------------------------------------------------
 
-    eprintln!(
-        "\n========== EXPLICIT DEPENDENCY OPEN PROBE =========="
-    );
+    eprintln!("\n========== EXPLICIT DEPENDENCY OPEN PROBE ==========");
 
     {
         let mut probe_server = LspServer::new();
@@ -695,8 +662,6 @@ fn definitions_follow_the_binding_at_the_cursor() {
         );
     }
 }
-
-
 
 // #[test]
 // fn definitions_follow_the_binding_at_the_cursor() {

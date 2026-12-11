@@ -70,10 +70,15 @@ async fn request(
             "invalid URL authority or HTTP/2 prior knowledge scheme",
         ));
     }
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let port = match uri.port_u16() {
+        Some(port) => port,
+        // The parsed host still includes IPv6 brackets. Any remaining suffix
+        // in the authority is an explicit port that failed to parse.
+        None if authority.as_str() != host => return Err(invalid("invalid URL port")),
+        None => default_port,
+    };
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    let port = uri
-        .port_u16()
-        .unwrap_or(if scheme == "https" { 443 } else { 80 });
     let method = method.parse::<Method>().map_err(protocol_error)?;
     if text.len() > LIMIT {
         return Err(invalid("request body exceeds 8388608 bytes"));
