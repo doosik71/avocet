@@ -81,6 +81,17 @@ struct NativeMap {
     value_kind: ValueKind,
 }
 
+/// `map` must be a live native map with string keys, borrowed for the returned entries.
+pub(crate) unsafe fn string_map_entries<'a>(
+    map: *const u8,
+) -> impl Iterator<Item = (&'a [u8], u64)> {
+    let map = unsafe { &*map.cast::<NativeMap>() };
+    map.entries.iter().map(|(key, slot)| match key {
+        Key::String(key) => (key.as_ref(), slot.word),
+        Key::Scalar(_) => unreachable!("JSON object keys must be strings"),
+    })
+}
+
 impl NativeMap {
     unsafe fn key(&self, word: u64) -> Key {
         if self.key_kind == ValueKind::String {

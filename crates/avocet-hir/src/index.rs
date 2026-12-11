@@ -2013,14 +2013,14 @@ fn builtin_std_symbols() -> Vec<IndexedSymbol> {
         std_fn(
             "std.json",
             "decode",
-            "pub fn decode<T>(raw: str) -> Result<T, JsonError>",
-            &["requires raw.len > 0"],
+            "pub fn decode<T: Deserialize>(text: str) -> Result<T, JsonError>",
+            &[],
             "let cfg = std.json.decode<AppConfig>(raw)?",
         ),
         std_fn(
             "std.json",
             "encode",
-            "pub fn encode<T>(value: T) -> str",
+            "pub fn encode<T: Serialize>(value: T) -> str",
             &[],
             "let json_str = std.json.encode(user)",
         ),

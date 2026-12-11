@@ -17,6 +17,7 @@
 //! these symbols; [`crate::aot::force_link`] keeps every entry in the static runtime.
 
 use crate::alloc::avocet_cow_record;
+use crate::json::{avocet_json_decode, avocet_json_encode};
 use std::cmp::Ordering;
 use std::ptr;
 
@@ -182,6 +183,8 @@ core_fns! {
     avocet_cow_record(I64, I64, I64) -> I64;
     avocet_cow_list(I64, I64) -> I64;
     avocet_cow_pool(I64) -> I64;
+    avocet_json_encode(I64, I64) -> I64;
+    avocet_json_decode(I64, I64) -> I64;
     // Week 50 `std.fs` / `std.path` / `std.time` (`crate::sys`).
     avocet_fs_read_text(I64) -> I64;
     avocet_fs_read_lines(I64) -> I64;

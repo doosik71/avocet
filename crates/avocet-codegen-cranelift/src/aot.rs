@@ -158,7 +158,7 @@ pub(crate) fn compile_to_object(
     let const_values = eval_consts(&mir)?;
 
     // Pre-collect and emit every UTF-8 string literal into `.rodata` DataIds.
-    let string_data_ids = emit_rodata_strings(&mut module, &mir, &const_values)?;
+    let string_data_ids = emit_rodata_strings(&mut module, &mir, &mir.structs, &const_values)?;
 
     // Build struct & enum lookup tables.
     let mut struct_by_name = HashMap::new();
@@ -476,7 +476,7 @@ pub(crate) fn compile_module_object(
     let ptr_ty = module.target_config().pointer_type();
     let rt_funcs = declare_runtime_funcs(&mut module, true, fat.is_some())?;
     let const_values = crate::jit::jit_project::project_consts(own, &view)?;
-    let string_data_ids = emit_rodata_strings(&mut module, &mir, &const_values)?;
+    let string_data_ids = emit_rodata_strings(&mut module, &mir, &project_structs, &const_values)?;
 
     let struct_by_name = crate::jit::index_by_name(project_structs.iter().map(|s| s.name.as_str()));
     let enum_by_name = crate::jit::index_by_name(project_enums.iter().map(|e| e.name.as_str()));
@@ -997,6 +997,7 @@ fn emit_rodata_strings_for_fn(
         }
     }
     collect_fn_strings(target_fn, &mut all_strings);
+    collect_json_layouts(target_fn, &mir.structs, &mut all_strings)?;
 
     let mut out = HashMap::with_capacity(all_strings.len());
     for (idx, s) in all_strings.into_iter().enumerate() {
@@ -1162,6 +1163,7 @@ fn emit_c_main_wrapper(
 fn emit_rodata_strings(
     module: &mut ObjectModule,
     mir: &MirProgram,
+    structs: &[avocet_hir::HirStruct],
     const_values: &HashMap<String, ConstVal>,
 ) -> Result<HashMap<String, DataId>, String> {
     let mut all_strings = BTreeSet::new();
@@ -1173,7 +1175,7 @@ fn emit_rodata_strings(
             all_strings.insert(s.clone());
         }
     }
-    for s in &mir.structs {
+    for s in structs {
         for f in &s.fields {
             if let Some(def) = &f.default {
                 collect_hir_strings(def, &mut all_strings);
@@ -1185,10 +1187,12 @@ fn emit_rodata_strings(
     }
     for f in &mir.functions {
         collect_fn_strings(f, &mut all_strings);
+        collect_json_layouts(f, structs, &mut all_strings)?;
     }
     for imp in &mir.impls {
         for m in &imp.methods {
             collect_fn_strings(m, &mut all_strings);
+            collect_json_layouts(m, structs, &mut all_strings)?;
         }
     }
 
@@ -1207,6 +1211,24 @@ fn emit_rodata_strings(
         out.insert(s, data_id);
     }
     Ok(out)
+}
+
+fn collect_json_layouts(
+    f: &MirFn,
+    structs: &[avocet_hir::HirStruct],
+    out: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    if f.sig.generic_params.is_empty() {
+        for inst in f.cfg.blocks.iter().flat_map(|block| &block.insts) {
+            if let MirInst::Assign { rvalue: MirRvalue::Call { callee, .. }, .. }
+            | MirInst::Eval { rvalue: MirRvalue::Call { callee, .. }, .. } = inst
+                && let Some(schema) = crate::jit::jit_json::descriptor(callee, structs)?
+            {
+                out.insert(schema);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn collect_fn_strings(f: &MirFn, out: &mut BTreeSet<String>) {
@@ -1472,6 +1494,7 @@ fn collect_imported_calls_in_expr(expr: &MirExpr, out: &mut ImportedFnSigs) {
         MirExprKind::Call { callee, args } => {
             if let MirCallee::ImportedFunction { module, name } = callee
                 && kernel_arg_index(module, name).is_none()
+                && module != "std.json"
                 && module != avocet_ffi::PY_BUILTIN_MODULE
                 && !module.starts_with(avocet_ffi::PY_MODULE_PREFIX)
             {

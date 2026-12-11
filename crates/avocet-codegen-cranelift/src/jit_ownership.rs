@@ -1291,6 +1291,9 @@ fn cfg_body_supported(
                         && operand_ty(&arg.operand) == Some(Ty::I64)
                 });
         }
+        if super::jit_json::runtime_symbol(callee).is_some() {
+            return matches!(args, [arg] if !arg.pass_by_mut && op_supported(&arg.operand));
+        }
         // The runtime borrows its arguments and returns a fresh box or string.
         if native_sys_call(callee).is_some() {
             return args.iter().all(|arg| {

@@ -114,6 +114,9 @@ pub(crate) fn inline_imported_consts(
 pub(crate) fn prepare_program(raw: &MirProgram) -> MirProgram {
     let mut mir = monomorphize_program(raw);
     jit_ownership::specialize_cfg_records(&mut mir);
+    if let Some(error) = mir.imported_structs.iter().find(|def| def.name == "std.json.JsonError") {
+        mir.structs.push(error.clone());
+    }
     let literals = const_literals(&mir);
     let structs = mir.structs.clone();
     let params: HashMap<String, Vec<Ty>> = mir
@@ -151,6 +154,8 @@ use jit_ownership::{compile_record_scanners, optional_inner, stack_object};
 mod jit_py;
 #[path = "jit_sys.rs"]
 mod jit_sys;
+#[path = "jit_json.rs"]
+pub(crate) mod jit_json;
 pub(crate) use jit_ffi::{
     FfiLinkOptions, ForeignFnTable, declare_foreign_fns, load_foreign_symbols,
 };
@@ -2950,7 +2955,7 @@ fn compile_native_cfg_body<M: Module>(
                 (site.unwrap_or(*span), "field_assign")
             } else {
                 (
-                    struct_sites.get(target).copied().unwrap_or(*span),
+                    site.or_else(|| struct_sites.get(target).copied()).unwrap_or(*span),
                     "construct",
                 )
             };
@@ -3195,6 +3200,8 @@ fn compile_native_cfg_body<M: Module>(
         "avocet_map_get",
         "avocet_map_len",
         "avocet_map_drop",
+        "avocet_json_encode",
+        "avocet_json_decode",
         "avocet_closure_new",
         "avocet_closure_entry",
         "avocet_closure_drop",
@@ -4207,6 +4214,23 @@ fn compile_native_cfg_body<M: Module>(
                     builder.ins().call(print, &[value]);
                 }
                 return Ok(builder.ins().iconst(types::I64, 0));
+            }
+            if let Some(symbol) = jit_json::runtime_symbol(callee) {
+                let [(value, _)] = args else {
+                    return Err("JSON expects one argument".into());
+                };
+                let (_, encoded_ty) = callee.split_once('$').expect("typed JSON call");
+                let ty = serde_json::from_str(encoded_ty).map_err(|error| error.to_string())?;
+                let schema = jit_json::descriptor(callee, meta.structs)?.expect("typed JSON call");
+                let schema = strings.emit_static_string(builder, ptr_ty, &schema)?;
+                let value = match (&ty, builder.func.dfg.value_type(*value)) {
+                    (Ty::F32, types::F64) => builder.ins().fdemote(types::F32, *value),
+                    (Ty::F64, types::F32) => builder.ins().fpromote(types::F64, *value),
+                    _ => *value,
+                };
+                let word = float_to_word(builder, value);
+                let call = builder.ins().call(core_refs[symbol], &[word, schema]);
+                return Ok(builder.inst_results(call)[0]);
             }
             let sys_ref = |op: jit_ownership::SysOp| match op.symbol() {
                 Some(symbol) => core_refs

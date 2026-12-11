@@ -19,6 +19,8 @@ use crate::cfg::{
 };
 use crate::mir::{MirBlock, MirCallee, MirExpr, MirExprKind, MirStmt, MirStringPart};
 
+mod json;
+
 #[derive(Clone)]
 struct DeferEntry {
     scope_depth: usize,
@@ -1395,8 +1397,18 @@ impl<'a> CfgFnBuilder<'a> {
                         }
                     }
                 }
+                // Keep the concrete JSON type before the native ABI widens small integers.
+                let json_ty = match (callee_name.as_str(), &expr.ty) {
+                    ("std.json.encode", _) => Some(&args[0].expr.ty),
+                    ("std.json.decode", Ty::Result { ok, .. }) => Some(ok.as_ref()),
+                    _ => None,
+                };
                 let rvalue = MirRvalue::Call {
-                    callee: callee_name.clone(),
+                    callee: if let Some(ty) = json_ty {
+                        format!("{callee_name}${}", serde_json::to_string(ty).expect("serializable MIR type"))
+                    } else {
+                        callee_name.clone()
+                    },
                     args: lowered_args,
                 };
                 let result = if expr.ty == Ty::Unit {
@@ -1409,6 +1421,9 @@ impl<'a> CfgFnBuilder<'a> {
                     self.assign_temp(expr.ty.clone(), rvalue, expr.span)
                 };
 
+                if callee_name == "std.json.decode" {
+                    self.check_decoded_json(&result, &expr.ty, expr.span);
+                }
                 if let (Some(src), MirOperand::Place(MirPlace::Temp(t))) = (cstr_source, &result) {
                     self.cstr_pin_sources.insert(*t, src);
                 }

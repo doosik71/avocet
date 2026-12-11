@@ -19,6 +19,7 @@ pub mod collections;
 pub mod core;
 pub mod deferred;
 pub mod header;
+pub mod json;
 pub mod pin;
 pub mod promote;
 pub mod python;

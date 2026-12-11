@@ -2,6 +2,10 @@
 
 Avocet의 핵심 성능 KPI와 바이브 코딩 효율을 정량적으로 추적하는 벤치마크 스위트입니다.
 
+## JSON 파싱 처리량 (Week 63)
+
+`avocet run --release tests/benchmarks/cpu/json_decode.avo`는 73바이트 JSON 객체를 10만 번 역직렬화하고 결과의 체크섬을 검증한다. Windows x64에서 Cranelift로 실행했을 때 7,300,000바이트를 약 350ms에 처리했다(약 20 MiB/s). 출력의 바이트 수와 소요 시간으로 처리량을 다시 계산할 수 있다.
+
 ## 핵심 검증 지표 (KPI)
 
 | 영역 | 목표 지표 | 검증 시점 |

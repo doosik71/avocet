@@ -439,7 +439,7 @@ pub fn emit_gpu_kernels(
 
 /// The first use of a native-only system module.
 fn wasm_unsupported_std_use(program: &MirProgram) -> Option<String> {
-    const MODULES: [&str; 3] = ["std.env.", "std.io.", "std.process."];
+    const MODULES: [&str; 4] = ["std.env.", "std.io.", "std.process.", "std.json."];
     let fns = program
         .functions
         .iter()
@@ -458,6 +458,7 @@ fn wasm_unsupported_std_use(program: &MirProgram) -> Option<String> {
                 } = inst
                     && MODULES.iter().any(|m| callee.starts_with(m))
                 {
+                    let callee = callee.split_once('$').map_or(callee.as_str(), |(name, _)| name);
                     return Some(format!("'{callee}' (in '{}')", f.sig.name));
                 }
             }

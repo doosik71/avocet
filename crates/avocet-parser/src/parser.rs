@@ -1757,7 +1757,7 @@ impl<'a> Parser<'a> {
             TokenKind::Lt
                 if !self.current().leading_newline
                     && matches!(lhs.kind, ExprKind::Ident(_) | ExprKind::Field { .. })
-                    && self.looks_like_generic_call() =>
+                    && self.looks_like_generic_call(lhs.span.end == self.current().span.start) =>
             {
                 let lt_open = self.bump();
                 let mut generic_args = Vec::new();
@@ -1906,7 +1906,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn looks_like_generic_call(&self) -> bool {
+    fn looks_like_generic_call(&self, adjacent: bool) -> bool {
         if !self.check(&TokenKind::Lt) {
             return false;
         }
@@ -1952,6 +1952,8 @@ impl<'a> Parser<'a> {
                 | TokenKind::LBracket
                 | TokenKind::RBracket
                 | TokenKind::Question => {}
+                TokenKind::LParen | TokenKind::RParen | TokenKind::LBrace | TokenKind::RBrace
+                | TokenKind::Colon if adjacent => {}
                 _ => return false,
             }
             offset += 1;

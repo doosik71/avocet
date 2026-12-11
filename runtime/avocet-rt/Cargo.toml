@@ -11,6 +11,8 @@ crate-type = ["rlib", "staticlib"]
 [dependencies]
 avocet-ffi.workspace = true
 avocet-hal.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 
 [lints]
 workspace = true

@@ -19,6 +19,7 @@ use crate::ty::Ty;
 mod core_methods;
 mod ffi;
 mod py;
+mod std_json;
 mod std_sys;
 
 #[derive(Clone, Debug)]
@@ -140,6 +141,7 @@ pub(crate) struct Lowerer<'a> {
     /// a call that omits trailing arguments gets these expressions checked in their place.
     param_defaults: HashMap<(String, ByteSpan), ast::Expr>,
     pub(crate) diagnostics: Vec<Diagnostic>,
+    uses_json: bool,
     pub(crate) definitions: Option<Vec<crate::Definition>>,
     type_definitions: HashMap<String, ByteSpan>,
     generic_scopes: Vec<(ByteSpan, Vec<ast::Ident>)>,
@@ -171,6 +173,7 @@ impl<'a> Lowerer<'a> {
             foreign_used: HashMap::new(),
             py_stubs: None,
             diagnostics: Vec::new(),
+            uses_json: false,
             definitions: None,
             type_definitions: HashMap::new(),
             generic_scopes: Vec::new(),
@@ -597,7 +600,10 @@ impl<'a> Lowerer<'a> {
         }
 
         self.attach_foreign_functions();
-        let (imported_structs, imported_enums) = self.imported_types();
+        let (mut imported_structs, imported_enums) = self.imported_types();
+        if self.uses_json {
+            imported_structs.push(std_json::error_struct());
+        }
         HirProgram {
             imports: self.imports.clone(),
             consts,
@@ -851,6 +857,10 @@ impl<'a> Lowerer<'a> {
         &mut self,
         path: &ast::Path,
     ) -> Option<(Option<TraitId>, String, Vec<FnSig>)> {
+        let name = self.canonicalize_trait_path_name(path);
+        if std_json::is_trait(&name) {
+            return Some((None, name, Vec::new()));
+        }
         match path.segments.as_slice() {
             [single] => {
                 if let Some(&tid) = self.trait_map.get(&single.name) {
@@ -1274,6 +1284,10 @@ impl<'a> Lowerer<'a> {
             }),
             ast::TypeKind::Named { path, generic_args } => {
                 let args: Vec<Ty> = generic_args.iter().map(|a| self.resolve_type(a)).collect();
+                if args.is_empty() && self.canonicalize_trait_path_name(path) == std_json::ERROR {
+                    self.uses_json = true;
+                    return std_json::error_ty();
+                }
                 if path.segments.len() == 2
                     && let Some((mod_path, _)) =
                         self.import_aliases.get(&path.segments[0].name).cloned()
@@ -1442,6 +1456,19 @@ impl<'a> Lowerer<'a> {
         &self,
         canonical_type_name: &str,
     ) -> Option<(Vec<String>, Vec<StructFieldMeta>)> {
+        if canonical_type_name == std_json::ERROR {
+            let fields = std_json::error_struct()
+                .fields
+                .into_iter()
+                .map(|field| StructFieldMeta {
+                    name: field.name,
+                    ty: field.ty,
+                    has_default: false,
+                    span: field.span,
+                })
+                .collect();
+            return Some((Vec::new(), fields));
+        }
         if let Some(&sid) = self.struct_map.get(canonical_type_name) {
             let smeta = &self.structs[sid.0];
             return Some((smeta.generic_params.clone(), smeta.fields.clone()));
@@ -3654,8 +3681,10 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             if let Some(ffi_call) = self.try_check_ffi_call(base, field, args, expect_ty, span) {
                 return ffi_call;
             }
-            // 0b. Week 50 `std.fs` / `std.path` / `std.time` built-in modules.
-            if let Some(call) = self.try_check_std_sys_call(base, field, args, span) {
+            // 0b. Intrinsic standard library modules.
+            if let Some(call) =
+                self.try_check_std_sys_call(base, field, &resolved_generic_args, args, span)
+            {
                 return call;
             }
 
@@ -5064,20 +5093,24 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
             if let Some(concrete_ty) = subst.get(param_name)
                 && !concrete_ty.is_error()
             {
-                let satisfied = match concrete_ty.named_type_name() {
-                    Some(tname) => {
-                        self.lowerer
+                let satisfied = if std_json::is_trait(req_trait) {
+                    self.supports_json(concrete_ty, req_trait, &mut Vec::new())
+                } else {
+                    match concrete_ty.named_type_name() {
+                        Some(tname) => {
+                            self.lowerer
+                                .trait_impls
+                                .contains(&(tname.to_string(), req_trait.clone()))
+                                || self
+                                    .active_generic_bounds
+                                    .iter()
+                                    .any(|(p, tr)| p == tname && tr == req_trait)
+                        }
+                        None => self
+                            .lowerer
                             .trait_impls
-                            .contains(&(tname.to_string(), req_trait.clone()))
-                            || self
-                                .active_generic_bounds
-                                .iter()
-                                .any(|(p, tr)| p == tname && tr == req_trait)
+                            .contains(&(concrete_ty.to_string(), req_trait.clone())),
                     }
-                    None => self
-                        .lowerer
-                        .trait_impls
-                        .contains(&(concrete_ty.to_string(), req_trait.clone())),
                 };
                 if !satisfied {
                     self.lowerer.emit_error(

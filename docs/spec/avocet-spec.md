@@ -135,6 +135,14 @@ Format specs in interpolation: `{value:[[fill]align][+][0][width][.precision][ty
 
 Modules are called as `std.fs.read_text(p)` or, after `use std.fs`, as `fs.read_text(p)`. `std.fs`, `std.path`, and `std.time` run on native targets and in `wasm32-wasip2` components. Guest file access requires a host-preopened directory. The guest `fs.temp_dir()` returns `/tmp`, which the host must preopen for temporary file access. `std.env`, `std.io`, and `std.process` remain native-only.
 
+### JSON (`std.json`)
+
+`encode<T: Serialize>(value: T) -> str` and `decode<T: Deserialize>(text: str) -> Result<T, JsonError>` use type layouts resolved at compile time. `encode` infers `T`, and `decode<T>` takes an explicit type. The compiler derives both marker traits from the type's structure. Generic functions can use these markers as bounds, for example `fn to_json<T: json.Serialize>(value: T) -> str` after `use std.json`.
+
+The native codec supports unit as `null`, booleans, strings, integers through `i64` and `u32`, floats, lists of scalar values or strings, and tuples of those scalar, string, or list types. String-keyed maps support scalar, string, list, and nested map values, with map integers limited to `i64`. Records support `()`, `bool`, `i64`, `f32`, `f64`, `str`, lists of those scalar types or strings except `()`, and nested records. Records must be concrete and acyclic, with at most eight levels of record nesting. Scalar and scalar-list optionals can be encoded as `null` or their contents. Optional decoding, optional record fields, enums, generic records, callables, and WebAssembly are currently unsupported.
+
+Record fields encode in declaration order, and map keys encode in bytewise order. Decode requires every record field, including fields with declaration defaults, and rejects unknown or duplicate fields, duplicate map keys, malformed input, and out-of-range numbers. `JsonError` exposes `msg: str`, `line: i64`, and `column: i64` from the parser. Non-finite float values encode as `null`. Decoded records run their construction invariants before returning, and a failed invariant raises the usual `E3014` contract trap.
+
 Core WebAssembly sends `print` output to WASI Preview 1 `fd_write`. The WASI Preview 2 component adapts that output to the Preview 2 stdout stream and exposes public functions through the canonical ABI. `print` supports strings, signed integers, and booleans. The guest uses growable linear memory for lists, strings, enum payloads, and pools. Full heap reclamation, floating-point output, explicit interpolation formats, and WASM `std.par` kernels remain future work.
 
 ```avocet

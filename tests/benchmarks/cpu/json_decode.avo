@@ -1,0 +1,27 @@
+use std.json
+use std.time
+
+struct Event {
+    id: i64
+    name: str
+    active: bool
+    scores: [i64]
+}
+
+pub fn main() {
+    let text = "{{\"id\":17,\"name\":\"login\",\"active\":true,\"scores\":[10,20,30,40,50,60,70,80]}}"
+    let iterations = 100_000
+    let started = time.now()
+    let mut checksum = 0
+    let mut i = 0
+    while i < iterations {
+        match json.decode<Event>(text) {
+            Ok(event) => { checksum += event.id + event.scores[7] }
+            Err(error) => { print(error.msg) }
+        }
+        i += 1
+    }
+    let elapsed = started.elapsed()
+    assert checksum == 9_700_000
+    print("decoded={iterations} bytes={text.len * iterations} elapsed={elapsed} checksum={checksum}")
+}

@@ -22,10 +22,10 @@ cranelift-object.workspace = true
 libloading.workspace = true
 salsa.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
-serde_json.workspace = true
 
 [lints]
 workspace = true

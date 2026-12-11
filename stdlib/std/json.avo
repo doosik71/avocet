@@ -1,0 +1,9 @@
+// Structural markers satisfied by types supported by the compiler's JSON codecs.
+pub trait Serialize {}
+pub trait Deserialize {}
+
+pub struct JsonError {
+    pub msg: str
+    pub line: i64
+    pub column: i64
+}

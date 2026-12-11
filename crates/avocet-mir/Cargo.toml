@@ -12,11 +12,11 @@ avocet-hir.workspace = true
 avocet-parser.workspace = true
 salsa.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 avocet-rt.workspace = true
 insta.workspace = true
-serde_json.workspace = true
 
 [lints]
 workspace = true

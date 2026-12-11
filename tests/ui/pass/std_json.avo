@@ -1,0 +1,106 @@
+use std.json as j
+
+struct Item {
+    id: i64
+    name: str
+    invariant id > 0
+}
+
+struct Batch {
+    item: Item
+    counts: [i64]
+}
+
+fn serialize<T: j.Serialize>(value: T) -> str {
+    return j.encode(value)
+}
+
+fn deserialize<T: j.Deserialize>(raw: str) -> Result<T, j.JsonError> {
+    return j.decode<T>(raw)
+}
+
+test "JSON round-trips a record using serialization traits" {
+    let decoded = deserialize<Batch>("{{\"counts\":[1,2],\"item\":{{\"id\":7,\"name\":\"\\uD83D\\uDE00\"}}}}")
+    let valid = match decoded {
+        Ok(batch) => batch.item.id == 7 and batch.item.name == "😀" and
+            serialize(batch) == "{{\"item\":{{\"id\":7,\"name\":\"😀\"}},\"counts\":[1,2]}}"
+        Err(_) => false
+    }
+    assert valid
+}
+
+struct Reading {
+    ratio: f32
+}
+
+test "JSON preserves small numbers and encodes optional scalars" {
+    let decoded = j.decode<Reading>("{{\"ratio\":1.25}}")
+    let expected: f32 = 1.25
+    let valid = match decoded {
+        Ok(value) => value.ratio == expected and j.encode(value) == "{{\"ratio\":1.25}}"
+        Err(_) => false
+    }
+    assert valid
+    let missing: i64? = none
+    let present: i64? = Some(7)
+    assert j.encode(missing) == "null"
+    assert j.encode(present) == "7"
+    assert j.encode<f32>(1.25) == "1.25"
+}
+
+test "JSON primitives, tuple and escapes" {
+    let decoded = std.json.decode<(i8, f64, bool, str)>("[-128,2.5,true,\"a\\n\\\"b\"]")
+    let valid = match decoded {
+        Ok(value) => value.0 == -128 and value.1 == 2.5 and value.2 and
+            std.json.encode(value) == "[-128,2.5,true,\"a\\n\\\"b\"]"
+        Err(_) => false
+    }
+    assert valid
+}
+
+test "JSON sorts string map keys" {
+    let decoded = j.decode<{str: i64}>("{{\"z\":9,\"a\":1}}")
+    let valid = match decoded {
+        Ok(value) => j.encode(value) == "{{\"a\":1,\"z\":9}}"
+        Err(_) => false
+    }
+    assert valid
+}
+
+test "JSON errors report their position and release partial values" {
+    let bad = j.decode<(str, i8)>("[\"allocated\",128]")
+    let error = match bad {
+        Ok(_) => false
+        Err(e) => e.msg.contains("integer") and e.line == 1 and e.column > 1
+    }
+    assert error
+    let trailing = j.decode<str>("\"allocated\" false")
+    let error = match trailing {
+        Ok(_) => false
+        Err(e) => e.msg.contains("trailing")
+    }
+    assert error
+    let empty = j.decode<i64>("")
+    let failed = match empty {
+        Ok(_) => false
+        Err(e) => e.line == 1
+    }
+    assert failed
+    for raw in [
+        "{{\"id\":1,\"name\":\"ok\",\"extra\":true}}",
+        "{{\"id\":1,\"name\":\"ok\",\"name\":\"duplicate\"}}",
+        "{{\"id\":1}}",
+    ] {
+        let rejected = match j.decode<Item>(raw) {
+            Ok(_) => false
+            Err(e) => e.column > 0
+        }
+        assert rejected
+    }
+    let duplicate = j.decode<{str: str}>("{{\"a\":\"allocated\",\"a\":\"duplicate\"}}")
+    let rejected = match duplicate {
+        Ok(_) => false
+        Err(e) => e.msg.contains("duplicate key")
+    }
+    assert rejected
+}

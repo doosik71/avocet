@@ -26,6 +26,7 @@ pub(crate) const INSTANT: &str = "std.time.Instant";
 /// Built-in modules handled here.
 const MODULES: &[&str] = &[
     "std.fs",
+    "std.json",
     "std.path",
     "std.time",
     "std.env",
@@ -228,10 +229,14 @@ impl BodyChecker<'_, '_> {
         &mut self,
         base: &ast::Expr,
         field: &ast::Ident,
+        type_args: &[Ty],
         args: &[ast::Expr],
         span: ByteSpan,
     ) -> Option<HirExpr> {
         let module = self.std_sys_module(base)?;
+        if module == "std.json" {
+            return Some(self.check_json_call(field, type_args, args, span));
+        }
         let Some((params, ret)) = signature(module, &field.name) else {
             let available = functions(module);
             let hint = match nearest(&field.name, available) {

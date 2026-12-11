@@ -54,6 +54,9 @@ pub(super) fn requires_native(cfg: &avocet_mir::MirCfgBody) -> bool {
         let MirRvalue::Call { callee, args } = rvalue else {
             continue;
         };
+        if super::jit_json::runtime_symbol(callee).is_some() {
+            return true;
+        }
         if let Some((module, name)) = callee.rsplit_once('.')
             && let Some(index) = avocet_mir::kernel_safety::kernel_arg_index(module, name)
             && let Some(MirOperand::Place(MirPlace::Temp(TempId(id)))) =
