@@ -117,11 +117,13 @@ pub(crate) fn generate(
     Ok(count)
 }
 
-fn intrinsic_module_docs() -> [(
+type IntrinsicModuleDoc = (
     &'static str,
     &'static [(&'static str, &'static str)],
     &'static str,
-); 2] {
+);
+
+fn intrinsic_module_docs() -> [IntrinsicModuleDoc; 2] {
     [
         (
             "std.core",

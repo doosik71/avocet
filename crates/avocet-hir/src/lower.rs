@@ -3402,8 +3402,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                             self.lowerer.emit_error(
                                 ErrorCode::E4001,
                                 format!(
-                                    "Cannot propagate error type '{}' with '?' in function returning '{}'.",
-                                    err, fn_ret
+                                    "Cannot propagate error type '{err}' with '?' in function returning '{fn_ret}'."
                                 ),
                                 span,
                                 format!("error type '{err}' does not match '{fn_err}'"),

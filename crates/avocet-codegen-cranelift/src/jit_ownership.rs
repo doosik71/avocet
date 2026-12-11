@@ -1092,7 +1092,7 @@ fn cfg_body_supported(
     };
     // The payload type a `?` or `??` reads out of an optional or `Result` operand.
     let unwrapped_ty = |op: &MirOperand| {
-        let ty = operand_ty(op).filter(|ty| supported_ty(ty))?;
+        let ty = operand_ty(op).filter(supported_ty)?;
         match ty {
             Ty::Optional(inner) => Some(*inner),
             Ty::Result { ok, .. } => Some(*ok),

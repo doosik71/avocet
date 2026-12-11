@@ -159,14 +159,12 @@ impl PromoteFnSpec {
                 if let Some(elem_fn) = elem_promote_fn {
                     let _ = writeln!(
                         out,
-                        "  for elem in obj /* [{}] */ {{ enqueue_child(elem, {}) }}",
-                        elem_ty, elem_fn
+                        "  for elem in obj /* [{elem_ty}] */ {{ enqueue_child(elem, {elem_fn}) }}"
                     );
                 } else {
                     let _ = writeln!(
                         out,
-                        "  // shallow list promotion: primitive elements [{}]",
-                        elem_ty
+                        "  // shallow list promotion: primitive elements [{elem_ty}]"
                     );
                 }
             }

@@ -145,10 +145,7 @@ fn profile_thread_local_vs_shared_atomic_rc_200k() {
     let audit = scope.finish();
     assert!(audit.is_clean(), "RC profile leaked: {audit:?}");
 
-    eprintln!(
-        "[PROFILE RC 200k] thread_local={}us vs shared_atomic={}us",
-        tl_us, sa_us
-    );
+    eprintln!("[PROFILE RC 200k] thread_local={tl_us}us vs shared_atomic={sa_us}us");
 }
 
 #[test]
@@ -229,7 +226,6 @@ fn profile_deferred_drop_1m_and_frame_budget() {
     assert!(audit.is_clean(), "deferred budget leaked: {audit:?}");
 
     eprintln!(
-        "[PROFILE DEFERRED] 1M_nodes={:.2}ms | 10k_budget_256: slices={}, max_slice={}us",
-        deep_ms, slices, max_slice_us
+        "[PROFILE DEFERRED] 1M_nodes={deep_ms:.2}ms | 10k_budget_256: slices={slices}, max_slice={max_slice_us}us"
     );
 }

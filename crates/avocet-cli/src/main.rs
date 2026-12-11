@@ -703,7 +703,7 @@ fn run_doc(
         for path in paths {
             match load_source(&path) {
                 Ok(source) => {
-                    let module = avocet_hir::module_name_from_path(&source.name());
+                    let module = avocet_hir::module_name_from_path(source.name());
                     sources.push((module, source));
                 }
                 Err(code) => return code,
@@ -717,7 +717,7 @@ fn run_doc(
         match target {
             TargetInput::SingleFile(path) => match load_source(&path) {
                 Ok(source) => {
-                    let module = avocet_hir::module_name_from_path(&source.name());
+                    let module = avocet_hir::module_name_from_path(source.name());
                     sources.push((module, source));
                 }
                 Err(code) => return code,
@@ -1253,11 +1253,7 @@ fn workspace_build_cache(
     release: bool,
     emit_obj: bool,
     gpu: GpuBuild,
-    emit_llvm_ir: Option<&Path>,
 ) -> Option<BuildCache> {
-    if emit_llvm_ir.is_some() {
-        return None;
-    }
     let WorkspaceInput::Manifest(manifest_path) = input else {
         return None;
     };
@@ -1406,16 +1402,11 @@ fn run_build_dispatch(
             run_build(&p, &opts, release, gpu, emit_llvm_ir, error_format)
         }
         Ok(TargetInput::Workspace(mp)) => {
-            let cache = workspace_build_cache(
-                &mp,
-                package,
-                output,
-                target,
-                release,
-                emit_obj,
-                gpu,
-                emit_llvm_ir,
-            );
+            let cache = if emit_llvm_ir.is_none() {
+                workspace_build_cache(&mp, package, output, target, release, emit_obj, gpu)
+            } else {
+                None
+            };
             if let Some(cached) = &cache
                 && build_cache_hit(&cached.output, &cached.fingerprint)
             {
