@@ -1,6 +1,6 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.4.10
+spec_version: 0.4.11
 language: avocet
 file_extension: .avo
 cli: avocet
@@ -24,6 +24,7 @@ Avocet is a statically typed, natively compiled, heterogeneous language (CPU, WA
 3. **Word logical operators:** Use `and`, `or`, `not`. Never use `&&`, `||`, `!`.
 4. **Explicit boundaries, inferred bodies:** Function parameters and return types are mandatory; local `let` bindings infer types.
 5. **No implicit numeric casting:** Convert explicitly via constructors (`f64(n)`, `i64(u)`).
+6. **Preserve arithmetic intent:** For a fractional result from integer inputs, cast the operands before division (`f64(a) / f64(b)`). Casting the integer quotient retains its truncation.
 
 ---
 
@@ -367,6 +368,8 @@ pub fn torch_gelu(data: [f32]) -> Result<py.Object, PyError> {
 | `let x = 10;` | `let x = 10` | No semicolons |
 | `class Sub extends Base` | `struct` + `trait` + `impl` | Composition only |
 | `let f: f64 = int_val` | `let f: f64 = f64(int_val)` | No implicit casts |
+| Assigning to an immutable parameter | `let mut local = input`, then update `local` | `E2042`. A `mut` parameter writes into the caller's value |
+| Using `value: T?` or `Result<T, E>` as `T` | Use `??` with the fallback required by the task, or `?` when propagation is required and the return type supports it | `E4001`. The suggested default is a placeholder |
 | `return ffi.c_str_view(p)` | `return ffi.c_str_view(p).to_owned()` | `E6010` view escape |
 | `std.par.map(xs, \|x\| "{x}")` | Keep `std.par` pure / scalar only | `E5010` dynamic RC in kernel |
 | `", ".join(xs)` / `xs.sort()` / `s.length()` | `xs.join(", ")` / `xs.sorted()` / `s.len` | `E4008` (rename patch where safe) |
@@ -379,7 +382,7 @@ pub fn torch_gelu(data: [f32]) -> Result<py.Object, PyError> {
 
 1. **Query before coding:** Call `avocet_query_symbol` for standard library, C headers (`"c:header.h:fn"`), or Python modules (`"py:mod:fn"`) before guessing signatures.
 2. **Validate in memory first:** Before writing to disk, call `avocet_check(files, include_patches=true)` to receive AI-JSON diagnostics.
-3. **Apply deterministic patches:** If a diagnostic includes a patch with `safe_auto_apply: true`, invoke `avocet_apply_patch(file, patch_id)` before regenerating code.
+3. **Apply deterministic patches:** Consider the latest `safe_auto_apply: true` patches first. Pass `<diagnostic.id>:<patch.patch_id>` to `avocet_apply_patch` when the edit preserves the required behavior. Review edits that change a public signature, choose a fallback, or affect arithmetic semantics against the task.
 4. **Escalation guardrail:** If the same `(file, code, line)` error repeats twice or `escalation_recommended: true` is returned, stop guessing and ask the user with a structured summary.
 5. **Verify before saving:** Run `avocet_run_tests` to confirm inline `test` blocks and `ensures` postconditions pass before committing to disk.
 `pub extern fn` declares a native API signature without an Avocet body. These metadata-only declarations are used by the standard-library API docs generator; they are not executable foreign calls. Avocet code calls compiler-provided `std.*` APIs through their built-in definitions. For user C or Python functions, use `use c` or `use py` as described in [Zero-Cost C & Python FFI](#7-zero-cost-c--python-ffi).

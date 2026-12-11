@@ -2391,7 +2391,15 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                     } else if let Some(unified) = unify_branch_types(&then_hir.ty, &el.ty) {
                         unified
                     } else {
-                        self.expect_assignable(&then_hir.ty, &el.ty, el.span, "'if'/'else' branch");
+                        // The block's type comes from its tail expression. A cast patch
+                        // must edit that expression and keep the branch body intact.
+                        let span = match &el.kind {
+                            HirExprKind::Block(block) => {
+                                block.tail_expr.as_ref().map_or(el.span, |tail| tail.span)
+                            }
+                            _ => el.span,
+                        };
+                        self.expect_assignable(&then_hir.ty, &el.ty, span, "'if'/'else' branch");
                         then_hir.ty.clone()
                     }
                 } else {

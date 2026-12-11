@@ -12,6 +12,10 @@ Avocet의 핵심 성능 KPI와 바이브 코딩 효율을 정량적으로 추적
 
 Windows x64와 NVIDIA GeForce RTX 5080에서 CPU AVX는 19 ms, CUDA는 6 ms였다. CUDA 측정에서 HAL 추적은 다섯 번 모두 GPU에서 실행됐음을 확인했다. 호스트 코드는 Cranelift 대체 경로로 링크했고 런타임은 Rust Release 프로필로 빌드했다.
 
+## 실제 LLM 자가 치유 (Week 68)
+
+[100개 과제 하네스와 재생 방법](self_healing/README.md) · [측정 보고서](ai_self_healing_week68_report.md)
+
 ## 핵심 검증 지표 (KPI)
 
 | 영역 | 목표 지표 | 검증 시점 |

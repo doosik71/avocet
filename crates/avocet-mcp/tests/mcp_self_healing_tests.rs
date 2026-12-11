@@ -99,6 +99,46 @@ fn mcp_stdio_handshake_lists_tools_and_serves_embedded_compact_spec() {
 }
 
 #[test]
+fn branch_type_patch_casts_the_tail_and_preserves_the_block() {
+    let mut server = McpServer::new();
+    let file = "branch_cast.avo";
+    let source = r#"fn choose(use_rate: bool, rate: f64, count: i64) -> f64 {
+    return if use_rate {
+        rate
+    } else {
+        let fallback = count + 1
+        fallback
+    }
+}
+
+test "keeps both branch values" {
+    assert choose(true, 1.5, 3) == 1.5
+    assert choose(false, 1.5, 3) == 4.0
+}
+"#;
+    let check = server
+        .tool_check(json!({"files": [{"path":file, "content":source}]}))
+        .unwrap();
+    let diagnostics = check["diagnostics"].as_array().unwrap();
+    let mismatch = diagnostics
+        .iter()
+        .find(|diag| diag["code"] == "E4001")
+        .unwrap();
+    let patch = &mismatch["patches"][0];
+    assert_eq!(patch["edits"][0]["replacement"], "f64(fallback)");
+    let id = format!(
+        "{}:{}",
+        mismatch["id"].as_str().unwrap(),
+        patch["patch_id"].as_str().unwrap()
+    );
+    let response = server
+        .tool_apply_patch(json!({"file":file, "patch_id":id, "run_tests":true}))
+        .unwrap();
+    assert_eq!(response["check"]["status"], "ok", "{response}");
+    assert_eq!(response["tests"]["passed"], 1, "{response}");
+}
+
+#[test]
 fn self_healing_loop_completes_within_2_iterations_and_under_10ms() {
     let mut server = McpServer::new();
 

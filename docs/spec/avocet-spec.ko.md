@@ -1,6 +1,6 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.4.10-ko
+spec_version: 0.4.11-ko
 language: avocet
 file_extension: .avo
 cli: avocet
@@ -334,6 +334,9 @@ CPython을 프로세스 내 C-API로 직접 호출하며, 모든 Python 예외�
 | `class Child extends Base` | `struct` + `trait` + `impl` | 상속 없음, 조합만 허용 |
 | `let f: f64 = int_val` | `let f: f64 = f64(int_val)` | 암묵적 형변환 금지 |
 | `return ffi.c_str_view(p)` | `return ffi.c_str_view(p).to_owned()` | `E6010` 뷰 탈출 금지 |
+| 정수 두 값의 나눗셈으로 실수 비율 계산 | `f64(a) / f64(b)` | 나눈 뒤 형변환하면 이미 소수부가 잘린다 |
+| 불변 매개변수에 대입 | `let mut local = input`으로 지역 값을 만든 뒤 변경 | `E2042`. `mut` 매개변수로 바꾸면 호출자의 값이 변경된다 |
+| `T?` 또는 `Result<T, E>`를 `T`로 사용 | 요구사항에 맞는 기본값을 `??`로 지정하거나 반환 타입이 허용할 때 `?`로 전파 | `E4001`. 패치에 제시된 기본값은 검토가 필요한 예시 |
 | `std.par.map(xs, \|x\| "{x}")` | 순수 스칼라 연산만 유지 | `E5010` 커널 내 동적 RC 금지 |
 | `", ".join(xs)` / `xs.sort()` / `s.length()` | `xs.join(", ")` / `xs.sorted()` / `s.len` | `E4008` (안전한 경우 이름 변경 패치) |
 | `map`/`filter` 클로저 안의 `return` / `?` | `for` 루프 사용 | `E4015` 클로저 제어 흐름 |
@@ -345,6 +348,6 @@ CPython을 프로세스 내 C-API로 직접 호출하며, 모든 Python 예외�
 
 1. **추측 전 조회:** 외부 모듈·C 헤더(`"c:header.h:fn"`)·Python 모듈(`"py:mod:fn"`) 호출 전 `avocet_query_symbol`로 정확한 시그니처와 `requires` 계약을 확인한다.
 2. **가상 검증 우선:** 디스크 저장 전 `avocet_check(files, include_patches=true)`로 컴파일·Aliasing(`E2xxx`)·계약(`E3xxx`)을 검증한다.
-3. **결정적 패치 적용:** 진단에 `safe_auto_apply: true` 패치가 있으면 코드 재생성 없이 `avocet_apply_patch(file, patch_id)`를 우선 적용한다.
+3. **결정적 패치 적용:** 최신 진단의 `safe_auto_apply: true` 패치부터 검토한다. 요구 동작을 보존하는 경우 `avocet_apply_patch`에 `<diagnostic.id>:<patch.patch_id>`를 전달한다. 공개 시그니처, 기본값, 산술 동작을 바꾸는 편집은 요구사항과 대조한다.
 4. **에스컬레이션 규칙:** 동일 `(file, code, line)` 에러가 2회 연속 발생하거나 `escalation_recommended: true`가 반환되면 임의 수정을 멈추고 사용자에게 구조화된 선택지를 묻는다.
 5. **테스트 통과 후 저장:** `avocet_run_tests`로 관련 인라인 테스트 및 `ensures` 사후 조건 통과를 확인한 뒤 최종 반영한다.

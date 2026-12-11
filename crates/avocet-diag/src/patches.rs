@@ -381,11 +381,21 @@ pub enum TypeMismatchFix {
 
 fn wrap_for_postfix(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.contains(' ') && !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
-        format!("({trimmed})")
-    } else {
+    if trimmed.chars().all(|ch| ch.is_alphanumeric() || ch == '_') {
         trimmed.to_string()
+    } else {
+        // Even whitespace-free expressions and expressions whose first and
+        // last tokens are parentheses can contain top-level operators.
+        format!("({trimmed})")
     }
+}
+
+#[cfg(test)]
+#[test]
+fn propagation_groups_compound_operands() {
+    assert_eq!(wrap_for_postfix("maybe_value"), "maybe_value");
+    assert_eq!(wrap_for_postfix("left??right"), "(left??right)");
+    assert_eq!(wrap_for_postfix("(left) ?? (right)"), "((left) ?? (right))");
 }
 
 /// Builds an RFC-0002 `E4001` (`type_mismatch`) diagnostic with exact expected/actual types
