@@ -356,6 +356,54 @@ fn sibling_module_files_resolve_outside_a_package() {
 }
 
 #[test]
+fn indexed_std_sources_do_not_shadow_builtin_imports() {
+    let dir = scratch("std_imports");
+    let main = dir.join("example.avo");
+    write(
+        &dir.join("stdlib/std/arena.avo"),
+        include_str!("../../../stdlib/std/arena.avo"),
+    );
+    let source = concat!(
+        "use std.arena\n\n",
+        "test \"pool length\" {\n",
+        "    let mut p = Pool.new<i64>()\n",
+        "    p.insert(1)\n",
+        "    assert p.len() == 1\n",
+        "    assert p.len == 1\n",
+        "}\n",
+    );
+    write(&main, source);
+
+    let mut server = LspServer::new();
+    server.load_workspace_dir(&dir).unwrap();
+    let diagnostics = open(&mut server, &main);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+
+    let changed_source = source.replace(
+        "    assert p.len == 1\n",
+        "    assert p.len == 1\n    assert p.invalid_symbol == 1\n    print(\"{p.lend}\")\n",
+    );
+    let response = server.handle_message(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didChange",
+        "params": {
+            "textDocument": { "uri": path_to_uri(&main), "version": 2 },
+            "contentChanges": [{ "text": changed_source }],
+        },
+    }));
+    let diagnostics = response[0]["params"]["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    for (diagnostic, field) in diagnostics.iter().zip(["invalid_symbol", "lend"]) {
+        assert_eq!(diagnostic["code"], "E4008");
+        assert_eq!(
+            diagnostic["message"],
+            format!("Unknown field '{field}' on struct 'std.arena.Pool'.")
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn package_submodule_definitions_and_tests_use_manifest_exports() {
     let dir = scratch("exports");
     let main = dir.join("app/src/main.avo");

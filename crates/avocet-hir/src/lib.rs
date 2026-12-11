@@ -255,6 +255,35 @@ fn bad(
     }
 
     #[test]
+    fn reports_unknown_fields_on_lists_maps_and_strings() {
+        let source = SourceFile::new(
+            "collection_fields.avo",
+            r#"
+fn check_fields(items: [i64], entries: {str: i64}, text: str) {
+    assert items.len == items.len()
+    assert entries.len == 0
+    assert text.len == 0
+    assert [1, 2, 3].invalid_symbol == 3
+    assert entries.invalid_symbol == 0
+    assert text.invalid_symbol == 0
+}
+"#,
+        );
+        let parsed = avocet_parser::parse(&source);
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let hir = lower_and_check(&source, &parsed.program);
+        assert_eq!(hir.diagnostics.len(), 3, "{:?}", hir.diagnostics);
+        for diagnostic in &hir.diagnostics {
+            assert_eq!(diagnostic.code.as_str(), "E4008");
+            assert!(
+                diagnostic
+                    .message
+                    .starts_with("Unknown field 'invalid_symbol'")
+            );
+        }
+    }
+
+    #[test]
     fn allows_value_equality_and_none_comparisons() {
         let src = SourceFile::new(
             "eq_allowed.avo",

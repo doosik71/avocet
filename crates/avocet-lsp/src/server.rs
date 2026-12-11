@@ -229,9 +229,6 @@ impl LspServer {
     /// Outside a package, `use a.b` names the file `a/b.avo` beside the file using it (as in a
     /// single-file `avocet build`) or beside a directory above it. Loads it under that name.
     fn load_sibling_module(&mut self, file_key: &str, module: &str) -> Option<String> {
-        if module == "std" || module.starts_with("std.") || module.contains(':') {
-            return None;
-        }
         let relative: PathBuf = module.split('.').collect();
         let mut dir = Path::new(file_key).parent();
         while let Some(d) = dir {
@@ -566,6 +563,11 @@ impl LspServer {
         let outside_package = matches!(self.file_manifest.get(file_key), Some(None));
         let mut resolved = Vec::new();
         for imp in &parsed.imports {
+            // Workspace indexing can discover std reference sources. Built-in imports
+            // still use the compiler's standard-library semantics.
+            if imp == "std" || imp.starts_with("std.") || imp.contains(':') {
+                continue;
+            }
             let dep_key = match self.module_to_key.get(imp) {
                 Some(k) if outside_package => Some(k.clone()),
                 None if outside_package => self.load_sibling_module(file_key, imp),

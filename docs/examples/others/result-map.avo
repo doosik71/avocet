@@ -1,0 +1,18 @@
+enum E { Bad }
+
+fn v(p: i32) -> Result<i32, E> {
+    return Ok(p)
+}
+
+pub fn main() {
+    print("{v(5).map(|p| p * 2) ?? -1}")
+}
+
+test "결과" {
+    let correct = match v(5).map(|p| p * 2) {
+        Ok(value) => value == 10
+        Err(_) => false
+    }
+
+    assert correct
+}

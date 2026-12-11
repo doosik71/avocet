@@ -1,4 +1,5 @@
-// use extended
+use extended
+
 pub fn add(a: i64, b: i64) -> i64 {
     return a + b
 }
@@ -13,6 +14,18 @@ pub fn multiply(a: i64, b: i64) -> i64 {
 
 pub fn divide(a: i64, b: i64) -> i64 {
     return a / b
+}
+
+pub fn power(a: i64, b: i64) -> i64 {
+    return extended.power(a, b)
+}
+
+pub fn modulo(a: i64, b: i64) -> i64 {
+    return extended.modulo(a, b)
+}
+
+pub fn abs(a: i64) -> i64 {
+    return extended.abs(a)
 }
 
 test "더하기" {

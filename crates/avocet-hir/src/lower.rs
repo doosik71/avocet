@@ -2758,26 +2758,47 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                             Ty::Error
                         }
                     }
-                } else if name == "std.arena.Pool" && field.name == "len" {
-                    // `p.len` reads like `xs.len`; code generation implements it as `p.len()`.
-                    return HirExpr {
-                        kind: HirExprKind::Call {
-                            callee: HirCallee::Method {
-                                receiver: Box::new(checked_base),
-                                method: "len".into(),
-                                is_mut_self: false,
-                                param_muts: Vec::new(),
+                } else if name == "std.arena.Pool" {
+                    if field.name == "len" {
+                        // `p.len` reads like `xs.len`; code generation implements it as `p.len()`.
+                        return HirExpr {
+                            kind: HirExprKind::Call {
+                                callee: HirCallee::Method {
+                                    receiver: Box::new(checked_base),
+                                    method: "len".into(),
+                                    is_mut_self: false,
+                                    param_muts: Vec::new(),
+                                },
+                                args: Vec::new(),
                             },
-                            args: Vec::new(),
-                        },
-                        ty: Ty::I64,
-                        span,
-                    };
+                            ty: Ty::I64,
+                            span,
+                        };
+                    }
+                    self.lowerer.emit_error(
+                        ErrorCode::E4008,
+                        format!("Unknown field '{}' on struct '{name}'.", field.name),
+                        field.span,
+                        "'std.arena.Pool' has the 'len' property",
+                    );
+                    Ty::Error
                 } else {
                     Ty::Error
                 }
             }
             Ty::List(_) | Ty::Map { .. } | Ty::Str if field.name == "len" => Ty::I64,
+            Ty::List(_) | Ty::Map { .. } | Ty::Str => {
+                self.lowerer.emit_error(
+                    ErrorCode::E4008,
+                    format!(
+                        "Unknown field '{}' on type '{}'.",
+                        field.name, checked_base.ty
+                    ),
+                    field.span,
+                    "the only field-style property on this type is 'len'",
+                );
+                Ty::Error
+            }
             Ty::Tuple(elems) => {
                 if let Ok(idx) = field.name.parse::<usize>() {
                     if let Some(elem_ty) = elems.get(idx) {

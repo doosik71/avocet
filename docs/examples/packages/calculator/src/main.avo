@@ -18,3 +18,7 @@ test "합계" {
 test "절대값" {
     assert arx.abs(-3) == 3
 }
+
+test "절대값" {
+    assert ar.abs(-3) == 3
+}

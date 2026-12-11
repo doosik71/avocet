@@ -1,0 +1,25 @@
+fn add5(x: i64) -> i64 {
+    return x + 5
+}
+
+pub fn main() {
+    let f = add5          // f: fn(i64) -> i64
+    // let out = [1, 2, 3].map(f)   // E4001
+}
+
+test "배열비교" {
+    assert [1, 2, 3] == [1, 2, 3]
+}
+
+test "배열비교" {
+    assert [1, 2, 3] != [1, 2, 4]
+}
+
+test "클로저" {
+    assert [1, 2, 3].map(add5) == [6, 7, 8]
+}
+
+test "클로저" {
+    let f = add5
+    assert [1, 2, 3].map(|x| f(x)) == [6, 7, 8]
+}

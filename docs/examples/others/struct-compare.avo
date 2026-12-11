@@ -1,0 +1,13 @@
+struct person {
+    name: str
+    age: i16
+}
+
+test "비교" {
+    assert none != person { name: "Alice", age: 30 }
+}
+
+test "비교" {
+    let p: person? = person { name: "Alice", age: 30 }
+    assert p != none
+}

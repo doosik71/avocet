@@ -1,0 +1,20 @@
+use std.arena
+
+pub fn main() {
+    let mut p = Pool.new<i64>()
+    p.insert(1)
+    print("{p.len()}")   // check: ok  /  run: 성공  /  extension: 정상
+    print("{p.len}")     // check: ok  /  run: 성공  /  extension: 오류
+}
+
+test "list length" {
+    assert [1, 2, 3].len() == 3
+    assert [1, 2, 3].len == 3
+}
+
+test "pool length" {
+    let mut p = Pool.new<i64>()
+    p.insert(1)
+    assert p.len() == 1
+    assert p.len == 1
+}

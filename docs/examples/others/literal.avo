@@ -1,0 +1,5 @@
+use std.arena
+
+test "literal" {
+    assert "l={[1, 2, 3].map(|n| n.to_str()).join(",")}" == "l=1,2,3"
+}
