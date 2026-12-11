@@ -1405,7 +1405,10 @@ impl<'a> CfgFnBuilder<'a> {
                 };
                 let rvalue = MirRvalue::Call {
                     callee: if let Some(ty) = json_ty {
-                        format!("{callee_name}${}", serde_json::to_string(ty).expect("serializable MIR type"))
+                        format!(
+                            "{callee_name}${}",
+                            serde_json::to_string(ty).expect("serializable MIR type")
+                        )
                     } else {
                         callee_name.clone()
                     },

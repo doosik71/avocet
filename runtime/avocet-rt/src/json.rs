@@ -79,6 +79,11 @@ fn record(words: impl ExactSizeIterator<Item = u64>) -> u64 {
 }
 
 /// Serializes a borrowed Avocet value whose layout matches `layout`.
+///
+/// # Safety
+/// `layout` must point to a valid Avocet string containing a compiler-generated
+/// JSON layout. `word` and all reachable values must match that layout and remain
+/// valid until the call returns.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn avocet_json_encode(word: u64, layout: *const u8) -> *mut u8 {
     let layout = unsafe { schema(layout) };
@@ -87,6 +92,10 @@ pub unsafe extern "C" fn avocet_json_encode(word: u64, layout: *const u8) -> *mu
 }
 
 /// Parses one Avocet string using a compiler layout descriptor. Returns an owned `Result`.
+///
+/// # Safety
+/// `raw` and `layout` must point to valid Avocet strings for the duration of the
+/// call. `layout` must contain a compiler-generated JSON layout for the result payload.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn avocet_json_decode(raw: *const u8, layout: *const u8) -> *mut u8 {
     let layout = unsafe { schema(layout) };
@@ -356,7 +365,11 @@ impl<'a, 'de> Visitor<'de> for Seed<'a> {
                         return Err(de::Error::custom(format_args!("missing field `{name}`")));
                     }
                 }
-                record(items.into_iter().map(|item| item.expect("checked field").take()))
+                record(
+                    items
+                        .into_iter()
+                        .map(|item| item.expect("checked field").take()),
+                )
             }
             JsonType::Map(elem) => {
                 let map = avocet_map_new(ValueKind::String, elem.map_kind());

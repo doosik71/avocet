@@ -261,7 +261,11 @@ fn run_component(python: &str, mode: &str, path: &Path) -> std::process::Output 
         .arg(path)
         .output()
         .unwrap();
-    assert!(run.status.success(), "{}", String::from_utf8_lossy(&run.stderr));
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
     run
 }
 
@@ -272,7 +276,12 @@ fn build_component(source: &Path, output: &Path) {
         .arg(source)
         .output()
         .unwrap();
-    assert!(build.status.success(), "{}\n{}", String::from_utf8_lossy(&build.stdout), String::from_utf8_lossy(&build.stderr));
+    assert!(
+        build.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
 }
 
 #[test]
@@ -280,7 +289,10 @@ fn component_canonical_abi_round_trips_aggregate_values() {
     let dir = temp_file("component_values", "");
     fs::create_dir(&dir).unwrap();
     let wasm = dir.join("values.wasm");
-    build_component(&workspace_root().join("tests/wasm/component_values.avo"), &wasm);
+    build_component(
+        &workspace_root().join("tests/wasm/component_values.avo"),
+        &wasm,
+    );
     if let Some(python) = python_with_wasmtime() {
         run_component(python, "values", &wasm.with_extension("component.wasm"));
     }
@@ -313,22 +325,31 @@ fn week_50_file_path_and_time_tests_run_with_wasip2() {
     let source = avocet_diag::SourceFile::new("std_fs_path_time.avo", runner.clone());
     let parsed = avocet_parser::parse(&source);
     assert!(parsed.diagnostics.is_empty());
-    let cases = parsed.program.items.iter().filter_map(|item| match item {
-        avocet_parser::ast::Item::Test(test) => Some(test),
-        _ => None,
-    }).collect::<Vec<_>>();
+    let cases = parsed
+        .program
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            avocet_parser::ast::Item::Test(test) => Some(test),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
 
     // Compile the same assertions as guest functions and drive them through a WIT export.
     assert_eq!(cases.len(), 5);
     for (i, case) in cases.iter().enumerate().rev() {
-        runner.replace_range(case.span.start..case.body.span.start, &format!("fn wasi_case_{i}() "));
+        runner.replace_range(
+            case.span.start..case.body.span.start,
+            &format!("fn wasi_case_{i}() "),
+        );
     }
     runner.push_str("\npub fn run_cases() -> bool {\n");
     for i in 0..cases.len() {
         writeln!(runner, "    wasi_case_{i}()").unwrap();
     }
     runner.push_str("    return true\n}\n");
-    runner.push_str(r#"
+    runner.push_str(
+        r#"
 pub fn can_write(destination: str) -> bool {
     return fs.write_new(destination, "") == Ok(())
 }
@@ -337,7 +358,8 @@ pub fn main() {
     assert run_cases()
     print("WASI fs and time passed")
 }
-"#);
+"#,
+    );
     let guest = dir.join("week62_fs.avo");
     let wasm = dir.join("system.wasm");
     fs::write(&guest, runner).unwrap();

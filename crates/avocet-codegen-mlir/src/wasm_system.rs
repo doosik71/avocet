@@ -76,9 +76,11 @@ pub(super) fn link(program: Vec<u8>) -> Result<Vec<u8>, String> {
     let result: Result<Vec<u8>, Box<dyn std::error::Error>> = (|| {
         let program = Component::from_bytes("avocet-program", program)?;
         let service = Component::from_bytes("avocet-system", RUNTIME)?;
-        let (import, _) = program.import_by_name(INTERFACE)
+        let (import, _) = program
+            .import_by_name(INTERFACE)
             .ok_or("compiled program did not import its system runtime")?;
-        let (export, ..) = service.export_by_name(INTERFACE)
+        let (export, ..) = service
+            .export_by_name(INTERFACE)
             .ok_or("compiled system runtime lacks its interface export")?;
         let mut graph = CompositionGraph::new();
         let service = graph.add_component(service)?;
@@ -86,7 +88,12 @@ pub(super) fn link(program: Vec<u8>) -> Result<Vec<u8>, String> {
         let service = graph.instantiate(service)?;
         let program = graph.instantiate(program)?;
         graph.connect(service, Some(export), program, import)?;
-        graph.encode(EncodeOptions { define_components: true, export: Some(program), validate: true })
+        graph
+            .encode(EncodeOptions {
+                define_components: true,
+                export: Some(program),
+                validate: true,
+            })
             .map_err(Into::into)
     })();
     result.map_err(|e: Box<dyn std::error::Error>| format!("system runtime linking: {e}"))

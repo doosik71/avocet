@@ -578,11 +578,21 @@ fn shipped_examples_report_native_and_wasm_support() {
         .arg(&wasm)
         .output()
         .unwrap();
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("avocet.str_interp"), "{stderr}");
+    assert_success(&out, "avocet build hello.avo for wasm32-wasip2");
+    let component = wasm.with_extension("component.wasm");
+    let wit = wasm.with_extension("wit");
     assert!(
-        !wasm.exists(),
-        "unsupported WebAssembly build wrote a binary"
+        fs::read(&wasm)
+            .unwrap()
+            .starts_with(b"\0asm\x01\x00\x00\x00")
     );
+    assert!(
+        fs::read(&component)
+            .unwrap()
+            .starts_with(b"\0asm\x0d\x00\x01\x00")
+    );
+    assert!(fs::read_to_string(&wit).unwrap().contains("world hello {"));
+    for path in [wasm, component, wit] {
+        fs::remove_file(path).unwrap();
+    }
 }

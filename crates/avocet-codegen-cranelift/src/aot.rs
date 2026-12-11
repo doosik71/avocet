@@ -1220,8 +1220,14 @@ fn collect_json_layouts(
 ) -> Result<(), String> {
     if f.sig.generic_params.is_empty() {
         for inst in f.cfg.blocks.iter().flat_map(|block| &block.insts) {
-            if let MirInst::Assign { rvalue: MirRvalue::Call { callee, .. }, .. }
-            | MirInst::Eval { rvalue: MirRvalue::Call { callee, .. }, .. } = inst
+            if let MirInst::Assign {
+                rvalue: MirRvalue::Call { callee, .. },
+                ..
+            }
+            | MirInst::Eval {
+                rvalue: MirRvalue::Call { callee, .. },
+                ..
+            } = inst
                 && let Some(schema) = crate::jit::jit_json::descriptor(callee, structs)?
             {
                 out.insert(schema);

@@ -114,7 +114,11 @@ pub(crate) fn inline_imported_consts(
 pub(crate) fn prepare_program(raw: &MirProgram) -> MirProgram {
     let mut mir = monomorphize_program(raw);
     jit_ownership::specialize_cfg_records(&mut mir);
-    if let Some(error) = mir.imported_structs.iter().find(|def| def.name == "std.json.JsonError") {
+    if let Some(error) = mir
+        .imported_structs
+        .iter()
+        .find(|def| def.name == "std.json.JsonError")
+    {
         mir.structs.push(error.clone());
     }
     let literals = const_literals(&mir);
@@ -150,12 +154,12 @@ pub(crate) fn prepare_program(raw: &MirProgram) -> MirProgram {
     mir
 }
 use jit_ownership::{compile_record_scanners, optional_inner, stack_object};
+#[path = "jit_json.rs"]
+pub(crate) mod jit_json;
 #[path = "jit_py.rs"]
 mod jit_py;
 #[path = "jit_sys.rs"]
 mod jit_sys;
-#[path = "jit_json.rs"]
-pub(crate) mod jit_json;
 pub(crate) use jit_ffi::{
     FfiLinkOptions, ForeignFnTable, declare_foreign_fns, load_foreign_symbols,
 };
@@ -2955,7 +2959,8 @@ fn compile_native_cfg_body<M: Module>(
                 (site.unwrap_or(*span), "field_assign")
             } else {
                 (
-                    site.or_else(|| struct_sites.get(target).copied()).unwrap_or(*span),
+                    site.or_else(|| struct_sites.get(target).copied())
+                        .unwrap_or(*span),
                     "construct",
                 )
             };

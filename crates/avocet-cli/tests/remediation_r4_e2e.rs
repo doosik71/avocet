@@ -160,7 +160,11 @@ test "scoped tuple ownership and timeout" {
     let (left, right) = pair
     assert left == "ok:first"
     assert right == "ok:second"
-    assert fetch_with_timeout("fast") == Ok("ok:fast")
+    let fetched = match fetch_with_timeout("fast") {
+        Ok(value) => value == "ok:fast"
+        Err(_) => false
+    }
+    assert fetched
     assert nested_timeout() == Err("task timed out")
 }
 "#

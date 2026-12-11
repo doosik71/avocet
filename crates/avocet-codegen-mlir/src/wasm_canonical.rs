@@ -10,8 +10,8 @@ use wit_parser::{
 };
 
 use super::wasm_emit::{
-    FN_ALLOC, FN_LIST_NEW, LIST_BUFFER, WasmFuncSig, WasmValType, finalize_wasm_body,
-    wasm_i32, wasm_indexed, write_u32_leb,
+    FN_ALLOC, FN_LIST_NEW, LIST_BUFFER, WasmFuncSig, WasmValType, finalize_wasm_body, wasm_i32,
+    wasm_indexed, write_u32_leb,
 };
 
 type ExportBody = (String, WasmFuncSig, Vec<u8>);
@@ -34,7 +34,11 @@ pub(super) fn export_wrappers<'a>(
             let core = lookup(&f.name)
                 .ok_or_else(|| format!("WIT export '{}' has no matching core function", f.name))?;
             let (sig, code) = encode(resolve, &size, f, core.0, core.1, imports)?;
-            result.push((f.legacy_core_export_name(Some(&interface)).into_owned(), sig, code));
+            result.push((
+                f.legacy_core_export_name(Some(&interface)).into_owned(),
+                sig,
+                code,
+            ));
         }
     }
     Ok(result)
@@ -69,7 +73,10 @@ fn encode(
         imports,
     };
     if function.params.len() != native.params.len() {
-        return Err(format!("core argument count does not match WIT export '{}'", function.name));
+        return Err(format!(
+            "core argument count does not match WIT export '{}'",
+            function.name
+        ));
     }
     let mut mutable = Vec::new();
     let types = function.params.iter().map(|(_, ty)| ty);
@@ -81,8 +88,8 @@ fn encode(
             w.lift_flat(ty, &mut input)?;
         }
         if native.params[i].attrs.iter().any(|(key, value)| {
-            key == "avocet.ownership" &&
-                matches!(value, crate::MlirAttr::Str(ownership) if ownership == "mut")
+            key == "avocet.ownership"
+                && matches!(value, crate::MlirAttr::Str(ownership) if ownership == "mut")
         }) {
             let arg = w.save(w.value_type(ty)?);
             let slot = w.alloc_fixed(8);
@@ -104,7 +111,10 @@ fn encode(
             w.save(w.value_type(ty)?)
         } else {
             let Shape::Record(results) = w.shape(ty)? else {
-                return Err(format!("mutable parameters need a tuple result in '{}'", function.name));
+                return Err(format!(
+                    "mutable parameters need a tuple result in '{}'",
+                    function.name
+                ));
             };
             let original = if native.return_ty.is_some() {
                 Some(w.save(w.value_type(&results[0])?))
@@ -201,17 +211,28 @@ impl Wrapper<'_> {
                 TypeDefKind::Record(record) => Record(record.fields.iter().map(|f| f.ty).collect()),
                 TypeDefKind::Tuple(tuple) => Record(tuple.types.clone()),
                 TypeDefKind::Option(ty) => Variant(self::Variant {
-                    cases: vec![None, Some(*ty)], tag: Int::U8, optional: true, inline_fields: false,
+                    cases: vec![None, Some(*ty)],
+                    tag: Int::U8,
+                    optional: true,
+                    inline_fields: false,
                 }),
                 TypeDefKind::Result(result) => Variant(self::Variant {
-                    cases: vec![result.ok, result.err], tag: Int::U8, optional: false, inline_fields: false,
+                    cases: vec![result.ok, result.err],
+                    tag: Int::U8,
+                    optional: false,
+                    inline_fields: false,
                 }),
                 TypeDefKind::Enum(en) => Variant(self::Variant {
-                    cases: vec![None; en.cases.len()], tag: en.tag(), optional: false, inline_fields: false,
+                    cases: vec![None; en.cases.len()],
+                    tag: en.tag(),
+                    optional: false,
+                    inline_fields: false,
                 }),
                 TypeDefKind::Variant(variant) => Variant(self::Variant {
                     cases: variant.cases.iter().map(|case| case.ty).collect(),
-                    tag: variant.tag(), optional: false, inline_fields: true,
+                    tag: variant.tag(),
+                    optional: false,
+                    inline_fields: true,
                 }),
                 other => return Err(format!("unsupported Avocet canonical ABI type: {other:?}")),
             },
@@ -269,28 +290,34 @@ impl Wrapper<'_> {
     }
 
     fn avocet_load(&mut self, ty: &Type, offset: u32) -> Result<(), String> {
-        self.mem(match self.value_type(ty)? {
-            WasmValType::I32 => 0x28,
-            WasmValType::I64 => 0x29,
-            WasmValType::F32 => 0x2A,
-            WasmValType::F64 => 0x2B,
-        }, offset);
+        self.mem(
+            match self.value_type(ty)? {
+                WasmValType::I32 => 0x28,
+                WasmValType::I64 => 0x29,
+                WasmValType::F32 => 0x2A,
+                WasmValType::F64 => 0x2B,
+            },
+            offset,
+        );
         Ok(())
     }
 
     fn avocet_store(&mut self, ty: &Type, offset: u32) -> Result<(), String> {
-        self.mem(match self.value_type(ty)? {
-            WasmValType::I32 => 0x36,
-            WasmValType::I64 => 0x37,
-            WasmValType::F32 => 0x38,
-            WasmValType::F64 => 0x39,
-        }, offset);
+        self.mem(
+            match self.value_type(ty)? {
+                WasmValType::I32 => 0x36,
+                WasmValType::I64 => 0x37,
+                WasmValType::F32 => 0x38,
+                WasmValType::F64 => 0x39,
+            },
+            offset,
+        );
         Ok(())
     }
 
     fn lift_flat(&mut self, ty: &Type, input: &mut u32) -> Result<(), String> {
         match self.shape(ty)? {
-            Shape::Scalar(_, ..) => {
+            Shape::Scalar(..) => {
                 self.get(*input);
                 *input += 1;
             }
@@ -353,7 +380,9 @@ impl Wrapper<'_> {
             }
             Shape::Record(fields) => {
                 let record = self.alloc_fixed((fields.len() * 8) as u32);
-                for (i, (field_offset, field)) in self.size.field_offsets(&fields).into_iter().enumerate() {
+                for (i, (field_offset, field)) in
+                    self.size.field_offsets(&fields).into_iter().enumerate()
+                {
                     self.get(record);
                     self.lift_memory(field, ptr, offset + field_offset.size_wasm32() as u32)?;
                     self.avocet_store(field, (i * 8) as u32)?;
@@ -364,8 +393,13 @@ impl Wrapper<'_> {
                 self.get(ptr);
                 self.mem(variant.tag_load(), offset);
                 let tag = self.save(WasmValType::I32);
-                let payload = self.size.payload_offset(variant.tag, variant.cases.iter().map(Option::as_ref)).size_wasm32() as u32;
-                self.lift_variant(&variant, tag, |w, case| w.lift_memory(case, ptr, offset + payload))?;
+                let payload = self
+                    .size
+                    .payload_offset(variant.tag, variant.cases.iter().map(Option::as_ref))
+                    .size_wasm32() as u32;
+                self.lift_variant(&variant, tag, |w, case| {
+                    w.lift_memory(case, ptr, offset + payload)
+                })?;
             }
         }
         Ok(())
@@ -377,11 +411,20 @@ impl Wrapper<'_> {
             return;
         }
         let bits = match from {
-            F32 => { self.op(&[0xBC]); I32 }
-            F64 => { self.op(&[0xBD]); I64 }
+            F32 => {
+                self.op(&[0xBC]);
+                I32
+            }
+            F64 => {
+                self.op(&[0xBD]);
+                I64
+            }
             other => other,
         };
-        let target = match to { F32 | I32 => I32, F64 | I64 => I64 };
+        let target = match to {
+            F32 | I32 => I32,
+            F64 | I64 => I64,
+        };
         match (bits, target) {
             (I64, I32) => self.op(&[0xA7]),
             (I32, I64) => self.op(&[0xAD]),
@@ -394,14 +437,23 @@ impl Wrapper<'_> {
         }
     }
 
-    fn inline_variant_fields(&self, variant: &Variant, ty: &Type) -> Result<Option<Vec<Type>>, String> {
+    fn inline_variant_fields(
+        &self,
+        variant: &Variant,
+        ty: &Type,
+    ) -> Result<Option<Vec<Type>>, String> {
         Ok(match self.shape(ty)? {
             Shape::Record(fields) if variant.inline_fields => Some(fields),
             _ => None,
         })
     }
 
-    fn lift_variant(&mut self, variant: &Variant, tag: u32, mut payload: impl FnMut(&mut Self, &Type) -> Result<(), String>) -> Result<(), String> {
+    fn lift_variant(
+        &mut self,
+        variant: &Variant,
+        tag: u32,
+        mut payload: impl FnMut(&mut Self, &Type) -> Result<(), String>,
+    ) -> Result<(), String> {
         self.i32(0);
         let result = self.save(WasmValType::I32);
         for (index, ty) in variant.cases.iter().enumerate() {
@@ -411,8 +463,16 @@ impl Wrapper<'_> {
             self.get(tag);
             self.i32(index as u32);
             self.op(&[0x46, 0x04, 0x40]);
-            let fields = ty.as_ref().map(|ty| self.inline_variant_fields(variant, ty)).transpose()?.flatten();
-            self.i32(8 + fields.as_ref().map_or(u32::from(ty.is_some()) * 8, |p| p.len() as u32 * 8));
+            let fields = ty
+                .as_ref()
+                .map(|ty| self.inline_variant_fields(variant, ty))
+                .transpose()?
+                .flatten();
+            self.i32(
+                8 + fields
+                    .as_ref()
+                    .map_or(u32::from(ty.is_some()) * 8, |p| p.len() as u32 * 8),
+            );
             self.alloc();
             self.set(result);
             self.get(result);
@@ -556,11 +616,18 @@ impl Wrapper<'_> {
             }
             Shape::List(elem) => self.lower_list(&elem, value, ptr, offset)?,
             Shape::Record(fields) => {
-                for (i, (field_offset, field)) in self.size.field_offsets(&fields).into_iter().enumerate() {
+                for (i, (field_offset, field)) in
+                    self.size.field_offsets(&fields).into_iter().enumerate()
+                {
                     self.get(value);
                     self.avocet_load(field, (i * 8) as u32)?;
                     let item = self.save(self.value_type(field)?);
-                    self.lower_memory(field, item, ptr, offset + field_offset.size_wasm32() as u32)?;
+                    self.lower_memory(
+                        field,
+                        item,
+                        ptr,
+                        offset + field_offset.size_wasm32() as u32,
+                    )?;
                 }
             }
             Shape::Variant(variant) => {
@@ -569,7 +636,10 @@ impl Wrapper<'_> {
                 let tag = self.save(WasmValType::I32);
                 self.get(tag);
                 self.mem(variant.tag_store(), offset);
-                let payload = self.size.payload_offset(variant.tag, variant.cases.iter().map(Option::as_ref)).size_wasm32() as u32;
+                let payload = self
+                    .size
+                    .payload_offset(variant.tag, variant.cases.iter().map(Option::as_ref))
+                    .size_wasm32() as u32;
                 for (index, case) in variant.cases.iter().enumerate() {
                     let Some(case) = case else { continue };
                     self.get(tag);
@@ -596,9 +666,9 @@ impl Wrapper<'_> {
         self.get(list);
         self.mem(0x28, 0);
         let len = self.save(WasmValType::I32);
-        if stride != 0 {
+        if let Some(max_len) = (i32::MAX as u32).checked_div(stride) {
             self.get(len);
-            self.i32(i32::MAX as u32 / stride);
+            self.i32(max_len);
             self.op(&[0x4B, 0x04, 0x40, 0x00, 0x0B]);
         }
         self.get(len);

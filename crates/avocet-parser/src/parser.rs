@@ -1952,8 +1952,12 @@ impl<'a> Parser<'a> {
                 | TokenKind::LBracket
                 | TokenKind::RBracket
                 | TokenKind::Question => {}
-                TokenKind::LParen | TokenKind::RParen | TokenKind::LBrace | TokenKind::RBrace
-                | TokenKind::Colon if adjacent => {}
+                TokenKind::LParen
+                | TokenKind::RParen
+                | TokenKind::LBrace
+                | TokenKind::RBrace
+                | TokenKind::Colon
+                    if adjacent => {}
                 _ => return false,
             }
             offset += 1;

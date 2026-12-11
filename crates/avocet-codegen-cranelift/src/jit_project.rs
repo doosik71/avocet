@@ -278,7 +278,9 @@ pub(crate) fn project_types(
     let mut structs = own_mir.structs.clone();
     if !structs.iter().any(|def| def.name == "std.json.JsonError")
         && let Some(error) = modules.iter().find_map(|(_, mir)| {
-            mir.imported_structs.iter().find(|def| def.name == "std.json.JsonError")
+            mir.imported_structs
+                .iter()
+                .find(|def| def.name == "std.json.JsonError")
         })
     {
         structs.push(error.clone());

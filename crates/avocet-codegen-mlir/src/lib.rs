@@ -228,9 +228,7 @@ pub fn emit_wasm_component(
     options: &MlirLowerOptions,
 ) -> Result<WasmComponentReport, String> {
     if let Some(what) = wasm_unsupported_std_use(program) {
-        return Err(format!(
-            "{what} is not available on wasm32-wasip2 yet"
-        ));
+        return Err(format!("{what} is not available on wasm32-wasip2 yet"));
     }
     let wit = generate_wit(program, &WitOptions::for_module(&options.module_name))?;
     let mut module = lower::lower_mir_for_wasm(program, options);
@@ -458,7 +456,9 @@ fn wasm_unsupported_std_use(program: &MirProgram) -> Option<String> {
                 } = inst
                     && MODULES.iter().any(|m| callee.starts_with(m))
                 {
-                    let callee = callee.split_once('$').map_or(callee.as_str(), |(name, _)| name);
+                    let callee = callee
+                        .split_once('$')
+                        .map_or(callee.as_str(), |(name, _)| name);
                     return Some(format!("'{callee}' (in '{}')", f.sig.name));
                 }
             }

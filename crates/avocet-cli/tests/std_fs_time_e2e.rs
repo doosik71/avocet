@@ -4,6 +4,7 @@
 //! 1. The file, path and clock tests pass on the Cranelift JIT (`avocet test`).
 //! 2. The file-report recipe prints the same report from Debug (Cranelift AOT) and `--release`
 //!    native binaries, and cleans up after itself.
+//!
 //! The WASI rerun of the same test bodies lives in `wasm_cli_e2e`.
 
 use std::path::{Path, PathBuf};
@@ -71,4 +72,3 @@ cleaned=true exists=false fast=true
     assert_success(&release, "avocet run --release");
     assert_eq!(stdout(&release), expected);
 }
-
