@@ -69,8 +69,7 @@ pub struct CoreFnDesc {
 // SAFETY: `addr` is the address of a `fn` item; it is never dereferenced as data.
 unsafe impl Sync for CoreFnDesc {}
 
-#[cfg(not(target_family = "wasm"))]
-use crate::net::{http::*, *};
+use crate::collections::avocet_list_drop_optional_str_lists;
 use crate::promote::avocet_promote_list;
 use crate::python::{avocet_py_error_drop, avocet_py_object_drop};
 use crate::task::{
@@ -84,6 +83,11 @@ use crate::values::{
     avocet_closure_capture, avocet_closure_drop, avocet_closure_entry, avocet_closure_new,
     avocet_invoke_i64_callback, avocet_map_copy, avocet_map_drop, avocet_map_get,
     avocet_map_insert, avocet_map_len, avocet_map_new,
+};
+#[cfg(not(target_family = "wasm"))]
+use crate::{
+    db::*,
+    net::{http::*, *},
 };
 use CoreAbi::{F64, I64};
 
@@ -104,6 +108,29 @@ macro_rules! core_fns {
 }
 
 core_fns! {
+    avocet_list_drop_optional_str_lists(I64);
+    #[cfg(not(target_family = "wasm"))]
+    avocet_db_drop(I64);
+    #[cfg(not(target_family = "wasm"))]
+    avocet_db_sqlite(I64, I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_db_postgres(I64, I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_db_acquire(I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_db_release(I64);
+    #[cfg(not(target_family = "wasm"))]
+    avocet_db_begin(I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_db_conn_query(I64, I64, I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_db_tx_query(I64, I64, I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_db_insert(I64, I64, I64, I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_db_commit(I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_db_rollback(I64) -> I64;
     #[cfg(not(target_family = "wasm"))]
     avocet_net_drop(I64);
     #[cfg(not(target_family = "wasm"))]

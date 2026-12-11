@@ -444,6 +444,7 @@ fn wasm_unsupported_std_use(program: &MirProgram) -> Option<String> {
         "std.json.",
         "std.net.",
         "std.http.",
+        "std.db.",
     ];
     let fns = program
         .functions

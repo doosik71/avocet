@@ -305,17 +305,19 @@ pub async fn fetch_dashboard(user_id: u64) -> Result<Dashboard, HttpError> {
 ```avocet
 use std.db
 
-pub async fn register_user(pool: db.Pool, email: str, age: u8) -> Result<u64, DbError>
-    requires email.contains("@")
+pub async fn register_user(pool: db.Pool, email: str, age: u8) -> Result<i64, str>
     requires age >= 14
 {
-    let mut conn = await pool.acquire()?
-    defer conn.release() // 함수 종료(정상/에러 무관) 시 커넥션 자동 반환
+    if not email.contains("@") { return Err("email must contain @") }
+    let conn = await pool.acquire()?
+    defer conn.release()
 
-    let mut tx = await conn.begin()?
+    let tx = await conn.begin()?
     let user_id = await tx.insert("users", {"email": email, "age": age})?
-    await tx.commit()?
+    let _ = await tx.commit()?
 
     return Ok(user_id)
 }
 ```
+
+[실행 가능한 예제](../examples/recipes/14-register-user.avo) · [데이터베이스 API](../../stdlib/std/db.md)

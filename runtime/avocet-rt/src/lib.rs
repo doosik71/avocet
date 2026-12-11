@@ -17,6 +17,8 @@ pub mod aot;
 pub mod arena;
 pub mod collections;
 pub mod core;
+#[cfg(not(target_family = "wasm"))]
+mod db;
 pub mod deferred;
 pub mod header;
 pub mod json;

@@ -1,0 +1,43 @@
+use std.db
+use std.env
+
+async fn postgres_checks(dsn: str) -> Result<(), str> {
+    let pool = db.postgres(dsn, 1)?
+    let conn = await pool.acquire()?
+    defer conn.release()
+    let _ = await conn.query("CREATE TEMP TABLE users (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, email TEXT UNIQUE, age INTEGER)", [])?
+    let tx = await conn.begin()?
+    let email = "o'connor@example.test"
+    let id = await tx.insert("users", {"email": email, "age": 21})?
+    assert id == 1
+    let _ = await tx.commit()?
+    let rows = await conn.query("SELECT email, age, NULL FROM users WHERE email = $1", [email])?
+    assert rows.len == 1 and rows[0][0] == Some(email) and rows[0][1] == Some("21")
+    assert rows[0][2] == none
+    let tx = await conn.begin()?
+    let duplicate = await tx.insert("users", {"email": email})
+    match duplicate {
+        Ok(_) => {
+            assert false
+        }
+        Err(_) => {}
+    }
+    let aborted = await tx.commit()
+    assert aborted != Ok(())
+    let _ = await tx.rollback()?
+    let rows = await conn.query("SELECT email FROM users", [])?
+    assert rows.len == 1
+    return Ok(())
+}
+
+test "PostgreSQL registration, binding and aborted transactions" {
+    let dsn = env.var("AVOCET_TEST_POSTGRES_URL") ?? ""
+    assert dsn.len > 0
+    match postgres_checks(dsn) {
+        Ok(_) => {}
+        Err(error) => {
+            print(error)
+            assert false
+        }
+    }
+}

@@ -19,8 +19,8 @@ pub mod query;
 pub mod resource;
 
 pub use cheader::{
-    CField, CFnSig, CHeader, CParam, CStruct, CTarget, CType, default_link_library, parse_c_header,
-    parse_c_header_for, resolve_header,
+    CField, CFnSig, CHeader, CParam, CStruct, CTarget, CType, default_link_library, load_c_header,
+    parse_c_header, parse_c_header_for, resolve_header,
 };
 pub use pystub::{
     PyFnSig, PyFunction, PyParam, PyParamKind, PyStubFile, PyStubSet, PySymbol, PyType,

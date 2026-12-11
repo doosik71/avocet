@@ -1294,7 +1294,7 @@ fn cfg_body_supported(
         if super::jit_json::runtime_symbol(callee).is_some() {
             return matches!(args, [arg] if !arg.pass_by_mut && op_supported(&arg.operand));
         }
-        if super::jit_values::is_network_call(callee) {
+        if super::jit_values::is_native_handle_call(callee) {
             return native_sys_call(callee).is_some()
                 && args
                     .iter()
@@ -2390,6 +2390,8 @@ pub(super) fn time_value(ty: &Ty) -> bool {
 pub(super) enum SysOp {
     /// A runtime function on 64-bit words; strings and boxes it returns are fresh.
     Core(&'static str),
+    /// A runtime function whose C ABI returns void.
+    CoreUnit(&'static str),
     /// `time.sleep(d)`: the runtime call, then `()`.
     Sleep,
     /// `time.sec(n)`, `ms`, `us`, `ns`: `n` times the unit in nanoseconds.
@@ -2417,7 +2419,7 @@ pub(super) enum SysOp {
 impl SysOp {
     pub(super) fn symbol(self) -> Option<&'static str> {
         match self {
-            SysOp::Core(symbol) => Some(symbol),
+            SysOp::Core(symbol) | SysOp::CoreUnit(symbol) => Some(symbol),
             SysOp::Sleep => Some("avocet_time_sleep_ns"),
             SysOp::Elapsed => Some("avocet_time_now_ns"),
             _ => None,
@@ -2430,8 +2432,14 @@ const NANOS_PER_SEC: i64 = 1_000_000_000;
 /// The operation a `std.fs.*`, `std.path.*` or `std.time.*` call lowers to.
 pub(super) fn native_sys_call(callee: &str) -> Option<SysOp> {
     let runtime = |prefix: &str, name: &str| {
-        avocet_rt::core_fn_index(&format!("{prefix}{name}"))
-            .map(|idx| SysOp::Core(avocet_rt::CORE_FNS[idx].name))
+        avocet_rt::core_fn_index(&format!("{prefix}{name}")).map(|idx| {
+            let runtime = &avocet_rt::CORE_FNS[idx];
+            if runtime.ret.is_some() {
+                SysOp::Core(runtime.name)
+            } else {
+                SysOp::CoreUnit(runtime.name)
+            }
+        })
     };
     if let Some(name) = callee.strip_prefix("std.fs.") {
         return runtime("avocet_fs_", name);
@@ -2443,6 +2451,7 @@ pub(super) fn native_sys_call(callee: &str) -> Option<SysOp> {
         ("std.process.", "avocet_process_"),
         ("std.net.", "avocet_net_"),
         ("std.http.", "avocet_http_"),
+        ("std.db.", "avocet_db_"),
     ] {
         if let Some(name) = callee.strip_prefix(module) {
             return runtime(prefix, name);

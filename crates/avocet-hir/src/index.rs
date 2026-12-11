@@ -2180,12 +2180,85 @@ fn builtin_std_symbols() -> Vec<IndexedSymbol> {
         },
     ];
     symbols.extend(std_sys_symbols());
+    symbols.extend(db_handle_symbols());
     symbols
+}
+
+fn db_handle_symbols() -> Vec<IndexedSymbol> {
+    const QUERY: (&str, &str) = (
+        "query",
+        "pub async fn query(self, sql: str, params: [str?]) -> Result<[[str?]], str>",
+    );
+    type Methods = &'static [(&'static str, &'static str)];
+    const HANDLES: &[(&str, &str, Methods)] = &[
+        (
+            "Pool",
+            "let conn = await pool.acquire()?",
+            &[(
+                "acquire",
+                "pub async fn acquire(self) -> Result<Connection, str>",
+            )],
+        ),
+        (
+            "Connection",
+            "defer conn.release()",
+            &[
+                ("release", "pub fn release(self)"),
+                (
+                    "begin",
+                    "pub async fn begin(self) -> Result<Transaction, str>",
+                ),
+                QUERY,
+            ],
+        ),
+        (
+            "Transaction",
+            "let id = await tx.insert(\"users\", {\"email\": email, \"age\": age})?",
+            &[
+                (
+                    "insert",
+                    "pub async fn insert(self, table: str, row) -> Result<i64, str>",
+                ),
+                QUERY,
+                ("commit", "pub async fn commit(self) -> Result<(), str>"),
+                ("rollback", "pub async fn rollback(self) -> Result<(), str>"),
+            ],
+        ),
+    ];
+    HANDLES
+        .iter()
+        .map(|(name, example, methods)| {
+            let mut symbol = std_fn("std.db", name, &format!("pub struct {name}"), &[], example);
+            symbol.kind = SymbolKind::Struct;
+            symbol.members = methods
+                .iter()
+                .map(|(name, signature)| SymbolMember {
+                    kind: "method".into(),
+                    name: (*name).into(),
+                    signature: (*signature).into(),
+                    contracts: Vec::new(),
+                })
+                .collect();
+            symbol
+        })
+        .collect()
 }
 
 /// Built-in system and network functions as typed in `lower/std_sys.rs`.
 fn std_sys_symbols() -> Vec<IndexedSymbol> {
     const ENTRIES: &[(&str, &str, &str, &str)] = &[
+        (
+            "std.db",
+            "sqlite",
+            "pub fn sqlite(path: str, capacity: i64) -> Result<Pool, str>",
+            "let pool = db.sqlite(\":memory:\", 1)?",
+        ),
+        (
+            "std.db",
+            "postgres",
+            "pub fn postgres(dsn: str, capacity: i64) -> Result<Pool, str>",
+            "let pool = db.postgres(dsn, 4)?",
+        ),
         (
             "std.net",
             "connect",

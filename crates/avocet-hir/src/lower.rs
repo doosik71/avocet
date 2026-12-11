@@ -1285,7 +1285,10 @@ impl<'a> Lowerer<'a> {
             ast::TypeKind::Named { path, generic_args } => {
                 let args: Vec<Ty> = generic_args.iter().map(|a| self.resolve_type(a)).collect();
                 let canonical_name = self.canonicalize_trait_path_name(path);
-                if args.is_empty() && crate::ty::is_network_handle(&canonical_name) {
+                if args.is_empty()
+                    && (crate::ty::is_network_handle(&canonical_name)
+                        || crate::ty::is_db_handle(&canonical_name))
+                {
                     return Ty::Named {
                         name: canonical_name,
                         args,
@@ -2102,7 +2105,7 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                 let mut lowered = Vec::with_capacity(elems.len());
                 let mut inferred_elem: Option<Ty> = elem_expect.cloned();
                 for e in elems {
-                    let checked = self.check_expr(e, inferred_elem.as_ref());
+                    let mut checked = self.check_expr(e, inferred_elem.as_ref());
                     if let Some(expected_elem) = &inferred_elem {
                         self.expect_assignable(
                             expected_elem,
@@ -2110,6 +2113,18 @@ impl<'a, 'b> BodyChecker<'a, 'b> {
                             checked.span,
                             "list element",
                         );
+                        if let Ty::Optional(inner) = expected_elem
+                            && **inner == checked.ty
+                        {
+                            checked = HirExpr {
+                                kind: HirExprKind::Call {
+                                    callee: HirCallee::BuiltinSome,
+                                    args: vec![checked],
+                                },
+                                ty: expected_elem.clone(),
+                                span: e.span,
+                            };
+                        }
                     } else if !checked.ty.is_error() {
                         inferred_elem = Some(checked.ty.clone());
                     }

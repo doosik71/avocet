@@ -29,6 +29,7 @@ const MODULES: &[&str] = &[
     "std.json",
     "std.net",
     "std.http",
+    "std.db",
     "std.path",
     "std.time",
     "std.env",
@@ -98,6 +99,7 @@ fn functions(module: &str) -> &'static [&'static str] {
             "protocol",
             "respond",
         ],
+        "std.db" => &["sqlite", "postgres"],
         "std.fs" => &[
             "read_text",
             "read_text_async",
@@ -158,6 +160,7 @@ pub(crate) fn signature(module: &str, name: &str) -> Option<(Vec<Ty>, Ty)> {
     let request = || named("std.http.Request");
     let bytes = || Ty::List(Box::new(Ty::I64));
     Some(match (module, name) {
+        ("std.db", "sqlite" | "postgres") => (vec![s(), Ty::I64], io(named("std.db.Pool"))),
         ("std.net", "connect") => (vec![s()], io(stream())),
         ("std.net", "connect_tls") => (vec![s(), s(), s()], io(stream())),
         ("std.net", "listen") => (vec![s()], io(listener())),
@@ -259,6 +262,162 @@ fn nearest(name: &str, available: &[&str]) -> Option<String> {
 }
 
 impl BodyChecker<'_, '_> {
+    pub(super) fn check_db_method(
+        &mut self,
+        recv: HirExpr,
+        method: &ast::Ident,
+        args: &[ast::Expr],
+        span: ByteSpan,
+    ) -> HirExpr {
+        let receiver = recv.ty.named_type_name().unwrap();
+        if receiver == "std.db.Transaction" && method.name == "insert" {
+            return self.check_db_insert(recv, method, args, span);
+        }
+        let handle = |name: &str| Ty::Named {
+            name: name.into(),
+            args: vec![],
+        };
+        let fields = || Ty::List(Box::new(opt(Ty::Str)));
+        let query = || (vec![Ty::Str, fields()], io(Ty::List(Box::new(fields()))));
+        let (symbol, params, ret) = match (receiver, method.name.as_str()) {
+            ("std.db.Pool", "acquire") => ("acquire", vec![], io(handle("std.db.Connection"))),
+            ("std.db.Connection", "release") => ("release", vec![], Ty::Unit),
+            ("std.db.Connection", "begin") => ("begin", vec![], io(handle("std.db.Transaction"))),
+            ("std.db.Connection", "query") => {
+                let (params, ret) = query();
+                ("conn_query", params, ret)
+            }
+            ("std.db.Transaction", "query") => {
+                let (params, ret) = query();
+                ("tx_query", params, ret)
+            }
+            ("std.db.Transaction", "commit") => ("commit", vec![], io(Ty::Unit)),
+            ("std.db.Transaction", "rollback") => ("rollback", vec![], io(Ty::Unit)),
+            _ => {
+                self.lowerer.emit_error(
+                    ErrorCode::E4008,
+                    format!("Unknown method '{}' on '{receiver}'.", method.name),
+                    method.span,
+                    "check the methods supported by this database handle",
+                );
+                for arg in args {
+                    self.check_expr(arg, None);
+                }
+                return HirExpr {
+                    kind: HirExprKind::Error,
+                    ty: Ty::Error,
+                    span,
+                };
+            }
+        };
+        let mut lowered = vec![recv];
+        lowered.extend(self.check_args(method, args, &params));
+        self.db_runtime_call(symbol, lowered, ret, span)
+    }
+
+    fn db_runtime_call(
+        &self,
+        symbol: &str,
+        lowered: Vec<HirExpr>,
+        ret: Ty,
+        span: ByteSpan,
+    ) -> HirExpr {
+        HirExpr {
+            kind: HirExprKind::Call {
+                callee: HirCallee::ImportedFunction {
+                    module: "std.db".into(),
+                    name: symbol.into(),
+                    param_muts: vec![false; lowered.len()],
+                },
+                args: lowered,
+            },
+            ty: ret,
+            span,
+        }
+    }
+
+    fn check_db_insert(
+        &mut self,
+        recv: HirExpr,
+        method: &ast::Ident,
+        args: &[ast::Expr],
+        span: ByteSpan,
+    ) -> HirExpr {
+        let [table, row] = args else {
+            self.check_args(method, args, &[Ty::Str, Ty::Error]);
+            return HirExpr {
+                kind: HirExprKind::Error,
+                ty: Ty::Error,
+                span,
+            };
+        };
+        let table = self.check_expr(table, Some(&Ty::Str));
+        self.expect_assignable(&Ty::Str, &table.ty, table.span, "table name");
+        let ast::ExprKind::MapLit(entries) = &row.kind else {
+            self.lowerer.emit_error(
+                ErrorCode::E4003,
+                "Database insert expects a row literal with string column names.",
+                row.span,
+                "write a row like {\"email\": email, \"age\": age}",
+            );
+            return HirExpr {
+                kind: HirExprKind::Error,
+                ty: Ty::Error,
+                span,
+            };
+        };
+        let nullable = opt(Ty::Str);
+        let mut columns = Vec::with_capacity(entries.len());
+        let mut values = Vec::with_capacity(entries.len());
+        for entry in entries {
+            if !matches!(entry.key.kind, ast::ExprKind::StringLit(_)) {
+                self.lowerer.emit_error(
+                    ErrorCode::E4003,
+                    "Database insert column names must be string literals.",
+                    entry.key.span,
+                    "write a quoted column name",
+                );
+            }
+            columns.push(self.check_expr(&entry.key, Some(&Ty::Str)));
+            let mut value = self.check_expr(&entry.value, Some(&nullable));
+            let value_span = value.span;
+            if value.ty.is_numeric() || value.ty == Ty::Bool {
+                value = HirExpr {
+                    kind: HirExprKind::StringInterp(vec![crate::hir::HirStringPart::Expr {
+                        expr: Box::new(value),
+                        format_spec: None,
+                        span: value_span,
+                    }]),
+                    ty: Ty::Str,
+                    span: value_span,
+                };
+            }
+            self.expect_assignable(&nullable, &value.ty, value_span, "database column value");
+            if value.ty == Ty::Str {
+                value = HirExpr {
+                    kind: HirExprKind::Call {
+                        callee: HirCallee::BuiltinSome,
+                        args: vec![value],
+                    },
+                    ty: nullable.clone(),
+                    span: value_span,
+                };
+            }
+            values.push(value);
+        }
+        let list = |items, element| HirExpr {
+            kind: HirExprKind::ListLit(items),
+            ty: Ty::List(Box::new(element)),
+            span: row.span,
+        };
+        self.db_runtime_call(
+            "insert",
+            vec![recv, table, list(columns, Ty::Str), list(values, nullable)],
+            io(Ty::I64),
+            span,
+        )
+    }
+
     /// The built-in module (`std.fs`, `std.path`, `std.time`) that `base` names, if any:
     /// `std.fs` itself, or a `use std.fs [as alias]` alias that no local shadows.
     fn std_sys_module(&self, base: &ast::Expr) -> Option<&'static str> {

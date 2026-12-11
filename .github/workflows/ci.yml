@@ -71,6 +71,31 @@ jobs:
       - name: Verify sccache stats
         run: sccache --show-stats
 
+  postgres-integration:
+    name: PostgreSQL integration (Linux)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: avocet-ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install libpq
+        run: sudo apt-get update && sudo apt-get install -y libpq5
+      - name: Run PostgreSQL registration with the strict allocation audit
+        env:
+          AVOCET_TEST_POSTGRES_URL: postgresql://postgres:avocet-ci@localhost:${{ job.services.postgres.ports[5432] }}/postgres
+        run: cargo test --locked -p avocet-cli --test std_db_e2e postgres_register_user_when_configured
+
   sanitizer-audit:
     name: ASAN & LSAN Memory Safety Audit (Linux Nightly)
     runs-on: ubuntu-latest

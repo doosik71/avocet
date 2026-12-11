@@ -156,9 +156,8 @@ impl Lowerer<'_> {
             let from_dir = Path::new(self.source.name()).parent();
             if let Some(path) =
                 avocet_ffi::resolve_header(&foreign.source, from_dir, &self.c_include_dirs)
-                && let Ok(text) = std::fs::read_to_string(&path)
+                && let Ok(header) = avocet_ffi::load_c_header(&path, &self.c_include_dirs)
             {
-                let header = avocet_ffi::parse_c_header(&text);
                 projected_fns = header.functions.len();
                 resolved_path = Some(path.to_string_lossy().replace('\\', "/"));
                 self.foreign_headers.insert(module.clone(), header);

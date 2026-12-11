@@ -42,6 +42,7 @@ avocet run docs/examples/tutorials/hello.avo
 | [11. 파일 보고서](recipes/11-file-report.avo) | `std.fs`로 임시 디렉터리에 CSV 로그 쓰기·읽기·정리, `std.path`로 경로 조합, `std.time`으로 `Duration` 비교와 실행 시간 측정 | `missing=NotFound` 등 5줄 |
 | [12. 구조적 동시성](recipes/task-scope.avo) | `task.scope` 안에서 두 태스크를 실행하고 `await`로 결과 합산 | `42` |
 | [13. 대시보드 API](recipes/13-fetch-dashboard.avo) | 루프백 HTTP 서버에 프로필과 알림을 동시에 요청하고 JSON 구조체로 역직렬화 | `/profile /alerts` |
+| [14. 사용자 등록](recipes/14-register-user.avo) | 풀에서 연결을 빌리고 트랜잭션에서 행 리터럴을 바인딩해 삽입 | `registered user 1` |
 
 내적 예제를 Release 경로로도 실행할 수 있습니다.
 

@@ -40,6 +40,11 @@ pub(super) fn emit_sys_op(
     };
     Ok(match op {
         SysOp::Core(_) => call(builder, vals)?,
+        SysOp::CoreUnit(_) => {
+            let function = runtime.ok_or_else(|| format!("{op:?} has no runtime function"))?;
+            builder.ins().call(function, vals);
+            builder.ins().iconst(types::I64, 0)
+        }
         SysOp::Sleep => {
             call(builder, vals)?;
             builder.ins().iconst(types::I64, 0)

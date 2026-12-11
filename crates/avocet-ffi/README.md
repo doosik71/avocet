@@ -18,6 +18,7 @@
   - 함수 원형, `typedef` 체인, 정수 `#define`·열거자 상수, `c_layout` 구조체의 필드 오프셋·크기·정렬을 읽습니다.
   - `CTarget`(LP64·LLP64·ILP32)에 따라 `long`·`size_t` 크기를 정합니다.
   - 헤더 탐색 순서: 소스 파일 디렉터리 → `-I` 디렉터리 → `AVOCET_C_INCLUDE_PATH`
+  - `load_c_header`: 따옴표로 묶인 include는 현재 헤더의 디렉터리를 먼저 탐색합니다. 그다음 두 include 형식 모두 지정한 `-I` 경로와 `AVOCET_C_INCLUDE_PATH`를 탐색합니다. 파일별로 한 번만 읽고 최대 32단계를 따라갑니다. 찾지 못한 include는 건너뛰고 매크로 include와 조건부 전처리는 처리하지 않습니다.
   - `default_link_library`: 헤더 이름에서 링크할 라이브러리를 정합니다(`sqlite3.h` → `sqlite3`, C 런타임 헤더는 없음).
 - `pystub.rs`: Python `.pyi` 스텁 투영기
   - 최상위 `def`(`@overload`, PEP 695 제네릭, `/`·`*` 표시, `*args`·`**kwargs`, 기본값), 주석이 붙은 상수, 클래스를 읽습니다. `if sys.version_info` 블록 안의 정의도 포함합니다.

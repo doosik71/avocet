@@ -1,0 +1,90 @@
+use std.db
+
+pub async fn register_user(pool: db.Pool, email: str, age: u8) -> Result<i64, str>
+    requires age >= 14
+{
+    if not email.contains("@") {
+        return Err("email must contain @")
+    }
+    let conn = await pool.acquire()?
+    defer conn.release()
+    let tx = await conn.begin()?
+    let user_id = await tx.insert("users", {"email": email, "age": age})?
+    let _ = await tx.commit()?
+    return Ok(user_id)
+}
+
+async fn sqlite_pool() -> Result<db.Pool, str> {
+    let pool = db.sqlite(":memory:", 1)?
+    let conn = await pool.acquire()?
+    defer conn.release()
+    let _ = await conn.query("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT UNIQUE, age INTEGER)", [])?
+    return Ok(pool)
+}
+
+async fn demo() -> Result<i64, str> {
+    let pool = await sqlite_pool()?
+    return await register_user(pool, "grace@example.test", 21)
+}
+
+pub fn main() {
+    match demo() {
+        Ok(id) => {
+            print("registered user {id}")
+        }
+        Err(error) => {
+            print(error)
+        }
+    }
+}
+
+async fn sqlite_checks() -> Result<(), str> {
+    let pool = await sqlite_pool()?
+    let email = "o'connor@example.test"
+    let id = await register_user(pool, email, 21)?
+    assert id == 1
+    let duplicate = await register_user(pool, email, 27)
+    assert duplicate != Ok(1)
+    let conn = await pool.acquire()?
+    defer conn.release()
+    let timed_out = await task.timeout(20, || pool.acquire())
+    match timed_out {
+        Ok(_) => {
+            assert false
+        }
+        Err(error) => {
+            assert error == "task timed out"
+        }
+    }
+    let rows = await conn.query("SELECT email, age, NULL FROM users WHERE email = ?1", [email])?
+    assert rows.len == 1 and rows[0][0] == Some(email) and rows[0][1] == Some("21")
+    assert rows[0][2] == none
+    let tx = await conn.begin()?
+    let invalid_table = await tx.insert("users; other", {"email": "x@example.test"})
+    let invalid_column = await tx.insert("users", {"email bad": "x@example.test"})
+    match invalid_table {
+        Err(error) => {
+            assert error.contains("invalid database identifier")
+        }
+        Ok(_) => {
+            assert false
+        }
+    }
+    match invalid_column {
+        Err(error) => {
+            assert error.contains("invalid database identifier")
+        }
+        Ok(_) => {
+            assert false
+        }
+    }
+    let _ = await tx.insert("users", {"email": "rollback@example.test", "age": none})?
+    let _ = await tx.rollback()?
+    let rows = await conn.query("SELECT email FROM users", [])?
+    assert rows.len == 1
+    return Ok(())
+}
+
+test "SQLite registration, binding, rollback and pool cancellation" {
+    assert sqlite_checks() == Ok(())
+}

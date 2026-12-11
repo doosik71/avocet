@@ -567,6 +567,48 @@ pub unsafe extern "C" fn avocet_list_drop_lists(list: *mut u8, strings: bool) ->
     }
 }
 
+unsafe extern "C" fn drop_optional_string(payload: *mut u8) {
+    unsafe { avocet_str_drop(avocet_tagged_field(payload, 0) as *mut u8) };
+}
+
+unsafe extern "C" fn drop_optional_string_list(payload: *mut u8) {
+    let list = unsafe { &*payload.cast::<AvocetList>() };
+    for index in 0..list.len {
+        let item = unsafe { *list.data.add(index) } as *mut u8;
+        unsafe { avocet_drop_with_dtor(item, 16, 8, Some(drop_optional_string)) };
+    }
+    unsafe { drop_list_buffer(payload) };
+}
+
+unsafe extern "C" fn drop_optional_string_lists(payload: *mut u8) {
+    let list = unsafe { &*payload.cast::<AvocetList>() };
+    for index in 0..list.len {
+        let row = unsafe { *list.data.add(index) } as *mut u8;
+        unsafe { drop_list_with(row, drop_optional_string_list) };
+    }
+    unsafe { drop_list_buffer(payload) };
+}
+
+unsafe fn drop_list_with(list: *mut u8, drop: unsafe extern "C" fn(*mut u8)) {
+    unsafe {
+        avocet_drop_with_dtor(
+            list,
+            size_of::<AvocetList>(),
+            align_of::<AvocetList>(),
+            Some(drop),
+        )
+    };
+}
+
+/// Drops a list of rows, each a list of nullable strings.
+///
+/// # Safety
+/// The pointer must be null or refer to a live, owned `[[str?]]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_list_drop_optional_str_lists(list: *mut u8) {
+    unsafe { drop_list_with(list, drop_optional_string_lists) };
+}
+
 /// Takes one more reference to every element of `list`. The `std.collections` runtime copies
 /// element words into a new list (`reversed`, `slice`, `concat`, `sorted`); a list of heap
 /// values then shares its elements, and each needs a reference of its own.

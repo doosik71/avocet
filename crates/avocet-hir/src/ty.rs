@@ -11,6 +11,14 @@ pub fn is_network_handle(name: &str) -> bool {
     )
 }
 
+/// Native database handles are reference-counted and safe to move into a task.
+pub fn is_db_handle(name: &str) -> bool {
+    matches!(
+        name,
+        "std.db.Pool" | "std.db.Connection" | "std.db.Transaction"
+    )
+}
+
 /// Static type representation in Avocet HIR.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Ty {
@@ -167,6 +175,14 @@ impl Ty {
             (Self::Optional(inner), other) => inner.is_assignable_from(other),
             (Self::Result { ok: o1, err: e1 }, Self::Result { ok: o2, err: e2 }) => {
                 o1.is_assignable_from(o2) && e1.is_assignable_from(e2)
+            }
+            // A list already stores its element words. It cannot box a plain element
+            // as Some without rebuilding the list.
+            (Self::List(a), Self::List(b))
+                if matches!(a.as_ref(), Self::Optional(_))
+                    && !matches!(b.as_ref(), Self::Optional(_) | Self::Error) =>
+            {
+                false
             }
             (Self::List(a), Self::List(b)) => a.is_assignable_from(b),
             (Self::Map { key: k1, value: v1 }, Self::Map { key: k2, value: v2 }) => {

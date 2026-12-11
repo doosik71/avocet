@@ -19,6 +19,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::{fs, io};
 
 use serde::{Deserialize, Serialize};
 
@@ -400,15 +401,56 @@ pub fn parse_c_header(src: &str) -> CHeader {
 
 /// Scans C header source text, computing `long` widths and struct layouts for `target`.
 pub fn parse_c_header_for(src: &str, target: CTarget) -> CHeader {
-    let (cleaned, defines) = strip_comments_and_preprocessor(src);
-    let tokens = tokenize(&cleaned);
+    let (cleaned, defines) =
+        scan_source(src, |_, _, _| Ok::<(), std::convert::Infallible>(())).unwrap();
+    project_header(&cleaned, &defines, target)
+}
+
+/// Projects a header file and its resolvable quoted and angle-bracket includes.
+/// The scan visits each canonical file once and follows at most 32 nesting levels.
+pub fn load_c_header(path: &Path, include_dirs: &[PathBuf]) -> io::Result<CHeader> {
+    let mut visited = BTreeSet::new();
+    let (cleaned, defines) = scan_file(path, include_dirs, &mut visited, 0)?;
+    Ok(project_header(&cleaned, &defines, CTarget::host()))
+}
+
+fn scan_file(
+    path: &Path,
+    include_dirs: &[PathBuf],
+    visited: &mut BTreeSet<PathBuf>,
+    depth: usize,
+) -> io::Result<(String, Vec<String>)> {
+    const MAX_INCLUDE_DEPTH: usize = 32;
+    if depth > MAX_INCLUDE_DEPTH || !visited.insert(path.canonicalize()?) {
+        return Ok((String::new(), Vec::new()));
+    }
+    scan_source(&fs::read_to_string(path)?, |directive, out, defines| {
+        let (name, closing, from_dir) = match directive.as_bytes().first() {
+            Some(b'"') => (&directive[1..], '"', path.parent()),
+            Some(b'<') => (&directive[1..], '>', None),
+            _ => return Ok(()),
+        };
+        if let Some((name, _)) = name.split_once(closing)
+            && let Some(include) = resolve_header(name, from_dir, include_dirs)
+        {
+            let (text, nested_defines) = scan_file(&include, include_dirs, visited, depth + 1)?;
+            out.push_str(&text);
+            out.push('\n');
+            defines.extend(nested_defines);
+        }
+        Ok(())
+    })
+}
+
+fn project_header(cleaned: &str, defines: &[String], target: CTarget) -> CHeader {
+    let tokens = tokenize(cleaned);
     let mut header = CHeader {
         target,
         ..CHeader::default()
     };
     // Constants first so array bounds (`char name[NAME_LEN]`) resolve; a second pass after the
     // declarations picks up macros that reference enumerators.
-    for line in &defines {
+    for line in defines {
         process_define(line, &mut header);
     }
 
@@ -459,7 +501,7 @@ pub fn parse_c_header_for(src: &str, target: CTarget) -> CHeader {
         i += 1;
     }
 
-    for line in &defines {
+    for line in defines {
         process_define(line, &mut header);
     }
     header
@@ -477,9 +519,11 @@ enum Tok {
     Number(String),
 }
 
-/// Removes comments, returning the remaining text and the bodies of `#define` directives
-/// (line continuations joined). Every other preprocessor directive is dropped.
-fn strip_comments_and_preprocessor(src: &str) -> (String, Vec<String>) {
+/// Removes comments, collects defines and resolves includes at their source positions.
+fn scan_source<E>(
+    src: &str,
+    mut include: impl FnMut(&str, &mut String, &mut Vec<String>) -> Result<(), E>,
+) -> Result<(String, Vec<String>), E> {
     let mut out = String::with_capacity(src.len());
     let mut defines = Vec::new();
     let bytes: Vec<char> = src.chars().collect();
@@ -544,6 +588,10 @@ fn strip_comments_and_preprocessor(src: &str) -> (String, Vec<String>) {
                 && rest.starts_with(char::is_whitespace)
             {
                 defines.push(rest.trim().to_string());
+            } else if let Some(rest) = trimmed.strip_prefix("include")
+                && (rest.starts_with(char::is_whitespace) || rest.starts_with(['"', '<']))
+            {
+                include(rest.trim_start(), &mut out, &mut defines)?;
             }
             continue;
         }
@@ -555,7 +603,7 @@ fn strip_comments_and_preprocessor(src: &str) -> (String, Vec<String>) {
         out.push(c);
         i += 1;
     }
-    (out, defines)
+    Ok((out, defines))
 }
 
 fn tokenize(src: &str) -> Vec<Tok> {
@@ -1803,5 +1851,36 @@ color_t paint(record_t *r, enum color c);
         assert_eq!(found, dir.join("mylib.h"));
         assert!(resolve_header("does_not_exist_41.h", Some(&dir), &[]).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn projects_transitive_include_constants_and_types() {
+        let dir = std::env::temp_dir().join(format!("avocet_ffi_includes_{}", std::process::id()));
+        let includes = dir.join("include");
+        fs::create_dir_all(&includes).unwrap();
+        let root = dir.join("api.h");
+        fs::write(
+            &root,
+            "#include \"types.h\"\nint use_item(FfiItem *item);\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("types.h"),
+            "#include \"api.h\"\n#include <sizes.h>\ntypedef struct { char bytes[ITEM_LEN]; } FfiItem;",
+        )
+        .unwrap();
+        fs::write(includes.join("sizes.h"), "#define ITEM_LEN 9\n").unwrap();
+        fs::write(dir.join("sizes.h"), "#define ITEM_LEN 3\n").unwrap();
+
+        let header = load_c_header(&root, &[includes]).unwrap();
+        assert_eq!(header.constant("ITEM_LEN"), Some(9));
+        assert_eq!(header.structs["FfiItem"].size, 9);
+        assert_eq!(
+            header.function("use_item").unwrap().params[0]
+                .ty
+                .to_c_string(),
+            "FfiItem*"
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 }

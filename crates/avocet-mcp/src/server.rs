@@ -1008,9 +1008,8 @@ impl McpServer {
                 "C header '{header_name}' not found next to open files, in the working directory, or on AVOCET_C_INCLUDE_PATH"
             )
         })?;
-        let text = fs::read_to_string(&path)
+        let header = avocet_ffi::load_c_header(&path, &dirs)
             .map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
-        let header = avocet_ffi::parse_c_header(&text);
         let alias =
             avocet_parser::foreign_default_alias(avocet_parser::ForeignLang::C, header_name);
         let resolved = path.to_string_lossy().replace('\\', "/");
