@@ -62,8 +62,9 @@ pub(crate) fn profile(args: Value) -> Result<Value, String> {
             *total.fallbacks.entry(reason.clone()).or_default() += 1;
         }
         if row.outcome == "gpu" && row.h2d_bytes != 0 {
-            for (i, &id) in row.inputs.iter().enumerate() {
-                if !row.inputs[..i].contains(&id)
+            let uploads = row.uploaded_inputs.as_deref().unwrap_or(&row.inputs);
+            for (i, &id) in uploads.iter().enumerate() {
+                if !uploads[..i].contains(&id)
                     && let Some(&producer) = producers.get(&(row.pid, id))
                 {
                     let (count, _) = round_trips
@@ -131,6 +132,7 @@ mod tests {
             d2h_bytes: 8,
             elapsed_us: 3,
             inputs: inputs.to_vec(),
+            uploaded_inputs: None,
             output,
         })
         .unwrap()
@@ -159,5 +161,15 @@ mod tests {
                 .unwrap()
                 .starts_with("1 GPU readback")
         );
+    }
+
+    #[test]
+    fn profiler_distinguishes_resident_inputs_from_actual_uploads() {
+        let mut consumer: Value =
+            serde_json::from_str(&event(10, "consume", &[7, 8], None)).unwrap();
+        consumer["uploaded_inputs"] = json!([8]);
+        let trace = format!("{}\n{consumer}", event(10, "produce", &[], Some(7)));
+        let result = profile(json!({"trace":trace})).unwrap();
+        assert_eq!(result["report"]["diagnostics"], json!([]));
     }
 }

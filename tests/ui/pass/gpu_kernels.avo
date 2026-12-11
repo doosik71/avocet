@@ -31,14 +31,18 @@ pub fn apply_gain(xs: [f32], g: Gain) -> [f32] {
     return std.par.map(xs, |x| -x * g_scale + g_bias)
 }
 
-// Reductions stay on the CPU SIMD path this week.
+// Additive reductions use the CUDA runtime when selected.
 pub fn total(xs: [f64]) -> f64 {
     return std.par.reduce(xs, 0.0, |acc, x| acc + x)
 }
 
-// Device-safe but not yet lowerable to GPU code (branching kernel): falls back to the CPU.
+// The pure conditional is lowered to a scalar select.
 pub fn relu(xs: [f32]) -> [f32] {
     return std.par.map(xs, |x| if x > 0.0 { x } else { 0.0 })
+}
+
+pub fn product(xs: [f64]) -> f64 {
+    return std.par.reduce(xs, 1.0, |acc, x| acc * x)
 }
 
 test "gpu kernels compute on the CPU fallback" {

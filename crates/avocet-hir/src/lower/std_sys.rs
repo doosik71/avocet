@@ -30,6 +30,7 @@ const MODULES: &[&str] = &[
     "std.net",
     "std.http",
     "std.db",
+    "std.tensor",
     "std.path",
     "std.time",
     "std.env",
@@ -449,6 +450,9 @@ impl BodyChecker<'_, '_> {
         span: ByteSpan,
     ) -> Option<HirExpr> {
         let module = self.std_sys_module(base)?;
+        if module == "std.tensor" {
+            return Some(self.check_tensor_constructor(field, type_args, args, span));
+        }
         if module == "std.json" || module == "std.http" && field.name == "get_json" {
             return Some(self.check_json_call(module, field, type_args, args, span));
         }

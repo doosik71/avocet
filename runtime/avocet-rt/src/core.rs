@@ -88,6 +88,8 @@ use crate::values::{
 use crate::{
     db::*,
     net::{http::*, *},
+    python::{avocet_tensor_from_dlpack, avocet_tensor_to_dlpack},
+    tensor::*,
 };
 use CoreAbi::{F64, I64};
 
@@ -108,6 +110,30 @@ macro_rules! core_fns {
 }
 
 core_fns! {
+    #[cfg(not(target_family = "wasm"))]
+    avocet_tensor_drop(I64);
+    #[cfg(not(target_family = "wasm"))]
+    avocet_tensor_from_list(I64, I64, I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_tensor_from_dlpack(I64, I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_tensor_to_dlpack(I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_tensor_shape(I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_tensor_device_type(I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_tensor_device_id(I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_tensor_to_list(I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_tensor_to_cuda(I64, I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_tensor_to_cpu(I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_tensor_add(I64, I64) -> I64;
+    #[cfg(not(target_family = "wasm"))]
+    avocet_tensor_matmul(I64, I64) -> I64;
     avocet_list_drop_optional_str_lists(I64);
     #[cfg(not(target_family = "wasm"))]
     avocet_db_drop(I64);

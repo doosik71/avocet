@@ -646,6 +646,8 @@ pub(super) fn par_kernel_fn(f: &MirFn) -> bool {
     };
     let mut lambda = None;
     let mut result = None;
+    let mut consumed_map = None;
+    let mut maps = 0;
     let insts_ok = bb.insts.iter().all(|inst| match inst {
         MirInst::StorageLive { .. } | MirInst::StorageDead { .. } => true,
         MirInst::ContractCheck {
@@ -669,14 +671,25 @@ pub(super) fn par_kernel_fn(f: &MirFn) -> bool {
             place: MirPlace::Temp(id),
             rvalue: MirRvalue::Call { callee, args },
             ..
-        } if result.is_none()
-            && matches!(
+        } if matches!(
                 callee.as_str(),
                 "std.par.map" | "std.par.zip_map" | "std.par.reduce"
             ) =>
         {
+            let previous = result;
+            if let Some(previous) = previous {
+                if maps == 0 || consumed_map.is_some() || callee != "std.par.map"
+                    || !matches!(args.as_slice(), [first, last]
+                        if matches!(first.operand, MirOperand::Place(MirPlace::Temp(id)) if id == previous)
+                            && matches!(last.operand, MirOperand::Place(MirPlace::Temp(id)) if Some(id) == lambda))
+                {
+                    return false;
+                }
+                consumed_map = Some(previous);
+            }
+            maps += usize::from(callee == "std.par.map");
             result = Some(*id);
-            args.iter().all(|arg| match &arg.operand {
+            previous.is_some() || args.iter().all(|arg| match &arg.operand {
                 MirOperand::Place(MirPlace::Temp(t)) => Some(*t) == lambda,
                 MirOperand::Place(place) => is_param(place),
                 MirOperand::ConstInt(_) | MirOperand::ConstFloat(_) => true,
@@ -686,7 +699,14 @@ pub(super) fn par_kernel_fn(f: &MirFn) -> bool {
         MirInst::Drop {
             place: MirPlace::Temp(id),
             ..
-        } => Some(*id) == lambda,
+        } if Some(*id) == lambda => {
+            lambda = None;
+            true
+        }
+        MirInst::Drop { place: MirPlace::Temp(id), .. } if Some(*id) == consumed_map => {
+            consumed_map = None;
+            true
+        }
         MirInst::Assign {
             place: MirPlace::ReturnSlot,
             rvalue: MirRvalue::Use(MirOperand::Place(MirPlace::Temp(id))),
@@ -698,7 +718,42 @@ pub(super) fn par_kernel_fn(f: &MirFn) -> bool {
         && result_ok
         && insts_ok
         && result.is_some()
+        && consumed_map.is_none()
+        && (maps <= 1 || single_nested_map_expr(&f.body, maps))
         && matches!(bb.terminator, MirTerminator::Return { .. })
+}
+
+fn single_nested_map_expr(body: &avocet_mir::MirBlock, maps: usize) -> bool {
+    use avocet_mir::{MirCallee, MirExprKind, MirStmt};
+    let mut expr = match (body.stmts.as_slice(), body.tail_expr.as_deref()) {
+        ([], Some(expr))
+        | (
+            [
+                MirStmt::Return {
+                    value: Some(expr), ..
+                },
+            ],
+            None,
+        ) => expr,
+        _ => return false,
+    };
+    for _ in 0..maps {
+        let MirExprKind::Call {
+            callee: MirCallee::ImportedFunction { module, name },
+            args,
+        } = &expr.kind
+        else {
+            return false;
+        };
+        if module != "std.par" || name != "map" {
+            return false;
+        }
+        let [input, _] = args.as_slice() else {
+            return false;
+        };
+        expr = &input.expr;
+    }
+    matches!(expr.kind, MirExprKind::Local(_))
 }
 
 fn scalar_only_fn(f: &MirFn) -> bool {
@@ -2452,6 +2507,7 @@ pub(super) fn native_sys_call(callee: &str) -> Option<SysOp> {
         ("std.net.", "avocet_net_"),
         ("std.http.", "avocet_http_"),
         ("std.db.", "avocet_db_"),
+        ("std.tensor.", "avocet_tensor_"),
     ] {
         if let Some(name) = callee.strip_prefix(module) {
             return runtime(prefix, name);

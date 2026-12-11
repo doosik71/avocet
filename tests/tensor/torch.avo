@@ -1,0 +1,29 @@
+use std.tensor
+use py "torch" as torch
+
+fn roundtrip() -> Result<bool, PyError> {
+    let source = py.to_dlpack([1.0, 2.0, 3.0, 4.0])?
+    let vector: py.Object = torch.from_dlpack(source)?
+    let matrix: py.Object = torch.Tensor.reshape(vector, 2, 2)?
+    let before: i64 = torch.Tensor.data_ptr(matrix)?
+    let imported = tensor.from_dlpack<f64>(matrix)?
+    let shape = imported.shape()
+    let shared = imported.to_dlpack()?
+    let copied: py.Object = torch.from_dlpack(shared)?
+    let after: i64 = torch.Tensor.data_ptr(copied)?
+    let first_dim: i64 = torch.Tensor.size(copied, 0)?
+    let second_dim: i64 = torch.Tensor.size(copied, 1)?
+    return Ok(before == after and first_dim == 2 and second_dim == 2 and shape == [2, 2] and imported.device_type() == 1)
+}
+
+test "CPU PyTorch can consume a list and share a tensor on a CUDA host" {
+    match roundtrip() {
+        Ok(valid) => {
+            assert valid
+        }
+        Err(error) => {
+            print(error.message())
+            assert false
+        }
+    }
+}

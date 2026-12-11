@@ -1307,13 +1307,13 @@ impl<'a> WasmFnCompiler<'a> {
                 self.emit_get(rhs, wt);
                 let opcode = match (wt, pred) {
                     (WasmValType::F32, CmpFPred::Oeq) => 0x5B,
-                    (WasmValType::F32, CmpFPred::One) => 0x5C,
+                    (WasmValType::F32, CmpFPred::One | CmpFPred::Une) => 0x5C,
                     (WasmValType::F32, CmpFPred::Olt) => 0x5D,
                     (WasmValType::F32, CmpFPred::Ogt) => 0x5E,
                     (WasmValType::F32, CmpFPred::Ole) => 0x5F,
                     (WasmValType::F32, CmpFPred::Oge) => 0x60,
                     (_, CmpFPred::Oeq) => 0x61,
-                    (_, CmpFPred::One) => 0x62,
+                    (_, CmpFPred::One | CmpFPred::Une) => 0x62,
                     (_, CmpFPred::Olt) => 0x63,
                     (_, CmpFPred::Ogt) => 0x64,
                     (_, CmpFPred::Ole) => 0x65,

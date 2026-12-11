@@ -143,7 +143,8 @@ fn every_outlined_kernel_validates_and_fallbacks_are_reported() {
             "scale_add_kernel_0",
             "axpy64_kernel_0",
             "affine_i32_kernel_0",
-            "apply_gain_kernel_0"
+            "apply_gain_kernel_0",
+            "relu_kernel_0",
         ]
     );
     let skipped: Vec<(&str, &str)> = rep
@@ -155,16 +156,16 @@ fn every_outlined_kernel_validates_and_fallbacks_are_reported() {
     assert!(
         skipped
             .iter()
-            .any(|(f, r)| *f == "total" && r.contains("reductions")),
+            .any(|(f, r)| *f == "product" && r.contains("additive reductions")),
         "{skipped:?}"
     );
     assert!(
-        skipped
-            .iter()
-            .any(|(f, r)| *f == "relu" && r.contains("'if' expression")),
+        !skipped.iter().any(|(f, _)| matches!(*f, "total" | "relu")),
         "{skipped:?}"
     );
-    assert_eq!(rep.outline.closures_removed, 4);
+    assert_eq!(rep.outline.closures_removed, 5);
+    assert!(rep.ptx.contains("selp.f32"));
+    assert!(rep.nvvm_ir.contains("select i1"));
 
     // Captured struct fields hoisted by the E5010 patch keep their real scalar type.
     let gain = &rep.gpu.kernels[3];
@@ -185,7 +186,7 @@ fn every_outlined_kernel_validates_and_fallbacks_are_reported() {
     assert!(f64_caps.contains(&10), "{f64_caps:?}");
     assert_eq!(rep.msl_skipped.len(), 1);
     assert_eq!(rep.msl_skipped[0].0, "axpy64_kernel_0");
-    assert_eq!(rep.ptx.matches(".visible .entry").count(), 4);
+    assert_eq!(rep.ptx.matches(".visible .entry").count(), 5);
 }
 
 #[test]

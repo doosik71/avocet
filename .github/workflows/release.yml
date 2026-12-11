@@ -66,6 +66,7 @@ jobs:
         run: |
           target/release/avocet test docs/examples/ffi/torch_dlpack.avo
           target/release/avocet run --release docs/examples/ffi/torch_dlpack.avo
+          target/release/avocet test tests/tensor/torch.avo
       - name: Python prototype parity check
         run: |
           cargo build --release -p avocet-cli

@@ -196,14 +196,13 @@ pub fn main() {
             let profile: Value =
                 serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
                     .unwrap();
-            // Metal may map shared allocations with no DMA in either direction.
-            if backend != "metal" {
-                assert_eq!(profile["report"]["diagnostics"][0]["code"], "W5011");
-                assert_eq!(
-                    profile["report"]["diagnostics"][0]["patches"][0]["safe_auto_apply"],
-                    false
-                );
-            }
+            assert_eq!(profile["report"]["diagnostics"], serde_json::json!([]));
+            let events: Vec<Value> = String::from_utf8_lossy(&gpu.stderr)
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+            assert_eq!(events[0]["output"], events[1]["inputs"][0]);
+            assert_eq!(events[1]["h2d_bytes"], 0, "{events:#?}");
         }
     }
     fs::remove_file(input).unwrap();

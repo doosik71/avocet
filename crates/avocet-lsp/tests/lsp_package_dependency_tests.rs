@@ -185,7 +185,8 @@ fn dependencies_of_the_manifest_resolve_by_package_name() {
 
 #[test]
 fn definitions_follow_the_binding_at_the_cursor() {
-    let dir = scratch("definition_scope");
+    // let dir = scratch("definition_scope");
+    let dir = dunce::canonicalize(scratch("definition_scope")).unwrap();
     let main = dir.join("app/src/main.avo");
     let shared = dir.join("shared/src/lib.avo");
 
@@ -225,6 +226,15 @@ fn definitions_follow_the_binding_at_the_cursor() {
             "}\n",
         ),
     );
+
+    eprintln!("TEMP = {:?}", std::env::var_os("TEMP"));
+    eprintln!("TMP = {:?}", std::env::var_os("TMP"));
+
+    for path in [&dir, &main, &shared] {
+        eprintln!("Original  : {path:?}");
+        eprintln!("Canonical : {:?}", path.canonicalize());
+        eprintln!("URI       : {}", path_to_uri(path));
+    }
 
     let mut server = LspServer::new();
     server.load_workspace_dir(&dir).unwrap();

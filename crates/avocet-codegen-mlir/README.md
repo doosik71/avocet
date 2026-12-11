@@ -22,6 +22,12 @@ CLI의 기본 `mlir` 기능이 이 백엔드를 사용합니다.
   - CLI: `avocet emit-mlir --gpu`, `--emit-ptx`, `--emit-nvvm`, `--emit-spirv`, `--emit-msl`
 - WASI 0.2 Component Model용 WIT 명세 자동 생성
 
+## GPU 장치 코드 방출
+
+아웃라이닝에서 만든 스칼라 커널 표현을 PTX·SPIR-V·MSL 방출기가 직접 읽습니다. 그래서 GPU 드라이버와 기본 Avocet 도구만 있는 환경에서도 fat binary를 만들 수 있습니다. NVVM IR은 LLVM 도구를 사용하는 별도 경로이며, 런타임의 CUDA 합계와 행렬곱은 같은 HAL 실행 ABI를 사용하는 내장 PTX 커널입니다. Metal은 `f64`를 건너뜁니다.
+
+조건식은 양쪽 값이 안전하게 선계산될 수 있을 때 `arith.select`로 변환합니다. 스칼라 비교, 정수 확대, 부호 있는 정수의 부동소수점 변환과 부동소수점 폭 변환을 장치에서도 하강합니다. CPU의 MLIR 퓨전은 이 연산을 단일 사용 `linalg.generic` 본문에 보존합니다. [텐서 입력 퓨전 예제](../../tests/tensor/fused.avo)
+
 ## WebAssembly와 WASI
 
 `avocet build --target=wasm32-wasip2 -o demo.wasm <파일.avo>`는 코어 `demo.wasm`, 컴포넌트 `demo.component.wasm`, `demo.wit`를 생성합니다. Wasmtime의 Component API에서 WIT 인터페이스로 공개 함수를 호출하거나 `wasi:cli/run`으로 매개변수와 반환값이 없는 `main`을 실행할 수 있습니다. canonical ABI는 스칼라, 문자열, 리스트, 튜플, 레코드, 열거형, `Option`·`Result`를 지원하며 `mut` 매개변수의 변경 결과는 WIT 반환값에 포함됩니다. 맵, 함수 값, 제네릭 명명 타입, 값으로 전달하는 `()`는 컴포넌트 인터페이스에 내보낼 수 없습니다.

@@ -3,6 +3,8 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
+pub const TENSOR: &str = "std.tensor.Tensor";
+
 /// Native networking handles have their own allocator and release routine.
 pub fn is_network_handle(name: &str) -> bool {
     matches!(

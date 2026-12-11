@@ -2181,7 +2181,51 @@ fn builtin_std_symbols() -> Vec<IndexedSymbol> {
     ];
     symbols.extend(std_sys_symbols());
     symbols.extend(db_handle_symbols());
+    symbols.push(tensor_symbol());
     symbols
+}
+
+fn tensor_symbol() -> IndexedSymbol {
+    let mut symbol = std_fn(
+        "std.tensor",
+        "Tensor",
+        "pub struct Tensor<T>",
+        &[],
+        "let out = matrix.matmul(vector)?",
+    );
+    symbol.kind = SymbolKind::Struct;
+    symbol.members = [
+        ("shape", "pub fn shape(self) -> [i64]"),
+        ("to_list", "pub fn to_list(self) -> Result<[T], str>"),
+        (
+            "add",
+            "pub fn add(self, rhs: Tensor<T>) -> Result<Tensor<T>, str>",
+        ),
+        (
+            "matmul",
+            "pub fn matmul(self, rhs: Tensor<T>) -> Result<Tensor<T>, str>",
+        ),
+        ("to_cpu", "pub fn to_cpu(self) -> Result<Tensor<T>, str>"),
+        (
+            "to_cuda",
+            "pub fn to_cuda(self, ordinal: i64) -> Result<Tensor<T>, str>",
+        ),
+        ("device_type", "pub fn device_type(self) -> i64"),
+        ("device_id", "pub fn device_id(self) -> i64"),
+        (
+            "to_dlpack",
+            "pub fn to_dlpack(self) -> Result<py.Object, PyError>",
+        ),
+    ]
+    .into_iter()
+    .map(|(name, signature)| SymbolMember {
+        kind: "method".into(),
+        name: name.into(),
+        signature: signature.into(),
+        contracts: Vec::new(),
+    })
+    .collect();
+    symbol
 }
 
 fn db_handle_symbols() -> Vec<IndexedSymbol> {
@@ -2247,6 +2291,18 @@ fn db_handle_symbols() -> Vec<IndexedSymbol> {
 /// Built-in system and network functions as typed in `lower/std_sys.rs`.
 fn std_sys_symbols() -> Vec<IndexedSymbol> {
     const ENTRIES: &[(&str, &str, &str, &str)] = &[
+        (
+            "std.tensor",
+            "from_list",
+            "pub fn from_list<T>(values: [T], shape: [i64]) -> Result<Tensor<T>, str>",
+            "let m = tensor.from_list<f32>(values, [rows, cols])?",
+        ),
+        (
+            "std.tensor",
+            "from_dlpack",
+            "pub fn from_dlpack<T>(value: py.Object) -> Result<Tensor<T>, PyError>",
+            "let t = tensor.from_dlpack<f32>(py_tensor)?",
+        ),
         (
             "std.db",
             "sqlite",

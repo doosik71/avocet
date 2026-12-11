@@ -206,10 +206,12 @@ pub fn outline_gpu_kernels(
             let mut dead_closures: Vec<MlirValue> = Vec::new();
             for op in &mut bb.ops {
                 match op {
+                    MlirOp::AvocetParReduce { kernel_body: Some(kernel), .. }
+                        if runtime_cuda_sum(kernel) => {}
                     MlirOp::AvocetParReduce { op_desc, .. } => stats.skipped.push(GpuSkip {
                         host_func: host_func.clone(),
                         source: op_desc.clone(),
-                        reason: "reductions use the CPU SIMD path (GPU tree reduction is not implemented yet)".to_string(),
+                        reason: "only f32, f64, and i64 additive reductions have a CUDA tree implementation".to_string(),
                     }),
                     MlirOp::AvocetParMap {
                         result,
@@ -289,6 +291,35 @@ pub fn outline_gpu_kernels(
         }
     }
     Ok((gpu, stats))
+}
+
+fn runtime_cuda_sum(kernel: &ParKernelRegion) -> bool {
+    use crate::dialect::{ArithFloatBinOp, ArithIntBinOp};
+    let [left, right] = kernel.params.as_slice() else {
+        return false;
+    };
+    let [op] = kernel.body_ops.as_slice() else {
+        return false;
+    };
+    let (result, lhs, rhs) = match op {
+        MlirOp::ArithFloatBin {
+            op: ArithFloatBinOp::AddF,
+            ty: MlirType::F32 | MlirType::F64,
+            result,
+            lhs,
+            rhs,
+        } => (result, lhs, rhs),
+        MlirOp::ArithIntBin {
+            op: ArithIntBinOp::AddI,
+            ty: MlirType::I64,
+            result,
+            lhs,
+            rhs,
+        } => (result, lhs, rhs),
+        _ => return false,
+    };
+    kernel.yield_val.as_ref().is_some_and(|(v, _)| v == result)
+        && ((lhs == &left.0 && rhs == &right.0) || (rhs == &left.0 && lhs == &right.0))
 }
 
 fn sanitize_symbol(name: &str) -> String {
@@ -462,6 +493,52 @@ fn plan_kernel(
                     lhs: remap(lhs),
                     rhs: remap(rhs),
                     ty: ty.clone(),
+                }
+            }
+            MlirOp::CmpI {
+                result,
+                pred,
+                lhs,
+                rhs,
+                ty,
+            } if GpuScalar::from_mlir(ty).is_some_and(|s| !s.is_float()) => MlirOp::CmpI {
+                result: result.clone(),
+                pred: *pred,
+                lhs: remap(lhs),
+                rhs: remap(rhs),
+                ty: ty.clone(),
+            },
+            MlirOp::CmpF {
+                result,
+                pred,
+                lhs,
+                rhs,
+                ty,
+            } if GpuScalar::from_mlir(ty).is_some_and(GpuScalar::is_float) => MlirOp::CmpF {
+                result: result.clone(),
+                pred: *pred,
+                lhs: remap(lhs),
+                rhs: remap(rhs),
+                ty: ty.clone(),
+            },
+            MlirOp::AvocetGeneric {
+                op_name,
+                result: Some((value, ty)),
+                operands,
+                attrs,
+            } if matches!(
+                op_name.as_str(),
+                "arith.select" | "arith.extf" | "arith.truncf" | "arith.extsi" | "arith.sitofp"
+            ) && GpuScalar::from_mlir(ty).is_some() =>
+            {
+                MlirOp::AvocetGeneric {
+                    op_name: op_name.clone(),
+                    result: Some((value.clone(), ty.clone())),
+                    operands: operands
+                        .iter()
+                        .map(|(v, ty)| (remap(v), ty.clone()))
+                        .collect(),
+                    attrs: attrs.clone(),
                 }
             }
             other => {

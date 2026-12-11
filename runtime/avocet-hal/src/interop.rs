@@ -2,42 +2,47 @@
 
 use crate::HalError;
 #[cfg(any(windows, target_os = "linux"))]
-use crate::{
-    HalBuffer,
-    buffer::{Allocation, SlabPool},
-    cuda::Cuda,
-    dispatch::GpuDevice,
+use crate::{buffer::Allocation, cuda::Cuda, dispatch::GpuDevice};
+#[cfg(any(windows, target_os = "linux"))]
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 pub struct CudaBuffer {
     #[cfg(not(any(windows, target_os = "linux")))]
     _private: (),
     #[cfg(any(windows, target_os = "linux"))]
-    driver: Cuda,
+    driver: Arc<Mutex<Cuda>>,
     #[cfg(any(windows, target_os = "linux"))]
     allocation: Allocation,
 }
 
 impl CudaBuffer {
     pub fn upload(bytes: Vec<u8>) -> Result<Self, HalError> {
+        Self::upload_on(0, &bytes)
+    }
+
+    pub fn upload_on(ordinal: i32, bytes: &[u8]) -> Result<Self, HalError> {
         #[cfg(any(windows, target_os = "linux"))]
         {
-            let mut driver = Cuda::open_on(0)?;
-            let mut buffer = HalBuffer::from_host(bytes);
-            let mut pool = SlabPool::default();
-            let allocation = match buffer.upload(&mut driver, &mut pool) {
-                Ok(allocation) => allocation,
-                Err(error) => {
-                    buffer.release(&mut driver, &mut pool, false);
+            let driver = shared_cuda(ordinal)?;
+            let allocation = {
+                let mut active = driver.lock().map_err(|_| HalError::Unavailable)?;
+                let allocation = active.allocate(bytes.len().max(4))?;
+                if !bytes.is_empty()
+                    && let Err(error) = active.upload(allocation, bytes)
+                {
+                    active.free(allocation);
                     return Err(error);
                 }
+                allocation
             };
-            buffer.take_allocation();
             Ok(Self { driver, allocation })
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
-            let _ = bytes;
+            let _ = (ordinal, bytes);
             Err(HalError::Unavailable)
         }
     }
@@ -52,20 +57,114 @@ impl CudaBuffer {
             unreachable!("CUDA is unavailable on this platform")
         }
     }
+
+    pub fn read(&mut self, bytes: &mut [u8]) -> Result<(), HalError> {
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            if bytes.len() > self.allocation.size {
+                return Err(HalError::InvalidKernel);
+            }
+            self.driver
+                .lock()
+                .map_err(|_| HalError::Unavailable)?
+                .download(self.allocation, bytes)
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            let _ = bytes;
+            Err(HalError::Unavailable)
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+mod compute;
+
+pub enum MatrixInput<'a> {
+    Host(&'a [u8]),
+    Device(u64),
+}
+
+pub struct MatrixProblem<'a> {
+    pub m: usize,
+    pub k: usize,
+    pub n: usize,
+    pub f64: bool,
+    /// Element offsets into the left and right matrices for each batch.
+    pub offsets: &'a [(u64, u64)],
+}
+
+/// # Safety
+/// Device inputs must name live, synchronized allocations in the specified
+/// CUDA primary context that cover the matrix extents and batch offsets.
+pub unsafe fn matrix_product(
+    ordinal: i32,
+    left: MatrixInput<'_>,
+    right: MatrixInput<'_>,
+    problem: MatrixProblem<'_>,
+) -> Result<CudaBuffer, HalError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        compute::matrix_product(ordinal, left, right, problem)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (ordinal, left, right, problem);
+        Err(HalError::Unavailable)
+    }
+}
+
+/// Sums a packed vector through successive CUDA pair reductions. The returned
+/// word has the same scalar representation as each input element.
+pub fn cuda_reduce_sum(
+    input: &[u8],
+    count: usize,
+    element: crate::Scalar,
+) -> Result<u64, HalError> {
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        compute::sum(input, count, element)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = (input, count, element);
+        Err(HalError::Unavailable)
+    }
 }
 
 #[cfg(any(windows, target_os = "linux"))]
 impl Drop for CudaBuffer {
     fn drop(&mut self) {
-        let _ = self.driver.synchronize();
-        self.driver.free(self.allocation);
+        if let Ok(mut driver) = self.driver.lock() {
+            let _ = driver.synchronize();
+            driver.free(self.allocation);
+        }
     }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn shared_cuda(ordinal: i32) -> Result<Arc<Mutex<Cuda>>, HalError> {
+    type Devices = HashMap<i32, Arc<Mutex<Cuda>>>;
+    static DEVICES: OnceLock<Mutex<Devices>> = OnceLock::new();
+    let mut devices = DEVICES
+        .get_or_init(Mutex::default)
+        .lock()
+        .map_err(|_| HalError::Unavailable)?;
+    if let Some(driver) = devices.get(&ordinal) {
+        return Ok(driver.clone());
+    }
+    let driver = Arc::new(Mutex::new(Cuda::open_on(ordinal)?));
+    devices.insert(ordinal, driver.clone());
+    Ok(driver)
 }
 
 pub fn synchronize_cuda(ordinal: i32) -> Result<(), HalError> {
     #[cfg(any(windows, target_os = "linux"))]
     {
-        Cuda::open_on(ordinal)?.synchronize()
+        shared_cuda(ordinal)?
+            .lock()
+            .map_err(|_| HalError::Unavailable)?
+            .synchronize()
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
@@ -87,7 +186,8 @@ pub unsafe fn read_cuda(
     }
     #[cfg(any(windows, target_os = "linux"))]
     {
-        let mut driver = Cuda::open_on(ordinal)?;
+        let device = shared_cuda(ordinal)?;
+        let mut driver = device.lock().map_err(|_| HalError::Unavailable)?;
         driver.synchronize()?;
         driver.download(
             Allocation {

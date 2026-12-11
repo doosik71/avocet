@@ -479,6 +479,9 @@ impl BodyChecker<'_, '_> {
             t if t.named_type_name().is_some_and(crate::ty::is_db_handle) => {
                 Ok(self.check_db_method(recv, method, args, span))
             }
+            t if t.named_type_name() == Some(crate::ty::TENSOR) => {
+                Ok(self.check_tensor_method(recv, method, args, span))
+            }
             _ => Err(recv),
         }
     }

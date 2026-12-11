@@ -116,6 +116,14 @@ fn scalar_of(ty: &crate::dialect::MlirType) -> Result<GpuScalar, String> {
     GpuScalar::from_mlir(ty).ok_or_else(|| format!("PTX: unsupported scalar type '{ty}'"))
 }
 
+fn comparison_ptx(pred: impl std::fmt::Display) -> String {
+    let pred = pred.to_string();
+    match pred.as_str() {
+        "une" => "neu".into(),
+        _ => pred.trim_start_matches(['s', 'o']).into(),
+    }
+}
+
 /// Emits one PTX module containing every kernel of `module`.
 pub fn emit_ptx(module: &GpuModule) -> Result<String, String> {
     let mut out = String::new();
@@ -263,6 +271,79 @@ fn emit_ptx_kernel(out: &mut String, k: &GpuKernel) -> Result<(), String> {
                     ArithIntBinOp::XorI => format!("xor.b{bits}"),
                 };
                 let _ = writeln!(body, "\t{mnemonic} \t{r}, {a}, {b};");
+            }
+            MlirOp::CmpI {
+                result,
+                pred,
+                lhs,
+                rhs,
+                ty,
+            } => {
+                let pred = comparison_ptx(pred);
+                let ty = ptx_ty(scalar_of(ty)?);
+                let dest = regs.bind(result, RegClass::Pred);
+                let _ = writeln!(
+                    body,
+                    "    setp.{pred}.{ty} {dest}, {}, {};",
+                    regs.get(lhs)?,
+                    regs.get(rhs)?
+                );
+            }
+            MlirOp::CmpF {
+                result,
+                pred,
+                lhs,
+                rhs,
+                ty,
+            } => {
+                let pred = comparison_ptx(pred);
+                let ty = ptx_ty(scalar_of(ty)?);
+                let dest = regs.bind(result, RegClass::Pred);
+                let _ = writeln!(
+                    body,
+                    "    setp.{pred}.{ty} {dest}, {}, {};",
+                    regs.get(lhs)?,
+                    regs.get(rhs)?
+                );
+            }
+            MlirOp::AvocetGeneric {
+                op_name,
+                result: Some((result, ty)),
+                operands,
+                ..
+            } => {
+                let ty = scalar_of(ty)?;
+                let dest = regs.bind(result, RegClass::of(ty));
+                match (op_name.as_str(), operands.as_slice()) {
+                    ("arith.select", [(cond, _), (yes, _), (no, _)]) => {
+                        let _ = writeln!(
+                            body,
+                            "    selp.{} {dest}, {}, {}, {};",
+                            ptx_ty(ty),
+                            regs.get(yes)?,
+                            regs.get(no)?,
+                            regs.get(cond)?
+                        );
+                    }
+                    (
+                        "arith.extf" | "arith.truncf" | "arith.extsi" | "arith.sitofp",
+                        [(value, source)],
+                    ) => {
+                        let round = if matches!(op_name.as_str(), "arith.truncf" | "arith.sitofp") {
+                            ".rn"
+                        } else {
+                            ""
+                        };
+                        let _ = writeln!(
+                            body,
+                            "    cvt{round}.{}.{} {dest}, {};",
+                            ptx_ty(ty),
+                            ptx_ty(scalar_of(source)?),
+                            regs.get(value)?
+                        );
+                    }
+                    _ => return Err(format!("PTX: unsupported operation '{op_name}'")),
+                }
             }
             other => return Err(format!("PTX: no lowering for {other:?}")),
         }
@@ -484,6 +565,74 @@ fn emit_nvvm_kernel(out: &mut String, k: &GpuKernel) -> Result<(), String> {
                     operand(lhs),
                     operand(rhs)
                 );
+            }
+            MlirOp::CmpI {
+                result,
+                pred,
+                lhs,
+                rhs,
+                ty,
+            } => {
+                let ty = llvm_ty(scalar_of(ty)?);
+                let _ = writeln!(
+                    out,
+                    "  {} = icmp {pred} {ty} {}, {}",
+                    llvm_val(result),
+                    operand(lhs),
+                    operand(rhs)
+                );
+            }
+            MlirOp::CmpF {
+                result,
+                pred,
+                lhs,
+                rhs,
+                ty,
+            } => {
+                let ty = llvm_ty(scalar_of(ty)?);
+                let _ = writeln!(
+                    out,
+                    "  {} = fcmp {pred} {ty} {}, {}",
+                    llvm_val(result),
+                    operand(lhs),
+                    operand(rhs)
+                );
+            }
+            MlirOp::AvocetGeneric {
+                op_name,
+                result: Some((result, ty)),
+                operands,
+                ..
+            } => {
+                let ty = llvm_ty(scalar_of(ty)?);
+                let dest = llvm_val(result);
+                match (op_name.as_str(), operands.as_slice()) {
+                    ("arith.select", [(cond, _), (yes, _), (no, _)]) => {
+                        let _ = writeln!(
+                            out,
+                            "  {dest} = select i1 {}, {ty} {}, {ty} {}",
+                            operand(cond),
+                            operand(yes),
+                            operand(no)
+                        );
+                    }
+                    (name, [(value, source)]) => {
+                        let mnemonic = match name {
+                            "arith.extf" => "fpext",
+                            "arith.truncf" => "fptrunc",
+                            "arith.extsi" => "sext",
+                            "arith.sitofp" => "sitofp",
+                            _ => return Err(format!("NVVM: unsupported operation '{name}'")),
+                        };
+                        let _ = writeln!(
+                            out,
+                            "  {dest} = {mnemonic} {} {} to {ty}",
+                            llvm_ty(scalar_of(source)?),
+                            operand(value)
+                        );
+                    }
+                    _ => return Err(format!("NVVM: unsupported operation '{op_name}'")),
+                }
             }
             other => return Err(format!("NVVM: no lowering for {other:?}")),
         }

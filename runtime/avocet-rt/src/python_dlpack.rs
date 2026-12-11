@@ -273,8 +273,8 @@ unsafe fn import(api: &Api, value: Obj, sync: bool) -> Result<ManagedTensor, PyE
     Ok(managed)
 }
 
-/// Uploads one Avocet list to CUDA, or creates an independent host tensor
-/// when the CPU backend is selected. DLPack handoff then shares that allocation.
+/// Creates an owned CPU tensor from an Avocet list. DLPack shares that
+/// allocation with the consumer regardless of the compute backend.
 ///
 /// # Safety
 /// `list` is a live Avocet list of the declared element kind.
@@ -286,68 +286,68 @@ pub unsafe extern "C" fn avocet_py_to_dlpack(list: *mut u8, kind: i64) -> *mut u
         let values = unsafe { crate::collections::list_elems_raw(list) };
         let len =
             i64::try_from(values.len()).map_err(|_| buffer_error("DLPack shape exceeds i64"))?;
-        let mut packed = Vec::with_capacity(values.len() * width);
-        for value in values {
-            packed.extend_from_slice(&value.to_ne_bytes()[..width]);
+        let bytes = values
+            .len()
+            .checked_mul(width)
+            .ok_or_else(|| buffer_error("DLPack size overflow"))?;
+        let mut memory = vec![0u64; bytes.div_ceil(8).max(1)];
+        let data = memory.as_mut_ptr().cast::<u8>();
+        let packed = unsafe { std::slice::from_raw_parts_mut(data, bytes) };
+        for (value, dest) in values.iter().zip(packed.chunks_exact_mut(width)) {
+            if width == 4 {
+                dest.copy_from_slice(&(*value as u32).to_ne_bytes());
+            } else {
+                dest.copy_from_slice(&value.to_ne_bytes());
+            }
         }
-        let backend = avocet_hal::device().backend;
         let mut trace = Invocation::new("dlpack_export", "", "", None);
         if let Some(trace) = &mut trace {
-            trace.describe(backend, values.len());
+            trace.describe(Backend::Cpu, values.len());
             trace.inputs([unsafe { crate::collections::list_trace_id(list) }]);
         }
-        let managed = match backend {
-            Backend::Cpu => {
-                let mut memory = vec![0u64; packed.len().div_ceil(8).max(1)];
-                let data = memory.as_mut_ptr().cast::<u8>();
-                unsafe { ptr::copy_nonoverlapping(packed.as_ptr(), data, packed.len()) };
-                unsafe {
-                    ManagedTensor::vector(
-                        data.cast(),
-                        Device { kind: CPU, id: 0 },
-                        dtype,
-                        len,
-                        memory,
-                    )
-                }
-            }
-            Backend::Cuda => {
-                let bytes = packed.len();
-                let result = interop::CudaBuffer::upload(packed);
-                let allocation = match result {
-                    Ok(allocation) => allocation,
-                    Err(error) => {
-                        if let Some(trace) = trace {
-                            trace.finish(false, None, Some(&error), true);
-                        }
-                        return Err(hal_error(error));
-                    }
-                };
-                if let Some(trace) = &mut trace {
-                    trace.transfer(bytes, 0);
-                }
-                let address = allocation.address() as *mut c_void;
-                unsafe {
-                    ManagedTensor::vector(
-                        address,
-                        Device { kind: CUDA, id: 0 },
-                        dtype,
-                        len,
-                        allocation,
-                    )
-                }
-            }
-            _ => {
-                return Err(buffer_error(
-                    "DLPack creation requires the CUDA or CPU backend",
-                ));
-            }
+        let managed = unsafe {
+            ManagedTensor::vector(data.cast(), Device { kind: CPU, id: 0 }, dtype, len, memory)
         };
         if let Some(trace) = trace {
-            trace.finish(backend == Backend::Cuda, None, None, false);
+            trace.finish(false, None, None, false);
         }
         wrap(api, managed).map(|raw| into_object_handle(raw as Obj))
     }))
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn drop_tensor_with_gil(managed: ManagedTensor) {
+    let _ = with_gil(|_| {
+        drop(managed);
+        Ok(())
+    });
+}
+
+/// # Safety
+/// `value` must be a borrowed live Tensor handle.
+#[cfg(not(target_family = "wasm"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_tensor_to_dlpack(value: i64) -> i64 {
+    result_box(with_gil(|api| {
+        let tensor = unsafe { crate::tensor::borrow(value) };
+        let managed = tensor
+            .export()
+            .map_err(|error| buffer_error(error.to_string()))?;
+        wrap(api, managed).map(|raw| into_object_handle(raw as Obj))
+    })) as i64
+}
+
+/// # Safety
+/// `value` must be a live Python provider or capsule from this interpreter.
+#[cfg(not(target_family = "wasm"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_tensor_from_dlpack(value: Obj, kind: i64) -> i64 {
+    result_box(with_gil(|api| {
+        let managed = unsafe { import(api, raw_object(value, api), true) }?;
+        let tensor = crate::tensor::Tensor::import(managed, kind)
+            .map_err(|error| buffer_error(error.to_string()))?;
+        Ok(crate::tensor::handle(tensor))
+    })) as i64
 }
 
 /// Imports a DLPack producer or capsule and re-exports its original allocation.

@@ -1,0 +1,23 @@
+use std.par
+use std.tensor
+
+pub fn prepare(xs: [f32]) -> [f64] {
+    return par.map(par.map(xs, |x| if x > f32(0.0) {
+        x
+    } else {
+        f32(0.0)
+    }), |x| f64(x))
+}
+
+pub fn to_tensor(xs: [f32]) -> Result<tensor.Tensor<f64>, str> {
+    return tensor.from_list<f64>(prepare(xs), [xs.len])
+}
+
+fn values() -> Result<[f64], str> {
+    let tensor = to_tensor([-2.0, 3.0])?
+    return tensor.to_list()
+}
+
+test "composed list kernels prepare shaped tensor input" {
+    assert values() == Ok([0.0, 3.0])
+}

@@ -1,0 +1,35 @@
+use std.par
+
+pub fn clamp(xs: [f32]) -> [f32] {
+    return par.map(xs, |x| if x > f32(0.0) {
+        x
+    } else {
+        f32(0.0)
+    })
+}
+
+pub fn promote(xs: [f32]) -> [f64] {
+    return par.map(xs, |x| f64(x))
+}
+
+pub fn sum_f32(xs: [f32]) -> f32 {
+    return par.reduce(xs, f32(10.0), |a, b| a + b)
+}
+
+pub fn sum_f64(xs: [f64]) -> f64 {
+    return par.reduce(xs, 10.0, |a, b| a + b)
+}
+
+pub fn sum_i64(xs: [i64]) -> i64 {
+    return par.reduce(xs, 10, |a, b| a + b)
+}
+
+pub fn main() {
+    let values = clamp([2.0, -3.0])
+    let widened = promote(values)
+    print("{widened[0]} {widened[1]}")
+    let a = sum_f32([1.0, 2.0, 3.0, 4.0, 5.0])
+    let b = sum_f64([1.0, 2.0, 3.0, 4.0, 5.0])
+    let c = sum_i64([1, 2, 3, 4, 5])
+    print("{a} {b} {c}")
+}

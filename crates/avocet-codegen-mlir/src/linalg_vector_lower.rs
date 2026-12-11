@@ -1124,7 +1124,8 @@ fn vectorize_func(func: &mut MlirFunc, target: SimdTarget, stats: &mut Vectorize
                     yield_val,
                     ..
                 } if iterator_types.first().map(String::as_str) == Some("parallel")
-                    && !outs.is_empty() =>
+                    && !outs.is_empty()
+                    && vector_body_supported(&body_ops) =>
                 {
                     emit_vectorized_parallel_loop(
                         &ins,
@@ -1149,7 +1150,8 @@ fn vectorize_func(func: &mut MlirFunc, target: SimdTarget, stats: &mut Vectorize
                     ..
                 } if iterator_types.first().map(String::as_str) == Some("reduction")
                     && !ins.is_empty()
-                    && !outs.is_empty() =>
+                    && !outs.is_empty()
+                    && vector_body_supported(&body_ops) =>
                 {
                     emit_vectorized_reduction_loop(
                         &res_val,
@@ -1170,6 +1172,18 @@ fn vectorize_func(func: &mut MlirFunc, target: SimdTarget, stats: &mut Vectorize
         }
         bb.ops = new_ops;
     }
+}
+
+fn vector_body_supported(ops: &[MlirOp]) -> bool {
+    ops.iter().all(|op| {
+        matches!(
+            op,
+            MlirOp::ConstInt { .. }
+                | MlirOp::ConstFloat { .. }
+                | MlirOp::ArithIntBin { .. }
+                | MlirOp::ArithFloatBin { .. }
+        )
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2083,6 +2097,32 @@ fn remap_val(v: &MlirValue, map: &HashMap<String, MlirValue>) -> MlirValue {
 
 fn remap_op_operands(op: &MlirOp, map: &HashMap<String, MlirValue>) -> MlirOp {
     match op {
+        MlirOp::CmpI {
+            result,
+            pred,
+            lhs,
+            rhs,
+            ty,
+        } => MlirOp::CmpI {
+            result: result.clone(),
+            pred: *pred,
+            lhs: remap_val(lhs, map),
+            rhs: remap_val(rhs, map),
+            ty: ty.clone(),
+        },
+        MlirOp::CmpF {
+            result,
+            pred,
+            lhs,
+            rhs,
+            ty,
+        } => MlirOp::CmpF {
+            result: result.clone(),
+            pred: *pred,
+            lhs: remap_val(lhs, map),
+            rhs: remap_val(rhs, map),
+            ty: ty.clone(),
+        },
         MlirOp::ArithFloatBin {
             result,
             op,
@@ -2267,6 +2307,20 @@ fn remap_op_all(
                 ty: ty.clone(),
             }
         }
-        other => remap_op_operands(other, map),
+        other => {
+            let mut op = remap_op_operands(other, map);
+            if let MlirOp::CmpI { result, .. }
+            | MlirOp::CmpF { result, .. }
+            | MlirOp::AvocetGeneric {
+                result: Some((result, _)),
+                ..
+            } = &mut op
+            {
+                let new = fresh.next("k_");
+                map.insert(result.0.clone(), new.clone());
+                *result = new;
+            }
+            op
+        }
     }
 }

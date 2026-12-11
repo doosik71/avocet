@@ -74,9 +74,23 @@ impl ManagedTensor {
         len: i64,
         owner: T,
     ) -> Self {
+        unsafe { Self::dense(data, device, dtype, vec![len], vec![1], owner) }
+    }
+
+    /// # Safety
+    /// The device pointer must remain valid through `owner`. The shape and
+    /// element strides must be the actual dense layout, with a rank fitting i32.
+    pub unsafe fn dense<T: Send + 'static>(
+        data: *mut c_void,
+        device: Device,
+        dtype: DataType,
+        shape: Vec<i64>,
+        strides: Vec<i64>,
+        owner: T,
+    ) -> Self {
         struct Storage<T> {
-            shape: i64,
-            stride: i64,
+            shape: Vec<i64>,
+            strides: Vec<i64>,
             _owner: T,
         }
         unsafe extern "C" fn delete<T>(managed: *mut Legacy) {
@@ -84,18 +98,26 @@ impl ManagedTensor {
             drop(unsafe { Box::from_raw(managed.manager.cast::<Storage<T>>()) });
         }
         let storage = Box::leak(Box::new(Storage {
-            shape: len,
-            stride: 1,
+            shape,
+            strides,
             _owner: owner,
         }));
         let legacy = Box::new(Legacy {
             tensor: Tensor {
                 data,
                 device,
-                ndim: 1,
+                ndim: storage.shape.len() as i32,
                 dtype,
-                shape: &raw mut storage.shape,
-                strides: &raw mut storage.stride,
+                shape: if storage.shape.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    storage.shape.as_mut_ptr()
+                },
+                strides: if storage.strides.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    storage.strides.as_mut_ptr()
+                },
                 byte_offset: 0,
             },
             manager: (storage as *mut Storage<T>).cast(),

@@ -44,7 +44,9 @@ pub(super) fn promotable(meta: &ProgramMeta<'_>, ty: &Ty, depth: usize) -> bool 
     if !avocet_mir::needs_rc(ty)
         || *ty == Ty::Str
         || ty.named_type_name().is_some_and(|name| {
-            avocet_hir::ty::is_network_handle(name) || avocet_hir::ty::is_db_handle(name)
+            avocet_hir::ty::is_network_handle(name)
+                || avocet_hir::ty::is_db_handle(name)
+                || name == avocet_hir::ty::TENSOR
         })
     {
         return true;

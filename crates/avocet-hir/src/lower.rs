@@ -21,6 +21,7 @@ mod ffi;
 mod py;
 mod std_json;
 mod std_sys;
+mod std_tensor;
 
 #[derive(Clone, Debug)]
 struct ConstSymbol {
@@ -1285,6 +1286,9 @@ impl<'a> Lowerer<'a> {
             ast::TypeKind::Named { path, generic_args } => {
                 let args: Vec<Ty> = generic_args.iter().map(|a| self.resolve_type(a)).collect();
                 let canonical_name = self.canonicalize_trait_path_name(path);
+                if canonical_name == crate::ty::TENSOR {
+                    return self.resolve_tensor_type(args, ty.span);
+                }
                 if args.is_empty()
                     && (crate::ty::is_network_handle(&canonical_name)
                         || crate::ty::is_db_handle(&canonical_name))

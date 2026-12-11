@@ -23,7 +23,9 @@ Avocet HAL(Hardware Abstraction Layer)은 실행 파일에 내장된 GPU 커널�
 
 ## DLPack과 실행 추적
 
-`py.to_dlpack`은 CUDA의 기본 컨텍스트에서 할당을 유지하는 일회용 DLPack 객체를 제공합니다. CPU를 선택하면 독립된 호스트 버퍼를 준비합니다. `py.from_dlpack`은 원래 포인터와 deleter를 유지합니다. `py.dlpack_to_list`를 호출하면 지원되는 1차원 텐서를 호스트 리스트에 복사합니다. 이 브리지의 장치 범위는 CUDA와 CPU입니다.
+`py.to_dlpack(list)`는 연산 백엔드와 관계없이 독립된 CPU 버퍼를 제공합니다. CUDA 저장은 `Tensor.to_cuda(ordinal)`로 선택합니다. 텐서 내보내기와 `py.from_dlpack`은 원래 장치와 메모리 소유권을 보존합니다. `py.dlpack_to_list`는 지원되는 1차원 텐서의 값을 호스트 리스트로 복사합니다. [텐서 API](../../stdlib/std/tensor.md)
+
+연속 원소별 커널은 직전 출력의 장치 버퍼를 재사용할 수 있습니다. 호스트와 장치 사본을 모두 유지하고, 다음 입력의 원소 타입과 바이트가 모두 일치할 때만 재사용합니다. CUDA의 합계 리덕션은 두 작업 버퍼를 번갈아 쓰며 마지막 스칼라만 읽어옵니다.
 
 `AVOCET_HAL_TRACE=1`은 HAL 디스패치와 DLPack 전송을 stderr에 JSON 줄 단위로 기록합니다. `h2d_bytes`와 `d2h_bytes`는 완료된 디바이스 전송량이며 공유 메모리에 직접 쓰는 경우 0입니다. `elapsed_us`는 HAL 시도에 걸린 시간입니다. 이후 실행되는 CPU 폴백의 시간은 별도로 측정할 수 있습니다. 프로세스 ID와 리스트 ID로 같은 리스트의 GPU 읽기·재업로드를 찾을 수 있습니다.
 

@@ -1,0 +1,43 @@
+use std.tensor
+use std.time
+
+const N: i64 = 384
+
+const RUNS: i64 = 5
+
+fn prepare() -> Result<tensor.Tensor<f32>, str> {
+    let mut values: [f32] = []
+    let mut i = 0
+    while i < N * N {
+        values.push(f32(1.0))
+        i += 1
+    }
+    return tensor.from_list<f32>(values, [N, N])
+}
+
+fn benchmark() -> Result<i64, str> {
+    let input = prepare()?
+    let warmup = input.matmul(input)?
+    let checked = warmup.to_list()?
+    assert checked.len == N * N and checked[0] == f32(N) and checked[N * N - 1] == f32(N)
+    let start = time.now()
+    let mut i = 0
+    while i < RUNS {
+        let output = input.matmul(input)?
+        assert output.shape() == [N, N]
+        i += 1
+    }
+    return Ok(start.elapsed().as_millis())
+}
+
+pub fn main() {
+    match benchmark() {
+        Ok(ms) => {
+            print("matmul {N}x{N}, {RUNS} runs: {ms} ms")
+        }
+        Err(error) => {
+            print(error)
+            assert false
+        }
+    }
+}

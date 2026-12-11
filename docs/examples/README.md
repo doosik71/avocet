@@ -74,11 +74,10 @@ AVOCET_PYTHON=<NumPy가 설치된 python 경로> avocet run docs/examples/ffi/nu
 
 ## PyTorch와 DLPack
 
-[torch_dlpack.avo](ffi/torch_dlpack.avo)는 CUDA에서 GELU를 실행하고 결과를 DLPack으로 되가져옵니다. 최초 리스트 업로드와 마지막 `py.dlpack_to_list`에서 전송이 발생합니다. 인라인 테스트는 PyTorch에서 받은 CUDA 텐서를 다시 돌려보내도 데이터 포인터가 같음을 확인합니다.
+[torch_dlpack.avo](ffi/torch_dlpack.avo)는 호스트 리스트를 CPU DLPack 객체로 넘겨 PyTorch에서 GELU를 실행한 뒤 값을 되가져옵니다. 인라인 테스트는 PyTorch 텐서를 재인계할 때 데이터 포인터가 유지되는지 확인합니다. CUDA 텐서는 `std.tensor`에서 장치를 명시적으로 선택합니다. [텐서 API](../../stdlib/std/tensor.md)
 
 ```powershell
 $env:AVOCET_PYTHON = "<PyTorch가 설치된 환경의 python.exe>"
-$env:AVOCET_BACKEND = "cuda"
 $env:AVOCET_HAL_TRACE = "1"
 avocet run docs/examples/ffi/torch_dlpack.avo 2> hal-trace.jsonl
 avocet test docs/examples/ffi/torch_dlpack.avo

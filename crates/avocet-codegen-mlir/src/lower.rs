@@ -1939,7 +1939,7 @@ impl<'a> FnLowerer<'a> {
                     outer_ops,
                     body_ops,
                 );
-                let (rv, _rty) = self.lower_par_kernel_expr(
+                let (rv, rty) = self.lower_par_kernel_expr(
                     right,
                     param_map,
                     captured_map,
@@ -1948,6 +1948,38 @@ impl<'a> FnLowerer<'a> {
                     body_ops,
                 );
                 let res = self.fresh_val();
+                if lty != rty {
+                    self.par_unsupported.push("mixed scalar operands".into());
+                }
+                let cmp = match op {
+                    BinaryOp::Eq => Some((CmpIPred::Eq, CmpFPred::Oeq)),
+                    BinaryOp::Ne => Some((CmpIPred::Ne, CmpFPred::Une)),
+                    BinaryOp::Lt => Some((CmpIPred::Slt, CmpFPred::Olt)),
+                    BinaryOp::Le => Some((CmpIPred::Sle, CmpFPred::Ole)),
+                    BinaryOp::Gt => Some((CmpIPred::Sgt, CmpFPred::Ogt)),
+                    BinaryOp::Ge => Some((CmpIPred::Sge, CmpFPred::Oge)),
+                    _ => None,
+                };
+                if let Some((int, float)) = cmp {
+                    body_ops.push(if matches!(lty, MlirType::F32 | MlirType::F64) {
+                        MlirOp::CmpF {
+                            result: res.clone(),
+                            pred: float,
+                            lhs: lv,
+                            rhs: rv,
+                            ty: lty,
+                        }
+                    } else {
+                        MlirOp::CmpI {
+                            result: res.clone(),
+                            pred: int,
+                            lhs: lv,
+                            rhs: rv,
+                            ty: lty,
+                        }
+                    });
+                    return (res, MlirType::I1);
+                }
                 let ty = if matches!(lty, MlirType::F32 | MlirType::F64) {
                     let fop = match op {
                         BinaryOp::Add => ArithFloatBinOp::AddF,
@@ -1997,7 +2029,9 @@ impl<'a> FnLowerer<'a> {
                 args,
             } if args.len() == 1 => {
                 let target_mlir = ty_to_mlir(target_ty);
-                if let MirExprKind::FloatLit(raw) = &args[0].expr.kind {
+                if matches!(target_mlir, MlirType::F32 | MlirType::F64)
+                    && let MirExprKind::FloatLit(raw) = &args[0].expr.kind
+                {
                     let res = self.fresh_val();
                     body_ops.push(MlirOp::ConstFloat {
                         result: res.clone(),
@@ -2014,11 +2048,78 @@ impl<'a> FnLowerer<'a> {
                     outer_ops,
                     body_ops,
                 );
-                if vty != target_mlir {
+                let op = match (&vty, &target_mlir) {
+                    (MlirType::F32, MlirType::F64) => "arith.extf",
+                    (MlirType::F64, MlirType::F32) => "arith.truncf",
+                    (MlirType::I32, MlirType::I64) => "arith.extsi",
+                    (MlirType::I32 | MlirType::I64, MlirType::F32 | MlirType::F64)
+                        if matches!(args[0].expr.ty, Ty::I32 | Ty::I64) =>
+                    {
+                        "arith.sitofp"
+                    }
+                    (from, to) if from == to && args[0].expr.ty == *target_ty => return (v, vty),
+                    _ => {
+                        self.par_unsupported
+                            .push(format!("numeric cast from '{vty}' to '{target_mlir}'"));
+                        return (v, vty);
+                    }
+                };
+                let res = self.fresh_val();
+                body_ops.push(MlirOp::AvocetGeneric {
+                    op_name: op.into(),
+                    result: Some((res.clone(), target_mlir.clone())),
+                    operands: vec![(v, vty)],
+                    attrs: Vec::new(),
+                });
+                (res, target_mlir)
+            }
+            MirExprKind::If {
+                condition,
+                then_branch,
+                else_branch: Some(else_branch),
+            } if then_branch.stmts.is_empty()
+                && then_branch
+                    .tail_expr
+                    .as_deref()
+                    .is_some_and(can_speculate_kernel_expr)
+                && can_speculate_kernel_expr(else_branch) =>
+            {
+                let (cond, cond_ty) = self.lower_par_kernel_expr(
+                    condition,
+                    param_map,
+                    captured_map,
+                    captures,
+                    outer_ops,
+                    body_ops,
+                );
+                let (yes, yes_ty) = self.lower_par_kernel_expr(
+                    then_branch.tail_expr.as_deref().unwrap(),
+                    param_map,
+                    captured_map,
+                    captures,
+                    outer_ops,
+                    body_ops,
+                );
+                let (no, no_ty) = self.lower_par_kernel_expr(
+                    else_branch,
+                    param_map,
+                    captured_map,
+                    captures,
+                    outer_ops,
+                    body_ops,
+                );
+                if cond_ty != MlirType::I1 || yes_ty != no_ty {
                     self.par_unsupported
-                        .push(format!("numeric cast from '{vty}' to '{target_mlir}'"));
+                        .push("incompatible scalar select operands".into());
                 }
-                (v, vty)
+                let res = self.fresh_val();
+                body_ops.push(MlirOp::AvocetGeneric {
+                    op_name: "arith.select".into(),
+                    result: Some((res.clone(), yes_ty.clone())),
+                    operands: vec![(cond, cond_ty), (yes, yes_ty.clone()), (no, no_ty)],
+                    attrs: Vec::new(),
+                });
+                (res, yes_ty)
             }
             MirExprKind::Block(blk) => {
                 if !blk.stmts.is_empty() {
@@ -2046,6 +2147,30 @@ impl<'a> FnLowerer<'a> {
                 (z, mty)
             }
         }
+    }
+}
+
+fn can_speculate_kernel_expr(expr: &MirExpr) -> bool {
+    match &expr.kind {
+        MirExprKind::Local(_) | MirExprKind::IntLit(_) | MirExprKind::FloatLit(_) => true,
+        MirExprKind::Unary {
+            op: UnaryOp::Neg,
+            operand,
+        } => can_speculate_kernel_expr(operand),
+        MirExprKind::Binary {
+            op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul,
+            left,
+            right,
+        } => can_speculate_kernel_expr(left) && can_speculate_kernel_expr(right),
+        MirExprKind::Call {
+            callee: MirCallee::BuiltinCast(_),
+            args,
+        } if args.len() == 1 => can_speculate_kernel_expr(&args[0].expr),
+        MirExprKind::Block(block) if block.stmts.is_empty() => block
+            .tail_expr
+            .as_deref()
+            .is_some_and(can_speculate_kernel_expr),
+        _ => false,
     }
 }
 

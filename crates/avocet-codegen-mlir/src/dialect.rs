@@ -212,6 +212,7 @@ impl fmt::Display for CmpIPred {
 pub enum CmpFPred {
     Oeq,
     One,
+    Une,
     Olt,
     Ole,
     Ogt,
@@ -223,6 +224,7 @@ impl fmt::Display for CmpFPred {
         match self {
             CmpFPred::Oeq => write!(f, "oeq"),
             CmpFPred::One => write!(f, "one"),
+            CmpFPred::Une => write!(f, "une"),
             CmpFPred::Olt => write!(f, "olt"),
             CmpFPred::Ole => write!(f, "ole"),
             CmpFPred::Ogt => write!(f, "ogt"),

@@ -3210,6 +3210,7 @@ fn compile_native_cfg_body<M: Module>(
         "avocet_http_get_json",
         "avocet_net_drop",
         "avocet_db_drop",
+        "avocet_tensor_drop",
         "avocet_list_drop_optional_str_lists",
         "avocet_closure_new",
         "avocet_closure_entry",
@@ -9834,6 +9835,10 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                     Ty::List(e) => e.as_ref().clone(),
                     _ => Ty::I64,
                 };
+                let owns_input = !avocet_mir::needs_rc(&in_elem)
+                    && matches!(&args[0].expr.kind, MirExprKind::Call {
+                        callee: MirCallee::ImportedFunction { module, name }, ..
+                    } if module == "std.par" && name == "map");
                 let out_elem = match ret_ty {
                     Ty::List(e) => e.as_ref().clone(),
                     _ => in_elem.clone(),
@@ -9866,7 +9871,11 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
                         self.rt.par_map_affine_f64
                     };
                     let call = self.builder.ins().call(func, &[xs_ptr, alpha_v, beta_v]);
-                    return Ok(self.finish_gpu_dispatch(gpu, self.builder.inst_results(call)[0]));
+                    let value = self.finish_gpu_dispatch(gpu, self.builder.inst_results(call)[0]);
+                    if owns_input {
+                        self.builder.ins().call(self.rt.list_drop, &[xs_ptr]);
+                    }
+                    return Ok(value);
                 }
 
                 // General zero-growth inline loop fallback for any lambda `|x| body`
@@ -9910,7 +9919,11 @@ impl<'a, 'b, 'c> FnTranslator<'a, 'b, 'c> {
 
                 self.builder.switch_to_block(exit_bb);
                 self.terminated = false;
-                Ok(self.finish_gpu_dispatch(gpu, out_ptr))
+                let value = self.finish_gpu_dispatch(gpu, out_ptr);
+                if owns_input {
+                    self.builder.ins().call(self.rt.list_drop, &[xs_ptr]);
+                }
+                Ok(value)
             }
             "reduce" => {
                 if args.len() != 3 {

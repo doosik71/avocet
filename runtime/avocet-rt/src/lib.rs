@@ -30,6 +30,8 @@ pub mod python;
 pub mod simd;
 pub mod sys;
 pub mod task;
+#[cfg(not(target_family = "wasm"))]
+mod tensor;
 
 pub use self::core::{CORE_FNS, CoreAbi, CoreFnDesc, core_fn_index};
 pub use alloc::{

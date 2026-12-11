@@ -396,6 +396,10 @@ py_api! {
 #[path = "python_dlpack.rs"]
 mod dlpack_bridge;
 pub use dlpack_bridge::{avocet_py_dlpack_to_list, avocet_py_from_dlpack, avocet_py_to_dlpack};
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use dlpack_bridge::{
+    avocet_tensor_from_dlpack, avocet_tensor_to_dlpack, drop_tensor_with_gil,
+};
 
 /// Interpreter facts reported by the probe script.
 struct ProbeInfo {

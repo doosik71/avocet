@@ -767,6 +767,38 @@ unsafe fn zip_binop_f64_avx2(a: *const f64, b: *const f64, out: *mut f64, n: usi
 // 3. `std.par.reduce` Sum Reductions (`f64`, `f32`, `i64`)
 // ============================================================================
 
+fn gpu_sum(xs: *const u8, n: usize, scalar: avocet_hal::Scalar) -> Option<u64> {
+    use avocet_hal::{Backend, trace::Invocation};
+    let explicit = std::env::var_os("AVOCET_BACKEND").is_some_and(|value| value == "cuda");
+    let packaged = avocet_hal::embedded_sections().is_some();
+    if n < 2 || (!explicit && !packaged) || avocet_hal::device().backend != Backend::Cuda {
+        return None;
+    }
+    if n < 16_384 && !avocet_hal::strict_gpu() && !explicit {
+        return None;
+    }
+    let mut trace = Invocation::new("par_reduce_sum", "", "", None);
+    if let Some(trace) = &mut trace {
+        trace.describe(Backend::Cuda, n);
+        trace.inputs([unsafe { crate::collections::list_trace_id(xs) }]);
+    }
+    let values = unsafe { crate::collections::list_elems_raw(xs) };
+    let mut packed = Vec::new();
+    let width = scalar.bytes();
+    packed.try_reserve_exact(n.checked_mul(width)?).ok()?;
+    for value in values {
+        packed.extend_from_slice(&value.to_le_bytes()[..width]);
+    }
+    let sum = avocet_hal::interop::cuda_reduce_sum(&packed, n, scalar);
+    if let Some(mut trace) = trace {
+        if sum.is_ok() {
+            trace.transfer(packed.len(), width);
+        }
+        trace.finish(sum.is_ok(), None, sum.as_ref().err(), false);
+    }
+    sum.ok()
+}
+
 /// Vectorized sum reduction on `[f64]` with 4× AVX2 accumulators to hide FP latency.
 ///
 /// # Safety
@@ -776,6 +808,9 @@ pub unsafe extern "C" fn avocet_par_reduce_sum_f64(xs: *const u8, init: f64) -> 
     let (xp, n) = unsafe { list_parts_f64(xs) };
     if n == 0 {
         return init;
+    }
+    if let Some(sum) = gpu_sum(xs, n, avocet_hal::Scalar::F64) {
+        return init + f64::from_bits(sum);
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -876,6 +911,9 @@ pub unsafe extern "C" fn avocet_par_reduce_sum_f32(xs: *const u8, init: f32) -> 
     if n == 0 {
         return init;
     }
+    if let Some(sum) = gpu_sum(xs, n, avocet_hal::Scalar::F32) {
+        return init + f32::from_bits(sum as u32);
+    }
 
     #[cfg(target_arch = "x86_64")]
     {
@@ -931,6 +969,9 @@ pub unsafe extern "C" fn avocet_par_reduce_sum_i64(xs: *const u8, init: i64) -> 
     let (xp, n) = unsafe { list_parts_i64(xs) };
     if n == 0 {
         return init;
+    }
+    if let Some(sum) = gpu_sum(xs, n, avocet_hal::Scalar::I64) {
+        return init.wrapping_add(sum as i64);
     }
 
     #[cfg(target_arch = "x86_64")]

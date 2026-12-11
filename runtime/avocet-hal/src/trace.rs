@@ -23,6 +23,8 @@ pub struct TraceEvent {
     pub d2h_bytes: usize,
     pub elapsed_us: u64,
     pub inputs: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uploaded_inputs: Option<Vec<u64>>,
     pub output: Option<u64>,
 }
 
@@ -61,6 +63,7 @@ impl Invocation {
                 d2h_bytes: 0,
                 elapsed_us: 0,
                 inputs: Vec::new(),
+                uploaded_inputs: None,
                 output: None,
             },
         })
@@ -80,6 +83,20 @@ impl Invocation {
     pub fn transfer(&mut self, h2d: usize, d2h: usize) {
         self.row.h2d_bytes = self.row.h2d_bytes.saturating_add(h2d);
         self.row.d2h_bytes = self.row.d2h_bytes.saturating_add(d2h);
+    }
+
+    pub(crate) fn record_input_uploads(&mut self) {
+        self.row.uploaded_inputs = Some(Vec::new());
+    }
+
+    pub(crate) fn upload_input(&mut self, index: usize, bytes: usize) {
+        self.transfer(bytes, 0);
+        if let Some(&id) = self.row.inputs.get(index) {
+            self.row
+                .uploaded_inputs
+                .get_or_insert_with(Vec::new)
+                .push(id);
+        }
     }
 
     pub(crate) fn cpu(&mut self, reason: &str) {

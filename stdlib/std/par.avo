@@ -47,7 +47,7 @@ pub fn reduce<T>(items: [T], init: T, f: fn(T, T) -> T) -> T {
     return acc
 }
 
-/// Canonical SAXPY kernel (`alpha * a[i] + b[i]` for `f32`) — lowers to `vector.fma`.
+/// Canonical SAXPY kernel (`alpha * a[i] + b[i]` for `f32`).
 pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
     requires a.len == b.len
     ensures result.len == a.len
@@ -55,7 +55,7 @@ pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
     return std.par.zip_map(a, b, |x, y| alpha * x + y)
 }
 
-/// Canonical DAXPY kernel (`alpha * a[i] + b[i]` for `f64`) — lowers to `vector.fma`.
+/// Canonical DAXPY kernel (`alpha * a[i] + b[i]` for `f64`).
 pub fn scale_add_f64(a: [f64], b: [f64], alpha: f64) -> [f64]
     requires a.len == b.len
     ensures result.len == a.len
@@ -79,17 +79,17 @@ pub fn dot_f64(a: [f64], b: [f64]) -> f64
     return std.par.reduce(prods, 0.0, |acc, v| acc + v)
 }
 
-/// Data-parallel `f32` sum reduction (`vector.reduction <add>`).
+/// Data-parallel `f32` sum reduction on CPU SIMD or through a CUDA tree.
 pub fn sum_f32(xs: [f32]) -> f32 {
     return std.par.reduce(xs, f32(0.0), |acc, x| acc + x)
 }
 
-/// Data-parallel `f64` sum reduction (`vector.reduction <add>`).
+/// Data-parallel `f64` sum reduction on CPU SIMD or through a CUDA tree.
 pub fn sum_f64(xs: [f64]) -> f64 {
     return std.par.reduce(xs, 0.0, |acc, x| acc + x)
 }
 
-/// Data-parallel `i64` sum reduction (`vector.reduction <add>`).
+/// Data-parallel `i64` sum reduction on CPU SIMD or through a CUDA tree.
 pub fn sum_i64(xs: [i64]) -> i64 {
     return std.par.reduce(xs, 0, |acc, x| acc + x)
 }

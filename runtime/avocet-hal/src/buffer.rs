@@ -16,8 +16,8 @@ pub(crate) struct Allocation {
     pub size: usize,
 }
 
-/// A typed kernel buffer's packed bytes and their residency. Device storage is
-/// checked out from the session pool and cannot outlive the dispatch.
+/// A kernel buffer's packed bytes and their residency. Its device allocation
+/// belongs to the session that checked it out.
 pub struct HalBuffer {
     host: Vec<u8>,
     len: usize,
@@ -26,9 +26,17 @@ pub struct HalBuffer {
 }
 
 impl HalBuffer {
-    #[cfg(any(windows, target_os = "linux"))]
-    pub(crate) fn take_allocation(&mut self) {
-        self.allocation.take();
+    pub(crate) fn take_allocation(&mut self) -> Option<Allocation> {
+        self.allocation.take()
+    }
+
+    pub(crate) fn adopt_allocation(&mut self, allocation: Allocation) {
+        debug_assert!(self.allocation.is_none());
+        self.allocation = Some(allocation);
+    }
+
+    pub(crate) fn is_uploaded(&self) -> bool {
+        self.state != Residency::HostOnly
     }
 
     pub fn from_host(host: Vec<u8>) -> Self {
@@ -117,9 +125,7 @@ impl HalBuffer {
         }
         self.host.resize(self.len, 0);
         device.download(allocation, &mut self.host)?;
-        if self.state == Residency::DeviceOnly {
-            self.state = Residency::Synced;
-        }
+        self.state = Residency::Synced;
         Ok(())
     }
 

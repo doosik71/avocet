@@ -33,6 +33,9 @@ pub(super) fn map_key(ty: &Ty) -> bool {
 }
 
 pub(super) fn drop_symbol(ty: &Ty) -> Option<&'static str> {
+    if ty.named_type_name() == Some(avocet_hir::ty::TENSOR) {
+        return Some("avocet_tensor_drop");
+    }
     if matches!(ty, Ty::List(row)
         if matches!(row.as_ref(), Ty::List(cell)
             if matches!(cell.as_ref(), Ty::Optional(text) if **text == Ty::Str)))
@@ -86,7 +89,9 @@ pub(super) fn requires_native(cfg: &avocet_mir::MirCfgBody) -> bool {
     fn contains_native_handle(ty: &Ty) -> bool {
         match ty {
             Ty::Named { name, .. } => {
-                avocet_hir::ty::is_network_handle(name) || avocet_hir::ty::is_db_handle(name)
+                avocet_hir::ty::is_network_handle(name)
+                    || avocet_hir::ty::is_db_handle(name)
+                    || name == avocet_hir::ty::TENSOR
             }
             Ty::Result { ok, err } => contains_native_handle(ok) || contains_native_handle(err),
             Ty::List(elem) | Ty::Optional(elem) => contains_native_handle(elem),
@@ -106,7 +111,7 @@ pub(super) fn requires_native(cfg: &avocet_mir::MirCfgBody) -> bool {
 }
 
 pub(super) fn is_native_handle_call(callee: &str) -> bool {
-    ["std.net.", "std.http.", "std.db."]
+    ["std.net.", "std.http.", "std.db.", "std.tensor."]
         .iter()
         .any(|prefix| callee.starts_with(prefix))
 }

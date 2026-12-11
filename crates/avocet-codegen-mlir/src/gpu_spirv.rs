@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 
 use serde::Serialize;
 
-use crate::dialect::{ArithFloatBinOp, ArithIntBinOp, MlirOp, MlirValue};
+use crate::dialect::{ArithFloatBinOp, ArithIntBinOp, CmpFPred, CmpIPred, MlirOp, MlirValue};
 use crate::gpu_nvptx::parse_float_literal;
 use crate::gpu_outline::{GPU_BLOCK_SIZE, GpuKernel, GpuModule, GpuScalar};
 
@@ -51,6 +51,9 @@ const OP_ACCESS_CHAIN: u16 = 65;
 const OP_DECORATE: u16 = 71;
 const OP_MEMBER_DECORATE: u16 = 72;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
+const OP_CONVERT_S_TO_F: u16 = 111;
+const OP_S_CONVERT: u16 = 114;
+const OP_F_CONVERT: u16 = 115;
 const OP_IADD: u16 = 128;
 const OP_FADD: u16 = 129;
 const OP_ISUB: u16 = 130;
@@ -60,7 +63,21 @@ const OP_FMUL: u16 = 133;
 const OP_SDIV: u16 = 135;
 const OP_FDIV: u16 = 136;
 const OP_SREM: u16 = 138;
+const OP_SELECT: u16 = 169;
+const OP_I_EQUAL: u16 = 170;
+const OP_I_NOT_EQUAL: u16 = 171;
+const OP_S_GREATER_THAN: u16 = 173;
+const OP_S_GREATER_THAN_EQUAL: u16 = 175;
 const OP_ULESS_THAN: u16 = 176;
+const OP_S_LESS_THAN: u16 = 177;
+const OP_S_LESS_THAN_EQUAL: u16 = 179;
+const OP_F_ORD_EQUAL: u16 = 180;
+const OP_F_ORD_NOT_EQUAL: u16 = 182;
+const OP_F_UNORD_NOT_EQUAL: u16 = 183;
+const OP_F_ORD_LESS_THAN: u16 = 184;
+const OP_F_ORD_GREATER_THAN: u16 = 186;
+const OP_F_ORD_LESS_THAN_EQUAL: u16 = 188;
+const OP_F_ORD_GREATER_THAN_EQUAL: u16 = 190;
 const OP_BITWISE_OR: u16 = 197;
 const OP_BITWISE_XOR: u16 = 198;
 const OP_BITWISE_AND: u16 = 199;
@@ -263,7 +280,13 @@ fn kernel_scalars(k: &GpuKernel) -> Vec<GpuScalar> {
         if let MlirOp::ConstInt { ty, .. }
         | MlirOp::ConstFloat { ty, .. }
         | MlirOp::ArithIntBin { ty, .. }
-        | MlirOp::ArithFloatBin { ty, .. } = op
+        | MlirOp::ArithFloatBin { ty, .. }
+        | MlirOp::CmpI { ty, .. }
+        | MlirOp::CmpF { ty, .. }
+        | MlirOp::AvocetGeneric {
+            result: Some((_, ty)),
+            ..
+        } = op
             && let Some(s) = GpuScalar::from_mlir(ty)
         {
             all.push(s);
@@ -515,6 +538,75 @@ pub fn emit_spirv_kernel(k: &GpuKernel) -> Result<SpirvKernelBinary, String> {
                 );
                 ssa.insert(result.0.clone(), r);
             }
+            MlirOp::CmpI {
+                result,
+                pred,
+                lhs,
+                rhs,
+                ..
+            } => {
+                let opcode = match pred {
+                    CmpIPred::Eq => OP_I_EQUAL,
+                    CmpIPred::Ne => OP_I_NOT_EQUAL,
+                    CmpIPred::Slt => OP_S_LESS_THAN,
+                    CmpIPred::Sle => OP_S_LESS_THAN_EQUAL,
+                    CmpIPred::Sgt => OP_S_GREATER_THAN,
+                    CmpIPred::Sge => OP_S_GREATER_THAN_EQUAL,
+                };
+                let r = b.id();
+                push_inst(
+                    &mut f,
+                    opcode,
+                    &[b.bool_ty(), r, get(&ssa, lhs)?, get(&ssa, rhs)?],
+                );
+                ssa.insert(result.0.clone(), r);
+            }
+            MlirOp::CmpF {
+                result,
+                pred,
+                lhs,
+                rhs,
+                ..
+            } => {
+                let opcode = match pred {
+                    CmpFPred::Oeq => OP_F_ORD_EQUAL,
+                    CmpFPred::One => OP_F_ORD_NOT_EQUAL,
+                    CmpFPred::Une => OP_F_UNORD_NOT_EQUAL,
+                    CmpFPred::Olt => OP_F_ORD_LESS_THAN,
+                    CmpFPred::Ole => OP_F_ORD_LESS_THAN_EQUAL,
+                    CmpFPred::Ogt => OP_F_ORD_GREATER_THAN,
+                    CmpFPred::Oge => OP_F_ORD_GREATER_THAN_EQUAL,
+                };
+                let r = b.id();
+                push_inst(
+                    &mut f,
+                    opcode,
+                    &[b.bool_ty(), r, get(&ssa, lhs)?, get(&ssa, rhs)?],
+                );
+                ssa.insert(result.0.clone(), r);
+            }
+            MlirOp::AvocetGeneric {
+                op_name,
+                result: Some((result, ty)),
+                operands,
+                ..
+            } => {
+                let ty = b.scalar(GpuScalar::from_mlir(ty).ok_or("SPIR-V: bad scalar type")?);
+                let r = b.id();
+                let opcode = match op_name.as_str() {
+                    "arith.select" => OP_SELECT,
+                    "arith.extf" | "arith.truncf" => OP_F_CONVERT,
+                    "arith.extsi" => OP_S_CONVERT,
+                    "arith.sitofp" => OP_CONVERT_S_TO_F,
+                    _ => return Err(format!("SPIR-V: unsupported operation '{op_name}'")),
+                };
+                let mut words = vec![ty, r];
+                for (value, _) in operands {
+                    words.push(get(&ssa, value)?);
+                }
+                push_inst(&mut f, opcode, &words);
+                ssa.insert(result.0.clone(), r);
+            }
             other => return Err(format!("SPIR-V: no lowering for {other:?}")),
         }
     }
@@ -577,10 +669,42 @@ fn result_id_position(opcode: u16) -> Result<Option<usize>, String> {
         | OP_TYPE_POINTER
         | OP_TYPE_FUNCTION
         | OP_LABEL => Some(0),
-        OP_CONSTANT | OP_FUNCTION | OP_VARIABLE | OP_LOAD | OP_ACCESS_CHAIN
-        | OP_COMPOSITE_EXTRACT | OP_IADD | OP_FADD | OP_ISUB | OP_FSUB | OP_IMUL | OP_FMUL
-        | OP_SDIV | OP_FDIV | OP_SREM | OP_ULESS_THAN | OP_BITWISE_OR | OP_BITWISE_XOR
-        | OP_BITWISE_AND => Some(1),
+        OP_CONSTANT
+        | OP_FUNCTION
+        | OP_VARIABLE
+        | OP_LOAD
+        | OP_ACCESS_CHAIN
+        | OP_COMPOSITE_EXTRACT
+        | OP_IADD
+        | OP_FADD
+        | OP_ISUB
+        | OP_FSUB
+        | OP_IMUL
+        | OP_FMUL
+        | OP_SDIV
+        | OP_FDIV
+        | OP_SREM
+        | OP_ULESS_THAN
+        | OP_BITWISE_OR
+        | OP_BITWISE_XOR
+        | OP_BITWISE_AND
+        | OP_SELECT
+        | OP_CONVERT_S_TO_F
+        | OP_S_CONVERT
+        | OP_F_CONVERT
+        | OP_I_EQUAL
+        | OP_I_NOT_EQUAL
+        | OP_S_LESS_THAN
+        | OP_S_LESS_THAN_EQUAL
+        | OP_S_GREATER_THAN
+        | OP_S_GREATER_THAN_EQUAL
+        | OP_F_ORD_EQUAL
+        | OP_F_ORD_NOT_EQUAL
+        | OP_F_UNORD_NOT_EQUAL
+        | OP_F_ORD_LESS_THAN
+        | OP_F_ORD_LESS_THAN_EQUAL
+        | OP_F_ORD_GREATER_THAN
+        | OP_F_ORD_GREATER_THAN_EQUAL => Some(1),
         other => return Err(format!("unexpected opcode {other}")),
     })
 }
@@ -805,6 +929,74 @@ pub fn emit_msl(module: &GpuModule) -> (String, Vec<(String, String)>) {
                         format!("{lhs} {sym} {rhs}")
                     };
                     format!("const {} {} = {expression};", msl_ty(t), msl_val(result),)
+                }
+                MlirOp::CmpI {
+                    result,
+                    pred,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    let op = match pred {
+                        CmpIPred::Eq => "==",
+                        CmpIPred::Ne => "!=",
+                        CmpIPred::Slt => "<",
+                        CmpIPred::Sle => "<=",
+                        CmpIPred::Sgt => ">",
+                        CmpIPred::Sge => ">=",
+                    };
+                    format!(
+                        "const bool {} = {} {op} {};",
+                        msl_val(result),
+                        msl_val(lhs),
+                        msl_val(rhs)
+                    )
+                }
+                MlirOp::CmpF {
+                    result,
+                    pred,
+                    lhs,
+                    rhs,
+                    ..
+                } => {
+                    let op = match pred {
+                        CmpFPred::Oeq => "==",
+                        CmpFPred::One | CmpFPred::Une => "!=",
+                        CmpFPred::Olt => "<",
+                        CmpFPred::Ole => "<=",
+                        CmpFPred::Ogt => ">",
+                        CmpFPred::Oge => ">=",
+                    };
+                    let (lhs, rhs) = (msl_val(lhs), msl_val(rhs));
+                    let guard = if *pred == CmpFPred::One {
+                        format!("!isnan({lhs}) && !isnan({rhs}) && ")
+                    } else {
+                        String::new()
+                    };
+                    format!("const bool {} = {guard}{lhs} {op} {rhs};", msl_val(result))
+                }
+                MlirOp::AvocetGeneric {
+                    op_name,
+                    result: Some((result, ty)),
+                    operands,
+                    ..
+                } => {
+                    let ty = msl_ty(GpuScalar::from_mlir(ty).expect("outlined scalar result type"));
+                    let dest = msl_val(result);
+                    match (op_name.as_str(), operands.as_slice()) {
+                        ("arith.select", [(cond, _), (yes, _), (no, _)]) => {
+                            format!(
+                                "const {ty} {dest} = {} ? {} : {};",
+                                msl_val(cond),
+                                msl_val(yes),
+                                msl_val(no)
+                            )
+                        }
+                        (_, [(value, _)]) => {
+                            format!("const {ty} {dest} = static_cast<{ty}>({});", msl_val(value))
+                        }
+                        _ => unreachable!("invalid outlined GPU scalar operation"),
+                    }
                 }
                 _ => "// unsupported op".to_string(),
             };

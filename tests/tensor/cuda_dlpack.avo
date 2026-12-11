@@ -1,0 +1,34 @@
+use std.tensor
+
+fn roundtrip_dlpack(input: tensor.Tensor<f32>) -> Result<tensor.Tensor<f32>, PyError> {
+    let exported = input.to_dlpack()?
+    return tensor.from_dlpack<f32>(exported)
+}
+
+fn roundtrip() -> Result<bool, str> {
+    let host = tensor.from_list<f32>([1.0, 2.0, 3.0, 4.0], [2, 2])?
+    let device = host.to_cuda(0)?
+    let squared = device.matmul(device)?
+    let imported = match roundtrip_dlpack(squared) {
+        Ok(value) => value
+        Err(error) => {
+            return Err(error.message())
+        }
+    }
+    let read_back = imported.to_cpu()?
+    let values = read_back.to_list()?
+    let original = host.to_list()?
+    return Ok(imported.device_type() == 2 and imported.device_id() == 0 and imported.shape() == [2, 2] and values == [7.0, 10.0, 15.0, 22.0] and original == [1.0, 2.0, 3.0, 4.0] and read_back.device_type() == 1)
+}
+
+test "explicit CUDA storage survives a DLPack round trip" {
+    match roundtrip() {
+        Ok(valid) => {
+            assert valid
+        }
+        Err(error) => {
+            print(error)
+            assert false
+        }
+    }
+}

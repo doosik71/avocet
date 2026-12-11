@@ -1,0 +1,110 @@
+use std.tensor
+
+fn check_product(a: [f32], a_shape: [i64], b: [f32], b_shape: [i64], expected: [f32], expected_shape: [i64]) -> Result<bool, str> {
+    let left = tensor.from_list<f32>(a, a_shape)?
+    let right = tensor.from_list<f32>(b, b_shape)?
+    let output = left.matmul(right)?
+    let values = output.to_list()?
+    return Ok(output.shape() == expected_shape and values == expected)
+}
+
+test "matmul promotes vectors and removes temporary axes" {
+    assert check_product([1.0, 2.0, 3.0], [3], [4.0, 5.0, 6.0], [3], [32.0], []) == Ok(true)
+    assert check_product([1.0, 2.0], [2], [3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [2, 3], [15.0, 18.0, 21.0], [3]) == Ok(true)
+    assert check_product([3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [3, 2], [1.0, 2.0], [2], [11.0, 17.0, 23.0], [3]) == Ok(true)
+    assert check_product([1.0, 2.0, 3.0, 4.0], [2, 2], [5.0, 6.0, 7.0, 8.0], [2, 2], [19.0, 22.0, 43.0, 50.0], [2, 2]) == Ok(true)
+}
+
+test "matmul right-aligns only the batch axes" {
+    assert check_product([1.0, 2.0], [2, 1, 1], [3.0, 4.0], [2, 1, 1], [3.0, 8.0], [2, 1, 1]) == Ok(true)
+    assert check_product([1.0, 2.0], [2, 1, 1, 1], [3.0, 4.0, 5.0], [3, 1, 1], [3.0, 4.0, 5.0, 6.0, 8.0, 10.0], [2, 3, 1, 1]) == Ok(true)
+    assert check_product([1.0, 2.0], [2], [1.0, 2.0, 3.0, 4.0], [2, 2, 1], [5.0, 11.0], [2, 1]) == Ok(true)
+    assert check_product([1.0, 2.0, 3.0, 4.0], [2, 1, 2], [1.0, 2.0], [2], [5.0, 11.0], [2, 1]) == Ok(true)
+}
+
+test "matmul handles empty contracting output and batch axes" {
+    assert check_product([], [0], [], [0], [0.0], []) == Ok(true)
+    assert check_product([], [2, 0], [], [0, 2], [0.0, 0.0, 0.0, 0.0], [2, 2]) == Ok(true)
+    assert check_product([], [0, 2], [1.0, 2.0], [2, 1], [], [0, 1]) == Ok(true)
+    assert check_product([], [0, 1, 2], [1.0, 2.0], [1, 2, 1], [], [0, 1, 1]) == Ok(true)
+}
+
+test "matmul rejects invalid rank inner dimensions and batch dimensions" {
+    let scalar = check_product([1.0], [], [2.0], [1], [], [])
+    let inner = check_product([1.0], [1], [2.0, 3.0], [2], [], [])
+    let batch = check_product([1.0, 2.0], [2, 1, 1], [2.0, 3.0, 4.0], [3, 1, 1], [], [])
+    match scalar {
+        Err(error) => {
+            assert error.contains("rank at least one")
+        }
+        Ok(_) => {
+            assert false
+        }
+    }
+    match inner {
+        Err(error) => {
+            assert error.contains("inner dimensions")
+        }
+        Ok(_) => {
+            assert false
+        }
+    }
+    match batch {
+        Err(error) => {
+            assert error.contains("cannot be broadcast")
+        }
+        Ok(_) => {
+            assert false
+        }
+    }
+    match tensor.from_list<f32>([], [-1]) {
+        Err(error) => {
+            assert error.contains("negative tensor dimension")
+        }
+        Ok(_) => {
+            assert false
+        }
+    }
+    match tensor.from_list<f32>([1.0], [2]) {
+        Err(error) => {
+            assert error.contains("list length")
+        }
+        Ok(_) => {
+            assert false
+        }
+    }
+    match tensor.from_list<i64>([], [9223372036854775807, 2]) {
+        Err(error) => {
+            assert error.contains("shape overflow")
+        }
+        Ok(_) => {
+            assert false
+        }
+    }
+}
+
+fn check_broadcast_add() -> Result<bool, str> {
+    let left = tensor.from_list<i32>([10, 20], [2, 1])?
+    let right = tensor.from_list<i32>([1, 2, 3], [3])?
+    let sum = left.add(right)?
+    let values = sum.to_list()?
+    return Ok(sum.shape() == [2, 3] and values == [11, 12, 13, 21, 22, 23])
+}
+
+test "elementwise add broadcasts numeric tensors without changing input shape" {
+    assert check_broadcast_add() == Ok(true)
+}
+
+fn check_numerical_types() -> Result<bool, str> {
+    let a = tensor.from_list<i64>([2, 3], [2])?
+    let doubled = a.add(a)?
+    let dot = a.matmul(doubled)?
+    let lhs = tensor.from_list<f64>([2.0, 0.5], [2])?
+    let rhs = tensor.from_list<f64>([0.25, 1.0], [2])?
+    let product = lhs.matmul(rhs)?
+    return Ok(dot.to_list()? == [26] and product.to_list()? == [1.0])
+}
+
+test "matmul keeps integer precision and supports f64" {
+    assert check_numerical_types() == Ok(true)
+}

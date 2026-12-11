@@ -18,5 +18,8 @@ salsa.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[dev-dependencies]
+dunce = "1"
+
 [lints]
 workspace = true

@@ -6,6 +6,12 @@ Avocet의 핵심 성능 KPI와 바이브 코딩 효율을 정량적으로 추적
 
 `avocet run --release tests/benchmarks/cpu/json_decode.avo`는 73바이트 JSON 객체를 10만 번 역직렬화하고 결과의 체크섬을 검증한다. Windows x64에서 Cranelift로 실행했을 때 7,300,000바이트를 약 350ms에 처리했다(약 20 MiB/s). 출력의 바이트 수와 소요 시간으로 처리량을 다시 계산할 수 있다.
 
+## 텐서 행렬곱 (Week 66)
+
+[`tensor/matmul.avo`](tensor/matmul.avo)는 384×384 `f32` 텐서를 준비하고 첫 행렬곱의 값과 크기를 검증한다. 준비 실행 뒤 행렬곱을 다섯 번 수행한다. `AVOCET_BACKEND=cpu`와 `AVOCET_BACKEND=cuda`에서 같은 Release 실행 파일을 실행한다. CUDA 측정에는 호스트 텐서의 입력 업로드와 결과 읽기 시간이 포함된다.
+
+Windows x64와 NVIDIA GeForce RTX 5080에서 CPU AVX는 19 ms, CUDA는 6 ms였다. CUDA 측정에서 HAL 추적은 다섯 번 모두 GPU에서 실행됐음을 확인했다. 호스트 코드는 Cranelift 대체 경로로 링크했고 런타임은 Rust Release 프로필로 빌드했다.
+
 ## 핵심 검증 지표 (KPI)
 
 | 영역 | 목표 지표 | 검증 시점 |

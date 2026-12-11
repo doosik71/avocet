@@ -17,7 +17,7 @@ mod vulkan;
 
 pub use buffer::{HalBuffer, Residency};
 pub use dispatch::{
-    HalError, dispatch, dispatch_traced, kernel_layout, strict_gpu, trace_dispatch,
+    HalError, Scalar, dispatch, dispatch_traced, kernel_layout, strict_gpu, trace_dispatch,
 };
 pub use probe::{Backend, DeviceCaps, device};
 pub use vtable::{CPU_BACKEND, CopyKind, CpuKernel, CpuModule, HalBackendVTable, HalStatus};

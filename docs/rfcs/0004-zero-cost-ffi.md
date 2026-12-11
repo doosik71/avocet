@@ -81,7 +81,7 @@ Avocet의 연속 배열(`[f32]`, `[u8]`)을 Python(NumPy)으로 넘길 때 데�
 
 ### 3.2. GPU 텐서 제로 카피 (DLPack 프로토콜)
 
-Avocet HAL(CUDA/Vulkan/Metal)에 올라간 GPU 버퍼를 PyTorch나 JAX로 넘길 때는 CPU 메모리로 내리지 않고 **DLPack(`DLManagedTensor`)** 구조체만 교환합니다. GPU 장치 포인터와 Avocet의 `deleter` 콜백을 전달하므로 수 기가바이트 규모의 텐서도 나노초 단위로 양방향 공유됩니다.
+CPU 또는 CUDA 텐서의 기존 저장소는 DLPack(`DLManagedTensor`)으로 넘길 수 있습니다. 포인터와 해제 콜백을 인계하는 방식으로 저장 장치와 장치 번호를 유지합니다. 리스트를 내보낼 때는 CPU 버퍼를 사용하고, CUDA 저장은 `Tensor.to_cuda`에서 명시합니다. [텐서 API](../../stdlib/std/tensor.md)
 
 ### 3.3. 동시성과 GIL / Free-Threaded Python 대응
 
@@ -114,7 +114,8 @@ pub fn normalize_with_python(data: [f32]) -> Result<[f32], PyError>
 
 pub fn run_torch_layer(gpu_buf: std.tensor.Tensor<f32>) -> Result<std.tensor.Tensor<f32>, PyError> {
     // GPU 메모리 복사 없이 DLPack 포인터만 PyTorch로 전달
-    let py_tensor = torch.from_dlpack(gpu_buf.to_dlpack())?
+    let capsule = gpu_buf.to_dlpack()?
+    let py_tensor = torch.from_dlpack(capsule)?
     let out_py    = torch.nn.functional.gelu(py_tensor)?
 
     // PyTorch 결과 텐서를 다시 DLPack으로 Avocet GPU 버퍼로 제로 카피 회수

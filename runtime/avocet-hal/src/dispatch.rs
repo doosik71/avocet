@@ -72,6 +72,32 @@ pub(crate) struct Kernel {
 }
 
 impl Kernel {
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(crate) fn cuda_builtin(
+        name: &str,
+        inputs: Vec<Scalar>,
+        output: Scalar,
+        captures: Vec<Scalar>,
+        ptx: &'static [u8],
+    ) -> Self {
+        Self {
+            name: name.into(),
+            module: "std".into(),
+            source_span: None,
+            layout: KernelLayout {
+                inputs,
+                output,
+                captures,
+            },
+            block_size: 256,
+            bytes_per_element: 0,
+            ptx,
+            spirv: &[],
+            push_size: 0,
+            msl: None,
+        }
+    }
+
     fn supports(&self, backend: Backend) -> bool {
         match backend {
             Backend::Cuda => !self.ptx.is_empty(),
@@ -126,10 +152,14 @@ pub(crate) fn scalar_block(
 struct Session {
     driver: Box<dyn GpuDevice>,
     pool: SlabPool,
+    previous: Option<(Scalar, HalBuffer)>,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if let Some((_, mut buffer)) = self.previous.take() {
+            buffer.release(self.driver.as_mut(), &mut self.pool, false);
+        }
         self.pool.clear(self.driver.as_mut());
     }
 }
@@ -146,26 +176,53 @@ impl Session {
     ) -> Result<Vec<u8>, HalError> {
         let mut output = HalBuffer::output(n as usize * kernel.layout.output.bytes());
         let driver = self.driver.as_mut();
+        if let Some((ty, mut previous)) = self.previous.take() {
+            if let Some(input) =
+                inputs
+                    .iter_mut()
+                    .zip(&kernel.layout.inputs)
+                    .find_map(|(input, &expected)| {
+                        (expected == ty && input.host_bytes() == previous.host_bytes())
+                            .then_some(input)
+                    })
+            {
+                std::mem::swap(&mut previous, input);
+            }
+            previous.release(driver, &mut self.pool, true);
+        }
         let result = (|| {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.record_input_uploads();
+            }
             let mut device_inputs = Vec::with_capacity(inputs.len());
-            for (input, elem) in inputs.iter_mut().zip(&kernel.layout.inputs) {
+            for (index, (input, elem)) in inputs.iter_mut().zip(&kernel.layout.inputs).enumerate() {
+                let already_uploaded = input.is_uploaded();
                 let uploaded = input.upload(driver, &mut self.pool)?;
-                if let Some(trace) = trace.as_deref_mut().filter(|_| !uploaded.shared) {
-                    trace.transfer(n as usize * elem.bytes(), 0);
+                if let Some(trace) = trace
+                    .as_deref_mut()
+                    .filter(|_| !uploaded.shared && !already_uploaded)
+                {
+                    trace.upload_input(index, n as usize * elem.bytes());
                 }
                 device_inputs.push(uploaded);
             }
-            let destination =
-                if reuse_first && kernel.layout.inputs.first() == Some(&kernel.layout.output) {
-                    device_inputs[0]
-                } else {
-                    output.allocate(driver, &mut self.pool)?
-                };
+            let reuse = reuse_first && kernel.layout.inputs.first() == Some(&kernel.layout.output);
+            let destination = if reuse {
+                device_inputs[0]
+            } else {
+                output.allocate(driver, &mut self.pool)?
+            };
             driver.launch(kernel, &device_inputs, destination, n, captures)?;
             output.device_wrote(destination);
             output.download(driver, destination)?;
             if let Some(trace) = trace.filter(|_| !destination.shared) {
                 trace.transfer(0, n as usize * kernel.layout.output.bytes());
+            }
+            if reuse {
+                let allocation = inputs[0]
+                    .take_allocation()
+                    .expect("reused input allocation");
+                output.adopt_allocation(allocation);
             }
             Ok(())
         })();
@@ -174,8 +231,18 @@ impl Session {
         for input in &mut inputs {
             input.release(driver, &mut self.pool, result.is_ok());
         }
-        output.release(driver, &mut self.pool, result.is_ok());
-        result.map(|()| output.into_host())
+        if result.is_ok()
+            && output
+                .host_bytes()
+                .is_some_and(|bytes| bytes.len() <= 64 * 1024 * 1024)
+        {
+            let bytes = output.host_bytes().expect("downloaded output").to_vec();
+            self.previous = Some((kernel.layout.output, output));
+            Ok(bytes)
+        } else {
+            output.release(driver, &mut self.pool, result.is_ok());
+            result.map(|()| output.into_host())
+        }
     }
 }
 
@@ -355,6 +422,7 @@ pub fn dispatch_traced(
         *session = Some(Session {
             driver,
             pool: SlabPool::default(),
+            previous: None,
         });
     }
     let active = session.as_mut().expect("session initialized");
@@ -421,6 +489,7 @@ mod tests {
         allocated: AtomicUsize,
         freed: AtomicUsize,
         reused: AtomicUsize,
+        uploads: AtomicUsize,
     }
 
     struct Fake {
@@ -451,6 +520,7 @@ mod tests {
             self.counters.freed.fetch_add(1, Ordering::Relaxed);
         }
         fn upload(&mut self, allocation: Allocation, bytes: &[u8]) -> Result<(), HalError> {
+            self.counters.uploads.fetch_add(1, Ordering::Relaxed);
             self.buffers.get_mut(&allocation.id).unwrap()[..bytes.len()].copy_from_slice(bytes);
             Ok(())
         }
@@ -519,6 +589,7 @@ mod tests {
                 shared: false,
             }),
             pool: SlabPool::default(),
+            previous: None,
         };
         let original = vec![21, 0, 0, 0];
         let inputs = || vec![HalBuffer::from_host(original.clone())];
@@ -584,5 +655,41 @@ mod tests {
             buf.release(&mut driver, &mut pool, false);
             assert_eq!(buf.into_host(), [6]);
         }
+    }
+
+    #[test]
+    fn consecutive_kernels_reuse_living_device_output_only_for_matching_input() {
+        let counters = Arc::new(Counters::default());
+        let mut session = Session {
+            driver: Box::new(Fake {
+                buffers: HashMap::new(),
+                counters: counters.clone(),
+                limit: 2,
+                shared: false,
+            }),
+            pool: SlabPool::default(),
+            previous: None,
+        };
+        for (input, output, uploads) in [(7, 14, 1), (14, 28, 1), (3, 6, 2)] {
+            assert_eq!(
+                session
+                    .execute(
+                        &kernel(),
+                        vec![HalBuffer::from_host(vec![input, 0, 0, 0])],
+                        1,
+                        &[],
+                        true,
+                        None
+                    )
+                    .unwrap(),
+                [output, 0, 0, 0],
+            );
+            assert_eq!(counters.uploads.load(Ordering::Relaxed), uploads);
+        }
+        drop(session);
+        assert_eq!(
+            counters.allocated.load(Ordering::Relaxed),
+            counters.freed.load(Ordering::Relaxed)
+        );
     }
 }

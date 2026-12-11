@@ -18,5 +18,5 @@ Avocet 언어로 작성되는 공식 표준 라이브러리 디렉터리입니�
 | `std.db` | SQLite·PostgreSQL 연결 풀, 트랜잭션, 매개변수 바인딩, 행 삽입 (Week 65) | [데이터베이스](std/db.md) |
 | `std.par` | MLIR 데이터 병렬 연산 (`map`, `zip_map`, `reduce` — CPU SIMD / GPU 오프로드) | [RFC-0003](../docs/rfcs/0003-backend-mlir-llvm.md) |
 | `std.arena` | 순환 자료구조용 세대 인덱스 아레나 (`Pool<T>`, `Id<T>`) — Week 49 네이티브 런타임 구현, 참조 의미론은 [`std/arena.avo`](std/arena.avo) | [RFC-0001](../docs/rfcs/0001-memory-mvs-perceus.md) |
-| `std.tensor` | 이기종 텐서 및 DLPack 제로 카피 교환 (`Tensor<T>`, `to_dlpack`, `from_dlpack`) | [RFC-0004](../docs/rfcs/0004-zero-cost-ffi.md) |
+| `std.tensor` | 다차원 텐서, 브로드캐스팅, 행렬곱, CPU·CUDA 저장소, DLPack 교환 (Week 66) | [텐서 API](std/tensor.md) |
 | `ffi` / `py` | C FFI (`Ptr<T>`, `View<T>`, `PinGuard<T>`) 및 Python FFI (`as_buffer`, `Shared<T>`, `PyError`) | [RFC-0004](../docs/rfcs/0004-zero-cost-ffi.md) |
