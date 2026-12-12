@@ -18,7 +18,7 @@ Avocet은 **C의 실행 속도**, **Python의 간결한 문법**, **Rust의 메�
 
 - Debug는 Cranelift AOT를 사용합니다. Release는 지원되는 호스트 프로그램의 LLVM IR을 `clang -O3` 또는 `llc -O3`로 컴파일하고 런타임과 링크합니다. LLVM 도구가 없거나 프로그램이 지원 범위를 벗어나면 경고와 함께 Cranelift를 사용합니다. `--emit-llvm-ir`로 IR을 저장할 수 있습니다.
 - `avocet build --target=wasm32-wasip2`는 코어 `.wasm`, WASI Preview 2 `.component.wasm`, `.wit`를 생성합니다. 컴포넌트에서 스칼라·문자열·리스트·레코드·열거형을 WIT로 교환할 수 있고, `print`, `std.fs`·`std.path`·`std.time`을 사용할 수 있습니다. 파일 접근은 호스트가 열어 준 디렉터리로 제한됩니다. [WASM 백엔드](crates/avocet-codegen-mlir/README.md#webassembly와-wasi) · [마일스톤](docs/milestone.md)
-- `v0.1.0-beta.4`부터 일반 코드 경로의 Perceus 메모리 회수, `task.scope` 구조적 동시성, 맵과 클로저 값이 네이티브 코드에서 실행됩니다. 아직 실행되지 않는 구문은 `check`가 `E4017`로 보고합니다. 남은 제한은 [릴리스 검증 보고서](docs/reports/phase4a-v0.1.0-beta.4.md#5-known-limitations)에 있습니다. [마일스톤](docs/milestone.md) · [보완 계획](docs/remediation-plan.md)
+- `v0.1.0-beta.4`부터 일반 코드 경로의 Perceus 메모리 회수, `task.scope` 구조적 동시성, 맵과 클로저 값이 네이티브 코드에서 실행됩니다. 아직 실행되지 않는 네이티브 구문은 `check`가 `E4017`로 보고합니다. [현재 명세](docs/spec/avocet-spec.ko.md) · [beta.4 릴리스 검증 보고서](docs/reports/phase4a-v0.1.0-beta.4.md#5-known-limitations) · [보완 항목 일정](docs/milestone.md#보완-항목-배치표)
 
 ## 프로젝트 디렉터리 구조
 
@@ -27,7 +27,7 @@ avocet/
 ├── README.md                              # 프로젝트 개요 및 문서 인덱스
 ├── docs/
 │   ├── development-plan.md                # 개발 계획서 (비전, 전략, 18개월 로드맵, 팀, 리스크)
-│   ├── milestone.md                       # 1주 단위 전체 개발 계획(W1~W72) 및 월 단위 이상 버전 배포 계획
+│   ├── milestone.md                       # 주간 개발 마일스톤 및 버전 배포 계획
 │   ├── sprint-plan-4weeks.md              # 모노레포·기술 스택(Cargo.toml) 및 첫 4주 스프린트 실행 계획
 │   ├── naming-review.md                   # 언어 네이밍 최종 결정(Avocet / .avo) 및 후보 검토 기록
 │   ├── spec/
@@ -76,7 +76,7 @@ avocet/
 ### 1. 기획 및 실행 계획
 
 - [개발 계획서](docs/development-plan.md) — 목표, 언어 비교, 핵심 설계 전략, 18개월 로드맵, 팀 구성, 리스크 대응
-- [주간 개발 마일스톤 및 버전 배포 계획](docs/milestone.md) — 1주 단위 전체 일정(Week 1~72) 및 1.5~3개월 묶음 SemVer 릴리스 트레인
+- [주간 개발 마일스톤 및 버전 배포 계획](docs/milestone.md) — 주간 완료 기준과 SemVer 릴리스 일정
 - [첫 4주 스프린트 실행 계획 및 워크스페이스 설정](docs/sprint-plan-4weeks.md) — 기술 스택, 루트 `Cargo.toml` 설정, Week 1~4 수직 슬라이스 계획
 - [언어 네이밍 검토 및 최종 결정](docs/naming-review.md) — **Avocet (`.avo`)** 최종 확정 배경 및 대안 후보 비교 기록
 

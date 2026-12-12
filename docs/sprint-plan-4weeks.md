@@ -2,7 +2,7 @@
 
 Avocet 컴파일러·런타임·AI 툴체인을 단일 바이너리(`avocet`, 소스 확장자 `.avo`)로 통합 개발하기 위해 **Rust Cargo Workspace 기반 모노레포**를 구성합니다. 증분 컴파일 캐시(`salsa`), 빠른 디버그 백엔드(`cranelift`), AI-JSON/MCP 서버를 초기부터 한 저장소에서 긴밀하게 결합하는 구조입니다.
 
-> 본 문서의 Week 1~4 스프린트는 전체 84주 로드맵 중 첫 번째 릴리스 묶음인 **`v0.1.0-alpha.1` (Week 1~6)**의 핵심 수직 슬라이스에 해당합니다. 전체 주간 일정 및 버전 배포 계획은 [`docs/milestone.md`](milestone.md)를 참고하세요.
+> 본 문서의 Week 1~4 스프린트는 첫 번째 릴리스 묶음인 **`v0.1.0-alpha.1` (Week 1~6)**의 핵심 수직 슬라이스에 해당합니다. 전체 주간 일정 및 버전 배포 계획은 [`docs/milestone.md`](milestone.md)를 참고하세요.
 
 ---
 

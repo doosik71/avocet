@@ -17,7 +17,7 @@ Avocet, C, Rust의 체크섬이 네 워크로드 모두 일치했다. LLVM 경�
 
 `sort_bench`의 복잡한 `while`은 CFG로 하강한다. MLIR은 모든 진입 경로에서 같은 리스트 길이와 인덱스에 대해 이전 검사가 성공한 경우에만 반복 검사를 지운다. 길이를 보존하는 리스트 CoW는 이 근거를 유지한다. `sort_bench`의 MLIR 분석에서 15개 검사 중 6개를 제거했다. 실행 파일은 `mut [i64]` 매개변수 때문에 Cranelift를 사용하므로 표의 실행 시간은 이 MLIR 변경의 효과를 측정하지 않는다.
 
-`tree_update`는 재귀 레코드가 LLVM 실행 범위를 벗어난다. MIR 회귀 테스트는 `bump_node`의 FBIP 재사용 지점 1개와 유지되는 자식 필드의 참조 계수 쌍 제거를 확인한다. `parser_scan`은 리스트 `push`의 LLVM 실행 하강이 없어 Cranelift를 사용한다. 미달 세 항목과 `numeric_loop`의 재현성 검증은 Week 79 튜닝 범위에 남긴다.
+`tree_update`는 재귀 레코드가 LLVM 실행 범위를 벗어난다. MIR 회귀 테스트는 `bump_node`의 FBIP 재사용 지점 1개와 유지되는 자식 필드의 참조 계수 쌍 제거를 확인한다. `parser_scan`은 리스트 `push`의 LLVM 실행 하강이 없어 Cranelift를 사용한다. 미달 세 항목과 `numeric_loop`의 재현성은 [REL-2 성능 튜닝](../milestone.md#보완-항목-배치표)에서 다시 검증한다.
 
 ## CoW 탐침
 
@@ -28,7 +28,7 @@ Avocet, C, Rust의 체크섬이 네 워크로드 모두 일치했다. LLVM 경�
 | LLVM | 80.55 | 80.31–82.47 |
 | Cranelift | 75.28 | 74.77–76.13 |
 
-두 백엔드가 같은 CoW 최적화가 적용된 MIR을 컴파일했으므로 이 비교에는 리스트 접근과 루프 코드 생성 차이가 함께 반영된다. CoW 검사 제거 자체의 전후 측정은 [Week 54 기록](../remediation-plan.md#week-54-엄격-검사와-cow)에 있다.
+두 백엔드가 같은 CoW 최적화가 적용된 MIR을 컴파일했으므로 이 비교에는 리스트 접근과 루프 코드 생성 차이가 함께 반영된다. CoW 검사 제거 자체의 전후 측정은 [Week 54 기록](../milestone.md#week-54-검증과-cow-측정)에 있다.
 
 ## SIMD
 

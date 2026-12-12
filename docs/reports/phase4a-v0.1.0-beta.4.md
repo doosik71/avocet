@@ -5,7 +5,7 @@
 - **Language spec**: `v0.4.13` ([English](../spec/avocet-spec.md), [Korean](../spec/avocet-spec.ko.md)). The original Week 60 verification used `v0.4.10`.
 - **Verification host**: Windows 11 x86_64 MSVC, `rustc 1.99.1`, GCC 13.2.0 (MinGW-w64) for C fixtures, CPython 3.12.15 without NumPy or PyTorch. No LLVM tools (`clang`, `llc`, `mlir-opt`) were installed, so `--release` used the Cranelift fallback on this host.
 
-Release 7 closes the remediation sprints R1–R5 and MEM-8 from [`docs/remediation-plan.md`](../remediation-plan.md). Compiled programs now reclaim their heap values, updates follow mutable value semantics on every path, `task.scope` runs natively, `--release` links LLVM objects when the tools are present, and maps and closures are values. The release gate is `crates/avocet-cli/tests/beta4_release_qa_e2e.rs`, together with the remediation suites listed in section 1. The release workflow runs all of them in the Release profile.
+Release 7 closes the remediation sprints R1–R5 and MEM-8 in the [milestone schedule](../milestone.md#보완-항목-배치표). Compiled programs now reclaim their heap values, updates follow mutable value semantics on every path, `task.scope` runs natively, `--release` links LLVM objects when the tools are present, and maps and closures are values. The release gate is `crates/avocet-cli/tests/beta4_release_qa_e2e.rs`, together with the remediation suites listed in section 1. The release workflow runs all of them in the Release profile.
 
 ---
 
@@ -42,7 +42,7 @@ Week 59 adds `week59_values_e2e` (4/4 with `AVOCET_TEST_REQUIRE_CALLBACK=1` and 
 | Language | LANG-1–16 | — |
 | Tools | TOOL-1, TOOL-3, TOOL-5 | TOOL-2, TOOL-4 (Week 69) |
 | Concurrency | CONC-1–4 | — |
-| Release pipeline | REL-1, REL-3, REL-4, REL-5, REL-2 measurement | REL-2 target (Weeks 79–82) |
+| Release pipeline | REL-1, REL-3, REL-4, REL-5, REL-2 measurement | [REL-2 target](../milestone.md#보완-항목-배치표) |
 | WebAssembly | WASM-2 | WASM-1, WASM-5 (Week 61); WASM-3, WASM-4 (Week 62) |
 | GPU | GPU-1 | GPU-2–5 (Week 66) |
 | FFI | FFI-2, FFI-4 | FFI-1 (Week 65), FFI-3 (Week 70) |

@@ -140,7 +140,7 @@ Release 7 (Weeks 49–60) closes the remediation sprints R1–R5 and MEM-8: comp
 - Map iteration is not generated natively. Map values and closure environments hold word-sized scalars, strings, scalar and string lists, maps, callables and Python handles.
 - C accepts callbacks of the shape `int64_t (*)(void *, int64_t)` only, called synchronously on the calling thread. C must not retain the callback or its context.
 - The Python FFI passes positional arguments only and cannot call methods on a `py.Object`; use module functions or `py.eval`.
-- `--release` uses LLVM for supported single-module host programs and falls back to Cranelift otherwise. Three CPU benchmarks miss the 90%-of-C target (`sort_bench` 40.8%, `tree_update` 76.2%, `parser_scan` 28.4%); tuning is scheduled for Week 79 (REL-2).
+- `--release` uses LLVM for supported single-module host programs and falls back to Cranelift otherwise. Three CPU benchmarks miss the 90%-of-C target (`sort_bench` 40.8%, `tree_update` 76.2%, `parser_scan` 28.4%). The [milestone schedule](docs/milestone.md#보완-항목-배치표) tracks REL-2 tuning.
 - WebAssembly supports scalar function exports of core modules. WASI imports, the heap runtime and Component Model exports are scheduled for Weeks 61–62; `std.fs`, `std.path` and `std.time` are rejected on `wasm32-wasip2`.
 - `str.slice` takes byte offsets; use `chars()` for character positions.
 - The CI ASAN job excludes the Cranelift `aot_build_tests` and `ui_jit_tests`. AOT tests link a runtime built with the sanitizer through plain rustc, and cranelift-jit 0.116 overflows X86PCRel4 relocations under ASAN. Upgrading Cranelift or fixing JIT memory placement is scheduled for Week 70 (CI-7). Leaks that CPython itself (`libpython`) holds are suppressed in LSAN.
