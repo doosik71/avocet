@@ -8,12 +8,14 @@ from wasmtime import Store, WasiConfig
 from wasmtime.component import Component, Linker, Record, Variant
 
 
-def instance(path, guest_tmp=None):
+def instance(path, guest_tmp=None, guest_stdin=None):
     store = Store()
     config = WasiConfig()
     config.inherit_stdout()
     if guest_tmp is not None:
         config.preopen_dir(guest_tmp, "/tmp")
+    if guest_stdin is not None:
+        config.stdin_file = guest_stdin
     store.set_wasi(config)
     linker = Linker(store.engine)
     linker.add_wasip2()
@@ -65,6 +67,24 @@ def command(path):
     assert result == Variant("ok")
 
 
+def stdin(path):
+    from pathlib import Path
+
+    interface = "avocet:week73-stdin/exports@0.1.0"
+    with TemporaryDirectory() as root:
+        script_input = Path(root) / "input"
+        script_input.write_bytes("한글\r\n\n".encode() + b"\xff\nlast\r")
+        store, app = instance(path, guest_stdin=str(script_input))
+        with store:
+            assert call(store, app, interface, "read-next") == "한글"
+            assert call(store, app, interface, "read-next") == ""
+            error = call(store, app, interface, "read-next")
+            assert error.message.startswith("InvalidData: stdin:"), error
+            assert call(store, app, interface, "read-next") == "last\r"
+            assert call(store, app, interface, "read-next") is None
+            assert call(store, app, interface, "read-next") is None
+
+
 def system(path):
     interface = "avocet:week62-fs/exports@0.1.0"
     with TemporaryDirectory() as root:
@@ -79,4 +99,4 @@ def system(path):
 
 if __name__ == "__main__":
     mode, path = sys.argv[1:]
-    {"values": values, "command": command, "system": system}[mode](path)
+    {"values": values, "command": command, "system": system, "stdin": stdin}[mode](path)

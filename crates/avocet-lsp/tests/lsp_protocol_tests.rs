@@ -70,7 +70,8 @@ fn lsp_initialize_diagnostics_and_quickfix_code_action_roundtrip() {
     assert_eq!(init_out[0]["result"]["serverInfo"]["name"], "avocet-lsp");
 
     let uri = "file:///workspace/src/bank.avo";
-    let broken_src = r#"pub fn withdraw(balance: mut i64, amount: i64) -> i64
+    let broken_src = r#"#!/example/avocet-script
+pub fn withdraw(balance: mut i64, amount: i64) -> i64
     requires amount > 0
     requires balance >= amount
     ensures balance == old(balance) - amount
@@ -106,6 +107,7 @@ test "withdraw works" {
     assert_eq!(diags[0]["code"], "E2042");
     assert_eq!(diags[0]["severity"], 1);
     let diag_range = diags[0]["range"].clone();
+    assert_eq!(diag_range["start"]["line"], 12);
 
     // 3. Request Quick Fix Code Actions at the diagnostic range
     let ca_out = server.handle_message(&json!({

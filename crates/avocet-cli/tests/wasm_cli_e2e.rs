@@ -285,6 +285,24 @@ fn build_component(source: &Path, output: &Path) {
 }
 
 #[test]
+fn stdin_reads_the_wasip2_host_stream() {
+    let python = python_with_wasmtime();
+    let dir = temp_file("week73_stdin", "");
+    fs::create_dir_all(&dir).unwrap();
+    let wasm = dir.join("week73_stdin.wasm");
+    build_component(&workspace_root().join("tests/wasm/week73_stdin.avo"), &wasm);
+    let wit = fs::read_to_string(wasm.with_extension("wit")).unwrap();
+    assert!(
+        wit.contains("read-next: func() -> result<option<string>, std-io-error>"),
+        "{wit}"
+    );
+    if let Some(python) = python {
+        run_component(python, "stdin", &wasm.with_extension("component.wasm"));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn component_canonical_abi_round_trips_aggregate_values() {
     let dir = temp_file("component_values", "");
     fs::create_dir(&dir).unwrap();

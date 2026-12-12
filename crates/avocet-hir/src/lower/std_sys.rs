@@ -17,11 +17,37 @@ use avocet_parser as ast;
 
 use super::BodyChecker;
 use super::core_methods::{B, edit_distance};
-use crate::hir::{HirCallee, HirExpr, HirExprKind};
+use crate::hir::{HirCallee, HirExpr, HirExprKind, HirStruct, HirStructField, StructId};
 use crate::ty::Ty;
 
 pub(crate) const DURATION: &str = "std.time.Duration";
 pub(crate) const INSTANT: &str = "std.time.Instant";
+pub(super) const IO_ERROR: &str = "std.io.IoError";
+
+pub(super) fn io_error_struct() -> HirStruct {
+    HirStruct {
+        id: StructId(0),
+        is_pub: true,
+        name: IO_ERROR.into(),
+        generic_params: Vec::new(),
+        fields: vec![HirStructField {
+            name: "message".into(),
+            ty: Ty::Str,
+            is_pub: true,
+            default: None,
+            span: ByteSpan::default(),
+        }],
+        invariants: Vec::new(),
+        span: ByteSpan::default(),
+    }
+}
+
+pub(super) fn io_error_ty() -> Ty {
+    Ty::Named {
+        name: IO_ERROR.into(),
+        args: Vec::new(),
+    }
+}
 
 /// Built-in modules handled here.
 const MODULES: &[&str] = &[
@@ -142,7 +168,7 @@ fn functions(module: &str) -> &'static [&'static str] {
             "now", "unix_ms", "sleep", "sec", "ms", "us", "ns", "secs_f64",
         ],
         "std.env" => &["args", "var"],
-        "std.io" => &["eprint", "eprintln"],
+        "std.io" => &["eprint", "eprintln", "read_line"],
         "std.process" => &["exit"],
         _ => &[],
     }
@@ -220,6 +246,13 @@ pub(crate) fn signature(module: &str, name: &str) -> Option<(Vec<Ty>, Ty)> {
         ("std.env", "args") => (vec![], strs()),
         ("std.env", "var") => (vec![s()], opt(s())),
         ("std.io", "eprint") | ("std.io", "eprintln") => (vec![s()], Ty::Unit),
+        ("std.io", "read_line") => (
+            vec![],
+            Ty::Result {
+                ok: Box::new(opt(s())),
+                err: Box::new(io_error_ty()),
+            },
+        ),
         ("std.process", "exit") => (vec![Ty::I64], Ty::Unit),
         _ => return None,
     })
@@ -489,6 +522,9 @@ impl BodyChecker<'_, '_> {
                 field.span,
                 format!("expected {} argument(s)", params.len()),
             );
+        }
+        if module == "std.io" && field.name == "read_line" {
+            self.lowerer.uses_io_error = true;
         }
         let lowered: Vec<HirExpr> = args
             .iter()

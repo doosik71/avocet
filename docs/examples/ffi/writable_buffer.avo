@@ -27,7 +27,7 @@ fn verify_snapshot(result: Result<bool, PyError>) {
     match result {
         Ok(valid) => { assert valid }
         Err(error) => {
-            print(error.message())
+            std.io.eprintln("{error.type_name()}: {error.message()}")
             assert false
         }
     }

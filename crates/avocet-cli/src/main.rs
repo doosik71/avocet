@@ -1578,6 +1578,7 @@ fn run_aot_dispatch(
 }
 
 fn run_mcp(transport: McpTransport, bind: &str, workspace: Option<&Path>) -> ExitCode {
+    avocet_rt::sys::disable_program_stdin();
     let mut server = avocet_mcp::McpServer::new();
     if let Some(ws) = workspace
         && let Err(err) = server.load_workspace_dir(ws)
@@ -1608,6 +1609,7 @@ fn run_mcp(transport: McpTransport, bind: &str, workspace: Option<&Path>) -> Exi
 }
 
 fn run_lsp(workspace: Option<&Path>) -> ExitCode {
+    avocet_rt::sys::disable_program_stdin();
     let mut server = avocet_lsp::LspServer::new();
     if let Some(ws) = workspace
         && let Err(err) = server.load_workspace_dir(ws)

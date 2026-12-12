@@ -14,10 +14,14 @@
 
 use std::fs;
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::collections::{avocet_str_bytes, avocet_tagged_new1};
+
+#[path = "stdin.rs"]
+mod stdin;
 
 const TAG_OK: i64 = 0;
 const TAG_ERR: i64 = 1;
@@ -567,6 +571,36 @@ str_fn!(
     }
 );
 
+static PROGRAM_STDIN_AVAILABLE: AtomicBool = AtomicBool::new(true);
+
+/// Prevents programs run by a tool server from reading the host's input stream.
+pub fn disable_program_stdin() {
+    PROGRAM_STDIN_AVAILABLE.store(false, Ordering::Relaxed);
+}
+
+/// `io.read_line()`: returns an owned `Result<str?, std.io.IoError>`.
+#[unsafe(no_mangle)]
+pub extern "C" fn avocet_io_read_line() -> i64 {
+    let line = if PROGRAM_STDIN_AVAILABLE.load(Ordering::Relaxed) {
+        stdin::read_line(io::stdin().lock())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the tool server does not provide program stdin",
+        ))
+    };
+    match line {
+        Ok(line) => ok(line.as_deref().map_or(0, |line| some_str(line) as i64)) as i64,
+        Err(error) => {
+            let message = new_str(&format!("{}: stdin: {error}", error_kind(&error)));
+            let record = crate::alloc::avocet_alloc(8, 8).cast::<i64>();
+            // SAFETY: the IoError record owns a single string pointer in its first word.
+            unsafe { record.write(message) };
+            avocet_tagged_new1(TAG_ERR, record as i64) as i64
+        }
+    }
+}
+
 /// `process.exit(code)`: flushes stdout and ends the process with `code` (truncated to 32
 /// bits). Pending `defer` bodies and releases do not run.
 #[unsafe(no_mangle)]
@@ -614,6 +648,23 @@ pub extern "C" fn avocet_duration_fmt(ns: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stdin_preserves_read_errors() {
+        struct BrokenInput;
+
+        impl io::Read for BrokenInput {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        }
+
+        let input = io::BufReader::new(BrokenInput);
+        assert_eq!(
+            stdin::read_line(input).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
 
     #[test]
     fn lexical_paths() {

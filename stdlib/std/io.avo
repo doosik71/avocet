@@ -1,0 +1,7 @@
+/// A failure while reading UTF-8 from standard input.
+pub struct IoError {
+    pub message: str
+}
+
+/// Reads one UTF-8 line without the trailing LF or CRLF. Returns `none` at EOF.
+pub extern fn read_line() -> Result<str?, IoError>

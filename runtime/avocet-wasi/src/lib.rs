@@ -1,10 +1,13 @@
-//! Filesystem and clock implementation for the Wasm guest, using Rust's WASI Preview 2 runtime.
+//! Filesystem, clock and stdin for the Wasm guest, using Rust's WASI Preview 2 runtime.
 
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[path = "../../avocet-rt/src/stdin.rs"]
+mod stdin;
 
 wit_bindgen::generate!({ world: "system-runtime" });
 
@@ -224,6 +227,7 @@ fn dispatch(op: u32, first: &str, second: &str, number: i64) -> Vec<u8> {
         }
         35 => word(i64::from(first.starts_with(second))),
         36 => word(i64::from(first.contains(second))),
+        37 => result("stdin", stdin::read_line(io::stdin().lock()), optional),
         _ => unreachable!("invalid WASI operation {op}"),
     }
 }

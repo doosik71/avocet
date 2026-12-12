@@ -2128,24 +2128,18 @@ impl<'a> WasmFnCompiler<'a> {
         wasm_indexed(&mut self.code, 0x21, wire);
         Some(match op.ret {
             SystemReturn::Plain(value) => self.emit_system_value(value, wire),
-            SystemReturn::OptionalString => {
-                wasm_indexed(&mut self.code, 0x20, wire);
-                self.emit_wasm_load(WasmValType::I64, 0);
-                self.code.extend([0x50, 0x04, 0x7F]);
-                wasm_i32(&mut self.code, 0); // none
-                self.code.push(0x05);
-                self.emit_system_tagged(wire, SystemValue::String);
-                self.code.push(0x0B);
+            SystemReturn::Result(value) => {
+                self.emit_system_tagged(wire, value, SystemValue::String);
                 WasmValType::I32
             }
-            SystemReturn::Result(value) => {
-                self.emit_system_tagged(wire, value);
+            SystemReturn::IoResult => {
+                self.emit_system_tagged(wire, SystemValue::OptionalString, SystemValue::IoError);
                 WasmValType::I32
             }
         })
     }
 
-    fn emit_system_tagged(&mut self, wire: u32, ok: SystemValue) {
+    fn emit_system_tagged(&mut self, wire: u32, ok: SystemValue, err: SystemValue) {
         let tag = self.alloc_anon_local(WasmValType::I64);
         wasm_indexed(&mut self.code, 0x20, wire);
         self.emit_wasm_load(WasmValType::I64, 0);
@@ -2169,7 +2163,7 @@ impl<'a> WasmFnCompiler<'a> {
             self.code.push(0xAD);
         }
         self.code.push(0x05);
-        self.emit_system_value(SystemValue::String, item);
+        self.emit_system_value(err, item);
         self.code.extend([0xAD, 0x0B]);
         self.emit_wasm_store(WasmValType::I64, 8);
         wasm_indexed(&mut self.code, 0x20, boxed);
@@ -2177,6 +2171,27 @@ impl<'a> WasmFnCompiler<'a> {
 
     fn emit_system_value(&mut self, value: SystemValue, wire: u32) -> WasmValType {
         match value {
+            SystemValue::OptionalString => {
+                wasm_indexed(&mut self.code, 0x20, wire);
+                self.emit_wasm_load(WasmValType::I64, 0);
+                self.code.extend([0x50, 0x04, 0x7F]);
+                wasm_i32(&mut self.code, 0); // none
+                self.code.push(0x05);
+                self.emit_system_tagged(wire, SystemValue::String, SystemValue::String);
+                self.code.push(0x0B);
+                WasmValType::I32
+            }
+            SystemValue::IoError => {
+                let record = self.alloc_anon_local(WasmValType::I32);
+                wasm_i32(&mut self.code, 8);
+                self.call_runtime(FN_ALLOC);
+                wasm_indexed(&mut self.code, 0x22, record);
+                self.emit_system_value(SystemValue::String, wire);
+                self.code.push(0xAD); // A record field occupies one i64 slot.
+                self.emit_wasm_store(WasmValType::I64, 0);
+                wasm_indexed(&mut self.code, 0x20, record);
+                WasmValType::I32
+            }
             SystemValue::Word => {
                 wasm_indexed(&mut self.code, 0x20, wire);
                 self.emit_wasm_load(WasmValType::I64, 0);

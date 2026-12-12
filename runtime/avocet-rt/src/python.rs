@@ -431,7 +431,17 @@ if os.name == 'nt':
 else:
     libdir = sysconfig.get_config_var('LIBDIR') or ''
     names = [sysconfig.get_config_var('LDLIBRARY') or '', sysconfig.get_config_var('INSTSONAME') or '']
-    cands = [os.path.join(d, n) for n in names if n for d in (libdir, os.path.join(sys.base_prefix, 'lib'))]
+    dirs = [libdir, os.path.join(sys.base_prefix, 'lib')]
+    cands = [os.path.join(d, n) for n in names if n for d in dirs if d]
+    if sys.platform == 'darwin':
+        framework = sysconfig.get_config_var('PYTHONFRAMEWORK')
+        if framework:
+            # A framework's library is the versioned bundle executable, beside lib/.
+            cands.insert(0, os.path.join(sys.base_prefix, framework))
+            install_dir = sysconfig.get_config_var('PYTHONFRAMEWORKINSTALLDIR')
+            if install_dir:
+                version = sysconfig.get_config_var('VERSION') or f'{v.major}.{v.minor}'
+                cands.append(os.path.join(install_dir, 'Versions', str(version), framework))
 lib = next((c for c in cands if os.path.isfile(c) and not c.endswith('.a')), '')
 print(sys.base_prefix)
 print(lib)
@@ -1543,6 +1553,46 @@ mod tests {
         }
         eprintln!("skipping: {:?}", api().err());
         false
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_finds_the_versioned_macos_framework_executable() {
+        const FRAMEWORK_PROBE: &str = r#"
+import contextlib, io, pathlib, sys, sysconfig, tempfile
+with tempfile.TemporaryDirectory() as directory:
+    root = pathlib.Path(directory)
+    framework = root / 'Python3.framework'
+    versioned = framework / 'Versions' / '3.12'
+    (versioned / 'lib').mkdir(parents=True)
+    library = versioned / 'Python3'
+    library.touch()
+    sys.platform = 'darwin'
+    config = {'LIBDIR': str(versioned / 'lib'), 'LDLIBRARY': 'Python3',
+              'PYTHONFRAMEWORK': 'Python3', 'PYTHONFRAMEWORKINSTALLDIR': str(framework),
+              'VERSION': '3.12'}
+    sysconfig.get_config_var = config.get
+    for prefix in (versioned, root):
+        sys.base_prefix = str(prefix)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            exec(sys.argv[1])
+        assert output.getvalue().splitlines()[1] == str(library), output.getvalue()
+"#;
+        let python = std::env::var_os("AVOCET_PYTHON").unwrap_or_else(|| "python3".into());
+        let output = std::process::Command::new(python)
+            .args(["-c", FRAMEWORK_PROBE, PROBE_SCRIPT])
+            .output();
+        let output = match output {
+            Ok(output) => output,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => panic!("could not run the framework probe: {error}"),
+        };
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]

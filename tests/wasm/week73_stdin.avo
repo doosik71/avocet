@@ -1,0 +1,34 @@
+#!/example/avocet-script
+use std.io
+
+pub fn read_next() -> Result<str?, io.IoError> {
+    return io.read_line()
+}
+
+fn render_next() -> str {
+    return match read_next() {
+        Ok(line) => match line {
+            Some(text) => "line<{text}>"
+            none => "eof"
+        }
+        Err(error) => if error.message.starts_with("InvalidData:") {
+            "invalid utf-8"
+        } else {
+            "read error"
+        }
+    }
+}
+
+pub fn main() {
+    let mut remaining = 6
+    while remaining > 0 {
+        print(render_next())
+        remaining -= 1
+    }
+}
+
+test "reads from the process stdin in JIT mode" {
+    assert render_next() == "line<jit>"
+    assert render_next() == "invalid utf-8"
+    assert render_next() == "eof"
+}

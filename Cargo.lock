@@ -148,6 +148,7 @@ dependencies = [
  "avocet-mir",
  "avocet-parser",
  "avocet-pkg",
+ "avocet-rt",
  "clap",
  "object",
  "serde_json",

@@ -49,6 +49,10 @@ Avocet is a statically typed, natively compiled, heterogeneous language (CPU, WA
 | Packages | `Avocet.toml`, `Avocet.lock`, `avocet pkg <init\|add\|lock\|tree>` | Local path & Git deps, multi-package workspaces |
 | Canonical Format | `avocet fmt <paths> [--check]` | Idempotent One-Obvious-Way AST formatter |
 
+### First-Line Shebang
+
+Avocet treats a line starting with `#!` at byte offset zero of an `.avo` source as a comment ending at LF, CRLF, or EOF. Leading whitespace, a UTF-8 BOM, or an earlier line leaves `#!` subject to normal lexical rules. The formatter keeps the line and its contents at the start of the file, and diagnostics use original source positions. Avocet tools leave the line's contents uninterpreted. The CLI entry point is `avocet run`. [Week 73 acceptance criteria](../milestone.md#동결-전-스크립팅-계약)
+
 ### Package Modules and Exports
 
 In a manifest build, a package can import its own `.avo` files using `use`. For local imports, resolve dotted paths relative to the package entry file's directory, including from nested modules. A custom `[package].entry` sets that directory in the same way.
@@ -141,13 +145,23 @@ Built-in methods need no `use`. Every list method returns a new value; only `pus
 | `std.fs` | `read_text`, `read_lines`, `write_text`, `write_new`, `append_text`, `exists`, `is_file`, `is_dir`, `create_dir` (with parents), `list_dir` (sorted), `file_size`, `modified_ms`, `copy`, `rename`, `rename_new`, `remove_file`, `remove_dir`, `remove_dir_all`, `temp_dir`, `current_dir`. Fallible calls return `Result<T, str>`; the error starts with a stable kind: `NotFound: `, `PermissionDenied: `, `AlreadyExists: `, `DirectoryNotEmpty: `, ... `write_text` and `rename` replace an existing target; `write_new` and `rename_new` fail with `AlreadyExists: ` and leave it untouched (one atomic step; `rename_new` moves only files outside Windows) |
 | `std.path` | Lexical, `/` on every OS: `join`, `parent -> str?`, `file_name`, `stem`, `extension`, `with_extension`, `is_absolute`, `normalize`, `components`, `to_native`, `separator` |
 | `std.env` | `args() -> [str]` (the program path, then each argument, as UTF-8; a JIT `test` sees `[source file]`), `var(name) -> str?` |
-| `std.io` | `eprint(text)`, `eprintln(text)`: standard error, unbuffered; `print` writes standard output |
+| `std.io` | `eprint(text)`, `eprintln(text)`: standard error, unbuffered; `print` writes standard output. `read_line() -> Result<str?, std.io.IoError>` reads standard input |
 | `std.process` | `exit(code)`: flushes standard output and ends the process with status `code`, skipping pending `defer` bodies. A body may end with it instead of `return`. In `avocet test` it ends the whole run |
 | `std.time` | `now() -> Instant`, `unix_ms()`, `sleep(d)`, `sec`/`ms`/`us`/`ns(n)`, `secs_f64(x) -> Duration`. `Duration`: `+`, `-`, `==`, `<`, `as_nanos`/`as_micros`/`as_millis`/`as_secs`, `as_secs_f64`, `mul`, `div`, `abs`, `"{d}"` → `1.5s`. `Instant`: `elapsed`, `since(earlier)`, `plus(d)`, `<` |
 
 Format specs in interpolation: `{value:[[fill]align][+][0][width][.precision][type]}` with align `<` `>` `^` and type `x` `X` `b` `o` (integers) or `e` (floats, scientific). `str`/`bool` accept only fill, align and width. Invalid specs are `E4016`.
 
-Modules are called as `std.fs.read_text(p)` or, after `use std.fs`, as `fs.read_text(p)`. `std.fs`, `std.path`, and `std.time` run on native targets and in `wasm32-wasip2` components. Guest file access requires a host-preopened directory. The guest `fs.temp_dir()` returns `/tmp`, which the host must preopen for temporary file access. `std.env`, `std.io`, and `std.process` remain native-only.
+Modules are called as `std.fs.read_text(p)` or, after `use std.fs`, as `fs.read_text(p)`. `std.fs`, `std.path`, and `std.time` run on native targets and in `wasm32-wasip2` components. Guest file access requires a host-preopened directory. The guest `fs.temp_dir()` returns `/tmp`, which the host must preopen for temporary file access. `std.io.read_line` also runs in `wasm32-wasip2`. `std.env`, `std.process`, and `std.io` stderr helpers are native-only.
+
+### Standard Input
+
+Synchronous `std.io.read_line()` uses the process stdin on native targets and the host-provided stdin on `wasm32-wasip2`. An empty line returns `Ok(Some(""))` and EOF before any bytes returns `Ok(none)`. It removes LF and CRLF terminators and returns an unterminated final line once. On read failure or invalid UTF-8, `std.io.IoError.message` contains an error kind followed by the stdin error details. Invalid UTF-8 uses the `InvalidData` kind. Tests executed by the MCP or LSP server receive an `Unsupported` error for standard input.
+
+### Subprocesses (Planned for Week 74)
+
+Async `std.process.run` is planned for native targets. It launches an executable directly with an argument list and accepts optional input bytes. It closes the child's stdin after sending those bytes, or immediately when input is omitted. It drains stdout and stderr into separate bounded byte buffers while sending input. Normal completion returns the child's exit status (including nonzero status or host-reported signal termination) and captured output. Launch or I/O failures, exceeded limits, and timeouts are errors. An I/O failure, timeout, output-limit violation, or cancellation terminates and reaps the direct child before cleanup completes. `wasm32-wasip2` reports subprocess execution as unsupported.
+
+[Acceptance criteria](../milestone.md#동결-전-스크립팅-계약)
 
 ### JSON (`std.json`)
 

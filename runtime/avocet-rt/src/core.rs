@@ -45,7 +45,7 @@ use crate::sys::{
 use crate::sys::{
     avocet_env_args, avocet_env_var, avocet_fs_read_text_async, avocet_fs_rename_new,
     avocet_fs_write_new, avocet_fs_write_text_async, avocet_io_eprint, avocet_io_eprintln,
-    avocet_process_exit,
+    avocet_io_read_line, avocet_process_exit,
 };
 
 /// ABI class of a [`CORE_FNS`] parameter or return value.
@@ -69,7 +69,7 @@ pub struct CoreFnDesc {
 // SAFETY: `addr` is the address of a `fn` item; it is never dereferenced as data.
 unsafe impl Sync for CoreFnDesc {}
 
-use crate::collections::avocet_list_drop_optional_str_lists;
+use crate::collections::{avocet_list_drop_optional_str_lists, avocet_optional_str_drop};
 use crate::promote::avocet_promote_list;
 use crate::python::{avocet_py_error_drop, avocet_py_object_drop};
 use crate::task::{
@@ -135,6 +135,7 @@ core_fns! {
     #[cfg(not(target_family = "wasm"))]
     avocet_tensor_matmul(I64, I64) -> I64;
     avocet_list_drop_optional_str_lists(I64);
+    avocet_optional_str_drop(I64);
     #[cfg(not(target_family = "wasm"))]
     avocet_db_drop(I64);
     #[cfg(not(target_family = "wasm"))]
@@ -325,6 +326,7 @@ core_fns! {
     avocet_env_var(I64) -> I64;
     avocet_io_eprint(I64) -> I64;
     avocet_io_eprintln(I64) -> I64;
+    avocet_io_read_line() -> I64;
     avocet_process_exit(I64) -> I64;
 }
 

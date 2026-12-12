@@ -108,6 +108,32 @@ fn f() -> i64 {
 }
 
 #[test]
+fn shebang_preserves_its_first_line_without_changing_source_positions() {
+    for ending in ["\n", "\r\n"] {
+        let directive = "#!/bin/avocet # 한글\t ";
+        let text = format!("{directive}{ending}pub   fn main() {{ print(\"#! literal\") }}\n");
+        let source = SourceFile::new("script.avo", text);
+        let lexed = avocet_lexer::lex(&source);
+        assert!(lexed.diagnostics.is_empty());
+        assert_eq!(lexed.tokens[0].span.start, directive.len() + ending.len());
+        assert!(lexed.tokens[0].leading_newline);
+
+        let formatted = format_source(&source).unwrap();
+        assert_eq!(formatted.lines().next(), Some(directive));
+        assert_eq!(
+            format_source(&SourceFile::new("script.avo", &formatted)).unwrap(),
+            formatted
+        );
+    }
+    let only_line = SourceFile::new("script.avo", "#!opaque \t\r");
+    assert_eq!(format_source(&only_line).unwrap(), only_line.content());
+    for prefix in [" ", "\n", "\u{feff}"] {
+        let source = SourceFile::new("script.avo", format!("{prefix}#!invalid\n"));
+        assert!(format_source(&source).is_err());
+    }
+}
+
+#[test]
 fn fmt_preserves_operator_precedence_and_string_interpolation() {
     let messy = r#"
 use   std.io

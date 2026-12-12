@@ -36,6 +36,12 @@ jobs:
       - name: Install cargo-nextest
         uses: taiki-e/install-action@nextest
 
+      - name: Set up framework CPython for macOS FFI tests
+        if: runner.os == 'macOS'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 

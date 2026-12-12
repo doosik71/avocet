@@ -7,6 +7,7 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
 
 ### Added
 
+- **Script input (Week 73).** Preserve first-line shebangs and read UTF-8 from native or WASI standard input with `std.io.read_line()`.
 - **Public example and demo target checks (Week 72).** Build and run documented examples and verify the loopback HTTP, NumPy and Vulkan demos against fixed results. Require LLVM Release and Wasmtime WIT execution for the portable computations.
 - **`avocet spec` (Week 71).** Print the bundled compact specification offline. The output is identical to the MCP resource.
 - **`std.par` and `std.tensor` (Week 66).** Add multidimensional CPU/CUDA tensors with broadcasting, vector and batched matrix multiplication, and CPU/CUDA DLPack interoperability. GPU kernels now support scalar comparisons, selection, numeric conversions, CUDA sum reductions, and resident-buffer reuse across consecutive dispatches. See [`std.tensor`](stdlib/std/tensor.md) and the [Week 66 milestone](docs/milestone.md).

@@ -143,6 +143,7 @@ pub(crate) struct Lowerer<'a> {
     param_defaults: HashMap<(String, ByteSpan), ast::Expr>,
     pub(crate) diagnostics: Vec<Diagnostic>,
     uses_json: bool,
+    uses_io_error: bool,
     pub(crate) definitions: Option<Vec<crate::Definition>>,
     type_definitions: HashMap<String, ByteSpan>,
     generic_scopes: Vec<(ByteSpan, Vec<ast::Ident>)>,
@@ -175,6 +176,7 @@ impl<'a> Lowerer<'a> {
             py_stubs: None,
             diagnostics: Vec::new(),
             uses_json: false,
+            uses_io_error: false,
             definitions: None,
             type_definitions: HashMap::new(),
             generic_scopes: Vec::new(),
@@ -608,6 +610,9 @@ impl<'a> Lowerer<'a> {
         let (mut imported_structs, imported_enums) = self.imported_types();
         if self.uses_json {
             imported_structs.push(std_json::error_struct());
+        }
+        if self.uses_io_error {
+            imported_structs.push(std_sys::io_error_struct());
         }
         HirProgram {
             imports: self.imports.clone(),
@@ -1306,6 +1311,10 @@ impl<'a> Lowerer<'a> {
                     self.uses_json = true;
                     return std_json::error_ty();
                 }
+                if args.is_empty() && canonical_name == std_sys::IO_ERROR {
+                    self.uses_io_error = true;
+                    return std_sys::io_error_ty();
+                }
                 if path.segments.len() == 2
                     && let Some((mod_path, _)) =
                         self.import_aliases.get(&path.segments[0].name).cloned()
@@ -1474,8 +1483,13 @@ impl<'a> Lowerer<'a> {
         &self,
         canonical_type_name: &str,
     ) -> Option<(Vec<String>, Vec<StructFieldMeta>)> {
-        if canonical_type_name == std_json::ERROR {
-            let fields = std_json::error_struct()
+        let builtin = match canonical_type_name {
+            std_json::ERROR => Some(std_json::error_struct()),
+            std_sys::IO_ERROR => Some(std_sys::io_error_struct()),
+            _ => None,
+        };
+        if let Some(builtin) = builtin {
+            let fields = builtin
                 .fields
                 .into_iter()
                 .map(|field| StructFieldMeta {

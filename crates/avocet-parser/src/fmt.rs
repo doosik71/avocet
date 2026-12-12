@@ -19,6 +19,9 @@ pub fn format_source(source: &SourceFile) -> Result<String, Vec<Diagnostic>> {
     if parsed.has_errors() {
         return Err(parsed.diagnostics);
     }
+    if source.content().starts_with("#!") && !source.content().contains('\n') {
+        return Ok(source.content().to_owned());
+    }
     let comments = collect_comments(source);
     let mut f = Formatter::new();
     f.source_text = source.content();

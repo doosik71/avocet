@@ -80,6 +80,12 @@ fn lower_mir(program: &MirProgram, options: &MlirLowerOptions, wasm: bool) -> Ml
     let struct_fields: StructFieldTys = program
         .structs
         .iter()
+        .chain(
+            program
+                .imported_structs
+                .iter()
+                .filter(|s| s.name == "std.io.IoError"),
+        )
         .map(|s| {
             let fields = s
                 .fields

@@ -111,6 +111,12 @@ IDENT          = ( LETTER | "_" ) { LETTER | DIGIT | "_" } ;
 LITERAL        = INT_LIT | FLOAT_LIT | STRING_LIT | "true" | "false" | "none" ;
 ```
 
+### 첫 줄 shebang
+
+`.avo` 파일의 바이트 오프셋 0에서 `#!`로 시작하면 렉서는 첫 줄의 나머지를 LF·CRLF 또는 EOF까지 주석과 같이 건너뛴다. 줄 끝과 원본 바이트 위치는 이후 토큰과 진단에 반영한다. 앞에 공백 또는 UTF-8 BOM이 있거나 다음 줄 이후에 나온 `#!`에는 기존 어휘 규칙을 적용한다. 문자열과 기존 주석 내부에서는 각 구문의 어휘 규칙을 따른다.
+
+shebang은 토큰을 만들지 않으므로 `Program` 생성 규칙은 그대로다. `avocet fmt`는 줄 내용을 보존하고 첫 위치에 둔다. Avocet 도구는 줄의 내용을 실행 명령이나 옵션으로 해석하지 않는다. [Week 73 완료 조건](../milestone.md#동결-전-스크립팅-계약)
+
 ---
 
 ## 2. 기능별 상세 코드 예시

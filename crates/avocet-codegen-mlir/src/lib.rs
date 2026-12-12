@@ -464,6 +464,7 @@ fn wasm_unsupported_std_use(program: &MirProgram) -> Option<String> {
                     ..
                 } = inst
                     && MODULES.iter().any(|m| callee.starts_with(m))
+                    && wasm_system::operation(callee).is_none()
                 {
                     let callee = callee
                         .split_once('$')

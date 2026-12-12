@@ -24,6 +24,7 @@ avocet-mcp.workspace = true
 avocet-mir.workspace = true
 avocet-pkg.workspace = true
 avocet-parser.workspace = true
+avocet-rt.workspace = true
 clap.workspace = true
 
 [dev-dependencies]

@@ -201,9 +201,8 @@ test "withdraw updates balance" {
         let report = run_tests(&src, &mir.program, None).unwrap();
         assert!(report.all_passed(), "{}", report.format_human());
         assert_eq!(report.passed_count(), 1);
-        // This latency budget applies to ordinary builds, outside sanitizer instrumentation.
-        // macOS CI runners have a separate timing baseline.
-        if !cfg!(target_os = "macos")
+        // The 50 ms baseline was established on Linux, outside sanitizer instrumentation.
+        if cfg!(target_os = "linux")
             && std::env::var("AVOCET_TEST_SANITIZER").as_deref() != Ok("address")
         {
             assert!(

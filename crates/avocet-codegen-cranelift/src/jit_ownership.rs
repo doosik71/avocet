@@ -3152,6 +3152,9 @@ pub(super) fn payload_kind(meta: &ProgramMeta<'_>, ty: &Ty) -> Option<Payload> {
     match ty {
         Ty::I64 | Ty::F64 | Ty::F32 | Ty::Bool | Ty::Unit => Some(Payload::Scalar),
         Ty::Str => Some(Payload::Str),
+        Ty::Optional(inner) if **inner == Ty::Str => {
+            Some(Payload::Managed("avocet_optional_str_drop"))
+        }
         Ty::Tuple(elems) if native_tuple(ty) => Some(Payload::Tuple(elems.clone())),
         Ty::List(elem) => match elem.as_ref() {
             Ty::I64 | Ty::F64 | Ty::F32 | Ty::Bool => Some(Payload::List(false)),

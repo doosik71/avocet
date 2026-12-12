@@ -285,14 +285,14 @@ pub(crate) fn project_types(
 ) -> (Vec<HirStruct>, Vec<HirEnum>) {
     let (_, own_mir) = modules[own];
     let mut structs = own_mir.structs.clone();
-    if !structs.iter().any(|def| def.name == "std.json.JsonError")
-        && let Some(error) = modules.iter().find_map(|(_, mir)| {
-            mir.imported_structs
+    for builtin in ["std.json.JsonError", "std.io.IoError"] {
+        if !structs.iter().any(|def| def.name == builtin)
+            && let Some(error) = modules
                 .iter()
-                .find(|def| def.name == "std.json.JsonError")
-        })
-    {
-        structs.push(error.clone());
+                .find_map(|(_, mir)| mir.imported_structs.iter().find(|def| def.name == builtin))
+        {
+            structs.push(error.clone());
+        }
     }
     let mut enums = own_mir.enums.clone();
     for (idx, (module, mir)) in modules.iter().enumerate() {
@@ -301,7 +301,7 @@ pub(crate) fn project_types(
         }
         let local = local_types(mir);
         for s in &mir.structs {
-            if s.name == "std.json.JsonError" {
+            if matches!(s.name.as_str(), "std.json.JsonError" | "std.io.IoError") {
                 continue;
             }
             let mut s = s.clone();

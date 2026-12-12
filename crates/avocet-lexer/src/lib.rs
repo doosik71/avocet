@@ -10,7 +10,7 @@ pub use token::{Token, TokenKind};
 pub struct LexResult {
     pub tokens: Vec<Token>,
     pub diagnostics: Vec<Diagnostic>,
-    /// Spans of `// ...` and `/* ... */` comments, in source order (used by `avocet fmt`).
+    /// Spans of comments and the leading shebang, in source order (used by `avocet fmt`).
     pub comments: Vec<ByteSpan>,
 }
 
@@ -207,8 +207,8 @@ impl<'a> Lexer<'a> {
                 }
             }
 
-            // Line comment `// ...`
-            if self.text[self.pos..self.end].starts_with("//") {
+            let shebang = self.pos == 0 && self.text[..self.end].starts_with("#!");
+            if shebang || self.text[self.pos..self.end].starts_with("//") {
                 let start = self.pos;
                 self.pos += 2;
                 while let Some(ch) = self.peek() {
@@ -217,7 +217,18 @@ impl<'a> Lexer<'a> {
                     }
                     self.bump();
                 }
-                let end = start + self.text[start..self.pos].trim_end().len();
+                let line = &self.text[start..self.pos];
+                let end = if shebang {
+                    // Preserve whitespace in the directive. Exclude the CR of CRLF only.
+                    start
+                        + if self.peek() == Some('\n') {
+                            line.strip_suffix('\r').unwrap_or(line).len()
+                        } else {
+                            line.len()
+                        }
+                } else {
+                    start + line.trim_end().len()
+                };
                 self.comments.push(ByteSpan::new(start, end));
                 continue;
             }

@@ -97,6 +97,9 @@ const WIT_KEYWORDS: &[&str] = &[
 /// Converts an Avocet identifier (`PascalCase`, `snake_case`, or dotted) into a canonical
 /// WIT `kebab-case` identifier, escaping WIT keywords with `%` if necessary.
 pub fn to_wit_ident(raw: &str) -> String {
+    if raw == "std.io.IoError" {
+        return "std-io-error".to_string();
+    }
     let base = raw.rsplit('.').next().unwrap_or(raw);
     let mut out = String::with_capacity(base.len() + 4);
     let mut prev_was_lower_or_digit = false;
@@ -251,7 +254,12 @@ pub fn generate_wit(
     let _ = writeln!(out, "interface {iface_name} {{");
 
     // 1. Export all non-generic `pub struct` declarations as WIT `record`.
-    for s in &program.structs {
+    for s in program.structs.iter().chain(
+        program
+            .imported_structs
+            .iter()
+            .filter(|s| s.name == "std.io.IoError"),
+    ) {
         if !s.is_pub || !s.generic_params.is_empty() {
             continue;
         }

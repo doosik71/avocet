@@ -571,11 +571,20 @@ unsafe extern "C" fn drop_optional_string(payload: *mut u8) {
     unsafe { avocet_str_drop(avocet_tagged_field(payload, 0) as *mut u8) };
 }
 
+/// Releases a `str?` payload and its string when the last reference is gone.
+///
+/// # Safety
+/// `value` must be null or an owned `Some(str)` box.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_optional_str_drop(value: *mut u8) {
+    unsafe { avocet_drop_with_dtor(value, 16, 8, Some(drop_optional_string)) };
+}
+
 unsafe extern "C" fn drop_optional_string_list(payload: *mut u8) {
     let list = unsafe { &*payload.cast::<AvocetList>() };
     for index in 0..list.len {
         let item = unsafe { *list.data.add(index) } as *mut u8;
-        unsafe { avocet_drop_with_dtor(item, 16, 8, Some(drop_optional_string)) };
+        unsafe { avocet_optional_str_drop(item) };
     }
     unsafe { drop_list_buffer(payload) };
 }

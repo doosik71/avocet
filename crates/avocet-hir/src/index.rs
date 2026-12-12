@@ -2454,6 +2454,12 @@ fn std_sys_symbols() -> Vec<IndexedSymbol> {
             "io.eprintln(\"error: {msg}\")",
         ),
         (
+            "std.io",
+            "read_line",
+            "pub fn read_line() -> Result<str?, std.io.IoError>",
+            "let line = std.io.read_line()",
+        ),
+        (
             "std.process",
             "exit",
             "pub fn exit(code: i64)",

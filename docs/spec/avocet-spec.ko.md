@@ -50,6 +50,10 @@ Avocet은 정적 타입·네이티브 컴파일·이기종(CPU, WASM, GPU) 언�
 | 패키지 관리 | `Avocet.toml`, `Avocet.lock`, `avocet pkg <init\|add\|lock\|tree>` | 로컬·Git 의존성, 멀티 패키지 워크스페이스 지원 |
 | 정규 포매터 | `avocet fmt <paths> [--check]` | 멱등 AST 기반 One-Obvious-Way 포매터 |
 
+### 첫 줄 shebang
+
+`.avo` 소스의 바이트 오프셋 0에서 `#!`로 시작하는 줄을 LF·CRLF 또는 EOF까지 주석처럼 처리한다. 앞에 공백, UTF-8 BOM 또는 다른 줄이 있으면 `#!`에 기존 어휘 규칙을 적용한다. 포매터는 줄 내용을 파일 시작 위치에 보존하고, 진단은 원본 소스 위치를 사용한다. Avocet 도구는 이 줄의 내용을 명령이나 옵션으로 해석하지 않는다. CLI 실행 진입점은 `avocet run`이다. [Week 73 완료 조건](../milestone.md#동결-전-스크립팅-계약)
+
 ### 패키지 모듈과 공개 범위
 
 매니페스트 빌드에서는 `use`로 같은 패키지의 `.avo` 파일을 가져올 수 있다. 로컬 import에서는 패키지 진입 파일이 있는 디렉터리를 기준으로 점으로 구분된 경로를 해석한다. 하위 모듈에서 `use`를 사용할 때도 이 기준을 적용한다. `[package].entry`를 지정하면 해당 파일의 디렉터리를 기준으로 삼는다.
@@ -142,13 +146,23 @@ while cond { ... }
 | `std.fs` | `read_text`, `read_lines`, `write_text`, `write_new`, `append_text`, `exists`, `is_file`, `is_dir`, `create_dir`(상위 디렉터리 포함), `list_dir`(정렬됨), `file_size`, `modified_ms`, `copy`, `rename`, `rename_new`, `remove_file`, `remove_dir`, `remove_dir_all`, `temp_dir`, `current_dir`. 실패할 수 있는 호출은 `Result<T, str>`를 반환하며 오류 문자열은 `NotFound: `, `PermissionDenied: `, `AlreadyExists: `, `DirectoryNotEmpty: ` 같은 고정된 종류 이름으로 시작합니다. `write_text`와 `rename`은 기존 대상을 덮어쓰고, `write_new`와 `rename_new`는 `AlreadyExists: `로 실패하며 대상을 건드리지 않습니다(한 번의 원자적 단계이며, Windows 밖에서 `rename_new`는 파일만 옮깁니다) |
 | `std.path` | 디스크를 읽지 않는 문자열 연산이며 모든 OS에서 `/`를 씁니다: `join`, `parent -> str?`, `file_name`, `stem`, `extension`, `with_extension`, `is_absolute`, `normalize`, `components`, `to_native`, `separator` |
 | `std.env` | `args() -> [str]`(프로그램 경로와 각 인자를 UTF-8로 담으며, JIT `test`에서는 `[소스 파일]`), `var(name) -> str?` |
-| `std.io` | `eprint(text)`, `eprintln(text)`: 버퍼 없이 표준 오류에 씁니다. `print`는 표준 출력에 씁니다 |
+| `std.io` | `eprint(text)`, `eprintln(text)`: 버퍼 없이 표준 오류에 씁니다. `print`는 표준 출력에 씁니다. `read_line() -> Result<str?, std.io.IoError>`는 표준 입력을 읽습니다 |
 | `std.process` | `exit(code)`: 표준 출력을 비우고 종료 코드 `code`로 프로세스를 끝내며, 남은 `defer` 본문은 실행하지 않습니다. 본문은 `return` 대신 이 호출로 끝나도 됩니다. `avocet test`에서는 실행 전체가 끝납니다 |
 | `std.time` | `now() -> Instant`, `unix_ms()`, `sleep(d)`, `sec`/`ms`/`us`/`ns(n)`, `secs_f64(x) -> Duration`. `Duration`: `+`, `-`, `==`, `<`, `as_nanos`/`as_micros`/`as_millis`/`as_secs`, `as_secs_f64`, `mul`, `div`, `abs`, `"{d}"` → `1.5s`. `Instant`: `elapsed`, `since(earlier)`, `plus(d)`, `<` |
 
 문자열 보간의 서식 지정자는 `{value:[[fill]align][+][0][width][.precision][type]}`입니다. 정렬은 `<` `>` `^`, 타입은 정수용 `x` `X` `b` `o`와 부동소수점용 `e`(지수 표기)입니다. `str`과 `bool`에는 채움 문자·정렬·너비만 쓸 수 있습니다. 잘못된 지정자는 `E4016`입니다.
 
-모듈 함수는 `std.fs.read_text(p)`로 부르거나 `use std.fs` 뒤에 `fs.read_text(p)`로 부른다. `std.fs`, `std.path`, `std.time`은 네이티브 타깃과 `wasm32-wasip2` 컴포넌트에서 실행된다. 게스트의 파일 접근에는 호스트가 미리 열어 준 디렉터리가 필요하다. 게스트의 `fs.temp_dir()`는 `/tmp`를 반환하므로 임시 파일을 쓰려면 호스트가 `/tmp`를 열어 주어야 한다. `std.env`, `std.io`, `std.process`는 네이티브 타깃에서만 지원한다.
+모듈 함수는 `std.fs.read_text(p)`로 부르거나 `use std.fs` 뒤에 `fs.read_text(p)`로 부른다. `std.fs`, `std.path`, `std.time`은 네이티브 타깃과 `wasm32-wasip2` 컴포넌트에서 실행된다. 게스트의 파일 접근에는 호스트가 미리 열어 준 디렉터리가 필요하다. 게스트의 `fs.temp_dir()`는 `/tmp`를 반환하므로 임시 파일을 쓰려면 호스트가 `/tmp`를 열어 주어야 한다. `std.io.read_line`도 `wasm32-wasip2`에서 실행된다. `std.env`, `std.process`, `std.io`의 표준 오류 출력은 네이티브 타깃에서 지원한다.
+
+### 표준 입력
+
+동기 `std.io.read_line()`은 네이티브에서는 프로세스의 표준 입력을, `wasm32-wasip2`에서는 호스트가 제공하는 표준 입력을 읽는다. 빈 줄은 `Ok(Some(""))`, 읽은 바이트가 없는 상태의 EOF는 `Ok(none)`이다. LF와 CRLF를 제거하며, 줄바꿈 없이 끝난 마지막 줄은 한 번 반환한다. 읽기 실패와 유효하지 않은 UTF-8은 `std.io.IoError.message`에 오류 종류와 상세 내용을 담아 반환한다. 유효하지 않은 UTF-8의 종류는 `InvalidData`다. MCP·LSP 서버가 실행하는 테스트에서 표준 입력을 읽으면 `Unsupported` 오류를 반환한다.
+
+### 서브프로세스 (Week 74 예정)
+
+비동기 `std.process.run`을 네이티브에 추가한다. 실행 파일을 인자 배열과 함께 직접 실행하며 선택적으로 입력 바이트를 받는다. 입력을 모두 쓰면 자식의 표준 입력을 닫고, 입력이 생략되면 즉시 닫는다. 입력을 쓰는 동안 stdout과 stderr를 각각 크기 제한이 있는 바이트 버퍼로 동시에 읽는다. 실행이 완료되면 종료 상태와 수집한 출력을 반환한다. 종료 상태에는 0이 아닌 종료 코드와 호스트가 보고한 시그널 종료도 포함한다. 시작·I/O 실패, 출력 상한 초과, 타임아웃은 오류로 반환한다. I/O 실패·타임아웃·출력 상한 초과·취소 시 정리를 끝내기 전에 직접 자식을 종료하고 회수한다. `wasm32-wasip2`에서 서브프로세스 실행은 미지원으로 진단한다.
+
+[완료 조건](../milestone.md#동결-전-스크립팅-계약)
 
 ### JSON (`std.json`)
 

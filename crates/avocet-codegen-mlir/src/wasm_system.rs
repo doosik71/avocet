@@ -11,13 +11,15 @@ pub(super) enum Value {
     Word,
     String,
     Strings,
+    OptionalString,
+    IoError,
 }
 
 #[derive(Copy, Clone)]
 pub(super) enum Return {
     Plain(Value),
-    OptionalString,
     Result(Value),
+    IoResult,
 }
 
 pub(super) struct Operation {
@@ -27,8 +29,8 @@ pub(super) struct Operation {
 }
 
 pub(super) fn operation(callee: &str) -> Option<Operation> {
-    use Return::{OptionalString, Plain, Result};
-    use Value::{String, Strings, Word};
+    use Return::{IoResult, Plain, Result};
+    use Value::{OptionalString, String, Strings, Word};
     let (id, strings, ret) = match callee {
         "std.fs.read_text" => (0, 1, Result(String)),
         "std.fs.write_text" => (1, 2, Result(Word)),
@@ -53,10 +55,10 @@ pub(super) fn operation(callee: &str) -> Option<Operation> {
         "std.path.join" => (20, 2, Plain(String)),
         "std.path.normalize" => (21, 1, Plain(String)),
         "std.path.is_absolute" => (22, 1, Plain(Word)),
-        "std.path.parent" => (23, 1, OptionalString),
-        "std.path.file_name" => (24, 1, OptionalString),
-        "std.path.stem" => (25, 1, OptionalString),
-        "std.path.extension" => (26, 1, OptionalString),
+        "std.path.parent" => (23, 1, Plain(OptionalString)),
+        "std.path.file_name" => (24, 1, Plain(OptionalString)),
+        "std.path.stem" => (25, 1, Plain(OptionalString)),
+        "std.path.extension" => (26, 1, Plain(OptionalString)),
         "std.path.with_extension" => (27, 2, Plain(String)),
         "std.path.components" => (28, 1, Plain(Strings)),
         "std.path.to_native" => (29, 1, Plain(String)),
@@ -67,6 +69,7 @@ pub(super) fn operation(callee: &str) -> Option<Operation> {
         "std.time.Duration.to_str" => (34, 0, Plain(String)),
         "std.core.string.starts_with" => (35, 2, Plain(Word)),
         "std.core.string.contains" => (36, 2, Plain(Word)),
+        "std.io.read_line" => (37, 0, IoResult),
         _ => return None,
     };
     Some(Operation { id, strings, ret })

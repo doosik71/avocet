@@ -114,13 +114,12 @@ pub(crate) fn inline_imported_consts(
 pub(crate) fn prepare_program(raw: &MirProgram) -> MirProgram {
     let mut mir = monomorphize_program(raw);
     jit_ownership::specialize_cfg_records(&mut mir);
-    if let Some(error) = mir
-        .imported_structs
-        .iter()
-        .find(|def| def.name == "std.json.JsonError")
-    {
-        mir.structs.push(error.clone());
-    }
+    mir.structs.extend(
+        mir.imported_structs
+            .iter()
+            .filter(|def| matches!(def.name.as_str(), "std.json.JsonError" | "std.io.IoError"))
+            .cloned(),
+    );
     let literals = const_literals(&mir);
     let structs = mir.structs.clone();
     let params: HashMap<String, Vec<Ty>> = mir
