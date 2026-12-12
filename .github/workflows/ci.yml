@@ -75,6 +75,37 @@ jobs:
       - name: Verify sccache stats
         run: sccache --show-stats
 
+  public-example-targets:
+    name: Public Examples and Demo Targets (Linux x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install LLVM, SQLite, lavapipe, NumPy and Wasmtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-19 libsqlite3-dev libvulkan1 mesa-vulkan-drivers
+          python -m pip install numpy wasmtime
+          icd=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
+          test -n "$icd"
+          echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+      - name: Build the CLI and host runtime
+        run: cargo build --locked -p avocet-cli -p avocet-rt
+      - name: Require every example and demo target
+        env:
+          AVOCET_LLVM_CLANG: clang-19
+          AVOCET_VULKAN_ALLOW_SOFTWARE: '1'
+        shell: bash
+        run: python -B tests/verify_freeze_examples.py target/debug/avocet 2>&1 | tee week72-targets.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: week72-targets
+          path: week72-targets.log
+
   postgres-integration:
     name: PostgreSQL integration (Linux)
     runs-on: ubuntu-latest

@@ -43,6 +43,7 @@ avocet run docs/examples/tutorials/hello.avo
 | [12. 구조적 동시성](recipes/task-scope.avo) | `task.scope` 안에서 두 태스크를 실행하고 `await`로 결과 합산 | `42` |
 | [13. 대시보드 API](recipes/13-fetch-dashboard.avo) | 루프백 HTTP 서버에 프로필과 알림을 동시에 요청하고 JSON 구조체로 역직렬화 | `/profile /alerts` |
 | [14. 사용자 등록](recipes/14-register-user.avo) | 풀에서 연결을 빌리고 트랜잭션에서 행 리터럴을 바인딩해 삽입 | `registered user 1` |
+| [15. 루프백 HTTP 서버](recipes/15-loopback-server.avo) | 200과 404 응답을 3회씩 보낸 뒤 `GET /stop`을 받으면 연결을 닫고 종료 | `127.0.0.1:<포트>` |
 
 내적 예제를 Release 경로로도 실행할 수 있습니다.
 
@@ -72,7 +73,7 @@ AVOCET_PYTHON=<NumPy가 설치된 python 경로> avocet test docs/examples/ffi/n
 AVOCET_PYTHON=<NumPy가 설치된 python 경로> avocet run docs/examples/ffi/numpy_normalize.avo
 ```
 
-`run`은 Python 버전, `z[0] = -1.5`, `z[7] = 2`를 출력합니다. CPython은 링크하지 않고 실행 시 로드하므로, 가상 환경의 python을 `AVOCET_PYTHON`에 지정하면 그 환경의 패키지를 사용합니다.
+`run`은 Python 버전, 원소 수 `8`과 정규화한 원소 `[-1.5, -0.5, -0.5, -0.5, 0, 0, 1, 2]`를 줄마다 출력합니다. CPython은 링크하지 않고 실행 시 로드하므로, 가상 환경의 python을 `AVOCET_PYTHON`에 지정하면 그 환경의 패키지를 사용합니다. [원소별 정규화](ffi/normalize_value.avo)는 평균과 표준편차를 매개변수로 받아 네이티브와 Wasmtime에서 실행할 수 있습니다.
 
 ## PyTorch와 DLPack
 
@@ -95,9 +96,22 @@ MCP의 `avocet_profile_hal`에 `hal-trace.jsonl` 내용을 `trace` 인자로 전
 avocet emit-mlir docs/examples/gpu/scale_add.avo --emit-ptx scale_add.ptx --emit-spirv scale_add.spv --emit-msl scale_add.metal
 ```
 
-`avocet build --fat docs/examples/gpu/scale_add.avo`를 실행하면 같은 커널을 네이티브 실행 파일에 내장합니다. 생성된 실행 파일은 GPU 드라이버가 없는 환경에서도 CPU 경로로 `c[0] = 2.5`와 `c[3] = 8.5`를 출력합니다.
+`avocet build --fat docs/examples/gpu/scale_add.avo`를 실행하면 같은 커널을 네이티브 실행 파일에 내장합니다. 생성된 실행 파일은 원소 수 `4`와 결과 `[2.5, 4.5, 6.5, 8.5]`를 한 줄씩 세 번 출력합니다. GPU 드라이버가 없으면 CPU 경로로 실행합니다. [원소별 CPU 기준 계산](gpu/scale_add_cpu.avo)은 Wasmtime에서도 호출할 수 있습니다.
 
 `emit-mlir`은 커널 이름을 stderr에, `gpu.module @avocet_kernels`가 포함된 MLIR을 stdout에 출력합니다. CUDA 또는 Vulkan을 지정하고 `avocet run --strict-gpu docs/examples/gpu/scale_add.avo`를 실행하면 작은 예제도 GPU로 보냅니다.
+
+## 공개 예제와 데모 타깃 검증
+
+Linux x86_64에서 NumPy·Wasmtime이 설치된 Python, `clang` 또는 `llc`, SQLite와 Vulkan을 준비합니다. 아래 명령은 튜토리얼과 레시피를 검사하고 내장 테스트를 실행한 뒤 Debug와 Release로 빌드합니다. `main`을 제공하는 예제는 실행 결과도 확인합니다.
+
+```sh
+cargo build --locked -p avocet-cli -p avocet-rt
+python -B tests/verify_freeze_examples.py target/debug/avocet
+```
+
+HTTP 데모는 `/health`의 `200 ready`와 `/missing`의 `404 not found`를 세 번씩 받아 서버의 정상 종료를 확인합니다. NumPy와 GPU 데모는 원소 수와 각 값을 절대 오차 `1e-6`으로 비교합니다. 이식 가능한 계산은 네이티브 LLVM Release와 Wasmtime의 WIT 내보내기로도 검증합니다. CI는 lavapipe를 소프트웨어 Vulkan으로 기록하며 `--strict-gpu` 실행의 HAL 로그에서 GPU 디스패치 세 건을 확인합니다. 검증 로그에 타깃, 백엔드, 반복 횟수와 결과를 남깁니다. [마일스톤의 타깃 계약](../milestone.md#세-데모의-타깃-계약)
+
+로컬에서 lavapipe로 재현하려면 `VK_ICD_FILENAMES`에 설치된 `lvp_icd*.json`의 경로를 지정하고 `AVOCET_VULKAN_ALLOW_SOFTWARE=1`로 실행합니다.
 
 ## 로컬 패키지 실습
 

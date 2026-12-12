@@ -1,0 +1,8 @@
+/// Normalize one sample with population statistics. Constant input stays unchanged.
+pub fn normalize_value(x: f32, mean: f32, deviation: f32) -> f32 {
+    let zero: f32 = 0.0
+    if deviation == zero {
+        return x
+    }
+    return (x - mean) / deviation
+}

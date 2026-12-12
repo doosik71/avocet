@@ -1,0 +1,33 @@
+use std.http
+
+async fn serve() -> Result<(), str> {
+    let server = http.listen("127.0.0.1:0")?
+    print(http.address(server)?)
+    let mut handled = 0
+    while handled < 6 {
+        let request = await http.accept(server)?
+        if http.method(request) == "GET" and http.target(request) == "/health" {
+            let _ = http.respond(request, 200, "ready")?
+        } else {
+            let _ = http.respond(request, 404, "not found")?
+        }
+        handled += 1
+    }
+    // The client asks for shutdown after reading the last response. Closing this
+    // final connection without a response signals that the server has stopped.
+    let shutdown = await http.accept(server)?
+    if http.method(shutdown) != "GET" or http.target(shutdown) != "/stop" {
+        return Err("expected GET /stop after six requests")
+    }
+    return Ok(())
+}
+
+pub fn main() -> i64 {
+    return match serve() {
+        Ok(_) => 0
+        Err(error) => {
+            print(error)
+            1
+        }
+    }
+}

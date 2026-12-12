@@ -19,7 +19,7 @@ pub fn prepare_native_release(
     options: &MlirLowerOptions,
 ) -> Result<(MlirModule, ContractOptStats), String> {
     let supported_ty = |ty: &Ty| {
-        matches!(ty, Ty::I64 | Ty::Bool | Ty::Str | Ty::Unit)
+        matches!(ty, Ty::I64 | Ty::F32 | Ty::Bool | Ty::Str | Ty::Unit)
             || matches!(ty, Ty::List(elem) if **elem == Ty::I64)
     };
     for function in program
@@ -95,6 +95,8 @@ fn check_ops(ops: &[MlirOp], module: &MlirModule) -> Result<(), String> {
                 true
             }
             MlirOp::ConstBool { .. }
+            | MlirOp::ConstFloat { .. }
+            | MlirOp::ArithFloatBin { .. }
             | MlirOp::ConstIndex { .. }
             | MlirOp::IndexCast { .. }
             | MlirOp::CmpI { .. }
@@ -102,6 +104,7 @@ fn check_ops(ops: &[MlirOp], module: &MlirModule) -> Result<(), String> {
             | MlirOp::AvocetAssume { .. }
             | MlirOp::AvocetAssert { .. }
             | MlirOp::AvocetDup { .. } => true,
+            MlirOp::CmpF { pred, .. } => *pred != crate::dialect::CmpFPred::One,
             MlirOp::ArithIntBin { op, rhs, ty, .. } => match op {
                 ArithIntBinOp::DivSI | ArithIntBinOp::RemSI => {
                     *ty == MlirType::I64 && positive_constants.contains(rhs)
@@ -122,7 +125,12 @@ fn check_ops(ops: &[MlirOp], module: &MlirModule) -> Result<(), String> {
                     indices.len() == 1 && is_word_list(memref_ty)
                 }
             }
-            MlirOp::FuncCall { callee, .. } => module.functions.iter().any(|f| f.name == *callee),
+            MlirOp::FuncCall { callee, args, .. } => module.functions.iter().any(|f| {
+                f.name == *callee
+                    && args.iter().zip(&f.params).all(|((_, arg), param)| {
+                        (param.ty != MlirType::F32 && *arg != MlirType::F32) || *arg == param.ty
+                    })
+            }),
             MlirOp::ScfIf {
                 then_ops, else_ops, ..
             } => {
@@ -145,7 +153,10 @@ fn check_ops(ops: &[MlirOp], module: &MlirModule) -> Result<(), String> {
                 | "avocet.const_str" => true,
                 "avocet.call_builtin" if builtin_name(attrs) == Some("print") => matches!(
                     operands.as_slice(),
-                    [(_, MlirType::AvocetStr | MlirType::I64 | MlirType::I1)]
+                    [(
+                        _,
+                        MlirType::AvocetStr | MlirType::I64 | MlirType::I1 | MlirType::F32
+                    )]
                 ),
                 "avocet.len" => matches!(operands.as_slice(), [(_, MlirType::AvocetStr)]),
                 "avocet.alloc_list" => {

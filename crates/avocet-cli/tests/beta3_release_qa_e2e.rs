@@ -349,7 +349,10 @@ fn python_ffi_numpy_zero_copy_runs_in_every_build_mode() {
     );
     let lines: Vec<&str> = stdout.lines().collect();
     assert!(lines[0].starts_with("python 3."), "{stdout}");
-    assert_eq!(&lines[1..], ["z[0] = -1.5", "z[7] = 2"]);
+    assert_eq!(
+        &lines[1..],
+        ["8", "-1.5", "-0.5", "-0.5", "-0.5", "0", "0", "1", "2"]
+    );
 }
 
 #[test]
@@ -391,14 +394,14 @@ fn fat_binary_cpu_fallback_trace_feeds_mcp_profile_hal() {
         .output()
         .unwrap();
     assert_success(&run, "avocet run --fat scale_add.avo");
-    assert_eq!(stdout_of(&run), "c[0] = 2.5\nc[3] = 8.5\n");
+    assert_eq!(stdout_of(&run), "4\n2.5\n4.5\n6.5\n8.5\n".repeat(3));
 
     let trace = String::from_utf8_lossy(&run.stderr).into_owned();
     let mut mcp = Mcp::start(&[]);
     let profile = mcp.tool("avocet_profile_hal", json!({ "trace": trace }));
-    assert_eq!(profile["events"], 1, "{profile}");
+    assert_eq!(profile["events"], 3, "{profile}");
     let cpu = &profile["backends"]["cpu"];
-    assert_eq!(cpu["fallbacks"]["no_selected_gpu"], 1, "{profile}");
+    assert_eq!(cpu["fallbacks"]["no_selected_gpu"], 3, "{profile}");
     assert_eq!(cpu["h2d_bytes"], 0);
     assert_eq!(cpu["d2h_bytes"], 0);
     // A CPU-only run has no device round trips to report.

@@ -995,9 +995,17 @@ impl LlvmIrEmitter {
                     let _ = writeln!(out, "  {} = add i64 0, {value}", format_llvm_val(result));
                 }
                 MlirOp::ConstFloat { result, raw, ty } => {
-                    let fty = mlir_ty_to_llvm_ir(ty);
-                    let lit = format_llvm_float(raw);
-                    let _ = writeln!(out, "  {} = fadd {fty} 0.0, {lit}", format_llvm_val(result));
+                    let result = format_llvm_val(result);
+                    if *ty == MlirType::F32
+                        && let Ok(value) = raw.replace('_', "").parse::<f32>()
+                    {
+                        let _ =
+                            writeln!(out, "  {result} = bitcast i32 {} to float", value.to_bits());
+                    } else {
+                        let fty = mlir_ty_to_llvm_ir(ty);
+                        let lit = format_llvm_float(raw);
+                        let _ = writeln!(out, "  {result} = fadd {fty} 0.0, {lit}");
+                    }
                 }
                 MlirOp::ConstBool { result, value } => {
                     let b = if *value { "true" } else { "false" };
@@ -2081,7 +2089,7 @@ pub fn compile_llvm_ir_with(tool: &str, llvm_ir: &str) -> Result<Vec<u8>, String
         .is_some_and(|n| n.starts_with("llc"))
     {
         Command::new(tool)
-            .args(["-O3", "-filetype=obj"])
+            .args(["-O3", "-filetype=obj", "-relocation-model=pic"])
             .arg(&ll_path)
             .arg("-o")
             .arg(&obj_path)

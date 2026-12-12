@@ -118,7 +118,7 @@ fn linked_fat_binary_retains_sections_and_runs_with_cpu_fallback() {
         );
         assert_eq!(
             String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
-            "c[0] = 2.5\nc[3] = 8.5\n",
+            "4\n2.5\n4.5\n6.5\n8.5\n".repeat(3),
         );
     }
     fs::remove_file(executable).unwrap();

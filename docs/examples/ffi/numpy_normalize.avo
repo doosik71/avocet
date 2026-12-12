@@ -6,6 +6,7 @@
 //
 //   AVOCET_PYTHON=/path/to/venv/python avocet run docs/examples/ffi/numpy_normalize.avo
 use py "numpy" as np
+use normalize_value as portable
 
 /// Z-score normalization: `(x - mean) / std`, with the statistics computed by NumPy.
 pub fn normalize_with_python(data: [f32]) -> Result<[f32], PyError>
@@ -24,7 +25,7 @@ pub fn normalize_with_python(data: [f32]) -> Result<[f32], PyError>
     }
     let mut out: [f32] = []
     for x in data {
-        out.push((x - mean) / sd)
+        out.push(portable.normalize_value(x, mean, sd))
     }
     return Ok(out)
 }
@@ -55,8 +56,10 @@ pub fn main() {
     match normalize_with_python([2.0, 4.0, 4.0, 4.0, 5.0, 5.0, 7.0, 9.0]) {
         Ok(z) => {
             print("python {py.version()}")
-            print("z[0] = {z[0]}")
-            print("z[7] = {z[7]}")
+            print(z.len)
+            for x in z {
+                print(x)
+            }
         }
         Err(e) => print("python error: {e.type_name()}: {e.message()}")
     }

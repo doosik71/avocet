@@ -735,6 +735,15 @@ impl<'a> FnLowerer<'a> {
     }
 
     fn lower_operand(&mut self, op: &MirOperand, ops: &mut Vec<MlirOp>) -> (MlirValue, MlirType) {
+        self.lower_typed_operand(op, None, ops)
+    }
+
+    fn lower_typed_operand(
+        &mut self,
+        op: &MirOperand,
+        expected: Option<&MlirType>,
+        ops: &mut Vec<MlirOp>,
+    ) -> (MlirValue, MlirType) {
         match op {
             MirOperand::Place(place) => self.lower_place_read(place, ops),
             MirOperand::ConstInt(raw) => {
@@ -750,12 +759,17 @@ impl<'a> FnLowerer<'a> {
             }
             MirOperand::ConstFloat(raw) => {
                 let res = self.fresh_val();
+                let ty = if expected == Some(&MlirType::F32) {
+                    MlirType::F32
+                } else {
+                    MlirType::F64
+                };
                 ops.push(MlirOp::ConstFloat {
                     result: res.clone(),
                     raw: raw.clone(),
-                    ty: MlirType::F64,
+                    ty: ty.clone(),
                 });
-                (res, MlirType::F64)
+                (res, ty)
             }
             MirOperand::ConstBool(b) => {
                 let res = self.fresh_val();
@@ -951,7 +965,7 @@ impl<'a> FnLowerer<'a> {
         ops: &mut Vec<MlirOp>,
     ) -> (MlirValue, MlirType) {
         match rvalue {
-            MirRvalue::Use(op) => self.lower_operand(op, ops),
+            MirRvalue::Use(op) => self.lower_typed_operand(op, expected_ty, ops),
             MirRvalue::Unary { op, operand } => {
                 let (v, ty) = self.lower_operand(operand, ops);
                 match op {

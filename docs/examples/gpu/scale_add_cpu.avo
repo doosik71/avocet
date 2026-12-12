@@ -1,0 +1,4 @@
+/// Scalar CPU reference for each result of the scale_add GPU kernel.
+pub fn scale_add_value(x: f32, y: f32, alpha: f32) -> f32 {
+    return alpha * x + y
+}
