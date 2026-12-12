@@ -10,7 +10,11 @@ status-level = "all"
 
 # Wall-clock assertions run alone so parallel tests on a busy runner do not skew them.
 [[profile.default.overrides]]
-filter = "test(=tests::executes_bank_ok_natively_under_50ms) | test(=fetch_pair_runs_concurrently_and_executes_parent_defer)"
+filter = """
+test(=tests::executes_bank_ok_natively_under_50ms)
+| test(=fetch_pair_runs_concurrently_and_executes_parent_defer)
+| test(=large_project_10k_lines_query_and_slice_under_10ms)
+"""
 threads-required = "num-test-threads"
 
 # The R2 memory programs build and run Debug and Release executables; CI runners need
