@@ -20,6 +20,10 @@ Avocet은 **C의 실행 속도**, **Python의 간결한 문법**, **Rust의 메�
 - `avocet build --target=wasm32-wasip2`는 코어 `.wasm`, WASI Preview 2 `.component.wasm`, `.wit`를 생성합니다. 컴포넌트에서 스칼라·문자열·리스트·레코드·열거형을 WIT로 교환할 수 있고, `print`, `std.fs`·`std.path`·`std.time`을 사용할 수 있습니다. 파일 접근은 호스트가 열어 준 디렉터리로 제한됩니다. [WASM 백엔드](crates/avocet-codegen-mlir/README.md#webassembly와-wasi) · [마일스톤](docs/milestone.md)
 - `v0.1.0-beta.4`부터 일반 코드 경로의 Perceus 메모리 회수, `task.scope` 구조적 동시성, 맵과 클로저 값이 네이티브 코드에서 실행됩니다. 아직 실행되지 않는 네이티브 구문은 `check`가 `E4017`로 보고합니다. [현재 명세](docs/spec/avocet-spec.ko.md) · [beta.4 릴리스 검증 보고서](docs/reports/phase4a-v0.1.0-beta.4.md#5-known-limitations) · [보완 항목 일정](docs/milestone.md#보완-항목-배치표)
 
+## 시작하기
+
+`avocet pkg init`으로 첫 패키지를 만들고 `avocet test`로 인라인 테스트를 실행할 수 있습니다. `avocet spec`으로 내장 명세를 오프라인에서 읽을 수 있습니다. [설치 후 첫 테스트와 MCP 연결](docs/tutorials/10-diagnostics-and-builds.md)
+
 ## 프로젝트 디렉터리 구조
 
 ```text
@@ -43,7 +47,7 @@ avocet/
 │       ├── 0004-zero-cost-ffi.md          # 제로 코스트 C/Python FFI 및 Pinning 규칙
 │       └── 0005-avocet-hal-runtime.md     # Avocet HAL 이기종 런타임 및 Fat Binary
 ├── crates/
-│   ├── avocet-cli/                        # 단일 바이너리 CLI (build, run, check, test, fmt, pkg, mcp, lsp)
+│   ├── avocet-cli/                        # 단일 바이너리 CLI (build, run, check, test, spec, fmt, pkg, mcp, lsp)
 │   ├── avocet-diag/                       # Span, AI-JSON 직렬화, 결정적 AST 패치 생성기
 │   ├── avocet-lexer/                      # 토크나이저 및 소스 오프셋 매핑
 │   ├── avocet-parser/                     # 오류 복구 지원 Pratt 파서 및 AST

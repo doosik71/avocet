@@ -7,7 +7,13 @@ Avocet follows [Semantic Versioning 2.0.0](https://semver.org/) and the Release 
 
 ### Added
 
+- **`avocet spec` (Week 71).** Print the bundled compact specification offline. The output is identical to the MCP resource.
 - **`std.par` and `std.tensor` (Week 66).** Add multidimensional CPU/CUDA tensors with broadcasting, vector and batched matrix multiplication, and CPU/CUDA DLPack interoperability. GPU kernels now support scalar comparisons, selection, numeric conversions, CUDA sum reductions, and resident-buffer reuse across consecutive dispatches. See [`std.tensor`](stdlib/std/tensor.md) and the [Week 66 milestone](docs/milestone.md).
+
+### Fixed
+
+- Preserve existing MCP server entries in the VS Code and Cursor setup command. Leave malformed configuration files intact.
+- Point native map-iteration errors at the loop and include review guidance for unsupported map iteration, mutable async parameters, and `u64` heap bodies under strict allocation auditing.
 
 ## [0.1.0-beta.4] - 2026-12-10
 

@@ -359,8 +359,10 @@ CPython을 프로세스 내 C-API로 직접 호출하며, 모든 Python 예외�
 
 ## 9. AI 에이전트 MCP 실행 프로토콜
 
+`avocet spec`은 네트워크 연결이나 MCP 세션 없이 내장 `avocet://spec/compact` 리소스와 동일한 본문을 표준 출력에 쓴다.
+
 1. **추측 전 조회:** 외부 모듈·C 헤더(`"c:header.h:fn"`)·Python 모듈(`"py:mod:fn"`) 호출 전 `avocet_query_symbol`로 정확한 시그니처와 `requires` 계약을 확인한다.
 2. **가상 검증 우선:** 디스크 저장 전 `avocet_check(files, include_patches=true)`로 컴파일·Aliasing(`E2xxx`)·계약(`E3xxx`)을 검증한다.
-3. **결정적 패치 적용:** 최신 진단의 `safe_auto_apply: true` 패치부터 검토한다. 요구 동작을 보존하는 경우 `avocet_apply_patch`에 `<diagnostic.id>:<patch.patch_id>`를 전달한다. 공개 시그니처, 기본값, 산술 동작을 바꾸는 편집은 요구사항과 대조한다.
+3. **결정적 패치 적용:** 최신 진단의 `safe_auto_apply: true` 패치부터 검토한다. 요구 동작을 보존하는 경우 `avocet_apply_patch`에 `<diagnostic.id>:<patch.patch_id>`를 전달한다. `review_unsupported_operation` 패치는 수동 검토용 안내를 담는다. 공개 시그니처, 기본값, 산술 동작을 바꾸는 편집은 요구사항과 대조한다.
 4. **에스컬레이션 규칙:** 동일 `(file, code, line)` 에러가 2회 연속 발생하거나 `escalation_recommended: true`가 반환되면 임의 수정을 멈추고 사용자에게 구조화된 선택지를 묻는다.
 5. **테스트 통과 후 저장:** `avocet_run_tests`로 관련 인라인 테스트 및 `ensures` 사후 조건 통과를 확인한 뒤 최종 반영한다.

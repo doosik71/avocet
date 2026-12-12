@@ -142,6 +142,8 @@ enum PkgCommands {
 
 #[derive(Subcommand, Debug)]
 enum Commands {
+    /// Print the bundled compact language specification.
+    Spec,
     /// Manage Avocet packages, `Avocet.toml` manifests, and `Avocet.lock` lockfiles.
     Pkg {
         #[command(subcommand)]
@@ -364,6 +366,20 @@ fn main() -> ExitCode {
     });
 
     match cli.command {
+        Commands::Spec => {
+            use std::io::Write;
+            match io::stdout()
+                .lock()
+                .write_all(avocet_mcp::COMPACT_SPEC.as_bytes())
+            {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) if err.kind() == io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error writing the specification: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Commands::Pkg { command } => run_pkg(command),
         Commands::Doc {
             file,

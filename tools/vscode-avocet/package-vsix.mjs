@@ -27,6 +27,7 @@ const EXTENSION_FILES = [
   "README.md",
   "language-configuration.json",
   "src/extension.js",
+  "src/mcp-config.js",
   "syntaxes/avocet.tmLanguage.json",
   "snippets/avocet.json",
 ];

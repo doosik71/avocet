@@ -2,8 +2,8 @@
 
 const vscode = require("vscode");
 const cp = require("child_process");
-const fs = require("fs");
 const path = require("path");
+const { addAvocetServer } = require("./mcp-config");
 
 /**
  * Zero-dependency LSP 3.17 stdio client speaking `Content-Length` framed JSON-RPC
@@ -285,38 +285,28 @@ async function writeIdeMcpConfigs(cfg, workspaceRoot, output) {
     vscode.window.showWarningMessage("Open a workspace folder before configuring Avocet MCP.");
     return;
   }
-  const args = buildMcpArgs(cfg, workspaceRoot);
+  const args = buildMcpArgs({ ...cfg, mcpTransport: "stdio" }, workspaceRoot);
   const targets = [
     { dir: ".vscode", file: "mcp.json", rootKey: "servers" },
     { dir: ".cursor", file: "mcp.json", rootKey: "mcpServers" },
   ];
 
-  const written = [];
-  for (const t of targets) {
-    const dirPath = path.join(workspaceRoot, t.dir);
-    const filePath = path.join(dirPath, t.file);
-    fs.mkdirSync(dirPath, { recursive: true });
-    let doc = {};
-    if (fs.existsSync(filePath)) {
-      try {
-        doc = JSON.parse(fs.readFileSync(filePath, "utf8"));
-      } catch (_) {
-        doc = {};
-      }
+  const server = { command: cfg.binaryPath, args };
+  for (const { dir, file, rootKey } of targets) {
+    const relativePath = path.join(dir, file);
+    try {
+      const added = addAvocetServer(path.join(workspaceRoot, relativePath), rootKey, server);
+      const message = added
+        ? `Added Avocet MCP to ${relativePath}.`
+        : `Avocet MCP is already configured in ${relativePath}.`;
+      output.appendLine(`[avocet-mcp] ${message}`);
+      vscode.window.showInformationMessage(message);
+    } catch (error) {
+      const message = `Could not configure Avocet MCP in ${relativePath}. ${error.message}`;
+      output.appendLine(`[avocet-mcp] ${message}`);
+      vscode.window.showWarningMessage(message);
     }
-    if (!doc[t.rootKey] || typeof doc[t.rootKey] !== "object") {
-      doc[t.rootKey] = {};
-    }
-    doc[t.rootKey].avocet = {
-      command: cfg.binaryPath,
-      args,
-    };
-    fs.writeFileSync(filePath, JSON.stringify(doc, null, 2) + "\n", "utf8");
-    written.push(path.join(t.dir, t.file));
   }
-  const msg = `Configured Avocet MCP in ${written.join(" and ")}.`;
-  output.appendLine(`[avocet-mcp] ${msg}`);
-  vscode.window.showInformationMessage(msg);
 }
 
 let activeClient = null;

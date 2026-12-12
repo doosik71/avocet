@@ -10,7 +10,8 @@
 
 use std::collections::HashSet;
 
-use avocet_diag::{ByteSpan, Diagnostic, ErrorCode, SourceFile, SpanRole};
+use avocet_diag::{ByteSpan, Diagnostic, ErrorCode, Patch, SourceFile, SpanRole};
+use avocet_hir::Ty;
 use avocet_parser::UnaryOp;
 
 use crate::kernel_safety::kernel_arg_index;
@@ -55,7 +56,6 @@ struct Visitor<'a, 'd> {
 
 /// Frame slots use machine words. The backend checks the layouts of heap values.
 pub fn native_async_frame_supported(f: &MirFn) -> bool {
-    use avocet_hir::Ty;
     let word = |ty: &Ty| {
         !matches!(
             ty,
@@ -73,14 +73,23 @@ impl Visitor<'_, '_> {
     fn visit_fn(&mut self, f: &MirFn) {
         self.async_frame = native_async_frame_supported(f);
         if f.sig.is_async && !self.async_frame && self.reported.insert(f.sig.span) {
-            self.out.push(
-                Diagnostic::builder(
-                    ErrorCode::E4017,
-                    "Native async frames require supported word-sized values and immutable parameters.",
-                )
-                .with_span(self.source.diagnostic_span(f.sig.span, SpanRole::Primary, None, true))
-                .build(),
-            );
+            let mut diagnostic = Diagnostic::builder(
+                ErrorCode::E4017,
+                "Native async frames require supported word-sized values and immutable parameters.",
+            )
+            .with_span(self.source.diagnostic_span(
+                f.sig.span,
+                SpanRole::Primary,
+                None,
+                true,
+            ));
+            if f.cfg.params.iter().any(|param| param.is_mut) {
+                diagnostic = diagnostic.with_patch(Patch::review_unsupported_operation(
+                    "Review how the async function returns updates",
+                    "Consider passing an owned value and returning its updated state to the caller. Review mutation visibility and cancellation semantics before changing the signature.",
+                ));
+            }
+            self.out.push(diagnostic.build());
         }
         self.block(&f.body);
     }
@@ -140,7 +149,26 @@ impl Visitor<'_, '_> {
                 self.expr(condition);
                 self.block(body);
             }
-            MirStmt::For { iterable, body, .. } => {
+            MirStmt::For {
+                iterable,
+                body,
+                span,
+                ..
+            } => {
+                if matches!(iterable.ty, Ty::Map { .. }) && self.reported.insert(*span) {
+                    self.out.push(
+                        Diagnostic::builder(
+                            ErrorCode::E4017,
+                            "Map iteration is unavailable in native code.",
+                        )
+                        .with_span(self.source.diagnostic_span(*span, SpanRole::Primary, None, true))
+                        .with_patch(Patch::review_unsupported_operation(
+                            "Review iteration over explicit keys",
+                            "If the caller can supply a list of keys in the required order, iterate over that list and use map lookups inside the loop. Preserve the intended key set and order.",
+                        ))
+                        .build(),
+                    );
+                }
                 self.expr(iterable);
                 self.block(body);
             }

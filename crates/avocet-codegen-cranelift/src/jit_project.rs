@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use avocet_diag::{Diagnostic, ErrorCode, SourceFile, SpanRole};
+use avocet_diag::{Diagnostic, ErrorCode, Patch, SourceFile, SpanRole};
 use avocet_hir::{HirEnum, HirEnumVariantKind, HirStruct, Ty};
 use avocet_mir::{MirFn, MirProgram};
 use cranelift_module::FuncId;
@@ -206,8 +206,17 @@ pub fn native_codegen_diagnostics(
                     ),
                 )
             };
+            let diagnostic = Diagnostic::builder(code, message);
+            let diagnostic = if u64_binding {
+                diagnostic.with_patch(Patch::review_unsupported_operation(
+                    "Review the unsigned calculation boundary",
+                    "Consider isolating u64 arithmetic in a function that handles only scalars so heap values can stay in code covered by the strict allocation audit. Keep the unsigned range and overflow behavior.",
+                ))
+            } else {
+                diagnostic
+            };
             diagnostics.push(
-                Diagnostic::builder(code, message)
+                diagnostic
                     .with_span(source.diagnostic_span(span, SpanRole::Primary, None, true))
                     .build(),
             );

@@ -465,7 +465,7 @@ fn beta2_vscode_vsix_preview_package_builds_valid_opc_archive() {
     assert_eq!(info["package"], id.as_str());
     assert_eq!(info["version"], pkg["version"]);
     assert_marketplace_version(&info["version"]);
-    assert_eq!(info["entries"], 8);
+    assert_eq!(info["entries"], 9);
 
     let bytes = fs::read(&vsix_out).expect("read .vsix bytes");
     assert!(bytes.len() > 2048, "expected non-trivial .vsix archive");
@@ -482,6 +482,13 @@ fn beta2_vscode_vsix_preview_package_builds_valid_opc_archive() {
     assert!(
         bytes.windows(22).any(|w| w == b"extension/package.json"),
         "missing extension/package.json entry"
+    );
+    let mcp_config_path = b"extension/src/mcp-config.js";
+    assert!(
+        bytes
+            .windows(mcp_config_path.len())
+            .any(|w| w == mcp_config_path),
+        "missing extension/src/mcp-config.js entry"
     );
 
     let _ = fs::remove_file(&vsix_out);

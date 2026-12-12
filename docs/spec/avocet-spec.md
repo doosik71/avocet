@@ -393,8 +393,10 @@ pub fn torch_gelu(data: [f32]) -> Result<py.Object, PyError> {
 
 ## 9. AI Agent MCP Self-Healing Protocol
 
+`avocet spec` prints the exact embedded `avocet://spec/compact` resource to stdout without a network connection or MCP session.
+
 1. **Query before coding:** Call `avocet_query_symbol` for standard library, C headers (`"c:header.h:fn"`), or Python modules (`"py:mod:fn"`) before guessing signatures.
 2. **Validate in memory first:** Before writing to disk, call `avocet_check(files, include_patches=true)` to receive AI-JSON diagnostics.
-3. **Apply deterministic patches:** Consider the latest `safe_auto_apply: true` patches first. Pass `<diagnostic.id>:<patch.patch_id>` to `avocet_apply_patch` when the edit preserves the required behavior. Review edits that change a public signature, choose a fallback, or affect arithmetic semantics against the task.
+3. **Apply deterministic patches:** Consider the latest `safe_auto_apply: true` patches first. Pass `<diagnostic.id>:<patch.patch_id>` to `avocet_apply_patch` when the edit preserves the required behavior. A `review_unsupported_operation` patch contains guidance for manual review. Review edits that change a public signature, choose a fallback, or affect arithmetic semantics against the task.
 4. **Escalation guardrail:** If the same `(file, code, line)` error repeats twice or `escalation_recommended: true` is returned, stop guessing and ask the user with a structured summary.
 5. **Verify before saving:** Run `avocet_run_tests` to confirm inline `test` blocks and `ensures` postconditions pass before committing to disk.

@@ -17,7 +17,7 @@ Official zero-dependency IDE extension connecting **VS Code** and **Cursor** dir
   - Canonical `avocet fmt` document formatting & outline symbols
 - **Automatic `avocet mcp` Integration (VS Code & Cursor)**:
   - Native `vscode.lm.registerMcpServerDefinitionProvider("avocet.mcp")` registration on VS Code 1.99+
-  - One-click `Avocet: Configure MCP Server for VS Code / Cursor` command generating `.vscode/mcp.json` and `.cursor/mcp.json`
+  - `Avocet: Configure MCP Server for VS Code / Cursor` adds a stdio Avocet entry to `.vscode/mcp.json` and `.cursor/mcp.json`. It preserves existing entries and reports files it cannot parse as JSON.
 
 ## Installing / Testing Locally
 
@@ -33,3 +33,5 @@ Official zero-dependency IDE extension connecting **VS Code** and **Cursor** dir
    cd tools/vscode-avocet
    npx @vscode/vsce package
    ```
+
+Run `npm --prefix tools/vscode-avocet test` from the repository root to check MCP configuration merges.

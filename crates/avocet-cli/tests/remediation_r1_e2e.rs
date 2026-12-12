@@ -111,7 +111,39 @@ fn strict_check_diagnoses_heap_values_in_u64_tree_bodies() {
                 && diagnostic["spans"][0]["role"] == "primary"
                 && diagnostic["message"]
                     == "Strict allocation auditing cannot track heap values in a body with u64 bindings."
+                && diagnostic["patches"][0]["safe_auto_apply"] == false
+                && diagnostic["patches"][0]["edits"].is_null()
         }),
+        "{report}"
+    );
+}
+
+#[test]
+fn unsupported_map_iteration_has_source_scoped_review_guidance() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/ui/pass/for_and_defer_control_flow.avo");
+    let checked = avocet()
+        .args(["check", "--error-format", "ai-json"])
+        .arg(source)
+        .output()
+        .unwrap();
+    let report = report(&checked);
+    assert_eq!(checked.status.code(), Some(1), "{report}");
+    assert_eq!(report["summary"]["auto_fixable"], 0, "{report}");
+    let diag = &report["diagnostics"][0];
+    assert_eq!(diag["code"], "E4017", "{report}");
+    assert!(
+        diag["spans"][0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("for (label, weight) in weights"),
+        "{report}"
+    );
+    let guidance = &diag["patches"][0];
+    assert_eq!(guidance["safe_auto_apply"], false, "{report}");
+    assert!(guidance["edits"].is_null(), "{report}");
+    assert!(
+        guidance["hint"].as_str().unwrap().contains("list of keys"),
         "{report}"
     );
 }

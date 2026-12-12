@@ -39,6 +39,10 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Verify the extension preserves existing MCP settings
+        if: runner.os == 'Linux'
+        run: node tools/vscode-avocet/test/mcp-config.test.js
+
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 

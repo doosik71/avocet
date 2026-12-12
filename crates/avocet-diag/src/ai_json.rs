@@ -81,6 +81,21 @@ pub struct Patch {
     pub edits: Vec<TextEdit>,
 }
 
+impl Patch {
+    /// Guidance for a change that needs human review and has no source edits.
+    pub fn review_unsupported_operation(title: &str, hint: &str) -> Self {
+        Self {
+            patch_id: String::new(),
+            title: title.into(),
+            strategy: "review_unsupported_operation".into(),
+            confidence: 0.8,
+            safe_auto_apply: false,
+            hint: Some(hint.into()),
+            edits: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub id: String,

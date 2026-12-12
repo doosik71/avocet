@@ -1,12 +1,29 @@
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
+use std::{env, fs};
 
 use serde_json::{Value, json};
 
 #[test]
 fn avocet_mcp_cli_stdio_end_to_end_self_healing_loop() {
+    let starter = env::temp_dir().join(format!("avocet_quickstart_{}", std::process::id()));
+    let initialized = Command::new(env!("CARGO_BIN_EXE_avocet"))
+        .args(["pkg", "init"])
+        .arg(&starter)
+        .status()
+        .unwrap();
+    assert!(initialized.success());
+    let tested = Command::new(env!("CARGO_BIN_EXE_avocet"))
+        .arg("test")
+        .current_dir(&starter)
+        .output()
+        .unwrap();
+    assert!(tested.status.success(), "{tested:?}");
+    assert!(String::from_utf8_lossy(&tested.stdout).contains("1 passed"));
+
     let mut child = Command::new(env!("CARGO_BIN_EXE_avocet"))
-        .args(["mcp", "--transport", "stdio"])
+        .args(["mcp", "--transport", "stdio", "--workspace", "."])
+        .current_dir(&starter)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -50,12 +67,30 @@ fn avocet_mcp_cli_stdio_end_to_end_self_healing_loop() {
         "params": { "uri": "avocet://spec/compact" }
     }))
     .unwrap();
-    assert!(
-        spec["result"]["contents"][0]["text"]
+    let spec = spec["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(spec.contains("# Avocet Language Compact Specification"));
+    let offline = Command::new(env!("CARGO_BIN_EXE_avocet"))
+        .arg("spec")
+        .output()
+        .unwrap();
+    assert!(offline.status.success(), "{offline:?}");
+    assert_eq!(offline.stdout, spec.as_bytes());
+    assert!(offline.stderr.is_empty());
+
+    let starter_symbol = send(json!({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": { "name": "avocet_query_symbol", "arguments": { "query": "answer" } }
+    }))
+    .unwrap();
+    let starter_symbol: Value = serde_json::from_str(
+        starter_symbol["result"]["content"][0]["text"]
             .as_str()
-            .unwrap()
-            .contains("# Avocet Language Compact Specification")
-    );
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(starter_symbol["status"], "ok");
 
     // 3. Check broken virtual file (`let b = 1000` missing `mut`)
     let check = send(json!({
@@ -77,6 +112,10 @@ fn avocet_mcp_cli_stdio_end_to_end_self_healing_loop() {
     let check_body: Value =
         serde_json::from_str(check["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(check_body["diagnostics"][0]["code"], "E2042");
+    assert_eq!(
+        check_body["diagnostics"][0]["patches"][0]["safe_auto_apply"],
+        true
+    );
 
     // 4. Apply deterministic patch and verify Cranelift JIT tests pass
     let applied = send(json!({
@@ -103,12 +142,11 @@ fn avocet_mcp_cli_stdio_end_to_end_self_healing_loop() {
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success());
+    fs::remove_dir_all(starter).unwrap();
 }
 
 #[test]
 fn avocet_mcp_cli_stdio_workspace_query_symbol_and_slice_context() {
-    use std::fs;
-
     let tmp_dir = std::env::temp_dir().join(format!("avocet_mcp_ws_w33_{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(tmp_dir.join("src")).unwrap();
