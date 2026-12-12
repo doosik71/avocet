@@ -233,6 +233,22 @@ test "app transitive workspace call" {
     );
     assert!(root.join("Avocet.lock").is_file());
 
+    let docs = root.join("api");
+    let result = Command::new(avocet_bin())
+        .arg("doc")
+        .arg("--output")
+        .arg(&docs)
+        .current_dir(&root)
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let math_docs = fs::read_to_string(docs.join("math.html")).unwrap();
+    assert!(math_docs.contains("requires k &gt; 0"));
+    assert!(math_docs.contains("add_scaled(10, 5, 4)"));
+    let llms = fs::read_to_string(docs.join("llms.txt")).unwrap();
+    assert!(llms.contains("[stats](stats.html)"));
+    assert!(llms.contains("requires k > 0"));
+
     // 2. `avocet test` runs inline tests across all 3 workspace packages in one JIT session.
     let out_test = Command::new(avocet_bin())
         .arg("test")
@@ -648,6 +664,15 @@ fn package_submodule_exports_resolve_and_link_in_each_native_profile() {
         assert!(result.status.success(), "{result:?}");
         assert_eq!(String::from_utf8_lossy(&result.stdout).trim(), "42");
     }
+    let docs = invoke(&["doc", "--output", "api"]);
+    assert!(docs.status.success(), "{docs:?}");
+    let api = app.join("api");
+    let nested = fs::read_to_string(api.join("pricing_compute_rates.html")).unwrap();
+    let flat = fs::read_to_string(api.join("pricing_compute_rates_2.html")).unwrap();
+    assert!(nested.contains("pricing.compute.rates.quote"));
+    assert!(!nested.contains("pricing.compute.rates.private"));
+    assert!(flat.contains("pricing.compute_rates.quote"));
+
     let mut mcp = avocet_mcp::McpServer::new();
     mcp.load_workspace_dir(&app).unwrap();
     let result = mcp

@@ -692,22 +692,26 @@ fn run_doc(
     output: &Path,
     stdlib: bool,
 ) -> ExitCode {
-    let mut sources = Vec::<(String, SourceFile)>::new();
-    if stdlib {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib/std");
-        let mut paths = Vec::new();
-        if let Err(error) = collect_avo_sources(&root, &mut paths) {
-            eprintln!("error: {error}");
-            return ExitCode::from(2);
+    let mut indexes = Vec::new();
+    let mut diagnostics = Vec::new();
+    let mut document_source = |source: &SourceFile| {
+        let parsed = avocet_parser::parse(source);
+        if !parsed.has_errors() {
+            let hir = lower_hir(source, &parsed.program);
+            diagnostics.extend(hir.diagnostics);
+            let module_name = avocet_hir::module_name_from_path(source.name());
+            indexes.push(docgen::index_module(
+                &module_name,
+                source,
+                &parsed.program,
+                &hir.program,
+            ));
         }
-        for path in paths {
-            match load_source(&path) {
-                Ok(source) => {
-                    let module = avocet_hir::module_name_from_path(source.name());
-                    sources.push((module, source));
-                }
-                Err(code) => return code,
-            }
+        diagnostics.extend(parsed.diagnostics);
+    };
+    if stdlib {
+        for source in docgen::stdlib_sources() {
+            document_source(&source);
         }
     } else {
         let target = match resolve_target_input(file, manifest_path) {
@@ -716,108 +720,44 @@ fn run_doc(
         };
         match target {
             TargetInput::SingleFile(path) => match load_source(&path) {
-                Ok(source) => {
-                    let module = avocet_hir::module_name_from_path(source.name());
-                    sources.push((module, source));
-                }
+                Ok(source) => document_source(&source),
                 Err(code) => return code,
             },
             TargetInput::Workspace(input) => {
-                let loaded = match &input {
+                let workspace = match input {
                     WorkspaceInput::Manifest(manifest_path) => {
-                        let workspace = match pkg::resolve_workspace(manifest_path) {
+                        match pkg::resolve_workspace(&manifest_path) {
                             Ok(workspace) => workspace,
                             Err(error) => {
                                 eprintln!("error: {error}");
                                 return ExitCode::from(2);
                             }
-                        };
-                        workspace_modules::load(&workspace).map(|modules| {
-                            modules
-                                .into_iter()
-                                .map(|module| (module.module.name, module.source))
-                                .collect::<Vec<_>>()
-                        })
+                        }
                     }
-                    WorkspaceInput::Siblings(_, workspace) => workspace_modules::load(workspace)
-                        .map(|modules| {
-                            modules
-                                .into_iter()
-                                .map(|module| (module.module.name, module.source))
-                                .collect::<Vec<_>>()
-                        }),
+                    WorkspaceInput::Siblings(_, workspace) => workspace,
                 };
-                let modules = match loaded {
+                let modules = match workspace_modules::load(&workspace) {
                     Ok(modules) => modules,
                     Err(code) => return code,
                 };
-                sources.extend(modules);
+                let mut exports = std::collections::HashMap::new();
+                for module in modules {
+                    if !has_errors(&module.diagnostics) {
+                        let hir = module.lower(&mut exports);
+                        diagnostics.extend(hir.diagnostics);
+                        indexes.push(docgen::index_module(
+                            &module.module.name,
+                            &module.source,
+                            &module.program,
+                            &hir.program,
+                        ));
+                    }
+                    diagnostics.extend(module.diagnostics);
+                }
             }
         }
     }
 
-    let mut indexes = Vec::new();
-    let mut diagnostics = Vec::new();
-    for (module_name, source) in &sources {
-        let parsed = avocet_parser::parse(source);
-        diagnostics.extend(parsed.diagnostics.iter().cloned());
-        if parsed.has_errors() {
-            continue;
-        }
-        let hir = lower_hir(source, &parsed.program);
-        diagnostics.extend(hir.diagnostics.iter().cloned());
-        let mut index = avocet_hir::build_module_index(source, &hir.program);
-        if index.module_name != *module_name {
-            let previous = index.module_name.clone();
-            index.module_name = module_name.clone();
-            for symbol in &mut index.symbols {
-                if symbol.module == previous {
-                    symbol.qualified_name = symbol
-                        .qualified_name
-                        .strip_prefix(&format!("{previous}."))
-                        .map(|suffix| format!("{module_name}.{suffix}"))
-                        .unwrap_or_else(|| format!("{module_name}.{}", symbol.name));
-                    symbol.module = module_name.clone();
-                }
-            }
-        }
-        for declaration in &parsed.program.items {
-            let avocet_parser::Item::ExternFn(declaration) = declaration else {
-                continue;
-            };
-            let signature = source.slice(declaration.span).trim().to_string();
-            let name = declaration.signature.name.name.clone();
-            let module = module_name.clone();
-            index.symbols.push(avocet_hir::IndexedSymbol {
-                kind: avocet_hir::SymbolKind::Function,
-                name: name.clone(),
-                qualified_name: format!("{module}.{name}"),
-                module,
-                file: source.name().replace('\\', "/"),
-                line: source.line_col(declaration.span.start).line,
-                end_line: source.line_col(declaration.span.end).line,
-                is_pub: declaration.is_pub,
-                signature: signature.clone(),
-                compact_decl: signature.clone(),
-                contracts: declaration
-                    .signature
-                    .contracts
-                    .iter()
-                    .map(|contract| contract.raw_text.clone())
-                    .collect(),
-                invariants: Vec::new(),
-                members: Vec::new(),
-                usage_examples: Vec::new(),
-                direct_calls: Vec::new(),
-                referenced_types: Vec::new(),
-                referenced_consts: Vec::new(),
-                source_text: signature,
-                span: declaration.span,
-                is_builtin_std: false,
-            });
-        }
-        indexes.push(index);
-    }
     if has_errors(&diagnostics) {
         return emit_report(
             &AiJsonReport::from_diagnostics(diagnostics),
@@ -993,24 +933,8 @@ fn compile_workspace_to_mir(
     for input in &inputs {
         let src = &input.source;
         let module_name = &input.module.name;
-        let mut registry = avocet_hir::ModuleRegistry::new();
-        for (written, resolved) in &input.imports {
-            match resolved {
-                Ok(name) => {
-                    registry.bind_import(written.clone(), name.clone());
-                    if let Some(export) = exports.get(name) {
-                        registry.register(export.clone());
-                    }
-                }
-                Err(reason) => registry.reject_import(written.clone(), reason.clone()),
-            }
-        }
-        let hir = avocet_hir::lower_with_registry(src, &input.program, &registry);
+        let hir = input.lower(&mut exports);
         diagnostics.extend(hir.diagnostics);
-        exports.insert(
-            module_name.clone(),
-            avocet_hir::ModuleExport::from_hir(module_name.clone(), &hir.program),
-        );
         let mir_res = avocet_mir::lower_module_for_codegen(src, &hir.program, &imported_modes);
         for f in &mir_res.program.functions {
             if f.sig.is_pub && f.sig.generic_params.is_empty() {
@@ -1275,7 +1199,15 @@ fn workspace_build_cache(
             )
         })
         .collect::<Vec<_>>();
-    let fingerprint = build_cache_fingerprint(&inputs, &output, target, release, emit_obj, gpu)?;
+    let fingerprint = build_cache_fingerprint(
+        &inputs,
+        &entry.name,
+        &output,
+        target,
+        release,
+        emit_obj,
+        gpu,
+    )?;
     Some(BuildCache {
         workspace,
         output,
@@ -1300,6 +1232,7 @@ fn package_uses_ffi(package: &pkg::ResolvedPackage) -> bool {
 
 fn build_cache_fingerprint(
     inputs: &[String],
+    package: &str,
     output: &Path,
     target: Option<&str>,
     release: bool,
@@ -1310,8 +1243,9 @@ fn build_cache_fingerprint(
     let executable = std::env::current_exe().ok()?;
     let metadata = fs::metadata(executable).ok()?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    "avocet-cli-build-cache-v1".hash(&mut hasher);
+    "avocet-cli-build-cache-v2".hash(&mut hasher);
     inputs.hash(&mut hasher);
+    package.hash(&mut hasher);
     output.hash(&mut hasher);
     target.hash(&mut hasher);
     release.hash(&mut hasher);
@@ -1402,7 +1336,7 @@ fn run_build_dispatch(
             run_build(&p, &opts, release, gpu, emit_llvm_ir, error_format)
         }
         Ok(TargetInput::Workspace(mp)) => {
-            let cache = if emit_llvm_ir.is_none() {
+            let cache = if !is_wasm_target(target) && emit_llvm_ir.is_none() {
                 workspace_build_cache(&mp, package, output, target, release, emit_obj, gpu)
             } else {
                 None

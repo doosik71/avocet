@@ -12,7 +12,7 @@ Program        = { TopLevelDecl } ;
 TopLevelDecl   = UseDecl | FnDecl | ExternFnDecl | StructDecl | EnumDecl | TraitDecl | ImplDecl | ConstDecl | TestDecl ;
 
 UseDecl        = "use" Path [ "as" IDENT ]
-               | "use" ( "c" | "py" ) STRING [ "as" IDENT ] ;  (* 외부 헤더/모듈 임포트 (RFC-0004) *)
+ | "use" ( "c" | "py" ) STRING [ "as" IDENT ] ;  (* 외부 헤더/모듈 임포트 (RFC-0004) *)
 ConstDecl      = [ "pub" ] "const" IDENT ":" Type "=" Expr ;
 TestDecl       = "test" STRING_LIT Block ;
 
@@ -48,11 +48,11 @@ ImplDecl       = "impl" [ GenericParams ] [ Path "for" ] Type
 
 (* 4. 타입 시스템 *)
 Type           = Path [ GenericArgs ]
-               | "[" Type "]"                    (* 동적 슬라이스/리스트 *)
-               | "{" Type ":" Type "}"           (* 딕셔너리/맵 *)
-               | "(" [ TypeList ] ")"            (* 튜플 *)
-               | "fn" "(" [ TypeList ] ")" [ "->" Type ]
-               | Type "?" ;                      (* Option<Type> 축약 문법 *)
+ | "[" Type "]"                    (* 동적 슬라이스/리스트 *)
+ | "{" Type ":" Type "}"           (* 딕셔너리/맵 *)
+ | "(" [ TypeList ] ")"            (* 튜플 *)
+ | "fn" "(" [ TypeList ] ")" [ "->" Type ]
+ | Type "?" ;                      (* Option<Type> 축약 문법 *)
 
 GenericParams  = "<" IDENT { "," IDENT } ">" ;
 GenericArgs    = "<" Type { "," Type } ">" ;
@@ -92,8 +92,8 @@ IndexSuffix    = "[" Expr "]" ;
 FieldSuffix    = "." IDENT ;
 
 PrimaryExpr    = LITERAL | IDENT | Path | "(" Expr ")" | ListLit | MapLit
-               | StructLit | LambdaExpr | OldExpr
-               | FfiExpr | ReturnExpr ;
+ | StructLit | LambdaExpr | OldExpr
+ | FfiExpr | ReturnExpr ;
 FfiExpr        = "ffi" Block ;                          (* C/Python 호출 경계: 인자 자동 Pinning *)
 ReturnExpr     = "return" [ Expr ] ;                    (* 발산 식: `x ?? return none` *)
 OldExpr        = "old" "(" Expr ")" ;                   (* ensures 계약 내 이전 상태 참조 *)
@@ -103,7 +103,7 @@ FieldInit      = IDENT ":" Expr ;                       (* `Box<str> { value: "a
 
 (* 7. 패턴 및 어휘 요소 *)
 Pattern        = "_" | LITERAL | IDENT | "(" PatternList ")"
-               | Path [ "(" PatternList ")" ] ;
+ | Path [ "(" PatternList ")" ] ;
 PatternList    = Pattern { "," Pattern } ;
 Path           = IDENT { "." IDENT } ;
 IDENT          = ( LETTER | "_" ) { LETTER | DIGIT | "_" } ;

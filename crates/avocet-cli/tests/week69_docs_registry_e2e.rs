@@ -45,8 +45,26 @@ fn doc_generates_standard_library_html_and_llms_index() {
     let collections = fs::read_to_string(output_dir.join("std_collections.html")).unwrap();
     let fs_api = fs::read_to_string(output_dir.join("std_fs.html")).unwrap();
     let llms = fs::read_to_string(output_dir.join("llms.txt")).unwrap();
-    assert!(index.contains("std_tensor.html"));
-    assert!(index.contains("std_core.html"));
+    for module in [
+        "arena",
+        "collections",
+        "core",
+        "db",
+        "fs",
+        "http",
+        "json",
+        "net",
+        "par",
+        "path",
+        "task",
+        "tensor",
+        "time",
+    ] {
+        let page = format!("std_{module}.html");
+        assert!(index.contains(&page), "missing {page} in index");
+        assert!(llms.contains(&page), "missing {page} in llms.txt");
+        assert!(output_dir.join(page).is_file());
+    }
     assert!(core.contains("parse_int"));
     assert!(collections.contains("sort_by"));
     assert!(fs_api.contains("std.fs.read_text"));
@@ -55,6 +73,51 @@ fn doc_generates_standard_library_html_and_llms_index() {
     assert!(llms.contains("## `std.tensor`"));
     assert!(llms.contains("```avocet"));
     let _ = fs::remove_dir_all(output_dir);
+}
+
+#[test]
+fn build_cache_distinguishes_packages_with_the_same_output_path() {
+    let root = temp_dir("build-cache-package");
+    for name in ["first", "second"] {
+        let init = cli()
+            .args(["pkg", "init"])
+            .arg(root.join(name))
+            .args(["--name", name])
+            .output()
+            .unwrap();
+        assert_success(&init);
+        fs::write(
+            root.join(name).join("src/main.avo"),
+            format!("pub fn main() {{ print(\"{name}\") }}\n"),
+        )
+        .unwrap();
+    }
+    let manifest = root.join("Avocet.toml");
+    fs::write(
+        &manifest,
+        "[workspace]\nmembers = [\"first\", \"second\"]\n",
+    )
+    .unwrap();
+    let output_path = root.join(format!("shared{}", std::env::consts::EXE_SUFFIX));
+    for (name, expected) in [
+        ("first", "Built [debug]"),
+        ("second", "Built [debug]"),
+        ("second", "Reused cached [debug]"),
+    ] {
+        let build = cli()
+            .args(["build", "--manifest-path"])
+            .arg(&manifest)
+            .args(["--package", name, "--output"])
+            .arg(&output_path)
+            .output()
+            .unwrap();
+        assert_success(&build);
+        assert!(String::from_utf8_lossy(&build.stdout).contains(expected));
+        let run = Command::new(&output_path).output().unwrap();
+        assert_success(&run);
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), name);
+    }
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
@@ -101,6 +164,28 @@ fn local_registry_publish_add_and_checksum_validation_work() {
     let lock = fs::read_to_string(consumer.join("Avocet.lock")).unwrap();
     assert!(manifest.contains("version = \"0.1.0\""));
     assert!(lock.contains("name = \"arithmetic\""));
+    fs::write(
+        consumer.join("src/main.avo"),
+        "use arithmetic\n\npub fn main() { print(arithmetic.add(19, 23)) }\n",
+    )
+    .unwrap();
+    let run = cli()
+        .args(["run", "--manifest-path"])
+        .arg(consumer.join("Avocet.toml"))
+        .output()
+        .unwrap();
+    assert_success(&run);
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "42");
+
+    let nested = cli()
+        .args(["pkg", "publish", "--manifest-path"])
+        .arg(consumer.join("Avocet.toml"))
+        .arg("--registry")
+        .arg(consumer.join("registry"))
+        .output()
+        .unwrap();
+    assert!(!nested.status.success());
+    assert!(String::from_utf8_lossy(&nested.stderr).contains("inside the package being published"));
 
     fs::write(
         registry.join("packages/arithmetic/0.1.0/src/extended.avo"),

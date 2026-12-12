@@ -790,7 +790,6 @@ pub fn publish_local_package(
             manifest_path.display()
         )
     })?;
-    let checksum = compute_package_checksum(package_root)?;
     let published_dir = registry_root
         .join("packages")
         .join(&package.name)
@@ -820,7 +819,17 @@ pub fn publish_local_package(
         })?;
     let package_temp = published_dir.with_extension(format!("{}.tmp", std::process::id()));
     let result = (|| {
-        copy_package_tree(package_root, &package_temp)?;
+        let package_root = canonicalize_clean(package_root)?;
+        let packages_parent = canonicalize_clean(packages_parent)?;
+        if let Ok(relative) = packages_parent.strip_prefix(&package_root)
+            && !relative
+                .components()
+                .any(|component| is_package_artifact(component.as_os_str()))
+        {
+            return Err("registry package directory is inside the package being published".into());
+        }
+        copy_package_tree(&package_root, &package_temp)?;
+        let checksum = compute_package_checksum(&package_temp)?;
         fs::write(
             &index_temp,
             format!(
@@ -846,13 +855,13 @@ pub fn publish_local_package(
                 index_file.display()
             ));
         }
-        Ok(())
+        Ok(checksum)
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(&package_temp);
         let _ = fs::remove_file(&index_temp);
     }
-    result?;
+    let checksum = result?;
     Ok((package.name.clone(), package.version.clone(), checksum))
 }
 
@@ -974,8 +983,7 @@ fn copy_package_tree(source: &Path, destination: &Path) -> Result<(), String> {
     {
         let entry = entry.map_err(|e| format!("package directory entry error: {e}"))?;
         let name = entry.file_name();
-        let name_text = name.to_string_lossy();
-        if matches!(name_text.as_ref(), ".git" | ".avocet" | "target") {
+        if is_package_artifact(&name) {
             continue;
         }
         let from = entry.path();
@@ -998,6 +1006,10 @@ fn copy_package_tree(source: &Path, destination: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn is_package_artifact(name: &std::ffi::OsStr) -> bool {
+    name == ".git" || name == ".avocet" || name == "target"
 }
 
 /// Adds or updates a dependency entry in `Avocet.toml`, then resolves and refreshes `Avocet.lock`.
@@ -1628,10 +1640,8 @@ fn collect_pkg_avo_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), Strin
     for entry in entries {
         let entry = entry.map_err(|e| format!("directory entry error: {e}"))?;
         let path = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
         if path.is_dir() {
-            if name_str == ".git" || name_str == ".avocet" || name_str == "target" {
+            if is_package_artifact(&entry.file_name()) {
                 continue;
             }
             collect_pkg_avo_files(&path, out)?;

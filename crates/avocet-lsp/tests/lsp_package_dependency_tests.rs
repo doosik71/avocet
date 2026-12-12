@@ -552,7 +552,7 @@ fn symlink_uri_and_real_uri_share_open_document_and_definition_identity() {
             .is_empty()
     );
 
-    let target = definition(&mut server, &real_file, 4, 17);
+    let target = definition(&mut server, &real_file, 5, 17);
     assert_eq!(target["uri"], real_uri);
     assert_eq!(target["range"]["start"]["line"], 0);
 }

@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::process::ExitCode;
 
 use avocet_diag::{Diagnostic, SourceFile};
+use avocet_hir::{HirResult, ModuleExport, ModuleRegistry};
 use avocet_parser::{Item, Program};
 use avocet_pkg::{ResolvedModule, ResolvedPackage, ResolvedWorkspace};
 
@@ -12,6 +13,27 @@ pub(crate) struct WorkspaceModule<'a> {
     pub program: Program,
     pub imports: Vec<(String, Result<String, String>)>,
     pub diagnostics: Vec<Diagnostic>,
+}
+
+impl WorkspaceModule<'_> {
+    pub fn lower(&self, exports: &mut HashMap<String, ModuleExport>) -> HirResult {
+        let mut registry = ModuleRegistry::new();
+        for (written, resolved) in &self.imports {
+            match resolved {
+                Ok(name) => {
+                    registry.bind_import(written.clone(), name.clone());
+                    if let Some(export) = exports.get(name) {
+                        registry.register(export.clone());
+                    }
+                }
+                Err(reason) => registry.reject_import(written.clone(), reason.clone()),
+            }
+        }
+        let hir = avocet_hir::lower_with_registry(&self.source, &self.program, &registry);
+        let name = self.module.name.clone();
+        exports.insert(name.clone(), ModuleExport::from_hir(name, &hir.program));
+        hir
+    }
 }
 
 enum Visit {
