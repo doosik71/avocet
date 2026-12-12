@@ -1,6 +1,6 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.4.11
+spec_version: 0.4.12
 language: avocet
 file_extension: .avo
 cli: avocet
@@ -22,7 +22,7 @@ Avocet is a statically typed, natively compiled, heterogeneous language (CPU, WA
 1. **Braces, no semicolons:** Always wrap blocks in `{}`. Never end statements with `;`.
 2. **Dot separator only:** Use `.` for modules, enum variants, and associated functions (`std.fs`, `Unit.Kelvin`). `::` is a syntax error.
 3. **Word logical operators:** Use `and`, `or`, `not`. Never use `&&`, `||`, `!`.
-4. **Explicit boundaries, inferred bodies:** Function parameters and return types are mandatory; local `let` bindings infer types.
+4. **Explicit boundaries, inferred bodies:** Annotate function parameters and specify the return type for functions that return a value. Functions returning `()` may omit `-> ()`. Local `let` bindings infer types.
 5. **No implicit numeric casting:** Convert explicitly via constructors (`f64(n)`, `i64(u)`).
 6. **Preserve arithmetic intent:** For a fractional result from integer inputs, cast the operands before division (`f64(a) / f64(b)`). Casting the integer quotient retains its truncation.
 
@@ -45,6 +45,7 @@ Avocet is a statically typed, natively compiled, heterogeneous language (CPU, WA
 | Imports & Privacy | `use std.http` / `use std.json as j` | Cross-module access requires `pub` (`E4011`). When the CLI takes a `.avo` path directly, `use geo.shapes` resolves to `geo/shapes.avo` relative to the entry file's directory. The current manifest build resolves `use geo` to the dependency package's entry module. Qualify imported types with the module name or alias (`sh.Box`, `sh.Shape.Dot(p)`). An unresolved `use` is `E4002` |
 | Build & Run | `avocet build [--release]` / `avocet run [--release] [-- ARGS]` | Debug uses Cranelift AOT. Release uses MLIR and LLVM `-O3` for supported host programs, with a warning and Cranelift fallback when needed. |
 | Entry Point | `pub fn main()` / `pub fn main() -> i32` | No parameters: read arguments with `std.env.args()`. The returned `i32` is the exit status; `std.process.exit(code)` ends the process early |
+| API Signature | `pub extern fn read_text(path: str) -> Result<str, str>` | Top-level metadata declaration. `avocet doc` includes declarations marked `pub` |
 | Packages | `Avocet.toml`, `Avocet.lock`, `avocet pkg <init\|add\|lock\|tree>` | Local path & Git deps, multi-package workspaces |
 | Canonical Format | `avocet fmt <paths> [--check]` | Idempotent One-Obvious-Way AST formatter |
 
@@ -66,6 +67,18 @@ With `src/lib.avo` as the entry file, a consumer can import `src/amounts.avo` as
 If the first segment of a `use` path matches a dependency package name available to the importing package, resolve the entire path in that package. `use pricing.amounts` looks for `amounts` in the `pricing` package's exports. A missing or private submodule is an error. The resolver does not search the importing package's local `pricing/amounts.avo`, even when that file exists. Local path lookup applies when there is no matching package name. Standard library and FFI imports follow their existing rules.
 
 Native builds support calls across package modules. WebAssembly builds currently report a lowering error for those calls.
+
+### External Function Declarations
+
+Use `[pub] extern [async] fn` at the top level to record a function signature for documentation. The signature can include generic parameters, a return type, and `requires` or `ensures` clauses. End the declaration after the signature or its last contract clause, without a body or semicolon.
+
+```avocet
+pub extern fn read_text(path: str) -> Result<str, str>
+pub extern async fn get_json<T: Deserialize>(url: str) -> Result<T, str>
+pub extern fn sleep(d: Duration)
+```
+
+`avocet doc` includes public signatures and their contract text. The compiler treats these declarations as metadata, with no callable symbol or runtime contract check. Import a standard-library module such as `use std.fs` to call its built-in API. Import C and Python functions with `use c` and `use py`. [Zero-Cost C & Python FFI](#7-zero-cost-c--python-ffi)
 
 ### Data Definitions & Control Flow
 
@@ -385,4 +398,3 @@ pub fn torch_gelu(data: [f32]) -> Result<py.Object, PyError> {
 3. **Apply deterministic patches:** Consider the latest `safe_auto_apply: true` patches first. Pass `<diagnostic.id>:<patch.patch_id>` to `avocet_apply_patch` when the edit preserves the required behavior. Review edits that change a public signature, choose a fallback, or affect arithmetic semantics against the task.
 4. **Escalation guardrail:** If the same `(file, code, line)` error repeats twice or `escalation_recommended: true` is returned, stop guessing and ask the user with a structured summary.
 5. **Verify before saving:** Run `avocet_run_tests` to confirm inline `test` blocks and `ensures` postconditions pass before committing to disk.
-`pub extern fn` declares a native API signature without an Avocet body. These metadata-only declarations are used by the standard-library API docs generator; they are not executable foreign calls. Avocet code calls compiler-provided `std.*` APIs through their built-in definitions. For user C or Python functions, use `use c` or `use py` as described in [Zero-Cost C & Python FFI](#7-zero-cost-c--python-ffi).

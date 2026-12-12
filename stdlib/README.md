@@ -2,7 +2,9 @@
 
 Avocet 언어로 작성되는 공식 표준 라이브러리 디렉터리입니다. 모든 모듈은 `.` 경로 구분자(`use std.fs`)를 따르며 예외 대신 `Result<T, E>`와 `T?`를 반환합니다.
 
-`std.fs`, `std.path`, `std.time`, `std.db`, `std.net`, `std.http`, `std.tensor`의 공개 함수 선언은 각 모듈의 `.avo` 파일에 있습니다. 이 파일의 `extern fn`은 문서 생성과 API 서명 확인을 위한 선언이며 실행 코드를 제공하지 않습니다. 실제 구현은 컴파일러와 런타임의 내장 API에 있습니다. `std.core`와 `std.collections`은 별도 모듈 import 없이 수신자 메서드로 제공되므로 `.avo` 함수 선언 파일 대신 내장 API 카탈로그로 문서화합니다. `avocet doc --stdlib --output target/doc`은 두 종류를 함께 렌더링합니다.
+`std.fs`, `std.path`, `std.time`, `std.db`, `std.net`, `std.http`, `std.tensor`는 각 모듈의 `.avo` 파일에 `pub extern fn`과 `pub extern async fn`으로 공개 시그니처를 기록합니다. `avocet doc`은 이 선언을 문서 메타데이터로 사용합니다. 호출 시에는 컴파일러와 런타임이 제공하는 내장 구현이 실행됩니다. [외부 함수 선언](../docs/spec/avocet-spec.ko.md#외부-함수-선언)
+
+`std.core`와 `std.collections`은 별도 모듈 import 없이 호출하는 수신자 메서드이며 내장 API 카탈로그에 기록합니다. `avocet doc --stdlib --output target/doc`은 선언 파일과 내장 카탈로그를 함께 렌더링합니다.
 
 ## 핵심 모듈 구성 계획 (`stdlib/std/`)
 

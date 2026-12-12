@@ -11,6 +11,46 @@ fn probe(name: &str) -> PathBuf {
         .with_extension("avo")
 }
 
+fn remove_executable(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        // Windows may briefly retain a handle after the child exits.
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        for _ in 0..40 {
+            match fs::remove_file(path) {
+                Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                result => return result,
+            }
+        }
+    }
+    fs::remove_file(path)
+}
+
+#[cfg(windows)]
+#[test]
+fn executable_cleanup_retries_a_sharing_violation() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::Duration;
+
+    let path = std::env::temp_dir().join(format!("avocet_r2_locked_{}.exe", std::process::id()));
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    assert_eq!(fs::remove_file(&path).unwrap_err().raw_os_error(), Some(32));
+    let unlock = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        drop(file);
+    });
+    let removed = remove_executable(&path);
+    unlock.join().unwrap();
+    removed.unwrap();
+}
+
 #[test]
 fn native_loop_releases_heap_values_and_preserves_results() {
     verify_memory_program("remediation_r2_memory", "500040388890");
@@ -308,7 +348,7 @@ test \"construction checks the invariant\" {
             String::from_utf8_lossy(&build.stderr)
         );
         let run = Command::new(&executable).output().unwrap();
-        fs::remove_file(&executable).unwrap();
+        remove_executable(&executable).unwrap();
         fs::remove_file(&input).unwrap();
         assert_eq!(run.status.code(), Some(101), "{name}");
     }
@@ -416,7 +456,7 @@ fn verify_memory_fixture(fixture: &Path, expected: &str) {
         );
 
         let run = Command::new(&path).output().unwrap();
-        fs::remove_file(&path).unwrap();
+        remove_executable(&path).unwrap();
         assert!(
             run.status.success(),
             "{}",
@@ -474,7 +514,7 @@ fn contracted_fbip_leaf_preserves_preconditions_and_reuses_the_unique_argument()
             String::from_utf8_lossy(&build.stderr)
         );
         let run = Command::new(&executable).output().unwrap();
-        fs::remove_file(&executable).unwrap();
+        remove_executable(&executable).unwrap();
         assert_eq!(
             run.status.code(),
             Some(code),

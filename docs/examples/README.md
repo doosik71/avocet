@@ -114,7 +114,9 @@ avocet run docs/examples/packages/checkout
 
 ## API 문서와 로컬 레지스트리
 
-`avocet doc`은 현재 패키지나 소스 파일의 공개 API를 HTML과 `llms.txt`로 만듭니다. 표준 라이브러리 전체 문서는 다음 명령으로 생성합니다.
+`avocet doc`은 현재 패키지나 소스 파일의 공개 API를 HTML과 `llms.txt`로 만듭니다. `pub extern fn`으로 기록한 시그니처와 계약도 문서에 포함합니다. [외부 함수 선언](../spec/avocet-spec.ko.md#외부-함수-선언)
+
+표준 라이브러리 전체 문서는 다음 명령으로 생성합니다.
 
 ```sh
 avocet doc --stdlib --output target/doc

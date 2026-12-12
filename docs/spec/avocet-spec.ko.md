@@ -1,6 +1,6 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.4.11-ko
+spec_version: 0.4.12-ko
 language: avocet
 file_extension: .avo
 cli: avocet
@@ -24,7 +24,7 @@ Avocet은 정적 타입·네이티브 컴파일·이기종(CPU, WASM, GPU) 언�
 1. **중괄호 블록, 세미콜론 생략:** 블록은 반드시 `{}`로 감싸며 문장 끝 `;`은 쓰지 않는다.
 2. **경로 구분자는 `.` (점):** 모듈·열거형·연관 함수 모두 `.`을 사용한다(`std.fs`, `Unit.Celsius`). `::`는 문법 오류다.
 3. **논리 연산자는 단어:** `and`, `or`, `not`을 사용한다(`&&`, `||`, `!` 금지).
-4. **함수 경계 명시, 내부 추론:** 함수 매개변수·반환 타입은 필수 명시, 지역 변수(`let`)는 타입 추론.
+4. **함수 경계 명시, 내부 추론:** 함수 매개변수와 값을 반환하는 함수의 반환 타입을 명시한다. `()`를 반환하는 함수는 `-> ()`를 생략할 수 있다. 지역 변수(`let`)는 타입을 추론한다.
 5. **암묵적 형변환 금지:** 모든 숫자·타입 변환은 생성자 형태로 명시한다(`f64(x)`, `i64(u)`).
 
 ---
@@ -46,6 +46,7 @@ Avocet은 정적 타입·네이티브 컴파일·이기종(CPU, WASM, GPU) 언�
 | 모듈·가시성 | `use std.http` / `use std.json as j` | 모듈 간 접근에는 `pub`이 필요하다(`E4011`). CLI에 `.avo` 경로를 직접 넘기면 `use geo.shapes`는 진입 파일 디렉터리를 기준으로 `geo/shapes.avo`를 찾는다. 현재 매니페스트 빌드에서 `use geo`는 의존 패키지의 진입 모듈을 가리킨다. 다른 모듈의 타입은 모듈 이름이나 별칭으로 한정한다(`sh.Box`, `sh.Shape.Dot(p)`). 해석할 수 없는 `use`는 `E4002`다 |
 | 빌드·실행 | `avocet build [--release]` / `avocet run [--release] [-- ARGS]` | Debug는 Cranelift AOT를 사용한다. Release는 지원되는 호스트 프로그램을 MLIR과 LLVM `-O3`로 컴파일하며, 폴백 시 경고와 함께 Cranelift를 사용한다. |
 | 진입점 | `pub fn main()` / `pub fn main() -> i32` | 매개변수 없음: 인자는 `std.env.args()`로 읽는다. 반환한 `i32`가 종료 코드이며, `std.process.exit(code)`로 일찍 끝낼 수 있다 |
+| API 시그니처 | `pub extern fn read_text(path: str) -> Result<str, str>` | 최상위 메타데이터 선언. `avocet doc`은 `pub` 선언을 포함한다 |
 | 패키지 관리 | `Avocet.toml`, `Avocet.lock`, `avocet pkg <init\|add\|lock\|tree>` | 로컬·Git 의존성, 멀티 패키지 워크스페이스 지원 |
 | 정규 포매터 | `avocet fmt <paths> [--check]` | 멱등 AST 기반 One-Obvious-Way 포매터 |
 
@@ -67,6 +68,18 @@ exports = ["amounts"]
 `use` 경로의 첫 부분이 가져오는 쪽에서 참조할 수 있는 의존 패키지 이름과 일치하면, 전체 경로를 그 패키지에서 해석한다. `use pricing.amounts`는 `pricing` 패키지의 공개 목록에서 `amounts`를 찾는다. 하위 모듈이 없거나 비공개이면 오류를 내며, 가져오는 쪽에 로컬 `pricing/amounts.avo`가 있어도 탐색하지 않는다. 일치하는 패키지 이름이 없을 때 로컬 경로를 탐색한다. 표준 라이브러리와 FFI import는 기존 규칙을 적용한다.
 
 패키지 모듈 간 함수 호출은 네이티브 빌드에서 지원한다. 현재 WebAssembly 빌드는 이런 호출을 만나면 하향 변환 오류를 보고한다.
+
+### 외부 함수 선언
+
+문서에 함수 시그니처를 기록하려면 파일 최상위에서 `[pub] extern [async] fn`을 사용한다. 시그니처에는 제네릭 매개변수, 반환 타입, `requires`·`ensures` 절을 넣을 수 있다. 시그니처나 마지막 계약 절에서 선언을 마치며, 함수 본문과 세미콜론은 생략한다.
+
+```avocet
+pub extern fn read_text(path: str) -> Result<str, str>
+pub extern async fn get_json<T: Deserialize>(url: str) -> Result<T, str>
+pub extern fn sleep(d: Duration)
+```
+
+`avocet doc`은 공개 시그니처와 계약 내용을 문서에 포함한다. 컴파일러는 이 선언을 메타데이터로만 처리하므로 호출 가능한 심볼을 등록하거나 계약을 실행하지 않는다. 내장 API를 호출하려면 `use std.fs`처럼 해당 표준 라이브러리 모듈을 가져온다. C와 Python의 함수는 각각 `use c`와 `use py`로 가져온다. [제로 코스트 C / Python FFI](#7-제로-코스트-c--python-ffi)
 
 ### 제어 흐름 및 데이터 정의
 

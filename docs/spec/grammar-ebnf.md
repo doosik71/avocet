@@ -23,7 +23,7 @@ FnDecl         = [ "pub" ] [ "async" ] "fn" IDENT [ GenericParams ]
                  Block ;
 ExternFnDecl   = [ "pub" ] "extern" [ "async" ] "fn" IDENT [ GenericParams ]
                  "(" [ ParamList ] ")" [ "->" Type ]
-                 { ContractClause } ; (* native API signature; semicolon-free and metadata-only *)
+                 { ContractClause } ; (* 본문 없는 최상위 문서용 선언 *)
 
 ParamList      = Param { "," Param } [ "," ] ;
 Param          = IDENT ":" [ "mut" ] Type [ "=" Expr ] ;
@@ -54,7 +54,8 @@ Type           = Path [ GenericArgs ]
  | "fn" "(" [ TypeList ] ")" [ "->" Type ]
  | Type "?" ;                      (* Option<Type> 축약 문법 *)
 
-GenericParams  = "<" IDENT { "," IDENT } ">" ;
+GenericParams  = "<" GenericParam { "," GenericParam } [ "," ] ">" ;
+GenericParam   = IDENT [ ":" Path { "+" Path } ] ;
 GenericArgs    = "<" Type { "," Type } ">" ;
 TypeList       = Type { "," Type } ;
 
@@ -190,6 +191,19 @@ test "출금 후 잔액 정확성 검증" {
     assert my_balance == 6_500
 }
 ```
+
+#### 외부 함수 선언
+
+`extern fn`은 파일 최상위에 문서용 시그니처를 선언합니다. 비동기 시그니처는 `extern async fn` 순서로 쓰고, 함수 본문과 세미콜론은 생략합니다. `avocet doc`은 `pub`이 붙은 선언의 시그니처와 계약 내용을 출력합니다.
+
+```avocet
+pub extern async fn get_json<T: Deserialize>(url: str) -> Result<T, str>
+
+pub extern fn first<T>(items: [T]) -> T
+    requires items.len > 0
+```
+
+위 선언은 문서 메타데이터이며 호출 가능한 심볼이나 런타임 계약 검사를 생성하지 않습니다. C·Python 함수의 가져오기 문법은 압축 명세서에서 확인할 수 있습니다. [외부 함수 선언과 FFI](avocet-spec.ko.md#외부-함수-선언)
 
 ### 2.3. 구조체, 불변식(Invariant), 열거형 및 트레이트
 
