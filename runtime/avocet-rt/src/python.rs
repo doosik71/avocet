@@ -22,18 +22,19 @@
 //!   without copying. The exporter holds `+1` RC on the list for its lifetime, and pins the list
 //!   (RFC-0004 rule 1/2: no in-place reuse, CoW on mutation) while at least one Python view is
 //!   open; the last `bf_releasebuffer` unpins it.
-//!   `py.as_writable_buffer(list)` exports an independent copy for Python to mutate.
+//!   `py.as_writable_buffer(list)` exports an independent, contiguous copy for Python to mutate.
 //!
 //! A native `py.Object` owns one Python reference. Avocet aliases share its Perceus
 //! wrapper, whose destructor releases the Python reference with the GIL held.
 
 #![allow(unsafe_code)]
 
+use std::alloc::{Layout, alloc, dealloc};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::mem::{align_of, size_of};
-use std::ptr;
+use std::ptr::{self, NonNull};
 use std::sync::{Mutex, OnceLock};
 
 use crate::collections::{
@@ -60,7 +61,14 @@ impl Drop for ObjectHandle {
 }
 
 fn into_object_handle(owned: Obj) -> i64 {
-    crate::alloc::alloc_typed(ObjectHandle(owned)).as_ptr() as i64
+    unsafe extern "C" fn drop_payload(raw: *mut u8) {
+        unsafe { ptr::drop_in_place(raw.cast::<ObjectHandle>()) };
+    }
+    let handle = crate::alloc::alloc_typed(ObjectHandle(owned))
+        .as_ptr()
+        .cast();
+    crate::alloc::register_alloc_dtor(handle, drop_payload);
+    handle as i64
 }
 
 unsafe fn raw_object(handle: Obj, api: &Api) -> Obj {
@@ -276,8 +284,11 @@ const PY_BF_GETBUFFER: c_int = 1;
 const PY_BF_RELEASEBUFFER: c_int = 2;
 const PY_TP_DEALLOC: c_int = 52;
 const PY_TP_DOC: c_int = 56;
+const PY_TP_NEW: c_int = 65;
 const PY_TP_FREE: c_int = 74;
 const PY_TPFLAGS_DEFAULT: c_uint = 1 << 18;
+const PY_TPFLAGS_DISALLOW_INSTANTIATION: c_uint = 1 << 7;
+const PY_TPFLAGS_IMMUTABLETYPE: c_uint = 1 << 8;
 
 const PYBUF_WRITABLE: c_int = 0x0001;
 const PYBUF_FORMAT: c_int = 0x0004;
@@ -946,15 +957,64 @@ unsafe fn utf8_of_strict(api: &Api, s: Obj) -> Option<String> {
 /// Fields stored after the `PyObject` header of an `avocet.Buffer` instance.
 #[repr(C)]
 struct BufferFields {
-    /// Avocet list payload (`+1` RC owned by this exporter).
-    list: *mut u8,
+    storage: BufferStorage,
     itemsize: isize,
     stride: isize,
     shape: isize,
     /// Open `Py_buffer` views; the list is pinned while this is non-zero.
     exports: Mutex<usize>,
     format: *const c_char,
-    writable: bool,
+}
+
+enum BufferStorage {
+    /// The exporter owns one Avocet reference and pins the list while a view is open.
+    List(*mut u8),
+    Snapshot {
+        data: NonNull<u8>,
+        layout: Layout,
+    },
+}
+
+impl BufferStorage {
+    fn snapshot(words: &[i64], itemsize: usize) -> Result<Self, PyErrorData> {
+        let layout = Layout::from_size_align((words.len() * itemsize).max(itemsize), 8)
+            .expect("snapshot fits in the original list allocation");
+        let data = NonNull::new(unsafe { alloc(layout) })
+            .ok_or_else(|| PyErrorData::new("MemoryError", "cannot allocate Avocet buffer"))?;
+        unsafe {
+            if itemsize == size_of::<i64>() {
+                ptr::copy_nonoverlapping(words.as_ptr(), data.as_ptr().cast(), words.len());
+            } else {
+                let offset = if cfg!(target_endian = "big") {
+                    8 - itemsize
+                } else {
+                    0
+                };
+                for (index, word) in words.iter().enumerate() {
+                    let bytes = word.to_ne_bytes();
+                    ptr::copy_nonoverlapping(
+                        bytes.as_ptr().add(offset),
+                        data.as_ptr().add(index * itemsize),
+                        itemsize,
+                    );
+                }
+            }
+        }
+        Ok(Self::Snapshot { data, layout })
+    }
+}
+
+impl Drop for BufferStorage {
+    fn drop(&mut self) {
+        unsafe {
+            match *self {
+                Self::List(list) => {
+                    crate::collections::avocet_list_drop(list);
+                }
+                Self::Snapshot { data, layout } => dealloc(data.as_ptr(), layout),
+            }
+        }
+    }
 }
 
 static EMPTY: [u64; 1] = [0];
@@ -977,10 +1037,11 @@ unsafe extern "C" fn buffer_getbuffer(exporter: Obj, view: *mut PyBuffer, flags:
         if view.is_null() {
             return fail(c"avocet.Buffer: NULL view");
         }
-        if !f.writable && flags & PYBUF_WRITABLE != 0 {
+        let readonly = matches!(f.storage, BufferStorage::List(_));
+        if readonly && flags & PYBUF_WRITABLE != 0 {
             return fail(c"avocet.Buffer is read-only (Avocet values are immutable)");
         }
-        let contiguous = f.stride == f.itemsize;
+        let contiguous = f.shape <= 1 || f.stride == f.itemsize;
         if !contiguous {
             if flags & PYBUF_STRIDES != PYBUF_STRIDES {
                 return fail(
@@ -988,46 +1049,59 @@ unsafe extern "C" fn buffer_getbuffer(exporter: Obj, view: *mut PyBuffer, flags:
                 );
             }
             let contig_req = [PYBUF_C_CONTIGUOUS, PYBUF_F_CONTIGUOUS, PYBUF_ANY_CONTIGUOUS];
-            if contig_req.iter().any(|c| flags & c == *c && f.shape > 1) {
+            if contig_req.iter().any(|c| flags & c == *c) {
                 return fail(c"avocet.Buffer is not contiguous");
             }
         }
-        let list = &*(f.list as *const AvocetList);
-        let data = if list.data.is_null() || list.len == 0 {
-            EMPTY.as_ptr() as *mut c_void
-        } else {
-            list.data.cast()
+        let data = match f.storage {
+            BufferStorage::Snapshot { data, .. } => data.as_ptr(),
+            BufferStorage::List(list) => {
+                let mut exports = f.exports.lock().unwrap_or_else(|e| e.into_inner());
+                if *exports == 0 {
+                    crate::pin::avocet_pin_enter(list);
+                }
+                *exports += 1;
+                if f.shape == 0 {
+                    EMPTY.as_ptr().cast_mut().cast()
+                } else {
+                    let data = (*list.cast::<AvocetList>()).data.cast::<u8>();
+                    if cfg!(target_endian = "big") {
+                        data.add(size_of::<i64>() - f.itemsize as usize)
+                    } else {
+                        data
+                    }
+                }
+            }
         };
-        let mut exports = f.exports.lock().unwrap_or_else(|e| e.into_inner());
-        if *exports == 0 {
-            crate::pin::avocet_pin_enter(f.list);
-        }
-        *exports += 1;
-        let v = &mut *view;
-        v.buf = data;
         (api.Py_IncRef)(exporter);
-        v.obj = exporter;
-        v.len = f.shape * f.itemsize;
-        v.itemsize = f.itemsize;
-        v.readonly = c_int::from(!f.writable);
-        v.ndim = 1;
-        v.format = if flags & PYBUF_FORMAT != 0 {
-            f.format.cast_mut()
-        } else {
-            ptr::null_mut()
-        };
-        v.shape = if flags & PYBUF_ND != 0 {
-            (&raw const f.shape).cast_mut()
-        } else {
-            ptr::null_mut()
-        };
-        v.strides = if flags & PYBUF_STRIDES == PYBUF_STRIDES {
-            (&raw const f.stride).cast_mut()
-        } else {
-            ptr::null_mut()
-        };
-        v.suboffsets = ptr::null_mut();
-        v.internal = ptr::null_mut();
+        ptr::write(
+            view,
+            PyBuffer {
+                buf: data.cast(),
+                obj: exporter,
+                len: f.shape * f.itemsize,
+                itemsize: f.itemsize,
+                readonly: c_int::from(readonly),
+                ndim: 1,
+                format: if flags & PYBUF_FORMAT != 0 {
+                    f.format.cast_mut()
+                } else {
+                    ptr::null_mut()
+                },
+                shape: if flags & PYBUF_ND != 0 {
+                    (&raw const f.shape).cast_mut()
+                } else {
+                    ptr::null_mut()
+                },
+                strides: if flags & PYBUF_STRIDES == PYBUF_STRIDES {
+                    (&raw const f.stride).cast_mut()
+                } else {
+                    ptr::null_mut()
+                },
+                suboffsets: ptr::null_mut(),
+                internal: ptr::null_mut(),
+            },
+        );
         bump_stat(|s| s.views_opened += 1);
         0
     }
@@ -1037,11 +1111,11 @@ unsafe extern "C" fn buffer_releasebuffer(exporter: Obj, _view: *mut PyBuffer) {
     let Ok(api) = api() else { return };
     unsafe {
         let f = &*fields_of(api, exporter);
-        let mut exports = f.exports.lock().unwrap_or_else(|e| e.into_inner());
-        if *exports > 0 {
+        if let BufferStorage::List(list) = f.storage {
+            let mut exports = f.exports.lock().unwrap_or_else(|e| e.into_inner());
             *exports -= 1;
             if *exports == 0 {
-                crate::pin::avocet_pin_exit(f.list);
+                crate::pin::avocet_pin_exit(list);
             }
         }
         bump_stat(|s| s.views_released += 1);
@@ -1052,7 +1126,6 @@ unsafe extern "C" fn buffer_dealloc(exporter: Obj) {
     let Ok(api) = api() else { return };
     unsafe {
         let fields = fields_of(api, exporter);
-        crate::collections::avocet_list_drop((*fields).list);
         ptr::drop_in_place(fields);
         let free = (api.PyType_GetSlot)(api.buffer_type, PY_TP_FREE);
         if !free.is_null() {
@@ -1062,6 +1135,19 @@ unsafe extern "C" fn buffer_dealloc(exporter: Obj) {
         (api.Py_DecRef)(api.buffer_type);
         bump_stat(|s| s.exporters_freed += 1);
     }
+}
+
+// Older CPython versions ignore the disallow-instantiation flag.
+unsafe extern "C" fn buffer_new(_ty: Obj, _args: Obj, _kwargs: Obj) -> Obj {
+    if let Ok(api) = api() {
+        unsafe {
+            (api.PyErr_SetString)(
+                api.exc_type_error,
+                c"avocet.Buffer is created by Avocet".as_ptr(),
+            );
+        }
+    }
+    ptr::null_mut()
 }
 
 unsafe fn create_buffer_type(api: &Api) -> Obj {
@@ -1079,6 +1165,10 @@ unsafe fn create_buffer_type(api: &Api) -> Obj {
             pfunc: buffer_dealloc as *mut c_void,
         },
         PyTypeSlot {
+            slot: PY_TP_NEW,
+            pfunc: buffer_new as *mut c_void,
+        },
+        PyTypeSlot {
             slot: PY_TP_DOC,
             pfunc: c"PEP 3118 view of an Avocet list (RFC-0004 §3.1)."
                 .as_ptr()
@@ -1094,7 +1184,7 @@ unsafe fn create_buffer_type(api: &Api) -> Obj {
         name: c"avocet.Buffer".as_ptr(),
         basicsize: (api.object_basicsize + size_of::<BufferFields>()) as c_int,
         itemsize: 0,
-        flags: PY_TPFLAGS_DEFAULT,
+        flags: PY_TPFLAGS_DEFAULT | PY_TPFLAGS_DISALLOW_INSTANTIATION | PY_TPFLAGS_IMMUTABLETYPE,
         slots: slots.as_mut_ptr(),
     };
     unsafe { (api.PyType_FromSpec)(&mut spec) }
@@ -1319,29 +1409,34 @@ unsafe fn export_buffer(list: *mut u8, elem_kind: i64, writable: bool) -> *mut u
             (api.PyErr_SetString)(api.exc_runtime_error, c"Avocet buffer: null list".as_ptr());
             return Err(fetch_error(api));
         }
+        let len = (*list.cast::<AvocetList>()).len as isize;
+        let snapshot = if writable {
+            let words = crate::collections::list_elems_raw(list);
+            Some(BufferStorage::snapshot(words, itemsize as usize)?)
+        } else {
+            None
+        };
         let exporter = (api.PyType_GenericAlloc)(api.buffer_type, 0);
         if exporter.is_null() {
             return Err(fetch_error(api));
         }
-        let list = if writable {
-            crate::collections::avocet_list_copy(list)
+        let (storage, stride) = if let Some(snapshot) = snapshot {
+            (snapshot, itemsize)
         } else {
             crate::alloc::avocet_dup(list);
-            list
+            // Python may release the list on another thread in either interpreter mode.
+            crate::promote::avocet_promote_list_shallow(list);
+            (BufferStorage::List(list), size_of::<i64>() as isize)
         };
-        // Python can release the exporter on a different thread in either interpreter mode.
-        crate::promote::avocet_promote_list_shallow(list);
-        let len = (*(list as *const AvocetList)).len as isize;
         ptr::write(
             fields_of(api, exporter),
             BufferFields {
-                list,
+                storage,
                 itemsize,
-                stride: size_of::<i64>() as isize,
+                stride,
                 shape: len,
                 exports: Mutex::new(0),
                 format: format.as_ptr(),
-                writable,
             },
         );
         bump_stat(|s| s.exporters_created += 1);
@@ -1351,6 +1446,9 @@ unsafe fn export_buffer(list: *mut u8, elem_kind: i64, writable: bool) -> *mut u
         (api.Py_DecRef)(exporter);
         if view.is_null() {
             return Err(fetch_error(api));
+        }
+        if !writable {
+            crate::alloc::export_audited_alloc(list);
         }
         Ok(into_object_handle(view))
     }))
@@ -1550,6 +1648,7 @@ mod tests {
             0,
             "release unpins"
         );
+        unsafe { crate::collections::avocet_list_drop(list) };
 
         // Narrow elements are exported with an 8-byte stride.
         let f32s = avocet_list_new(2);
@@ -1585,6 +1684,7 @@ mod tests {
             .collect();
         assert_eq!(got, [1.25, -2.0]);
         assert!(py_buffer_stats().views_opened >= 2);
+        unsafe { crate::collections::avocet_list_drop(f32s) };
     }
 
     #[test]
@@ -1625,5 +1725,75 @@ mod tests {
             i64::from((-3.0f32).to_bits())
         );
         assert_eq!(unsafe { crate::pin::avocet_pin_depth(original) }, 0);
+    }
+
+    #[test]
+    fn only_runtime_can_construct_the_exporter() {
+        if !python() {
+            return;
+        }
+        let rejected = with_gil(|api| unsafe {
+            let obj = call_obj(api, api.buffer_type, &[]);
+            assert!(obj.is_null());
+            Ok(fetch_error(api))
+        })
+        .unwrap();
+        assert_eq!(rejected.type_name, "TypeError");
+    }
+
+    #[test]
+    fn python_can_retain_and_release_buffers_after_the_jit_scope() {
+        if !python() {
+            return;
+        }
+        for writable in [false, true] {
+            let scope = crate::alloc::JitAllocScope::enter();
+            let view = unsafe {
+                let list = avocet_list_new(2);
+                avocet_list_push(list, 17);
+                avocet_list_push(list, 42);
+                let result = export_buffer(list, PY_KIND_I64, writable);
+                let handle = unwrap_result(result).unwrap() as Obj;
+                crate::collections::avocet_tagged_drop(result, 1);
+                let view = with_gil(|api| {
+                    let view = raw_object(handle, api);
+                    (api.Py_IncRef)(view);
+                    Ok(view as usize)
+                })
+                .unwrap();
+                avocet_py_object_drop(handle.cast());
+                assert_eq!(crate::collections::avocet_list_drop(list), writable);
+                view
+            };
+            assert_eq!(scope.reclaim_and_finish().reclaimed_on_teardown, 0);
+
+            std::thread::spawn(move || {
+                let release_scope = crate::alloc::AuditScope::enter();
+                let frees_before = crate::alloc::alloc_stats().free_count;
+                let value = with_gil(|api| unsafe {
+                    let view = view as Obj;
+                    let item = (api.PySequence_GetItem)(view, 1);
+                    (api.Py_DecRef)(view);
+                    if item.is_null() {
+                        return Err(fetch_error(api));
+                    }
+                    let value = (api.PyLong_AsLongLong)(item);
+                    (api.Py_DecRef)(item);
+                    Ok(value)
+                })
+                .unwrap();
+                assert_eq!(value, 42);
+                // Free-threaded CPython can defer an object's final deallocation to its owner.
+                if !avocet_py_free_threaded() {
+                    assert_eq!(
+                        crate::alloc::alloc_stats().free_count - frees_before,
+                        u64::from(!writable)
+                    );
+                }
+                assert_eq!(release_scope.finish().double_free_attempts, 0);
+            })
+            .join()
+            .unwrap();
+        }
     }
 }

@@ -1,16 +1,30 @@
 use py "operator" as op
 use py "builtins" as builtins
+use py "io" as io
 
 pub fn edit_snapshot() -> Result<bool, PyError> {
     let original: [f32] = [2.0, -3.0]
     let snapshot = py.as_writable_buffer(original)?
+    let contiguous = snapshot.attr("c_contiguous")?.to_bool()?
     let changed: () = op.setitem(snapshot, 1, 4.5)?
     let sum: f64 = builtins.sum(snapshot)?
-    return Ok(sum == 6.5 and original[1] == -3.0)
+    return Ok(contiguous and sum == 6.5 and original[1] == -3.0)
 }
 
-fn verify_snapshot() {
-    match edit_snapshot() {
+fn read_into_snapshot() -> Result<bool, PyError> {
+    let original: [u8] = [10, 20, 30]
+    let snapshot = py.as_writable_buffer(original)?
+    let format = snapshot.attr("format")?.to_str()?
+    let byte_count: i64 = snapshot.attr("nbytes")?.to_i64()?
+    let zeros: py.Object = builtins.bytes(3)?
+    let stream: py.Object = io.BytesIO(zeros)?
+    let read: i64 = io.BytesIO.readinto(stream, snapshot)?
+    let sum: i64 = builtins.sum(snapshot)?
+    return Ok(format == "B" and byte_count == 3 and read == 3 and sum == 0 and original[0] == 10)
+}
+
+fn verify_snapshot(result: Result<bool, PyError>) {
+    match result {
         Ok(valid) => { assert valid }
         Err(error) => {
             print(error.message())
@@ -20,10 +34,15 @@ fn verify_snapshot() {
 }
 
 test "Python writes only to the writable snapshot" {
-    verify_snapshot()
+    verify_snapshot(edit_snapshot())
+}
+
+test "A C-backed consumer writes into contiguous bytes" {
+    verify_snapshot(read_into_snapshot())
 }
 
 pub fn main() {
-    verify_snapshot()
+    verify_snapshot(edit_snapshot())
+    verify_snapshot(read_into_snapshot())
     print("writable snapshot passed")
 }

@@ -14,8 +14,8 @@
 //!   `avocet_py_len` / `avocet_py_err_message` / `avocet_py_err_type`.
 
 use avocet_ffi::{PY_BUILTIN_MODULE, PY_ERROR, PY_MODULE_PREFIX, PY_OBJECT};
-use avocet_hir::Ty;
-use avocet_mir::{MirCallArg, MirExpr};
+use avocet_hir::{HirStruct, Ty};
+use avocet_mir::{MirCallArg, MirCfgArg, MirCfgBody, MirExpr, MirInst, MirOperand, MirRvalue};
 use avocet_rt::{
     PY_KIND_BOOL, PY_KIND_F32, PY_KIND_F64, PY_KIND_I8, PY_KIND_I16, PY_KIND_I32, PY_KIND_I64,
     PY_KIND_LIST, PY_KIND_OBJECT, PY_KIND_STR, PY_KIND_STRINGIFY, PY_KIND_U8, PY_KIND_U16,
@@ -24,6 +24,47 @@ use avocet_rt::{
 use cranelift_codegen::ir::{InstBuilder, StackSlotData, StackSlotKind, Value, types};
 
 use super::FnTranslator;
+
+/// Adds the runtime element kind before the native CFG widens its narrow integers to words.
+pub(super) fn preserve_buffer_element_kinds(
+    cfg: &mut MirCfgBody,
+    structs: &[HirStruct],
+    imported_structs: &[HirStruct],
+) {
+    let struct_field = |name: &str, field: &str| {
+        structs
+            .iter()
+            .chain(imported_structs)
+            .find(|s| s.name == name)?
+            .fields
+            .iter()
+            .find(|f| f.name == field)
+            .map(|f| f.ty.clone())
+    };
+    let mut blocks = std::mem::take(&mut cfg.blocks);
+    for inst in blocks.iter_mut().flat_map(|block| &mut block.insts) {
+        let (MirInst::Assign { rvalue, .. } | MirInst::Eval { rvalue, .. }) = inst else {
+            continue;
+        };
+        if let MirRvalue::Call { callee, args } = rvalue
+            && matches!(callee.as_str(), "py.as_buffer" | "py.as_writable_buffer")
+            && let [
+                MirCfgArg {
+                    operand: MirOperand::Place(place),
+                    ..
+                },
+            ] = args.as_slice()
+            && let Some(Ty::List(element)) =
+                super::jit_ownership::cfg_place_ty_with(cfg, place, &struct_field)
+        {
+            args.push(MirCfgArg {
+                operand: MirOperand::ConstInt(py_kind(&element).to_string()),
+                pass_by_mut: false,
+            });
+        }
+    }
+    cfg.blocks = blocks;
+}
 
 fn named_is(ty: &Ty, name: &str) -> bool {
     matches!(ty, Ty::Named { name: n, .. } if n == name)

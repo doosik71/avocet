@@ -1281,13 +1281,12 @@ fn cfg_body_supported(
         if matches!(callee, "py.available" | "py.free_threaded" | "py.version") {
             return args.is_empty();
         }
+        if matches!(callee, "py.as_buffer" | "py.as_writable_buffer") {
+            return matches!(args, [arg, kind] if arg_supported(arg) && arg_supported(kind));
+        }
         if matches!(
             callee,
-            "py.as_buffer"
-                | "py.as_writable_buffer"
-                | "py.to_dlpack"
-                | "py.from_dlpack"
-                | "py.dlpack_to_list"
+            "py.to_dlpack" | "py.from_dlpack" | "py.dlpack_to_list"
         ) {
             return matches!(args, [arg] if arg_supported(arg));
         }
@@ -2273,14 +2272,23 @@ pub(super) fn cfg_place_ty(
     meta: &ProgramMeta<'_>,
     place: &MirPlace,
 ) -> Option<Ty> {
+    cfg_place_ty_with(cfg, place, &|name, field| {
+        meta.struct_field_index(name, field)
+            .map(|(_, ty)| ty.clone())
+    })
+}
+
+pub(super) fn cfg_place_ty_with(
+    cfg: &avocet_mir::MirCfgBody,
+    place: &MirPlace,
+    struct_field: &impl Fn(&str, &str) -> Option<Ty>,
+) -> Option<Ty> {
     match place {
-        MirPlace::Field { base, field } => match cfg_place_ty(cfg, meta, base)? {
+        MirPlace::Field { base, field } => match cfg_place_ty_with(cfg, base, struct_field)? {
             Ty::Tuple(elems) => elems.get(field.parse::<usize>().ok()?).cloned(),
-            ty => meta
-                .struct_field_index(&target_type_name(&ty), field)
-                .map(|(_, ty)| ty.clone()),
+            ty => struct_field(&target_type_name(&ty), field),
         },
-        MirPlace::Index { base, .. } => match cfg_place_ty(cfg, meta, base)? {
+        MirPlace::Index { base, .. } => match cfg_place_ty_with(cfg, base, struct_field)? {
             Ty::List(elem) => Some(*elem),
             _ => None,
         },

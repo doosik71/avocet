@@ -324,7 +324,7 @@ pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
 
 CPython을 프로세스 내 C-API로 직접 호출하며, 모든 Python 예외는 `Result<T, PyError>`로 매핑된다.
 
-- **CPU 버퍼.** `py.as_buffer(data)?`는 숫자 또는 불리언 리스트의 읽기 전용 PEP 3118 뷰를 복사 없이 제공한다. `py.as_writable_buffer(data)?`는 쓰기 가능한 스냅샷을 반환한다. Python은 스냅샷을 보관하고 원본 Avocet 리스트와 독립적으로 수정할 수 있다. 두 함수의 반환 타입은 `Result<py.Object, PyError>`다. [쓰기 버퍼 예제](../examples/ffi/writable_buffer.avo)
+- **CPU 버퍼.** `py.as_buffer(data)?`는 숫자 또는 불리언 리스트의 읽기 전용 PEP 3118 뷰를 복사 없이 제공한다. `py.as_writable_buffer(data)?`는 각 원소를 원래 타입의 크기로 연속 배치한 쓰기 가능 스냅샷을 반환한다. Python은 스냅샷을 보관하고 원본 Avocet 리스트와 독립적으로 수정할 수 있다. 두 함수의 반환 타입은 `Result<py.Object, PyError>`다. [쓰기 버퍼 예제](../examples/ffi/writable_buffer.avo)
 - **DLPack 텐서.** `py.to_dlpack(data)?`는 연산 백엔드와 관계없이 숫자 리스트에서 CPU 텐서를 만든다. `py.from_dlpack(value)?`는 원래 CPU 또는 CUDA 저장소를 공유하는 일회용 객체를 반환한다. `py.dlpack_to_list(value)?`는 연속 1차원 텐서를 호스트 리스트로 복사한다. `std.tensor.Tensor<T>`는 다차원 텐서, 브로드캐스팅, 행렬곱과 명시적 CUDA 저장을 지원한다. [텐서 API](../../stdlib/std/tensor.md)
 - **스레드 격리:** `py.Object`는 `task.scope`의 `spawn` 경계를 직접 넘길 수 없으며, 순수 Avocet 값 타입으로 변환하거나 `py.Shared<T>`를 사용한다.
 - **스텁 타입 검사 (Week 43):** `use py "m"`은 모듈의 `.pyi` 스텁을 읽는다. 검색 순서는 소스 파일 옆, `-I` 디렉터리, `AVOCET_PY_STUB_PATH`, 호스트 인터프리터의 `sys.path`이며, 스텁을 함께 배포하는 패키지(NumPy)는 설치만 하면 된다. 오버로드, PEP 695 제네릭, 재노출(`from numpy._core.fromnumeric import mean`)을 따라간다. 모든 호출과 속성 읽기(`math.pi?`)는 `Result<T, PyError>`를 반환한다. `T`는 스텁에서 정해지고(`float` → `f64`, `int` → `i64`, `bool`, `str`, `None` → `()`, `list[float]` → `[f64]`), 스텁이 하나의 타입을 주지 않으면 문맥이 정하며(`let m: f32 = np.mean(a)?`), 그 밖에는 `py.Object`이다. 진단: `E4002`(스텁에 없는 이름), `E4003`(위치 인자 개수), `E4001`(인자 타입 불일치 또는 변환 불가). 스텁이 없는 모듈은 동적으로 호출한다.

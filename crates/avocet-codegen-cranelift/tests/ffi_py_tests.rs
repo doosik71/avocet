@@ -138,6 +138,7 @@ fn numpy_reads_the_avocet_list_memory_in_place() {
     if !numpy_available() {
         return;
     }
+    let _scope = avocet_rt::JitAllocScope::enter();
     let s = |v: &str| unsafe { avocet_rt::avocet_str_new(v.as_ptr(), v.len()) };
     let ok = |r: *mut u8| unsafe {
         let slots = r as *const i64;
@@ -171,6 +172,7 @@ fn numpy_reads_the_avocet_list_memory_in_place() {
             1,
             "pinned while NumPy holds it"
         );
+        avocet_rt::avocet_list_drop(list);
     }
 }
 

@@ -21,7 +21,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::mem::{align_of, size_of};
 use std::ptr::{self, NonNull};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::deferred::avocet_drain_deferred_all;
 use crate::header::{DropAction, HeaderKind, ObjHeader};
@@ -70,6 +71,26 @@ struct LiveAlloc {
     payload_align: usize,
     total_bytes: usize,
     dtor: Option<DropFn>,
+}
+
+static FOREIGN_ALLOCS: LazyLock<Mutex<HashMap<usize, LiveAlloc>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static FOREIGN_ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Transfers an audited allocation to reference-counted ownership when a foreign runtime
+/// can retain it beyond the active scope or release it on a different thread.
+pub(crate) fn export_audited_alloc(payload_ptr: *mut u8) {
+    let addr = payload_ptr as usize;
+    AUDIT_STACK.with(|stack| {
+        for scope in stack.borrow().iter().rev() {
+            if let Some(entry) = scope.lock().unwrap().live.remove(&addr) {
+                let mut foreign = FOREIGN_ALLOCS.lock().unwrap();
+                foreign.insert(addr, entry);
+                FOREIGN_ALLOC_COUNT.fetch_add(1, Relaxed);
+                break;
+            }
+        }
+    });
 }
 
 struct AuditState {
@@ -182,6 +203,13 @@ fn audit_on_free(
     payload_size: usize,
     payload_align: usize,
 ) -> Option<(usize, usize)> {
+    if FOREIGN_ALLOC_COUNT.load(Relaxed) != 0 {
+        let mut foreign = FOREIGN_ALLOCS.lock().unwrap();
+        if let Some(entry) = foreign.remove(&(payload_ptr as usize)) {
+            FOREIGN_ALLOC_COUNT.fetch_sub(1, Relaxed);
+            return Some((entry.payload_size, entry.payload_align));
+        }
+    }
     AUDIT_STACK.with(|stack| {
         let s = stack.borrow();
         if s.is_empty() {

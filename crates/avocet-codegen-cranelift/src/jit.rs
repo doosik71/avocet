@@ -140,6 +140,7 @@ pub(crate) fn prepare_program(raw: &MirProgram) -> MirProgram {
         .map(|f| &mut f.cfg)
         .chain(mir.tests.iter_mut().map(|t| &mut t.cfg));
     for cfg in bodies {
+        jit_py::preserve_buffer_element_kinds(cfg, &structs, &mir.imported_structs);
         jit_ownership::widen_int_types(cfg);
         jit_ownership::resolve_shadowed_receivers(cfg);
         jit_ownership::type_f32_literals(cfg, &structs, &params);
@@ -3921,20 +3922,26 @@ fn compile_native_cfg_body<M: Module>(
                     builder.ins().uextend(types::I64, result)
                 });
             }
+            if matches!(callee, "py.as_buffer" | "py.as_writable_buffer") {
+                let [(arg, _), (kind, _)] = args else {
+                    return Err("invalid Python buffer arguments".into());
+                };
+                let func = if callee == "py.as_buffer" {
+                    rt.py_as_buffer
+                } else {
+                    rt.py_as_writable_buffer
+                };
+                let call = builder.ins().call(func, &[*arg, *kind]);
+                return Ok(builder.inst_results(call)[0]);
+            }
             if matches!(
                 callee,
-                "py.as_buffer"
-                    | "py.as_writable_buffer"
-                    | "py.to_dlpack"
-                    | "py.from_dlpack"
-                    | "py.dlpack_to_list"
+                "py.to_dlpack" | "py.from_dlpack" | "py.dlpack_to_list"
             ) {
                 let [(arg, ty)] = args else {
                     return Err("invalid Python buffer argument".into());
                 };
                 let func = match callee {
-                    "py.as_buffer" => rt.py_as_buffer,
-                    "py.as_writable_buffer" => rt.py_as_writable_buffer,
                     "py.to_dlpack" => rt.py_to_dlpack,
                     "py.from_dlpack" => rt.py_from_dlpack,
                     _ => rt.py_dlpack_to_list,
