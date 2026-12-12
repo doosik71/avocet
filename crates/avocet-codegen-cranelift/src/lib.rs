@@ -201,8 +201,11 @@ test "withdraw updates balance" {
         let report = run_tests(&src, &mir.program, None).unwrap();
         assert!(report.all_passed(), "{}", report.format_human());
         assert_eq!(report.passed_count(), 1);
-        // macOS CI runners take 80–230ms for the same run, so the time is checked elsewhere only.
-        if !cfg!(target_os = "macos") {
+        // This latency budget applies to ordinary builds, outside sanitizer instrumentation.
+        // macOS CI runners have a separate timing baseline.
+        if !cfg!(target_os = "macos")
+            && std::env::var("AVOCET_TEST_SANITIZER").as_deref() != Ok("address")
+        {
             assert!(
                 report.total_ms < 50.0,
                 "expected JIT run under 50ms, took {:.2}ms",

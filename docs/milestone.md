@@ -79,7 +79,7 @@ Week 50 이후 [보완 계획](remediation-plan.md)의 R1·R2와 MVS copy-on-wri
 - **목표**: Phase 1 완료 — EBNF 전체 문법(구조체·불변식·열거형·트레이트·제네릭·`match`·`Option`/`Result`·`defer`·비동기 구문) 파싱 및 에러 복구 완성, 언어 명세 RFC 1차 동결
 - **릴리스 게이트**:
   - `docs/spec/grammar-ebnf.md` 전체 문법 100% 파싱 및 AST 생성
-  - UI 스냅샷 테스트 100건 이상 및 `proptest` 파서 퍼징 0 크래시
+  - `tests/ui`의 성공·실패 입력에 대한 회귀 테스트를 통과하고, 진단 스냅샷을 `INSTA_UPDATE=no`로 대조한다. `proptest` 파서 퍼징에서 크래시가 없어야 한다.
   - `avocet fmt` 정규 포매터(One Obvious Way) 동작
 
 | 주차 | 핵심 주제 | 주요 구현 과제 | 대상 크레이트/경로 | 주간 완료 기준 (Exit Criteria) |

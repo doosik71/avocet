@@ -65,6 +65,8 @@ Windows에서는 Windows SDK의 `um/winsqlite/winsqlite3.h`를 `sqlite3.h`라는
 
 [numpy_normalize.avo](ffi/numpy_normalize.avo)는 바인딩 파일 없이 `use py "numpy"`로 NumPy를 호출합니다. `py.as_buffer`로 Avocet 리스트를 복사 없이 NumPy에 넘겨 평균과 표준편차를 구하고, 원소별 정규화는 Avocet에서 실행합니다. 호출의 타입은 NumPy가 함께 배포하는 `.pyi` 스텁으로 검사합니다.
 
+[writable_buffer.avo](ffi/writable_buffer.avo)는 `py.as_writable_buffer`로 만든 스냅샷을 Python에서 수정하고 원본 Avocet 리스트의 값이 보존되는지 검증합니다.
+
 ```sh
 AVOCET_PYTHON=<NumPy가 설치된 python 경로> avocet test docs/examples/ffi/numpy_normalize.avo
 AVOCET_PYTHON=<NumPy가 설치된 python 경로> avocet run docs/examples/ffi/numpy_normalize.avo

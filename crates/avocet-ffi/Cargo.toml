@@ -9,5 +9,8 @@ description = "Avocet zero-cost C/Python FFI binder: C header projection and RFC
 [dependencies]
 serde.workspace = true
 
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true

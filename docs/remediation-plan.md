@@ -384,7 +384,7 @@ Known limitations(`v0.1.0-beta.4` 기준):
 - Python FFI는 키워드 인수와 `py.Object`의 메서드 호출을 지원하지 않는다.
 - CPU 벤치마크 세 개가 C `-O3`의 90%에 미달한다(REL-2, Week 79~82).
 - WASI와 Component Model은 Week 61~62에서 다룬다(R6).
-- CI의 ASAN 잡은 Cranelift `aot_build_tests`·`ui_jit_tests`를 제외한다(CI-7, Week 70). CPython 자체(`libpython`)가 남기는 누수는 LSAN에서 억제한다.
+- Week 60 당시 CI의 ASAN 잡은 Cranelift `aot_build_tests`·`ui_jit_tests`를 제외했다. Week 70에 두 테스트를 다시 포함했다. CPython 자체(`libpython`)가 남기는 누수에는 기존 LSAN 억제를 적용한다. [Week 70 감사 보고서](reports/week70-audit.md)
 - 남은 보완 항목과 배치 주차는 [보완 항목 배치표](milestone.md#보완-항목-배치표)를 따른다.
 
 #### Week 61 코어 WASI 실행과 힙 값 (WASM-1, WASM-5)

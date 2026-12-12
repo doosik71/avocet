@@ -25,6 +25,8 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 
 use serde_json::{Value, json};
 
+mod support;
+
 fn workspace_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -218,10 +220,10 @@ fn python_with(modules: &[&str]) -> Option<String> {
             return Some(python);
         }
     }
-    eprintln!(
-        "skipping: no Python interpreter with {} (set AVOCET_PYTHON)",
+    support::missing_dependency(&format!(
+        "no Python interpreter with {} (set AVOCET_PYTHON)",
         modules.join(", ")
-    );
+    ));
     None
 }
 
@@ -308,7 +310,7 @@ fn c_ffi_libc_fixture_passes_under_the_cli_jit() {
 #[test]
 fn c_ffi_sqlite_runs_without_wrappers_in_every_build_mode() {
     let Some((include, lib)) = system_sqlite() else {
-        eprintln!("skipping: no sqlite3.h (set AVOCET_TEST_SQLITE_INCLUDE)");
+        support::missing_dependency("no sqlite3.h (set AVOCET_TEST_SQLITE_INCLUDE)");
         return;
     };
     let include_arg = include.to_string_lossy().into_owned();
@@ -348,6 +350,19 @@ fn python_ffi_numpy_zero_copy_runs_in_every_build_mode() {
     let lines: Vec<&str> = stdout.lines().collect();
     assert!(lines[0].starts_with("python 3."), "{stdout}");
     assert_eq!(&lines[1..], ["z[0] = -1.5", "z[7] = 2"]);
+}
+
+#[test]
+fn python_ffi_writable_snapshot_runs_in_every_build_mode() {
+    let Some(python) = python_with(&["operator"]) else {
+        return;
+    };
+    let stdout = run_all_modes(
+        "docs/examples/ffi/writable_buffer.avo",
+        &[],
+        &[("AVOCET_PYTHON", &python)],
+    );
+    assert_eq!(stdout.trim(), "writable snapshot passed");
 }
 
 #[test]

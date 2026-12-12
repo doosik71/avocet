@@ -346,8 +346,12 @@ pub(crate) fn build_project_native(
     })
 }
 
+fn host_cc() -> std::ffi::OsString {
+    std::env::var_os("AVOCET_CC").unwrap_or_else(|| "cc".into())
+}
+
 fn has_cc_linker() -> bool {
-    Command::new("cc")
+    Command::new(host_cc())
         .arg("--version")
         .output()
         .is_ok_and(|o| o.status.success())
@@ -359,7 +363,8 @@ fn link_with_cc(
     native: &NativeLibs,
     output_path: &Path,
 ) -> Result<(), String> {
-    let mut cmd = Command::new("cc");
+    let cc = host_cc();
+    let mut cmd = Command::new(&cc);
     for obj in obj_paths {
         cmd.arg(obj);
     }
@@ -370,12 +375,18 @@ fn link_with_cc(
     } else {
         cmd.args(["-lpthread", "-ldl", "-lm"]);
     }
-    let out = cmd
-        .output()
-        .map_err(|e| format!("failed to invoke system linker 'cc': {e}"))?;
+    let out = cmd.output().map_err(|e| {
+        format!(
+            "failed to invoke system linker '{}': {e}",
+            cc.to_string_lossy()
+        )
+    })?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("system linker 'cc' failed:\n{stderr}"));
+        return Err(format!(
+            "system linker '{}' failed:\n{stderr}",
+            cc.to_string_lossy()
+        ));
     }
     Ok(())
 }

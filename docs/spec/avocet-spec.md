@@ -1,6 +1,6 @@
 ---
 uri: avocet://spec/compact
-spec_version: 0.4.12
+spec_version: 0.4.13
 language: avocet
 file_extension: .avo
 cli: avocet
@@ -337,12 +337,12 @@ pub fn sqlite_ver(path: str) -> Result<str, DbError> {
 
 Calls CPython in-process via C-API. All Python exceptions map to `Result<T, PyError>` (propagate with `?`).
 
-- **CPU Zero-Copy:** Pass `[f32]`/`[u8]` to NumPy via `py.as_buffer(data)?` (PEP 3118 Buffer Protocol; auto-pinned until Python releases the buffer).
+- **CPU buffers.** `py.as_buffer(data)?` exports a read-only, zero-copy PEP 3118 view of a numeric or boolean list. `py.as_writable_buffer(data)?` exports a writable snapshot. Python can retain and modify the snapshot independently of the Avocet list. Both functions return `Result<py.Object, PyError>`. [Writable buffer example](../examples/ffi/writable_buffer.avo)
 - **DLPack tensors.** `py.to_dlpack(data)?` creates an owned CPU tensor from a numeric list, regardless of the compute backend. `py.from_dlpack(value)?` returns a one-shot provider over the original CPU or CUDA allocation. `py.dlpack_to_list(value)?` materializes a dense one-dimensional tensor as a host list. Use `std.tensor.Tensor<T>` for shaped tensors, broadcasting, matrix multiplication, and explicit CUDA placement. [Tensor API](../../stdlib/std/tensor.md)
 - **Thread Isolation:** Never send raw `py.Object` directly across `task.scope` `spawn` boundaries; convert to Avocet value types or wrap with `py.Shared<T>`.
 - **Stub typing (Week 43):** `use py "m"` reads the module's `.pyi` stubs: next to the file, `-I` dirs, `AVOCET_PY_STUB_PATH`, then the host interpreter's `sys.path`, so packages that ship stubs (NumPy) work as installed. Overloads, PEP 695 generics and re-exports (`from numpy._core.fromnumeric import mean`) are followed. Every call and attribute read (`math.pi?`) returns `Result<T, PyError>`. `T` comes from the stub (`float` → `f64`, `int` → `i64`, `bool`, `str`, `None` → `()`, `list[float]` → `[f64]`); when the stub gives no single type, the context picks it (`let m: f32 = np.mean(a)?`); otherwise it is `py.Object`. Diagnostics: `E4002` (name not in the stub), `E4003` (positional arity), `E4001` (argument type or not convertible). Modules without stubs are called dynamically.
 - **Values:** arguments convert from their static Avocet types: numbers, `bool`, `str`, lists of those (copied into Python lists), and `py.Object`. `py.Object` methods: `attr(name)`, `to_f64()`, `to_f32()`, `to_i64()`, `to_bool()`, `to_str()`, `to_f64_list()`, `to_i64_list()`, `len()`, each returning `Result<_, PyError>`. `PyError` has `type_name()` and `message()`. Built-ins: `py.as_buffer(xs)`, `py.eval(src)`, `py.available()`, `py.free_threaded()`, `py.version()`.
-- **Runtime:** CPython is loaded when the program runs through `AVOCET_PYTHON_LIB` or an interpreter found through `AVOCET_PYTHON` / `python3` / `python`. Calls and native object destruction hold the GIL. `py.as_buffer` returns a read-only `memoryview` and keeps the list pinned until Python releases the view. The ownership path inserts Perceus drops for `py.Object` and `PyError` when the body supports native CFG lowering. Not yet supported: keyword arguments and calling methods on a `py.Object`.
+- **Runtime.** CPython is loaded when the program runs through `AVOCET_PYTHON_LIB` or an interpreter found through `AVOCET_PYTHON` / `python3` / `python`. Calls and native object destruction attach to CPython and acquire the GIL on builds that enable it. A `memoryview` keeps its backing list pinned while views are open. The ownership path inserts Perceus drops for `py.Object` and `PyError` when the body supports native CFG lowering. Not yet supported: keyword arguments and calling methods on a `py.Object`.
 - **MCP:** `avocet_query_symbol("py:numpy:mean")` returns the stub overloads and the projected Avocet call signature.
 
 ```avocet

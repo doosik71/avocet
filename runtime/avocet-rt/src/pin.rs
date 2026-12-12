@@ -18,8 +18,8 @@
 //!   `defer guard.release()` or by a C completion callback) undoes both.
 //!
 //! Pins can cross threads (asynchronous C I/O completes elsewhere), so the side table is a
-//! process-wide mutex; it is only touched on nested pins, parked frees, and guards — the
-//! common single-level scope pin is a plain header bit flip.
+//! process-wide mutex. Shared objects serialize pin transitions with this table, while
+//! the first pin on a thread-local object is a plain header bit flip.
 
 use std::alloc::{Layout, dealloc};
 use std::cell::Cell;
@@ -122,8 +122,13 @@ pub unsafe extern "C" fn avocet_pin_enter(payload_ptr: *mut u8) {
     }
     let hdr = unsafe { &*header_ptr_const(payload_ptr) };
     bump(|s| s.pin_enters += 1);
+    if hdr.kind() == HeaderKind::ThreadLocal && !hdr.is_pinned() {
+        hdr.set_pinned(true);
+        return;
+    }
+    let mut pins = table();
     if hdr.is_pinned() {
-        *table().extra_depth.entry(payload_ptr as usize).or_insert(0) += 1;
+        *pins.extra_depth.entry(payload_ptr as usize).or_insert(0) += 1;
         bump(|s| s.nested_pins += 1);
     } else {
         hdr.set_pinned(true);
@@ -143,12 +148,12 @@ pub unsafe extern "C" fn avocet_pin_exit(payload_ptr: *mut u8) -> bool {
     }
     let key = payload_ptr as usize;
     let hdr = unsafe { &*header_ptr_const(payload_ptr) };
-    if !hdr.is_pinned() {
-        return true; // unbalanced exit: nothing to release
-    }
-    bump(|s| s.pin_exits += 1);
     let (parked_obj, parked_bufs) = {
         let mut t = table();
+        if !hdr.is_pinned() {
+            return true;
+        }
+        bump(|s| s.pin_exits += 1);
         if let Some(depth) = t.extra_depth.get_mut(&key) {
             *depth -= 1;
             if *depth == 0 {
@@ -182,14 +187,13 @@ pub unsafe extern "C" fn avocet_pin_depth(payload_ptr: *const u8) -> u32 {
         return 0;
     }
     let hdr = unsafe { &*header_ptr_const(payload_ptr) };
-    if !hdr.is_pinned() {
-        return 0;
-    }
-    1 + table()
-        .extra_depth
-        .get(&(payload_ptr as usize))
-        .copied()
-        .unwrap_or(0)
+    let pins = table();
+    u32::from(hdr.is_pinned())
+        + pins
+            .extra_depth
+            .get(&(payload_ptr as usize))
+            .copied()
+            .unwrap_or(0)
 }
 
 /// Rule 2: called by the allocator when the last owner of a *pinned* object drops. The object

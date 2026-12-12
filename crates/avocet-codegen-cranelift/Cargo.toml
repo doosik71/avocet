@@ -24,6 +24,11 @@ salsa.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Use anonymous mappings for JIT pages so ASAN's heap size classes do not separate
+# code and data by more than an x86-64 PC-relative relocation can address.
+cranelift-jit = { workspace = true, features = ["selinux-fix"] }
+
 [dev-dependencies]
 insta.workspace = true
 

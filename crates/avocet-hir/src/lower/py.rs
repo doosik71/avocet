@@ -377,8 +377,7 @@ impl BodyChecker<'_, '_> {
         };
         let mut lowered = Vec::new();
         let ret = match field.name.as_str() {
-            // `py.as_buffer(xs)`: zero-copy PEP 3118 exporter over a numeric list.
-            "as_buffer" => {
+            "as_buffer" | "as_writable_buffer" => {
                 arity(self, 1);
                 for a in args {
                     let checked = self.check_expr(a, None);
@@ -391,7 +390,13 @@ impl BodyChecker<'_, '_> {
                         self.lowerer.emit_error(
                             ErrorCode::E4001,
                             format!(
-                                "'py.as_buffer' shares numeric lists, found '{}'.",
+                                "'py.{}' {} numeric lists, found '{}'.",
+                                field.name,
+                                if field.name == "as_buffer" {
+                                    "shares"
+                                } else {
+                                    "copies"
+                                },
                                 checked.ty
                             ),
                             checked.span,
@@ -469,7 +474,7 @@ impl BodyChecker<'_, '_> {
                     ErrorCode::E4008,
                     format!("Unknown function 'py.{other}' in the built-in 'py' namespace."),
                     field.span,
-                    "available: py.as_buffer, py.to_dlpack, py.from_dlpack, py.dlpack_to_list, py.eval, py.available, py.free_threaded, py.version",
+                    "available: py.as_buffer, py.as_writable_buffer, py.to_dlpack, py.from_dlpack, py.dlpack_to_list, py.eval, py.available, py.free_threaded, py.version",
                 );
                 for a in args {
                     lowered.push(self.check_expr(a, None));

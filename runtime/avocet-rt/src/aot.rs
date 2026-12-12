@@ -37,10 +37,10 @@ use crate::promote::{
     avocet_promote_str, avocet_promote_tagged, avocet_promote_tree,
 };
 use crate::python::{
-    avocet_py_arg, avocet_py_as_buffer, avocet_py_available, avocet_py_call, avocet_py_convert,
-    avocet_py_dlpack_to_list, avocet_py_err_message, avocet_py_err_type, avocet_py_free_threaded,
-    avocet_py_from_dlpack, avocet_py_getattr, avocet_py_len, avocet_py_to_dlpack,
-    avocet_py_version,
+    avocet_py_arg, avocet_py_as_buffer, avocet_py_as_writable_buffer, avocet_py_available,
+    avocet_py_call, avocet_py_convert, avocet_py_dlpack_to_list, avocet_py_err_message,
+    avocet_py_err_type, avocet_py_free_threaded, avocet_py_from_dlpack, avocet_py_getattr,
+    avocet_py_len, avocet_py_to_dlpack, avocet_py_version,
 };
 use crate::simd::{
     avocet_par_dot_f64, avocet_par_map_affine_f64, avocet_par_reduce_sum_f32,
@@ -346,6 +346,7 @@ pub fn force_link() {
         avocet_py_convert as *const u8,
         avocet_py_len as *const u8,
         avocet_py_as_buffer as *const u8,
+        avocet_py_as_writable_buffer as *const u8,
         avocet_py_to_dlpack as *const u8,
         avocet_py_from_dlpack as *const u8,
         avocet_py_dlpack_to_list as *const u8,

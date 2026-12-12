@@ -481,7 +481,10 @@ fn project_header(cleaned: &str, defines: &[String], target: CTarget) -> CHeader
                     }
                     i += 1;
                 }
-                let body = &tokens[start..i.saturating_sub(1)];
+                if depth != 0 {
+                    break;
+                }
+                let body = &tokens[start..i - 1];
                 let marker = process_aggregate_body(&decl, body, &mut header);
                 decl.push(Tok::Ident(marker));
                 continue;

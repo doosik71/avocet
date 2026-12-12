@@ -2,7 +2,7 @@
 
 - **Release**: `v0.1.0-beta.4` (Release 7, Phase 4A first half, Weeks 49–60)
 - **Date**: 2026-12-10
-- **Language spec**: `v0.4.12` ([English](../spec/avocet-spec.md), [Korean](../spec/avocet-spec.ko.md)). The original Week 60 verification used `v0.4.10`.
+- **Language spec**: `v0.4.13` ([English](../spec/avocet-spec.md), [Korean](../spec/avocet-spec.ko.md)). The original Week 60 verification used `v0.4.10`.
 - **Verification host**: Windows 11 x86_64 MSVC, `rustc 1.99.1`, GCC 13.2.0 (MinGW-w64) for C fixtures, CPython 3.12.15 without NumPy or PyTorch. No LLVM tools (`clang`, `llc`, `mlir-opt`) were installed, so `--release` used the Cranelift fallback on this host.
 
 Release 7 closes the remediation sprints R1–R5 and MEM-8 from [`docs/remediation-plan.md`](../remediation-plan.md). Compiled programs now reclaim their heap values, updates follow mutable value semantics on every path, `task.scope` runs natively, `--release` links LLVM objects when the tools are present, and maps and closures are values. The release gate is `crates/avocet-cli/tests/beta4_release_qa_e2e.rs`, together with the remediation suites listed in section 1. The release workflow runs all of them in the Release profile.

@@ -69,6 +69,51 @@ fn tool_exists(bin: &str) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+fn verify_cross_executable(
+    source: &Path,
+    expected: &str,
+    target: &str,
+    linker: &str,
+    qemu: &str,
+    sysroot: &str,
+) {
+    let require_execution = std::env::var("AVOCET_REQUIRE_CROSS_EXECUTION").as_deref() == Ok("1");
+    if !tool_exists(linker) {
+        assert!(!require_execution, "{target} requires {linker}");
+        return;
+    }
+
+    let executable = temp_file(target, "");
+    let link = Command::new(avocet_bin())
+        .args(["build", "--target", target, "-o"])
+        .arg(&executable)
+        .arg(source)
+        .output()
+        .expect("cross-link target executable");
+    assert!(
+        link.status.success(),
+        "{target} link failed: {}",
+        String::from_utf8_lossy(&link.stderr)
+    );
+
+    if tool_exists(qemu) {
+        let run = Command::new(qemu)
+            .args(["-L", sysroot])
+            .arg(&executable)
+            .output()
+            .expect("run cross executable under QEMU");
+        assert!(
+            run.status.success(),
+            "{target} execution failed: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), expected);
+    } else {
+        assert!(!require_execution, "{target} requires {qemu}");
+    }
+    let _ = fs::remove_file(&executable);
+}
+
 #[test]
 fn cross_compile_and_verify_all_four_targets_x86_64_arm64_riscv64_and_wasm() {
     let src_path = temp_file("matrix_prog", ".avo");
@@ -215,34 +260,14 @@ pub fn main() {
     assert_macho64_cputype(&mac_arm_bytes, 0x0100_000C, "aarch64-apple-darwin");
     let _ = fs::remove_file(&mac_arm_obj);
 
-    // Optional live execution under QEMU on Linux CI when `aarch64-linux-gnu-gcc` + `qemu-aarch64` exist
-    if tool_exists("aarch64-linux-gnu-gcc") && tool_exists("qemu-aarch64") {
-        let arm_exe = temp_file("arm64_exe", "");
-        let link = Command::new(avocet_bin())
-            .args(["build", "--target=aarch64-unknown-linux-gnu", "-o"])
-            .arg(&arm_exe)
-            .arg(&src_path)
-            .output()
-            .expect("cross-link ARM64 executable");
-        if link.status.success() {
-            let qemu = Command::new("qemu-aarch64")
-                .args(["-L", "/usr/aarch64-linux-gnu"])
-                .arg(&arm_exe)
-                .output()
-                .expect("run qemu-aarch64");
-            assert!(
-                qemu.status.success(),
-                "qemu-aarch64 execution failed: {}",
-                String::from_utf8_lossy(&qemu.stderr)
-            );
-            assert_eq!(
-                String::from_utf8_lossy(&qemu.stdout).trim(),
-                expected_sum,
-                "ARM64 QEMU output mismatch"
-            );
-            let _ = fs::remove_file(&arm_exe);
-        }
-    }
+    verify_cross_executable(
+        &src_path,
+        expected_sum,
+        "aarch64-unknown-linux-gnu",
+        "aarch64-linux-gnu-gcc",
+        "qemu-aarch64",
+        "/usr/aarch64-linux-gnu",
+    );
 
     // ========================================================================
     // Target 3: RISC-V 64 (`riscv64gc-unknown-linux-gnu` ELF + RVV LLVM IR)
@@ -277,34 +302,14 @@ pub fn main() {
     let _ = fs::remove_file(&rv_obj);
     let _ = fs::remove_file(&rv_ll);
 
-    // Optional live execution under QEMU on Linux CI when `riscv64-linux-gnu-gcc` + `qemu-riscv64` exist
-    if tool_exists("riscv64-linux-gnu-gcc") && tool_exists("qemu-riscv64") {
-        let rv_exe = temp_file("riscv64_exe", "");
-        let link = Command::new(avocet_bin())
-            .args(["build", "--target=riscv64gc-unknown-linux-gnu", "-o"])
-            .arg(&rv_exe)
-            .arg(&src_path)
-            .output()
-            .expect("cross-link RISC-V executable");
-        if link.status.success() {
-            let qemu = Command::new("qemu-riscv64")
-                .args(["-L", "/usr/riscv64-linux-gnu"])
-                .arg(&rv_exe)
-                .output()
-                .expect("run qemu-riscv64");
-            assert!(
-                qemu.status.success(),
-                "qemu-riscv64 execution failed: {}",
-                String::from_utf8_lossy(&qemu.stderr)
-            );
-            assert_eq!(
-                String::from_utf8_lossy(&qemu.stdout).trim(),
-                expected_sum,
-                "RISC-V QEMU output mismatch"
-            );
-            let _ = fs::remove_file(&rv_exe);
-        }
-    }
+    verify_cross_executable(
+        &src_path,
+        expected_sum,
+        "riscv64gc-unknown-linux-gnu",
+        "riscv64-linux-gnu-gcc",
+        "qemu-riscv64",
+        "/usr/riscv64-linux-gnu",
+    );
 
     // ========================================================================
     // Target 4: Core WebAssembly in Node.js. The host calls the numeric exports directly.
@@ -407,5 +412,4 @@ pub fn scale_add(a: [f32], b: [f32], alpha: f32) -> [f32]
     }
 
     let _ = fs::remove_file(&src_path);
-    let _ = Path::new(".");
 }

@@ -53,6 +53,7 @@ struct Adapter {
 
 impl Adapter {
     fn discover() -> Result<Self, HalError> {
+        let allow_software = std::env::var("AVOCET_VULKAN_ALLOW_SOFTWARE").as_deref() == Ok("1");
         unsafe {
             let name = if cfg!(windows) {
                 "vulkan-1.dll"
@@ -86,7 +87,7 @@ impl Adapter {
                 .filter_map(|physical| {
                     let props = instance.get_physical_device_properties(physical);
                     if props.api_version < vk::API_VERSION_1_1
-                        || props.device_type == vk::PhysicalDeviceType::CPU
+                        || (!allow_software && props.device_type == vk::PhysicalDeviceType::CPU)
                     {
                         return None;
                     }
@@ -98,8 +99,10 @@ impl Adapter {
                         })?;
                     Some((physical, family as u32, props))
                 })
-                .min_by_key(|(_, _, props)| {
-                    props.device_type != vk::PhysicalDeviceType::DISCRETE_GPU
+                .min_by_key(|(_, _, props)| match props.device_type {
+                    vk::PhysicalDeviceType::DISCRETE_GPU => 0,
+                    vk::PhysicalDeviceType::CPU => 2,
+                    _ => 1,
                 })
                 .ok_or(HalError::Unavailable)?;
             let memory = instance.get_physical_device_memory_properties(physical);
@@ -110,9 +113,10 @@ impl Adapter {
                 .sum();
             let caps = DeviceCaps {
                 backend: Backend::Vulkan,
-                unified_memory: u32::from(
-                    props.device_type == vk::PhysicalDeviceType::INTEGRATED_GPU,
-                ),
+                unified_memory: u32::from(matches!(
+                    props.device_type,
+                    vk::PhysicalDeviceType::INTEGRATED_GPU | vk::PhysicalDeviceType::CPU
+                )),
                 memory_bytes,
                 max_threads_per_block: props
                     .limits

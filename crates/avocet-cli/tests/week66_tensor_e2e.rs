@@ -3,6 +3,8 @@ use std::process::{Command, Output};
 
 use serde_json::Value;
 
+mod support;
+
 const MATMUL: &str = "tests/tensor/matmul.avo";
 const PAR: &str = "tests/tensor/gpu_par.avo";
 
@@ -71,15 +73,13 @@ fn mlir_emits_scalar_comparisons_selection_and_conversion() {
 
 #[test]
 fn installed_gpu_backends_can_be_required() {
-    let Ok(backends) = std::env::var("AVOCET_TEST_GPU") else {
-        return;
-    };
-    for backend in backends
-        .split(',')
-        .filter(|name| matches!(*name, "cuda" | "vulkan"))
-    {
+    let backends = support::gpu_backends();
+    if backends.as_slice() == ["metal"] {
+        support::missing_dependency("Week 66 device tests require CUDA or Vulkan");
+    }
+    for backend in backends.into_iter().filter(|backend| backend != "metal") {
         let par = cli()
-            .env("AVOCET_BACKEND", backend)
+            .env("AVOCET_BACKEND", &backend)
             .args(["run", "--strict-gpu", PAR])
             .output()
             .unwrap();
@@ -102,7 +102,7 @@ fn installed_gpu_backends_can_be_required() {
                 "{sums:#?}"
             );
             let matrix = cli()
-                .env("AVOCET_BACKEND", backend)
+                .env("AVOCET_BACKEND", &backend)
                 .args(["test", MATMUL])
                 .output()
                 .unwrap();

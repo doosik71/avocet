@@ -15,5 +15,8 @@ libloading.workspace = true
 [target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
 ash = { version = "0.38", default-features = false, features = ["std"] }
 
+[dev-dependencies]
+proptest.workspace = true
+
 [lints]
 workspace = true

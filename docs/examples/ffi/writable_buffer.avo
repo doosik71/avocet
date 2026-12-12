@@ -1,0 +1,29 @@
+use py "operator" as op
+use py "builtins" as builtins
+
+pub fn edit_snapshot() -> Result<bool, PyError> {
+    let original: [f32] = [2.0, -3.0]
+    let snapshot = py.as_writable_buffer(original)?
+    let changed: () = op.setitem(snapshot, 1, 4.5)?
+    let sum: f64 = builtins.sum(snapshot)?
+    return Ok(sum == 6.5 and original[1] == -3.0)
+}
+
+fn verify_snapshot() {
+    match edit_snapshot() {
+        Ok(valid) => { assert valid }
+        Err(error) => {
+            print(error.message())
+            assert false
+        }
+    }
+}
+
+test "Python writes only to the writable snapshot" {
+    verify_snapshot()
+}
+
+pub fn main() {
+    verify_snapshot()
+    print("writable snapshot passed")
+}

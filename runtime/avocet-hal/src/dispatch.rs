@@ -282,11 +282,16 @@ struct EmbeddedProgram {
 
 fn program() -> Option<&'static EmbeddedProgram> {
     static PROGRAM: OnceLock<Option<EmbeddedProgram>> = OnceLock::new();
-    let sections = *embedded_sections()?;
-    PROGRAM.get_or_init(|| parse_manifest(sections)).as_ref()
+    let [manifest, ptx, spirv, msl] = *embedded_sections()?;
+    PROGRAM
+        .get_or_init(|| parse_manifest(manifest, [ptx, spirv, msl]))
+        .as_ref()
 }
 
-fn parse_manifest([manifest, ptx, spirv, msl]: crate::EmbeddedSections) -> Option<EmbeddedProgram> {
+fn parse_manifest(
+    manifest: &[u8],
+    [ptx, spirv, msl]: [&'static [u8]; 3],
+) -> Option<EmbeddedProgram> {
     let manifest: Manifest = serde_json::from_slice(manifest).ok()?;
     if manifest.version != 1 {
         return None;
@@ -479,6 +484,43 @@ fn open(backend: Backend) -> Result<Box<dyn GpuDevice>, HalError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(512))]
+
+        #[test]
+        fn embedded_kernel_ranges_are_validated(
+            offset in prop_oneof![0usize..24, Just(usize::MAX)],
+            size in prop_oneof![0usize..24, Just(usize::MAX)],
+            block_size in 0u32..4,
+            version in 0u32..3,
+        ) {
+            static SPIRV: [u8; 16] = [0; 16];
+            let manifest = serde_json::json!({
+                "version": version,
+                "modules": [{
+                    "name": "test",
+                    "ptx": {"offset": 0, "size": 0},
+                    "msl": null,
+                    "kernels": [{
+                        "name": "map",
+                        "parameters": [{"Buffer": {"elem": "F32", "writable": false}},
+                                       {"Buffer": {"elem": "F32", "writable": true}},
+                                       "Len"],
+                        "block_size": block_size,
+                        "bytes_per_element": 8,
+                        "spirv": {"offset": offset, "size": size},
+                        "spirv_push_constant_size": 4,
+                        "metal": false
+                    }]
+                }]
+            });
+            let parsed = parse_manifest(&serde_json::to_vec(&manifest).unwrap(), [&[], &SPIRV, &[]]);
+            let in_bounds = offset.checked_add(size).is_some_and(|end| end <= SPIRV.len());
+            prop_assert_eq!(parsed.is_some(), version == 1 && block_size != 0 && in_bounds);
+        }
+    }
     use crate::Residency;
     use std::collections::HashMap;
     use std::sync::Arc;

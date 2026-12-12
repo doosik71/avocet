@@ -175,7 +175,7 @@ impl FnTranslator<'_, '_, '_> {
         ret_ty: &Ty,
     ) -> Result<Value, String> {
         match name {
-            "as_buffer" | "to_dlpack" | "from_dlpack" | "dlpack_to_list" => {
+            "as_buffer" | "as_writable_buffer" | "to_dlpack" | "from_dlpack" | "dlpack_to_list" => {
                 let arg = args
                     .first()
                     .ok_or_else(|| format!("'py.{name}' expects one argument"))?;
@@ -188,6 +188,7 @@ impl FnTranslator<'_, '_, '_> {
                 }
                 let (func, ty) = match name {
                     "as_buffer" => (self.rt.py_as_buffer, &arg.expr.ty),
+                    "as_writable_buffer" => (self.rt.py_as_writable_buffer, &arg.expr.ty),
                     "to_dlpack" => (self.rt.py_to_dlpack, &arg.expr.ty),
                     _ => (self.rt.py_dlpack_to_list, result_ok(ret_ty)),
                 };

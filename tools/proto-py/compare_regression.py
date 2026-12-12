@@ -2,8 +2,8 @@
 """Automated regression comparator: Phase 0 Python prototype vs Rust `avocet` compiler.
 
 Verifies 100% parity on status, diagnostic codes, categories, span roles, and
-auto-fixable patches across the 3 core demos (`bank_ok.avo`, `bank_alias.avo`,
-`bank_contract.avo`) and MVS/runtime regression fixtures.
+auto-fixable patches across the core demos and MVS/runtime fixtures. Forbidden
+syntax fixtures also compare diagnostic messages, span coordinates and edits.
 """
 
 from __future__ import annotations
@@ -27,6 +27,10 @@ CASES = [
     ("check", "tests/ui/fail_mir/err_immut_mut_arg.avo"),
     ("test", "tests/ui/fail_runtime/err_postcondition_bug.avo"),
     ("test", "tests/ui/fail_runtime/err_assert_failed.avo"),
+    ("check", "tests/ui/fail_syntax/err_semicolon.avo"),
+    ("check", "tests/ui/fail_syntax/err_double_colon.avo"),
+    ("check", "tests/ui/fail_syntax/err_c_logical_ops.avo"),
+    ("check", "tests/ui/fail_syntax/err_null_literals.avo"),
 ]
 
 
@@ -55,6 +59,31 @@ def extract_parity_signature(report: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def compare_syntax_details(report: dict[str, Any]) -> list[dict[str, Any]]:
+    return [
+        {
+            "code": diagnostic["code"],
+            "message": diagnostic["message"],
+            "spans": [
+                {key: span[key] for key in ("role", "line", "col_start", "col_end", "label")}
+                for span in diagnostic["spans"]
+            ],
+            "patches": [
+                {
+                    "safe_auto_apply": patch["safe_auto_apply"],
+                    "strategy": patch["strategy"],
+                    "edits": [
+                        {**edit, "file": edit["file"].replace("\\", "/")}
+                        for edit in patch["edits"]
+                    ],
+                }
+                for patch in diagnostic.get("patches", [])
+            ],
+        }
+        for diagnostic in report["diagnostics"]
+    ]
+
+
 def main(argv: list[str]) -> int:
     avocet_bin = argv[1] if len(argv) > 1 else str(ROOT / "target" / "debug" / "avocet")
     mismatches = 0
@@ -66,6 +95,9 @@ def main(argv: list[str]) -> int:
 
         py_sig = extract_parity_signature(py_report)
         rs_sig = extract_parity_signature(rs_report)
+        if "/fail_syntax/" in rel_path:
+            py_sig["syntax_details"] = compare_syntax_details(py_report)
+            rs_sig["syntax_details"] = compare_syntax_details(rs_report)
 
         if py_sig != rs_sig:
             mismatches += 1

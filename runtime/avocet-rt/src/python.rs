@@ -8,8 +8,8 @@
 //! - **Automatic GIL scope**: every entry point runs inside `PyGILState_Ensure` /
 //!   `PyGILState_Release` (the compiler-inserted `py.with_gil` boundary). The main thread releases
 //!   the GIL right after `Py_InitializeEx`, so any Avocet thread may call into Python.
-//! - **Free-threaded Python (3.13+)**: detected through `sys._is_gil_enabled()`. Buffers shared
-//!   with such a runtime are promoted to atomic RC before Python threads can release them.
+//! - **Free-threaded Python (3.13+)**: detected through `sys._is_gil_enabled()`. Exported buffers
+//!   use atomic RC before Python worker threads can release them.
 //! - **Calls**: arguments are converted from their static Avocet types (`avocet_py_arg`), the
 //!   callable is resolved through a cached module import plus an attribute path (`linalg.norm`),
 //!   and invoked with `PyObject_Vectorcall` (3.12+) or `PyObject_Call`. The result is converted to
@@ -22,6 +22,7 @@
 //!   without copying. The exporter holds `+1` RC on the list for its lifetime, and pins the list
 //!   (RFC-0004 rule 1/2: no in-place reuse, CoW on mutation) while at least one Python view is
 //!   open; the last `bf_releasebuffer` unpins it.
+//!   `py.as_writable_buffer(list)` exports an independent copy for Python to mutate.
 //!
 //! A native `py.Object` owns one Python reference. Avocet aliases share its Perceus
 //! wrapper, whose destructor releases the Python reference with the GIL held.
@@ -362,7 +363,6 @@ py_api! {
     PyList_Append: fn(Obj, Obj) -> c_int;
     PySequence_Size: fn(Obj) -> isize;
     PySequence_GetItem: fn(Obj, isize) -> Obj;
-    PySequence_Contains: fn(Obj, Obj) -> c_int;
     PyFloat_FromDouble: fn(f64) -> Obj;
     PyFloat_AsDouble: fn(Obj) -> f64;
     PyLong_FromLongLong: fn(i64) -> Obj;
@@ -379,6 +379,7 @@ py_api! {
     Py_IncRef: fn(Obj);
     Py_DecRef: fn(Obj);
     PySys_GetObject: fn(*const c_char) -> Obj;
+    PySys_SetObject: fn(*const c_char, Obj) -> c_int;
     PyType_FromSpec: fn(*mut PyTypeSpec) -> Obj;
     PyType_GenericAlloc: fn(Obj, isize) -> Obj;
     PyType_GetSlot: fn(Obj, c_int) -> *mut c_void;
@@ -519,7 +520,11 @@ fn init_python() -> Result<Api, String> {
                 return Err("Py_InitializeEx failed".to_string());
             }
             if let Some(p) = &probe {
-                extend_sys_path(&api, &p.sys_path);
+                let result = set_sys_path(&api, &p.sys_path);
+                if let Err(error) = result {
+                    (api.PyEval_SaveThread)();
+                    return Err(error);
+                }
             }
             finish_setup(&mut api);
             (api.PyEval_SaveThread)();
@@ -535,25 +540,33 @@ fn init_python() -> Result<Api, String> {
     Ok(api)
 }
 
-/// Appends the probed interpreter's `sys.path` entries (venv site-packages) missing here.
-unsafe fn extend_sys_path(api: &Api, entries: &[String]) {
+/// Uses the selected interpreter's search order, including virtual environment packages.
+unsafe fn set_sys_path(api: &Api, entries: &[String]) -> Result<(), String> {
     unsafe {
-        let path = (api.PySys_GetObject)(c"path".as_ptr());
+        let path = (api.PyList_New)(0);
         if path.is_null() {
-            return;
+            return Err(fetch_error(api).message);
         }
-        for e in entries {
-            let s = (api.PyUnicode_FromStringAndSize)(e.as_ptr().cast(), e.len() as isize);
-            if s.is_null() {
-                (api.PyErr_Clear)();
-                continue;
+        let result = (|| {
+            for entry in entries {
+                let item =
+                    (api.PyUnicode_FromStringAndSize)(entry.as_ptr().cast(), entry.len() as isize);
+                if item.is_null() {
+                    return Err(fetch_error(api).message);
+                }
+                let appended = (api.PyList_Append)(path, item);
+                (api.Py_DecRef)(item);
+                if appended != 0 {
+                    return Err(fetch_error(api).message);
+                }
             }
-            if (api.PySequence_Contains)(path, s) == 0 {
-                (api.PyList_Append)(path, s);
+            if (api.PySys_SetObject)(c"path".as_ptr(), path) != 0 {
+                return Err(fetch_error(api).message);
             }
-            (api.Py_DecRef)(s);
-        }
-        (api.PyErr_Clear)();
+            Ok(())
+        })();
+        (api.Py_DecRef)(path);
+        result
     }
 }
 
@@ -939,8 +952,9 @@ struct BufferFields {
     stride: isize,
     shape: isize,
     /// Open `Py_buffer` views; the list is pinned while this is non-zero.
-    exports: isize,
+    exports: Mutex<usize>,
     format: *const c_char,
+    writable: bool,
 }
 
 static EMPTY: [u64; 1] = [0];
@@ -952,7 +966,7 @@ unsafe fn fields_of(api: &Api, exporter: Obj) -> *mut BufferFields {
 unsafe extern "C" fn buffer_getbuffer(exporter: Obj, view: *mut PyBuffer, flags: c_int) -> c_int {
     let Ok(api) = api() else { return -1 };
     unsafe {
-        let f = &mut *fields_of(api, exporter);
+        let f = &*fields_of(api, exporter);
         let fail = |msg: &CStr| {
             (api.PyErr_SetString)(api.exc_buffer_error, msg.as_ptr());
             if !view.is_null() {
@@ -963,7 +977,7 @@ unsafe extern "C" fn buffer_getbuffer(exporter: Obj, view: *mut PyBuffer, flags:
         if view.is_null() {
             return fail(c"avocet.Buffer: NULL view");
         }
-        if flags & PYBUF_WRITABLE != 0 {
+        if !f.writable && flags & PYBUF_WRITABLE != 0 {
             return fail(c"avocet.Buffer is read-only (Avocet values are immutable)");
         }
         let contiguous = f.stride == f.itemsize;
@@ -984,14 +998,18 @@ unsafe extern "C" fn buffer_getbuffer(exporter: Obj, view: *mut PyBuffer, flags:
         } else {
             list.data.cast()
         };
-        f.shape = list.len as isize;
+        let mut exports = f.exports.lock().unwrap_or_else(|e| e.into_inner());
+        if *exports == 0 {
+            crate::pin::avocet_pin_enter(f.list);
+        }
+        *exports += 1;
         let v = &mut *view;
         v.buf = data;
         (api.Py_IncRef)(exporter);
         v.obj = exporter;
         v.len = f.shape * f.itemsize;
         v.itemsize = f.itemsize;
-        v.readonly = 1;
+        v.readonly = c_int::from(!f.writable);
         v.ndim = 1;
         v.format = if flags & PYBUF_FORMAT != 0 {
             f.format.cast_mut()
@@ -999,21 +1017,17 @@ unsafe extern "C" fn buffer_getbuffer(exporter: Obj, view: *mut PyBuffer, flags:
             ptr::null_mut()
         };
         v.shape = if flags & PYBUF_ND != 0 {
-            &mut f.shape
+            (&raw const f.shape).cast_mut()
         } else {
             ptr::null_mut()
         };
         v.strides = if flags & PYBUF_STRIDES == PYBUF_STRIDES {
-            &mut f.stride
+            (&raw const f.stride).cast_mut()
         } else {
             ptr::null_mut()
         };
         v.suboffsets = ptr::null_mut();
         v.internal = ptr::null_mut();
-        f.exports += 1;
-        if f.exports == 1 {
-            crate::pin::avocet_pin_enter(f.list);
-        }
         bump_stat(|s| s.views_opened += 1);
         0
     }
@@ -1022,10 +1036,11 @@ unsafe extern "C" fn buffer_getbuffer(exporter: Obj, view: *mut PyBuffer, flags:
 unsafe extern "C" fn buffer_releasebuffer(exporter: Obj, _view: *mut PyBuffer) {
     let Ok(api) = api() else { return };
     unsafe {
-        let f = &mut *fields_of(api, exporter);
-        if f.exports > 0 {
-            f.exports -= 1;
-            if f.exports == 0 {
+        let f = &*fields_of(api, exporter);
+        let mut exports = f.exports.lock().unwrap_or_else(|e| e.into_inner());
+        if *exports > 0 {
+            *exports -= 1;
+            if *exports == 0 {
                 crate::pin::avocet_pin_exit(f.list);
             }
         }
@@ -1036,13 +1051,9 @@ unsafe extern "C" fn buffer_releasebuffer(exporter: Obj, _view: *mut PyBuffer) {
 unsafe extern "C" fn buffer_dealloc(exporter: Obj) {
     let Ok(api) = api() else { return };
     unsafe {
-        let f = &mut *fields_of(api, exporter);
-        while f.exports > 0 {
-            f.exports -= 1;
-            crate::pin::avocet_pin_exit(f.list);
-        }
-        crate::collections::avocet_list_drop(f.list);
-        f.list = ptr::null_mut();
+        let fields = fields_of(api, exporter);
+        crate::collections::avocet_list_drop((*fields).list);
+        ptr::drop_in_place(fields);
         let free = (api.PyType_GetSlot)(api.buffer_type, PY_TP_FREE);
         if !free.is_null() {
             let free: unsafe extern "C" fn(*mut c_void) = std::mem::transmute(free);
@@ -1069,7 +1080,7 @@ unsafe fn create_buffer_type(api: &Api) -> Obj {
         },
         PyTypeSlot {
             slot: PY_TP_DOC,
-            pfunc: c"Zero-copy PEP 3118 view of an Avocet list (RFC-0004 §3.1)."
+            pfunc: c"PEP 3118 view of an Avocet list (RFC-0004 §3.1)."
                 .as_ptr()
                 .cast_mut()
                 .cast(),
@@ -1283,27 +1294,43 @@ pub unsafe extern "C" fn avocet_py_len(obj: *mut PyObject) -> *mut u8 {
 /// `list` must be a live Avocet list payload.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn avocet_py_as_buffer(list: *mut u8, elem_kind: i64) -> *mut u8 {
+    unsafe { export_buffer(list, elem_kind, false) }
+}
+
+/// `py.as_writable_buffer(list)` returns a writable PEP 3118 view over an independent copy.
+///
+/// # Safety
+/// `list` must be a live Avocet list payload of the given primitive element kind.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn avocet_py_as_writable_buffer(list: *mut u8, elem_kind: i64) -> *mut u8 {
+    unsafe { export_buffer(list, elem_kind, true) }
+}
+
+unsafe fn export_buffer(list: *mut u8, elem_kind: i64, writable: bool) -> *mut u8 {
     result_box(with_gil(|api| unsafe {
         let Some((format, itemsize)) = buffer_format(elem_kind) else {
             (api.PyErr_SetString)(
                 api.exc_type_error,
-                c"py.as_buffer supports lists of numbers and bools".as_ptr(),
+                c"Avocet buffers support lists of numbers and bools".as_ptr(),
             );
             return Err(fetch_error(api));
         };
         if list.is_null() {
-            (api.PyErr_SetString)(api.exc_runtime_error, c"py.as_buffer: null list".as_ptr());
+            (api.PyErr_SetString)(api.exc_runtime_error, c"Avocet buffer: null list".as_ptr());
             return Err(fetch_error(api));
         }
         let exporter = (api.PyType_GenericAlloc)(api.buffer_type, 0);
         if exporter.is_null() {
             return Err(fetch_error(api));
         }
-        crate::alloc::avocet_dup(list);
-        if api.free_threaded {
-            // Free-threaded CPython may release the exporter on any thread.
-            crate::promote::avocet_promote_list_shallow(list);
-        }
+        let list = if writable {
+            crate::collections::avocet_list_copy(list)
+        } else {
+            crate::alloc::avocet_dup(list);
+            list
+        };
+        // Python can release the exporter on a different thread in either interpreter mode.
+        crate::promote::avocet_promote_list_shallow(list);
         let len = (*(list as *const AvocetList)).len as isize;
         ptr::write(
             fields_of(api, exporter),
@@ -1312,8 +1339,9 @@ pub unsafe extern "C" fn avocet_py_as_buffer(list: *mut u8, elem_kind: i64) -> *
                 itemsize,
                 stride: size_of::<i64>() as isize,
                 shape: len,
-                exports: 0,
+                exports: Mutex::new(0),
                 format: format.as_ptr(),
+                writable,
             },
         );
         bump_stat(|s| s.exporters_created += 1);
@@ -1379,6 +1407,18 @@ const _: () = assert!(align_of::<BufferFields>() == align_of::<usize>());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_free_threaded_interpreter_runs_with_the_gil_disabled() {
+        if std::env::var("AVOCET_TEST_REQUIRE_PYTHON_FREETHREADED").as_deref() != Ok("1") {
+            return;
+        }
+        assert!(avocet_py_available(), "embedded CPython is unavailable");
+        assert!(
+            avocet_py_free_threaded(),
+            "embedded CPython must run without the GIL in this job"
+        );
+    }
 
     fn unwrap_result(r: *mut u8) -> Result<i64, PyErrorData> {
         let slots = r as *const i64;
@@ -1545,5 +1585,45 @@ mod tests {
             .collect();
         assert_eq!(got, [1.25, -2.0]);
         assert!(py_buffer_stats().views_opened >= 2);
+    }
+
+    #[test]
+    fn writable_buffer_keeps_a_private_snapshot() {
+        if !python() {
+            return;
+        }
+        let _heap = crate::alloc::JitAllocScope::enter();
+        let original = avocet_list_new(2);
+        for value in [2.0f32, -3.0] {
+            unsafe { avocet_list_push(original, i64::from(value.to_bits())) };
+        }
+        let view =
+            unwrap_result(unsafe { avocet_py_as_writable_buffer(original, PY_KIND_F32) }).unwrap();
+        let args = [
+            unsafe { avocet_py_arg(view, PY_KIND_OBJECT) },
+            unsafe { avocet_py_arg(1, PY_KIND_I64) },
+            unsafe { avocet_py_arg(4.5f64.to_bits() as i64, PY_KIND_F64) },
+        ];
+        let changed = unsafe {
+            avocet_py_call(
+                s("operator"),
+                s("setitem"),
+                args.as_ptr(),
+                args.len() as i64,
+                PY_KIND_UNIT,
+            )
+        };
+        assert_eq!(unwrap_result(changed), Ok(0));
+        let arg = unsafe { avocet_py_arg(view, PY_KIND_OBJECT) };
+        let sum = unsafe { avocet_py_call(s("builtins"), s("sum"), &arg, 1, PY_KIND_F64) };
+        assert_eq!(
+            unwrap_result(sum).map(|bits| f64::from_bits(bits as u64)),
+            Ok(6.5)
+        );
+        assert_eq!(
+            unsafe { crate::collections::avocet_list_get(original, 1) },
+            i64::from((-3.0f32).to_bits())
+        );
+        assert_eq!(unsafe { crate::pin::avocet_pin_depth(original) }, 0);
     }
 }

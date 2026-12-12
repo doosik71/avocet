@@ -653,13 +653,19 @@ fn parse_def(text: &str) -> Option<PyFnSig> {
         let has_default = eq_parts.len() > 1;
         let decl = eq_parts.first().map_or(body, |s| s.as_str());
         let colon = split_top(decl, ':');
-        let pname = colon[0].trim().to_string();
+        let Some(pname) = colon
+            .first()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+        else {
+            continue;
+        };
         let annotation = (colon.len() > 1).then(|| colon[1..].join(":").trim().to_string());
         let ty = annotation
             .as_deref()
             .map_or(PyType::Object("Any".to_string()), PyType::from_annotation);
         params.push(PyParam {
-            name: pname,
+            name: pname.to_string(),
             annotation,
             ty,
             has_default,

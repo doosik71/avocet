@@ -16,23 +16,41 @@ jobs:
   verify:
     name: Release Gate Checks
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: avocet-ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: aarch64-unknown-linux-gnu,riscv64gc-unknown-linux-gnu
       - uses: taiki-e/install-action@nextest
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install FFI and WASM smoke-test dependencies
+      - name: Install FFI, Vulkan, cross-linking and WASM smoke-test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsqlite3-dev
+          sudo apt-get install -y libsqlite3-dev libpq5 libvulkan1 mesa-vulkan-drivers gcc-aarch64-linux-gnu gcc-riscv64-linux-gnu qemu-user
           python -m pip install numpy wasmtime
           python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
           echo "AVOCET_PYTHON=$(command -v python)" >> "$GITHUB_ENV"
           echo "AVOCET_TEST_SQLITE_INCLUDE=/usr/include" >> "$GITHUB_ENV"
+          icd=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
+          test -n "$icd"
+          echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+          cargo build --locked -p avocet-rt --release --target aarch64-unknown-linux-gnu
+          cargo build --locked -p avocet-rt --release --target riscv64gc-unknown-linux-gnu
       - name: Format check
         run: cargo fmt --all -- --check
       - name: Clippy check
@@ -40,10 +58,20 @@ jobs:
       - name: Full workspace test suite (Debug)
         env:
           INSTA_UPDATE: "no"
+          AVOCET_REQUIRE_E2E: "1"
+          AVOCET_REQUIRE_WASMTIME: "1"
+          AVOCET_REQUIRE_CROSS_EXECUTION: "1"
+          AVOCET_TEST_REQUIRE_CALLBACK: "1"
+          AVOCET_TEST_REQUIRE_PYTHON: "1"
+          AVOCET_TEST_GPU: vulkan
+          AVOCET_VULKAN_ALLOW_SOFTWARE: "1"
+          AVOCET_TEST_POSTGRES_URL: postgresql://postgres:avocet-ci@localhost:${{ job.services.postgres.ports['5432'] }}/postgres
         run: cargo nextest run --workspace --profile ci
       - name: Release-profile KPI, MLIR, and Fuzz gates
         env:
           INSTA_UPDATE: "no"
+          AVOCET_REQUIRE_WASMTIME: "1"
+          AVOCET_REQUIRE_CROSS_EXECUTION: "1"
         run: |
           cargo test -p avocet-codegen-mlir --features mlir --release
           cargo test -p avocet-parser --test fuzz_proptest --release
@@ -52,14 +80,21 @@ jobs:
           cargo test -p avocet-cli --test beta1_release_qa_e2e --release
           cargo test -p avocet-mcp --test ai_self_healing_bench_30 --release -- --nocapture
           cargo test -p avocet-cli --test simd_benchmarks_e2e --features mlir --release -- --nocapture
-          cargo test -p avocet-cli --test wasm_cli_e2e --test cross_compile_4targets_e2e --test beta2_release_qa_e2e --test fat_binary_e2e --test beta3_release_qa_e2e --release -- --nocapture
+          cargo test -p avocet-cli --test wasm_cli_e2e --test cross_compile_4targets_e2e --test beta2_release_qa_e2e --release -- --nocapture
+      - name: Require release FFI and Vulkan E2E checks
+        env:
+          AVOCET_TEST_GPU: vulkan
+          AVOCET_VULKAN_ALLOW_SOFTWARE: "1"
+        run: |
+          bash tools/run-platform-e2e.sh ffi --release
+          bash tools/run-platform-e2e.sh gpu --release
       - name: Release 7 (v0.1.0-beta.4) remediation gate
         env:
           INSTA_UPDATE: "no"
           AVOCET_TEST_REQUIRE_CALLBACK: "1"
           AVOCET_TEST_REQUIRE_PYTHON: "1"
         run: |
-          cargo test -p avocet-cli --release --test beta4_release_qa_e2e --test remediation_r1_e2e --test remediation_r2_e2e --test remediation_r3_e2e --test remediation_r3_modules_e2e --test remediation_r4_e2e --test mvs_value_semantics_e2e --test release_build_e2e --test week59_values_e2e
+          cargo test -p avocet-cli --release --test beta4_release_qa_e2e --test remediation_r1_e2e --test remediation_r2_e2e --test remediation_r3_e2e --test remediation_r3_modules_e2e --test remediation_r4_e2e --test mvs_value_semantics_e2e --test release_build_e2e
       - name: DLPack round-trip with the CPU PyTorch build
         env:
           AVOCET_BACKEND: cpu

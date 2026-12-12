@@ -82,8 +82,8 @@ avocet/
 
 ### 2. 언어 명세서 (Specification) 및 벤치마크 리포트
 
-- [Avocet Language Compact Specification (EN, v0.4.12)](docs/spec/avocet-spec.md) — MCP 리소스 `avocet://spec/compact` 단일 진실 공급원
-- [Avocet 언어 압축 명세서 (KR, v0.4.12)](docs/spec/avocet-spec.ko.md) — 한국어 압축 명세서
+- [Avocet Language Compact Specification (EN, v0.4.13)](docs/spec/avocet-spec.md) — MCP 리소스 `avocet://spec/compact` 단일 진실 공급원
+- [Avocet 언어 압축 명세서 (KR, v0.4.13)](docs/spec/avocet-spec.ko.md) — 한국어 압축 명세서
 - [Avocet 핵심 문법 명세서 (EBNF) 및 상세 예시](docs/spec/grammar-ebnf.md) — EBNF 문법, 기능별 코드 예시, `let` vs `const` 비교
 - [Phase 2 종료 QA 및 벤치마크 리포트 (`v0.1.0-beta.1`)](docs/reports/phase2-v0.1.0-beta.1.md) — Debug/Release 빌드, 1만 줄 증분 빌드, Perceus FBIP, CPU 벤치마크 및 동시성 QA 종합 리포트
 - [Phase 3B 릴리스 검증 (`v0.1.0-beta.3`)](docs/reports/phase3b-v0.1.0-beta.3.md) — C/Python FFI, GPU 디스패치, DLPack 및 배포 아카이브 검증

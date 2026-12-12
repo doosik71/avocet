@@ -297,6 +297,33 @@ def lex(file: str, source: str) -> tuple[list[Token], list[Diagnostic]]:
             col += 2
             continue
 
+        if ch == "!" and not source.startswith("!=", i):
+            replacement = "not" if source[i + 1 : i + 2].isspace() else "not "
+            sp = Span(file, line, start_col, start_col + 1, ln_txt)
+            diags.append(
+                Diagnostic(
+                    code="E1012",
+                    category="forbidden_syntax",
+                    message="Logical negation '!' is forbidden in Avocet; use 'not' instead.",
+                    spans=[make_span_dict(sp, "primary", f"replace '!' with '{replacement}'")],
+                    patches=[
+                        Patch(
+                            "p1",
+                            f"Replace '!' with '{replacement}'",
+                            "replace_token",
+                            0.99,
+                            True,
+                            edits=[TextEdit(file, line, start_col, line, start_col + 1, replacement)],
+                        )
+                    ],
+                )
+            )
+            tokens.append(Token("not", "not", sp, saw_newline))
+            saw_newline = False
+            i += 1
+            col += 1
+            continue
+
         if ch == '"' :
             j = i + 1
             buf: list[str] = []
@@ -342,6 +369,25 @@ def lex(file: str, source: str) -> tuple[list[Token], list[Diagnostic]]:
                 j += 1
             word = source[i:j]
             sp = Span(file, line, start_col, start_col + len(word), ln_txt)
+            if word in ("null", "nil", "None"):
+                diags.append(
+                    Diagnostic(
+                        code="E1013",
+                        category="forbidden_syntax",
+                        message=f"'{word}' is forbidden in Avocet; use lowercase 'none' for empty optional values.",
+                        spans=[make_span_dict(sp, "primary", f"replace '{word}' with 'none'")],
+                        patches=[
+                            Patch(
+                                "p1",
+                                f"Replace '{word}' with 'none'",
+                                "replace_token",
+                                0.99,
+                                True,
+                                edits=[TextEdit(file, line, start_col, line, sp.col_end, "none")],
+                            )
+                        ],
+                    )
+                )
             kind = word if word in KEYWORDS else "IDENT"
             tokens.append(Token(kind, word, sp, saw_newline))
             saw_newline = False
@@ -358,7 +404,7 @@ def lex(file: str, source: str) -> tuple[list[Token], list[Diagnostic]]:
             col += 2
             continue
 
-        if ch in "(){}[],:.=<>+-*/%":
+        if ch in "(){}[],:.=<>+-*/%?":
             sp = Span(file, line, start_col, start_col + 1, ln_txt)
             tokens.append(Token(ch, ch, sp, saw_newline))
             saw_newline = False

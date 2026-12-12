@@ -5,8 +5,8 @@
 
 use std::mem::{align_of, size_of};
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
 
 use avocet_rt::{
     HeaderKind, Id, Pool, StaticBox, avocet_alloc, avocet_alloc_at, avocet_arena_clear,
@@ -19,6 +19,36 @@ use avocet_rt::{
     avocet_str_bytes, avocet_str_drop, avocet_str_new, avocet_tagged_drop, avocet_tagged_field,
     avocet_tagged_new1, promote_stats, reset_promote_stats, task_scope,
 };
+
+#[test]
+fn overlapping_pins_preserve_shared_list_pin_depth() {
+    const THREADS: usize = 4;
+    let list = avocet_list_new(0);
+    unsafe { avocet_rt::avocet_promote_list_shallow(list) };
+    let address = list as usize;
+    let barrier = Barrier::new(THREADS);
+    let bad_depths = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..THREADS {
+            scope.spawn(|| {
+                let list = address as *mut u8;
+                for _ in 0..128 {
+                    unsafe { avocet_rt::avocet_pin_enter(list) };
+                    barrier.wait();
+                    if unsafe { avocet_rt::avocet_pin_depth(list) } != THREADS as u32 {
+                        bad_depths.fetch_add(1, Ordering::Relaxed);
+                    }
+                    barrier.wait();
+                    unsafe { avocet_rt::avocet_pin_exit(list) };
+                    barrier.wait();
+                }
+            });
+        }
+    });
+    assert_eq!(bad_depths.load(Ordering::Relaxed), 0);
+    assert_eq!(unsafe { avocet_rt::avocet_pin_depth(list) }, 0);
+    unsafe { avocet_list_drop(list) };
+}
 
 #[repr(C)]
 struct TreeNode {

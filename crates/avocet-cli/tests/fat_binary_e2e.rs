@@ -7,6 +7,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod support;
+
 fn build(output: &Path, args: &[&str]) {
     let example =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/examples/gpu/scale_add.avo");
@@ -178,32 +180,30 @@ pub fn main() {
     let unavailable = run(&["--strict-gpu"], "cpu");
     assert_eq!(unavailable.status.code(), Some(102));
     assert!(String::from_utf8_lossy(&unavailable.stderr).contains("avocet GPU error"));
-    if let Ok(backends) = std::env::var("AVOCET_TEST_GPU") {
-        for backend in backends.split(',') {
-            let gpu = run(&["--strict-gpu"], backend);
-            assert!(
-                gpu.status.success(),
-                "{backend}: {}",
-                String::from_utf8_lossy(&gpu.stderr)
-            );
-            assert_eq!(gpu.stdout, cpu.stdout, "{backend}");
-            let mut server = avocet_mcp::McpServer::new();
-            let response = server.handle_request(&serde_json::json!({
+    for backend in support::gpu_backends() {
+        let gpu = run(&["--strict-gpu"], &backend);
+        assert!(
+            gpu.status.success(),
+            "{backend}: {}",
+            String::from_utf8_lossy(&gpu.stderr)
+        );
+        assert_eq!(gpu.stdout, cpu.stdout, "{backend}");
+        let mut server = avocet_mcp::McpServer::new();
+        let response = server.handle_request(&serde_json::json!({
                 "jsonrpc":"2.0","id":1,"method":"tools/call",
                 "params":{"name":"avocet_profile_hal","arguments":{"trace":String::from_utf8_lossy(&gpu.stderr)}}
             })).unwrap();
-            assert_eq!(response["result"]["isError"], false, "{response}");
-            let profile: Value =
-                serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
-                    .unwrap();
-            assert_eq!(profile["report"]["diagnostics"], serde_json::json!([]));
-            let events: Vec<Value> = String::from_utf8_lossy(&gpu.stderr)
-                .lines()
-                .filter_map(|line| serde_json::from_str(line).ok())
-                .collect();
-            assert_eq!(events[0]["output"], events[1]["inputs"][0]);
-            assert_eq!(events[1]["h2d_bytes"], 0, "{events:#?}");
-        }
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let profile: Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(profile["report"]["diagnostics"], serde_json::json!([]));
+        let events: Vec<Value> = String::from_utf8_lossy(&gpu.stderr)
+            .lines()
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect();
+        assert_eq!(events[0]["output"], events[1]["inputs"][0]);
+        assert_eq!(events[1]["h2d_bytes"], 0, "{events:#?}");
     }
     fs::remove_file(input).unwrap();
 }

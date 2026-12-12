@@ -236,6 +236,7 @@ pub(crate) struct RtFuncs {
     py_convert: FuncId,
     py_len: FuncId,
     py_as_buffer: FuncId,
+    py_as_writable_buffer: FuncId,
     py_to_dlpack: FuncId,
     py_from_dlpack: FuncId,
     py_dlpack_to_list: FuncId,
@@ -313,6 +314,7 @@ struct LocalRtRefs {
     py_convert: FuncRef,
     py_len: FuncRef,
     py_as_buffer: FuncRef,
+    py_as_writable_buffer: FuncRef,
     py_to_dlpack: FuncRef,
     py_from_dlpack: FuncRef,
     py_dlpack_to_list: FuncRef,
@@ -419,6 +421,7 @@ impl RtFuncs {
             py_convert: module.declare_func_in_func(self.py_convert, func),
             py_len: module.declare_func_in_func(self.py_len, func),
             py_as_buffer: module.declare_func_in_func(self.py_as_buffer, func),
+            py_as_writable_buffer: module.declare_func_in_func(self.py_as_writable_buffer, func),
             py_to_dlpack: module.declare_func_in_func(self.py_to_dlpack, func),
             py_from_dlpack: module.declare_func_in_func(self.py_from_dlpack, func),
             py_dlpack_to_list: module.declare_func_in_func(self.py_dlpack_to_list, func),
@@ -1916,6 +1919,10 @@ fn register_runtime_symbols(jit_builder: &mut JITBuilder) {
         avocet_rt::avocet_py_as_buffer as *const u8,
     );
     jit_builder.symbol(
+        "avocet_py_as_writable_buffer",
+        avocet_rt::avocet_py_as_writable_buffer as *const u8,
+    );
+    jit_builder.symbol(
         "avocet_py_to_dlpack",
         avocet_rt::avocet_py_to_dlpack as *const u8,
     );
@@ -2203,6 +2210,12 @@ pub(crate) fn declare_runtime_funcs<M: Module>(
         py_convert: declare_import(module, "avocet_py_convert", &[i64t, i64t], Some(i64t))?,
         py_len: declare_import(module, "avocet_py_len", &[i64t], Some(i64t))?,
         py_as_buffer: declare_import(module, "avocet_py_as_buffer", &[i64t, i64t], Some(i64t))?,
+        py_as_writable_buffer: declare_import(
+            module,
+            "avocet_py_as_writable_buffer",
+            &[i64t, i64t],
+            Some(i64t),
+        )?,
         py_to_dlpack: declare_import(module, "avocet_py_to_dlpack", &[i64t, i64t], Some(i64t))?,
         py_from_dlpack: declare_import(module, "avocet_py_from_dlpack", &[i64t], Some(i64t))?,
         py_dlpack_to_list: declare_import(
@@ -3910,13 +3923,18 @@ fn compile_native_cfg_body<M: Module>(
             }
             if matches!(
                 callee,
-                "py.as_buffer" | "py.to_dlpack" | "py.from_dlpack" | "py.dlpack_to_list"
+                "py.as_buffer"
+                    | "py.as_writable_buffer"
+                    | "py.to_dlpack"
+                    | "py.from_dlpack"
+                    | "py.dlpack_to_list"
             ) {
                 let [(arg, ty)] = args else {
                     return Err("invalid Python buffer argument".into());
                 };
                 let func = match callee {
                     "py.as_buffer" => rt.py_as_buffer,
+                    "py.as_writable_buffer" => rt.py_as_writable_buffer,
                     "py.to_dlpack" => rt.py_to_dlpack,
                     "py.from_dlpack" => rt.py_from_dlpack,
                     _ => rt.py_dlpack_to_list,

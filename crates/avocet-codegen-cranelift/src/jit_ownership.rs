@@ -1283,7 +1283,11 @@ fn cfg_body_supported(
         }
         if matches!(
             callee,
-            "py.as_buffer" | "py.to_dlpack" | "py.from_dlpack" | "py.dlpack_to_list"
+            "py.as_buffer"
+                | "py.as_writable_buffer"
+                | "py.to_dlpack"
+                | "py.from_dlpack"
+                | "py.dlpack_to_list"
         ) {
             return matches!(args, [arg] if arg_supported(arg));
         }

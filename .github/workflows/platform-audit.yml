@@ -1,0 +1,64 @@
+name: FFI and Vulkan Audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "37 2 * * *"
+
+jobs:
+  ffi:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install SQLite, NumPy and CPU PyTorch
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev
+          python -m pip install numpy
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+      - name: Run required FFI E2E checks
+        env:
+          AVOCET_PYTHON: python
+          AVOCET_TEST_SQLITE_INCLUDE: /usr/include
+        run: bash tools/run-platform-e2e.sh ffi
+
+  vulkan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install lavapipe and select its Vulkan ICD
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libvulkan1 mesa-vulkan-drivers
+          icd=$(find /usr/share/vulkan/icd.d -name 'lvp_icd*.json' -print -quit)
+          test -n "$icd"
+          echo "VK_ICD_FILENAMES=$icd" >> "$GITHUB_ENV"
+      - name: Run required Vulkan E2E checks
+        env:
+          AVOCET_TEST_GPU: vulkan
+          AVOCET_VULKAN_ALLOW_SOFTWARE: "1"
+        run: bash tools/run-platform-e2e.sh gpu
+
+  freethreaded-python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13t"
+      - name: Require GIL-disabled CPython and run PEP 3118 tests
+        env:
+          AVOCET_PYTHON: python
+          AVOCET_TEST_REQUIRE_PYTHON_FREETHREADED: "1"
+          AVOCET_REQUIRE_E2E: "1"
+        run: |
+          cargo test --locked -p avocet-rt --lib python::tests
+          cargo test --locked -p avocet-cli --test beta3_release_qa_e2e python_ffi_writable_snapshot_runs_in_every_build_mode

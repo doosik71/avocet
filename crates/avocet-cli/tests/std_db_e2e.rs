@@ -1,6 +1,8 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
+mod support;
+
 const RECIPE: &str = "docs/examples/recipes/14-register-user.avo";
 
 fn avocet() -> Command {
@@ -46,7 +48,7 @@ fn sqlite_register_user_in_jit_and_native_builds() {
 #[test]
 fn postgres_register_user_when_configured() {
     if std::env::var_os("AVOCET_TEST_POSTGRES_URL").is_none() {
-        eprintln!("skipping PostgreSQL integration: AVOCET_TEST_POSTGRES_URL is unset");
+        support::missing_dependency("AVOCET_TEST_POSTGRES_URL is unset");
         return;
     }
     test_program("tests/db/postgres.avo");
